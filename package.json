@@ -1,6 +1,6 @@
 {
   "name": "code-ratchet",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency polyglot quality ratchet & completion-hook guardrails for AI coding harnesses (Claude Code, Codex CLI, OpenCode, Cursor, Cline, GitHub Copilot, Windsurf, Antigravity, Git).",
   "type": "module",
   "license": "MIT",

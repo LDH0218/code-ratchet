@@ -2,31 +2,27 @@
 import path from 'node:path';
 import process from 'node:process';
 import { CONFIG_NAME, initConfig, relPath, runCheck, tightenConfig } from '../src/core.mjs';
-import { runHookCli } from '../src/hook.mjs';
-import {
-  GLOBAL_HARNESSES,
-  detectInstalledHarnesses,
-  installCopilotRepoHook,
-  installGitHook,
-  installHarness,
-  uninstallCopilotRepoHook,
-  uninstallGitHook,
-  uninstallHarness,
-} from '../src/installer.mjs';
 
-function parseArgs(argv) {
+const VALUE_FLAGS = new Set(['harness']);
+
+export function parseArgs(argv) {
   const positional = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg.startsWith('--')) {
+    if (arg === '-h') {
+      flags.help = true;
+    } else if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
         flags[arg.slice(2, eq)] = arg.slice(eq + 1);
-      } else if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
-        flags[arg.slice(2)] = argv[++i];
       } else {
-        flags[arg.slice(2)] = true;
+        const key = arg.slice(2);
+        if (VALUE_FLAGS.has(key) && i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+          flags[key] = argv[++i];
+        } else {
+          flags[key] = true;
+        }
       }
     } else {
       positional.push(arg);
@@ -39,24 +35,24 @@ function printHelp() {
   console.log(`code-ratchet — Zero-dependency polyglot quality ratchet for AI coding harnesses
 
 Usage:
-  code-ratchet init [dir]                  Auto-detect stack & freeze legacy baselines in .ratchet.json
-  code-ratchet check [dir] [--changed]     Verify no file-size or anti-pattern baseline regressed
-  code-ratchet tighten [dir]               Lower watermarks permanently after refactoring
-  code-ratchet update [dir]                Re-measure baselines after editing .ratchet.json rules
-  code-ratchet status                      Show detected AI harnesses & hook installation status
-  code-ratchet install [options]           Install hooks (--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook)
-  code-ratchet uninstall [options]         Cleanly remove installed hooks
-  code-ratchet hook [--harness <name>]     Stdin/stdout hook adapter (invoked automatically by harnesses)
+  code-ratchet init [dir] [--json]                     Auto-detect stack & freeze legacy baselines in .ratchet.json
+  code-ratchet check [dir] [--changed] [--json]        Verify no file-size or anti-pattern baseline regressed
+  code-ratchet tighten [dir] [--dry-run] [--json]      Lower watermarks permanently after refactoring
+  code-ratchet update [dir] [--dry-run] [--json]       Re-measure baselines after editing .ratchet.json rules
+  code-ratchet status [dir] [--repo-only] [--json]     Show repo ratchet status & detected AI harnesses
+  code-ratchet install [options]                       Install hooks (--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook)
+  code-ratchet uninstall [options]                     Cleanly remove installed hooks
+  code-ratchet hook [--harness <name>]                 Stdin/stdout hook adapter (invoked automatically by harnesses)
 `);
 }
 
-function resolveGlobalTargets(positional, flags) {
+function resolveGlobalTargets(positional, flags, globalHarnesses, detectInstalledHarnesses) {
   const chosen = new Set();
   if (flags.t3code || positional.includes('t3code')) {
     chosen.add('claude');
     chosen.add('codex');
   }
-  for (const name of GLOBAL_HARNESSES) {
+  for (const name of globalHarnesses) {
     if (flags[name] || positional.includes(name)) chosen.add(name);
   }
   const repoOnly = Boolean(flags['git-hook'] || flags.copilot || positional.includes('copilot'));
@@ -68,7 +64,14 @@ function resolveGlobalTargets(positional, flags) {
   return [...chosen];
 }
 
-function main() {
+function formatChangeLine(change) {
+  const label = change.kind === 'pattern' ? `${change.ruleId} · ${change.key}` : `[${change.kind}] ${change.key}`;
+  const from = change.from ?? 'none';
+  const to = change.to ?? 'removed';
+  return `  - ${label}: ${from} -> ${to}`;
+}
+
+async function main() {
   const { positional, flags } = parseArgs(process.argv.slice(2));
   const cmd = positional[0] ?? (flags.help ? 'help' : 'check');
 
@@ -77,107 +80,182 @@ function main() {
     return;
   }
 
-  if (cmd === 'hook') {
-    runHookCli(typeof flags.harness === 'string' ? flags.harness : undefined);
-    return;
-  }
-
-  if (cmd === 'status') {
-    const list = detectInstalledHarnesses();
-    console.log('[code-ratchet] Harness status:');
-    for (const item of list) {
-      const state = item.configured ? 'INSTALLED' : item.detected ? 'detected (not installed)' : 'not found';
-      console.log(`  - ${item.target.padEnd(13)} ${state}  (${item.configPath})`);
-    }
-    return;
-  }
-
-  if (cmd === 'install') {
-    const repoArg = positional.find(
-      p => !GLOBAL_HARNESSES.includes(p) && p !== 'install' && p !== 'copilot' && p !== 't3code'
-    );
-    const repo = path.resolve(repoArg ?? process.cwd());
-    if (flags['git-hook']) {
-      const res = installGitHook(repo);
-      console.log(`[code-ratchet] Installed Git pre-commit hook -> ${res.path}`);
-    }
-    if (flags.copilot || positional.includes('copilot')) {
-      const res = installCopilotRepoHook(repo);
-      console.log(`[code-ratchet] Installed Copilot / VS Code Agent Stop hook -> ${res.path}`);
-    }
-    const targets = resolveGlobalTargets(positional.slice(1), flags);
-    if (targets.length === 0 && !flags['git-hook'] && !flags.copilot && !positional.includes('copilot')) {
-      console.log('[code-ratchet] No local harnesses detected. Pass explicit flags like --claude, --opencode, or --codex.');
+  try {
+    if (cmd === 'hook') {
+      const { runHookCli } = await import('../src/hook.mjs');
+      runHookCli(typeof flags.harness === 'string' ? flags.harness : undefined);
       return;
     }
-    for (const target of targets) {
-      const res = installHarness(target);
-      console.log(`[code-ratchet] Installed ${res.target} hook -> ${res.path}`);
-      if (res.note) console.log(`  Note: ${res.note}`);
-    }
-    return;
-  }
 
-  if (cmd === 'uninstall') {
-    const repoArg = positional.find(p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot');
-    const repo = path.resolve(repoArg ?? process.cwd());
-    if (flags['git-hook']) {
-      const res = uninstallGitHook(repo);
-      if (res.removed) console.log(`[code-ratchet] Removed Git pre-commit hook (${res.path})`);
-    }
-    if (flags.copilot || positional.includes('copilot')) {
-      const res = uninstallCopilotRepoHook(repo);
-      if (res.removed) console.log(`[code-ratchet] Removed Copilot Stop hook (${res.path})`);
-    }
-    const explicit = GLOBAL_HARNESSES.filter(name => flags[name] || positional.includes(name));
-    const list = explicit.length > 0 ? explicit : flags.all || (!flags['git-hook'] && !flags.copilot) ? GLOBAL_HARNESSES : [];
-    for (const target of list) {
-      const res = uninstallHarness(target);
-      if (res.removed) console.log(`[code-ratchet] Uninstalled ${res.target} hook (${res.path})`);
-    }
-    return;
-  }
-
-  const root = path.resolve(positional[1] ?? process.cwd());
-
-  if (cmd === 'init') {
-    const { outPath, stackTags, config } = initConfig(root);
-    console.log(`[code-ratchet] Initialized ${relPath(root, outPath)}`);
-    console.log(`  Detected stack : ${stackTags.join(', ') || 'generic'}`);
-    console.log(`  Watermarked    : ${Object.keys(config.fileSize.maxLines).length} oversized file(s) (default cap ${config.fileSize.defaultMaxLines} lines)`);
-    console.log(`  Active rules   : ${config.patterns.map(p => p.id).join(', ') || 'none'}`);
-    if (config.tauriIpc) console.log('  Tauri IPC sync : enabled');
-    return;
-  }
-
-  if (cmd === 'tighten' || cmd === 'update') {
-    const { cfgPath } = tightenConfig(root, cmd === 'update');
-    console.log(`[code-ratchet] ${cmd === 'update' ? 'Updated' : 'Tightened'} baseline ${relPath(root, cfgPath)}`);
-    return;
-  }
-
-  if (cmd === 'check') {
-    const res = runCheck(root, { changedOnly: Boolean(flags.changed) });
-    if (res.skipped) {
-      console.log(`[code-ratchet] No ${CONFIG_NAME} found, skipping.`);
+    if (cmd === 'status') {
+      const root = path.resolve(positional[1] ?? process.cwd());
+      const skipExtraChecks = Boolean(flags['skip-extra']);
+      if (flags.json) {
+        const repo = runCheck(root, { skipExtraChecks });
+        if (flags['repo-only']) {
+          process.stdout.write(`${JSON.stringify(repo)}\n`);
+        } else {
+          const { detectInstalledHarnesses } = await import('../src/installer.mjs');
+          process.stdout.write(`${JSON.stringify({ ...repo, harnesses: detectInstalledHarnesses() })}\n`);
+        }
+        return;
+      }
+      if (positional[1] || flags['repo-only']) {
+        const repo = runCheck(root, { skipExtraChecks });
+        if (!repo.enabled) {
+          console.log(`[code-ratchet] Repo status: disabled (no ${CONFIG_NAME})`);
+        } else {
+          console.log(`[code-ratchet] Repo status: ${repo.ok ? 'PASS' : `FAIL (${repo.errors.length})`} (${repo.summary})`);
+        }
+        if (flags['repo-only']) return;
+      }
+      const { detectInstalledHarnesses } = await import('../src/installer.mjs');
+      const list = detectInstalledHarnesses();
+      console.log('[code-ratchet] Harness status:');
+      for (const item of list) {
+        const state = item.configured ? 'INSTALLED' : item.detected ? 'detected (not installed)' : 'not found';
+        console.log(`  - ${item.target.padEnd(13)} ${state}  (${item.configPath})`);
+      }
       return;
     }
-    if (!res.ok) {
-      console.error(`\n[code-ratchet] Check failed with ${res.errors.length} violation(s):\n`);
-      for (const e of res.errors) console.error(`  ✗ ${e}`);
-      console.error('');
-      process.exit(1);
-    }
-    console.log(`[code-ratchet] PASS (${res.summary})`);
-    if (res.tightenHints.length > 0) {
-      console.log(`[code-ratchet] ${res.tightenHints.length} metric(s) improved below baseline — run 'code-ratchet tighten' to lock them in.`);
-    }
-    return;
-  }
 
-  console.error(`Unknown command: ${cmd}`);
-  printHelp();
-  process.exit(2);
+    if (cmd === 'install' || cmd === 'uninstall') {
+      const {
+        GLOBAL_HARNESSES,
+        detectInstalledHarnesses,
+        installCopilotRepoHook,
+        installGitHook,
+        installHarness,
+        uninstallCopilotRepoHook,
+        uninstallGitHook,
+        uninstallHarness,
+      } = await import('../src/installer.mjs');
+
+      if (cmd === 'install') {
+        const repoArg = positional.find(
+          p => !GLOBAL_HARNESSES.includes(p) && p !== 'install' && p !== 'copilot' && p !== 't3code'
+        );
+        const repo = path.resolve(repoArg ?? process.cwd());
+        if (flags['git-hook']) {
+          const res = installGitHook(repo);
+          console.log(`[code-ratchet] Installed Git pre-commit hook -> ${res.path}`);
+        }
+        if (flags.copilot || positional.includes('copilot')) {
+          const res = installCopilotRepoHook(repo);
+          console.log(`[code-ratchet] Installed Copilot / VS Code Agent Stop hook -> ${res.path}`);
+        }
+        const targets = resolveGlobalTargets(positional.slice(1), flags, GLOBAL_HARNESSES, detectInstalledHarnesses);
+        if (targets.length === 0 && !flags['git-hook'] && !flags.copilot && !positional.includes('copilot')) {
+          console.log('[code-ratchet] No local harnesses detected. Pass explicit flags like --claude, --opencode, or --codex.');
+          return;
+        }
+        for (const target of targets) {
+          const res = installHarness(target);
+          console.log(`[code-ratchet] Installed ${res.target} hook -> ${res.path}`);
+          if (res.note) console.log(`  Note: ${res.note}`);
+        }
+        return;
+      }
+
+      const repoArg = positional.find(p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot');
+      const repo = path.resolve(repoArg ?? process.cwd());
+      if (flags['git-hook']) {
+        const res = uninstallGitHook(repo);
+        if (res.removed) console.log(`[code-ratchet] Removed Git pre-commit hook (${res.path})`);
+      }
+      if (flags.copilot || positional.includes('copilot')) {
+        const res = uninstallCopilotRepoHook(repo);
+        if (res.removed) console.log(`[code-ratchet] Removed Copilot Stop hook (${res.path})`);
+      }
+      const explicit = GLOBAL_HARNESSES.filter(name => flags[name] || positional.includes(name));
+      const list = explicit.length > 0 ? explicit : flags.all || (!flags['git-hook'] && !flags.copilot) ? GLOBAL_HARNESSES : [];
+      for (const target of list) {
+        const res = uninstallHarness(target);
+        if (res.removed) console.log(`[code-ratchet] Uninstalled ${res.target} hook (${res.path})`);
+      }
+      return;
+    }
+
+    const root = path.resolve(positional[1] ?? process.cwd());
+
+    if (cmd === 'init') {
+      const { outPath, stackTags, config } = initConfig(root);
+      if (flags.json) {
+        const status = runCheck(root, { skipExtraChecks: true });
+        process.stdout.write(`${JSON.stringify({ ...status, outPath: relPath(root, outPath), stackTags })}\n`);
+        return;
+      }
+      console.log(`[code-ratchet] Initialized ${relPath(root, outPath)}`);
+      console.log(`  Detected stack : ${stackTags.join(', ') || 'generic'}`);
+      console.log(`  Watermarked    : ${Object.keys(config.fileSize.maxLines).length} oversized file(s) (default cap ${config.fileSize.defaultMaxLines} lines)`);
+      console.log(`  Active rules   : ${config.patterns.map(p => p.id).join(', ') || 'none'}`);
+      if (config.tauriIpc) console.log('  Tauri IPC sync : enabled');
+      return;
+    }
+
+    if (cmd === 'tighten' || cmd === 'update') {
+      const dryRun = Boolean(flags['dry-run']);
+      const { cfgPath, changes } = tightenConfig(root, cmd === 'update', { dryRun });
+      if (flags.json) {
+        const status = runCheck(root, { skipExtraChecks: true });
+        process.stdout.write(`${JSON.stringify({ ...status, cfgPath: relPath(root, cfgPath), dryRun, changes })}\n`);
+        return;
+      }
+      if (dryRun) {
+        console.log(`[code-ratchet] Dry run (${cmd}) for ${relPath(root, cfgPath)}: ${changes.length} change(s) would be applied.`);
+        for (const ch of changes) console.log(formatChangeLine(ch));
+        return;
+      }
+      console.log(`[code-ratchet] ${cmd === 'update' ? 'Updated' : 'Tightened'} baseline ${relPath(root, cfgPath)} (${changes.length} change(s))`);
+      return;
+    }
+
+    if (cmd === 'check') {
+      const res = runCheck(root, {
+        changedOnly: Boolean(flags.changed),
+        skipExtraChecks: Boolean(flags['skip-extra']),
+      });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        if (!res.ok) process.exit(1);
+        return;
+      }
+      if (res.skipped) {
+        console.log(`[code-ratchet] No ${CONFIG_NAME} found, skipping.`);
+        return;
+      }
+      if (!res.ok) {
+        console.error(`\n[code-ratchet] Check failed with ${res.errors.length} violation(s):\n`);
+        for (const e of res.errors) console.error(`  ✗ ${e}`);
+        console.error('');
+        process.exit(1);
+      }
+      console.log(`[code-ratchet] PASS (${res.summary})`);
+      if (res.tightenHints.length > 0) {
+        console.log(`[code-ratchet] ${res.tightenHints.length} metric(s) improved below baseline — run 'code-ratchet tighten' to lock them in.`);
+      }
+      return;
+    }
+
+    const unknownErr = new Error(`Unknown command: ${cmd}`);
+    unknownErr.code = 'INVALID_ARGUMENT';
+    throw unknownErr;
+  } catch (err) {
+    const code = err instanceof SyntaxError ? 'VALIDATION_ERROR' : err?.code ?? 'EXECUTION_ERROR';
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: { code, message: err?.message ?? String(err) } })}\n`);
+    } else {
+      console.error(`[code-ratchet] Error: ${err?.message ?? err}`);
+      if (code === 'INVALID_ARGUMENT') printHelp();
+    }
+    process.exit(2);
+  }
 }
 
-main();
+const isDirectCli =
+  process.argv[1] &&
+  path.basename(process.argv[1]).startsWith('code-ratchet');
+
+if (isDirectCli) {
+  await main();
+}

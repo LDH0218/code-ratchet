@@ -3,9 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
-import { defaultCapForFile, initConfig, isSizeExemptPath, runCheck, scanFunctions, tightenConfig } from '../src/core.mjs';
+import { execFileSync, execSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  LOCK_NAME,
+  defaultCapForFile,
+  initConfig,
+  isSizeExemptPath,
+  runCheck,
+  scanFunctions,
+  tightenConfig,
+  withConfigLock,
+} from '../src/core.mjs';
+import { parseArgs } from '../bin/code-ratchet.mjs';
 import { detectHarness, evaluateHookResult } from '../src/hook.mjs';
 import {
   GLOBAL_HARNESSES,
@@ -290,5 +300,137 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     uninstallHarness('codex', { homeDir: fakeHome });
     assert.ok(!fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')));
     assert.ok(!fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'ratchet', 'SKILL.md')));
+  });
+});
+
+test('rust-silent-discard, ts-empty-catch, and long-line rules freeze baselines and block regressions', () => {
+  withTempDir(root => {
+    fs.writeFileSync(path.join(root, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(root, 'src', 'lib.rs'),
+      [
+        'pub fn legacy() {',
+        '    let _ = std::fs::remove_file("/tmp/nonexistent");',
+        '}',
+        '#[cfg(test)]',
+        'mod tests {',
+        '    fn t() { let _ = Some(1); }',
+        '}',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(root, 'src', 'app.ts'),
+      'export function run(p: Promise<void>) {\n  p.catch(() => {});\n}\n'
+    );
+
+    const { config } = initConfig(root);
+    const discardRule = config.patterns.find(p => p.id === 'rust-silent-discard');
+    const catchRule = config.patterns.find(p => p.id === 'ts-empty-catch');
+    const longRule = config.patterns.find(p => p.id === 'long-line');
+    assert.ok(discardRule && catchRule && longRule);
+    assert.equal(discardRule.budget['src/lib.rs'], 1);
+    assert.equal(catchRule.budget['src/app.ts'], 1);
+    assert.deepEqual(longRule.budget, {});
+    assert.equal(runCheck(root).ok, true);
+
+    // Introduce new violations for all 3 rules
+    fs.writeFileSync(
+      path.join(root, 'src', 'lib.rs'),
+      [
+        'pub fn legacy() {',
+        '    let _ = std::fs::remove_file("/tmp/a");',
+        '    let _ = std::fs::remove_file("/tmp/b");',
+        '}',
+      ].join('\n') + '\n'
+    );
+    const longExpr = `export const packed = "${'x'.repeat(170)}";`;
+    fs.writeFileSync(
+      path.join(root, 'src', 'app.ts'),
+      `export function run(p: Promise<void>) {\n  p.catch(() => {});\n  try { JSON.parse("{}"); } catch {}\n}\n${longExpr}\n`
+    );
+
+    const failed = runCheck(root);
+    assert.equal(failed.ok, false);
+    assert.ok(failed.errors.some(e => e.includes('[rust-silent-discard]')));
+    assert.ok(failed.errors.some(e => e.includes('[ts-empty-catch]')));
+    assert.ok(failed.errors.some(e => e.includes('[long-line]') && e.includes('chars)')));
+
+    // tighten (allowRaise=false) must NOT grant new exemptions to violating files
+    tightenConfig(root, false);
+    assert.equal(runCheck(root).ok, false);
+  });
+});
+
+test('--json CLI output, boolean flag ordering, --dry-run tighten, and .ratchet.json.lock recovery work cleanly', () => {
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
+
+  // Boolean flags before positional dir must NOT swallow the directory
+  const parsed = parseArgs(['check', '--json', '--changed', '/tmp/demo-repo']);
+  assert.deepEqual(parsed.positional, ['check', '/tmp/demo-repo']);
+  assert.equal(parsed.flags.json, true);
+  assert.equal(parsed.flags.changed, true);
+
+  withTempDir(root => {
+    fs.writeFileSync(path.join(root, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'lib.rs'), 'pub fn a() -> i32 { Some(1).unwrap() }\n');
+
+    // Stale lockfile from dead PID is automatically recovered
+    fs.writeFileSync(
+      path.join(root, LOCK_NAME),
+      JSON.stringify({ pid: 99999999, createdAt: Date.now() - 60_000 })
+    );
+    const lockResult = withConfigLock(root, () => {
+      assert.ok(fs.existsSync(path.join(root, LOCK_NAME)), 'lockfile exists while held');
+      return 42;
+    });
+    assert.equal(lockResult, 42);
+    assert.ok(!fs.existsSync(path.join(root, LOCK_NAME)), 'lockfile removed after release');
+
+    // CLI init --json
+    const initJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'init', '--json', root], { encoding: 'utf8' })
+    );
+    assert.equal(initJson.enabled, true);
+    assert.equal(initJson.ok, true);
+    assert.ok(initJson.activeRules.includes('rust-unwrap'));
+    assert.ok(initJson.activeRules.includes('rust-silent-discard'));
+    assert.ok(initJson.activeRules.includes('long-line'));
+
+    // Preserve unknown top-level fields and test --dry-run vs real tighten
+    const cfgPath = path.join(root, '.ratchet.json');
+    const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    rawCfg.customMetadata = { owner: 'keylo' };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(rawCfg, null, 2)}\n`);
+
+    // Clean legacy unwrap -> status --repo-only --json shows tightenHints
+    fs.writeFileSync(path.join(root, 'src', 'lib.rs'), 'pub fn a() -> i32 { 1 }\n');
+    const statusJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'status', root, '--repo-only', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(statusJson.enabled, true);
+    assert.equal(statusJson.ok, true);
+    assert.ok(statusJson.tightenHints.length >= 1);
+
+    // --dry-run reports changes without modifying .ratchet.json on disk
+    const beforeText = fs.readFileSync(cfgPath, 'utf8');
+    const dryJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'tighten', '--dry-run', '--json', root], { encoding: 'utf8' })
+    );
+    assert.equal(dryJson.dryRun, true);
+    assert.ok(dryJson.changes.some(c => c.kind === 'pattern' && c.ruleId === 'rust-unwrap' && c.from === 1 && c.to === 0));
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeText, '--dry-run must not write .ratchet.json');
+
+    // Real tighten writes .ratchet.json and preserves unknown fields
+    const tightenJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'tighten', '--json', root], { encoding: 'utf8' })
+    );
+    assert.equal(tightenJson.dryRun, false);
+    assert.equal(tightenJson.tightenHints.length, 0);
+    const afterCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.deepEqual(afterCfg.customMetadata, { owner: 'keylo' });
   });
 });
