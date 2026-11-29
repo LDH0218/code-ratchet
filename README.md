@@ -96,6 +96,7 @@ Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` a
 code-ratchet init [dir]                  # Create .ratchet.json & freeze current baselines
 code-ratchet check [dir] [--changed]     # Check baselines (--changed scans only git-modified files)
 code-ratchet tighten [dir]               # Lower watermarks permanently after cleaning up debt
+code-ratchet upgrade [dir] [--dry-run]   # Upgrade single or batch legacy .ratchet.json projects (pass --format to uncompress formatted code)
 code-ratchet update [dir]                # Re-baseline after editing rules in .ratchet.json
 code-ratchet status                      # Show detected harnesses & hook status
 code-ratchet install [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]

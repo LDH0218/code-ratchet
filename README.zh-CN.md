@@ -93,6 +93,7 @@ codex plugin add ratchet@code-ratchet
 npx code-ratchet init [dir]              # 初始化项目并冻结现有历史基线
 npx code-ratchet check [dir] [--changed] # 检查是否违规（超大仓库可加 --changed 仅扫改动文件）
 npx code-ratchet tighten [dir]           # 重构清理后永久下调水位线
+npx code-ratchet upgrade [dir]           # 无损升级单个或整个父目录（如 ~/Projects）下的老项目配置（加 --format 可先格式化展开单行再锁基线）
 npx code-ratchet update [dir]            # 手动调整规则后重新测量基线
 npx code-ratchet status                  # 查看本机各 Harness 钩子安装状态
 npx code-ratchet uninstall --all         # 一键干净卸载所有已挂载钩子

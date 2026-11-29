@@ -1271,3 +1271,261 @@ export function runCheck(root, options = {}) {
     summary,
   };
 }
+
+const DISCOVERY_SKIP_DIRS = new Set([
+  ...IGNORED_DIRS,
+  'worktrees',
+  '.worktrees',
+  'resources',
+  '.code-ratchet',
+  '.gemini',
+  '.claude',
+  '.codex',
+]);
+
+export function discoverRatchetProjects(baseDir, options = {}) {
+  const maxDepth = options.maxDepth ?? 4;
+  const found = [];
+
+  function walk(dir, depth) {
+    if (depth > maxDepth || !fs.existsSync(dir)) return;
+    if (fs.existsSync(path.join(dir, CONFIG_NAME))) {
+      found.push(path.resolve(dir));
+    }
+    if (depth === maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (DISCOVERY_SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+      walk(path.join(dir, entry.name), depth + 1);
+    }
+  }
+
+  walk(path.resolve(baseDir), 0);
+  return [...new Set(found)].sort();
+}
+
+function runProjectFormatters(root, config) {
+  const formattedWith = [];
+  const rootCargo = path.join(root, 'Cargo.toml');
+  const tauriCargo = path.join(root, 'src-tauri', 'Cargo.toml');
+  if (fs.existsSync(rootCargo)) {
+    execSync('cargo fmt', { cwd: root, stdio: 'pipe', timeout: 30000 });
+    formattedWith.push('cargo fmt');
+  } else if (fs.existsSync(tauriCargo)) {
+    execSync('cargo fmt --manifest-path src-tauri/Cargo.toml', { cwd: root, stdio: 'pipe', timeout: 30000 });
+    formattedWith.push('cargo fmt');
+  }
+
+  const prettierBin = path.join(
+    root,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'prettier.cmd' : 'prettier'
+  );
+  const prettierConfigs = [
+    '.prettierrc',
+    '.prettierrc.json',
+    '.prettierrc.js',
+    '.prettierrc.cjs',
+    '.prettierrc.mjs',
+    '.prettierrc.yaml',
+    '.prettierrc.yml',
+    'prettier.config.js',
+    '.prettierrc.toml',
+    'prettier.config.mjs',
+    'prettier.config.cjs',
+  ];
+  const pkgPath = path.join(root, 'package.json');
+  const hasPkgPrettier =
+    fs.existsSync(pkgPath) && Boolean(JSON.parse(fs.readFileSync(pkgPath, 'utf8'))?.prettier);
+  if (fs.existsSync(prettierBin) && (hasPkgPrettier || prettierConfigs.some(f => fs.existsSync(path.join(root, f))))) {
+    const roots = (config.roots ?? ['src']).filter(r => fs.existsSync(path.join(root, r)));
+    if (roots.length > 0) {
+      const quoted = roots.map(r => `"${r.replace(/"/g, '\\"')}"`).join(' ');
+      execSync(`"${prettierBin}" --write ${quoted}`, { cwd: root, stdio: 'pipe', timeout: 30000 });
+      formattedWith.push('prettier');
+    }
+  }
+  return formattedWith;
+}
+
+function computeUpgradedConfig(root, config, options = {}) {
+  const { stackTags, config: detected } = detectProjectProfile(root);
+  const allowSizeRaise = Boolean(options.allowSizeRaise);
+  const addedRules = [];
+  const upgradedFields = [];
+  const changes = [];
+
+  const prevFileSize = config.fileSize ?? {};
+  const addedTierMaxLines = !prevFileSize.tierMaxLines;
+  const oldDefaultCap = prevFileSize.defaultMaxLines ?? DEFAULT_MAX_LINES;
+  if (!config.fileSize) {
+    config.fileSize = structuredClone(detected.fileSize);
+    upgradedFields.push('fileSize');
+  } else if (addedTierMaxLines) {
+    config.fileSize = {
+      defaultMaxLines: oldDefaultCap,
+      tierMaxLines: structuredClone(detected.fileSize.tierMaxLines),
+      ...prevFileSize,
+    };
+    upgradedFields.push('fileSize.tierMaxLines');
+  }
+
+  const addedFnSize = !config.functionSize;
+  if (addedFnSize) {
+    config.functionSize = {
+      enabled: true,
+      defaultMaxLines: DEFAULT_MAX_FN_LINES,
+      maxLines: {},
+    };
+    upgradedFields.push('functionSize');
+  }
+
+  if (detected.nestedButton && config.nestedButton === undefined) {
+    const probe = measureConfig(root, { ...config, nestedButton: true });
+    if (probe.nestedIssues.length === 0) {
+      config.nestedButton = true;
+      upgradedFields.push('nestedButton');
+    }
+  }
+
+  if (detected.tauriIpc && !config.tauriIpc) {
+    const ipc = checkTauriIpc(root, detected.tauriIpc);
+    if (ipc.count > 0 && ipc.errors.length === 0) {
+      config.tauriIpc = detected.tauriIpc;
+      upgradedFields.push('tauriIpc');
+    }
+  }
+
+  config.patterns = Array.isArray(config.patterns) ? config.patterns : [];
+  const existingRuleIds = new Set(config.patterns.map(r => r.id));
+  const newlyAddedRuleIds = new Set();
+  for (const detectedRule of detected.patterns) {
+    if (existingRuleIds.has(detectedRule.id)) continue;
+    const cloned = structuredClone(detectedRule);
+    if (Array.isArray(config.roots) && config.roots.length > 0) {
+      if (cloned.id === 'long-line') {
+        cloned.roots = config.fileSize?.roots ?? config.roots;
+      } else if (cloned.id !== 'tailwind-arbitrary-px') {
+        cloned.roots = config.roots;
+      }
+    }
+    config.patterns.push(cloned);
+    newlyAddedRuleIds.add(cloned.id);
+    addedRules.push(cloned.id);
+  }
+
+  const m = measureConfig(root, config);
+
+  // 1. Update fileSize watermarks (preserve tightened caps; freeze newly exposed tier caps)
+  const prevMaxLines = prevFileSize.maxLines ?? {};
+  const nextMaxLines = {};
+  for (const [file, lines] of Object.entries(m.currentMaxLines)) {
+    const prev = prevMaxLines[file];
+    if (allowSizeRaise) {
+      nextMaxLines[file] = lines;
+      if (prev !== lines) changes.push({ kind: 'fileSize', key: file, from: prev ?? null, to: lines });
+    } else if (prev !== undefined) {
+      const capped = Math.min(prev, lines);
+      nextMaxLines[file] = capped;
+      if (capped !== prev) changes.push({ kind: 'fileSize', key: file, from: prev, to: capped });
+    } else if (addedTierMaxLines && lines <= oldDefaultCap) {
+      nextMaxLines[file] = lines;
+      changes.push({ kind: 'fileSize', key: file, from: null, to: lines });
+    }
+  }
+  for (const [file, prev] of Object.entries(prevMaxLines)) {
+    if (!(file in nextMaxLines)) {
+      changes.push({ kind: 'fileSize', key: file, from: prev, to: null });
+    }
+  }
+  config.fileSize = { ...config.fileSize, maxLines: nextMaxLines };
+
+  // 2. Update functionSize watermarks
+  if (config.functionSize?.enabled !== false) {
+    const prevMaxFns = config.functionSize?.maxLines ?? {};
+    const nextMaxFns = {};
+    for (const [fnKey, lines] of Object.entries(m.currentMaxFnLines)) {
+      const prev = prevMaxFns[fnKey];
+      if (addedFnSize || allowSizeRaise) {
+        nextMaxFns[fnKey] = lines;
+        if (prev !== lines) changes.push({ kind: 'functionSize', key: fnKey, from: prev ?? null, to: lines });
+      } else if (prev !== undefined) {
+        const capped = Math.min(prev, lines);
+        nextMaxFns[fnKey] = capped;
+        if (capped !== prev) changes.push({ kind: 'functionSize', key: fnKey, from: prev, to: capped });
+      }
+    }
+    for (const [fnKey, prev] of Object.entries(prevMaxFns)) {
+      if (!(fnKey in nextMaxFns)) {
+        changes.push({ kind: 'functionSize', key: fnKey, from: prev, to: null });
+      }
+    }
+    config.functionSize = {
+      enabled: true,
+      defaultMaxLines: config.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES,
+      ...config.functionSize,
+      maxLines: nextMaxFns,
+    };
+  }
+
+  // 3. Freeze budgets for newly added v1.1+ rules while tightening existing rule budgets downward
+  for (let i = 0; i < config.patterns.length; i++) {
+    const rule = config.patterns[i];
+    const isNewRule = newlyAddedRuleIds.has(rule.id);
+    const prevBudget = rule.budget ?? {};
+    const counts = m.patternResults[i].counts;
+    const nextBudget = {};
+    for (const [file, count] of Object.entries(counts)) {
+      const prev = prevBudget[file];
+      if (isNewRule) {
+        if (count > 0) nextBudget[file] = count;
+        changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: null, to: count });
+      } else if (prev !== undefined) {
+        const capped = Math.min(prev, count);
+        if (capped > 0) nextBudget[file] = capped;
+        if (capped !== prev) changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: capped });
+      }
+    }
+    if (!isNewRule) {
+      for (const [file, prev] of Object.entries(prevBudget)) {
+        if (!(file in nextBudget)) {
+          changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: 0 });
+        }
+      }
+    }
+    rule.budget = nextBudget;
+  }
+
+  return { stackTags, addedRules, upgradedFields, changes };
+}
+
+export function upgradeConfig(root, options = {}) {
+  const cfgPath = path.join(root, CONFIG_NAME);
+  if (!fs.existsSync(cfgPath)) {
+    const err = new Error(`${CONFIG_NAME} not found in ${root}; run 'code-ratchet init' first`);
+    err.code = 'NOT_FOUND';
+    throw err;
+  }
+  const dryRun = Boolean(options.dryRun);
+  if (dryRun) {
+    const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const res = computeUpgradedConfig(root, config, { allowSizeRaise: Boolean(options.format) });
+    return { root: path.resolve(root), cfgPath, config, dryRun: true, formattedWith: [], ...res };
+  }
+  return withConfigLock(root, () => {
+    const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const formattedWith = options.format ? runProjectFormatters(root, config) : [];
+    const res = computeUpgradedConfig(root, config, {
+      allowSizeRaise: formattedWith.length > 0 || Boolean(options.allowSizeRaise),
+    });
+    writeConfigAtomic(cfgPath, config);
+    return { root: path.resolve(root), cfgPath, config, dryRun: false, formattedWith, ...res };
+  });
+}

@@ -8,11 +8,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   LOCK_NAME,
   defaultCapForFile,
+  discoverRatchetProjects,
   initConfig,
   isSizeExemptPath,
   runCheck,
   scanFunctions,
   tightenConfig,
+  upgradeConfig,
   withConfigLock,
 } from '../src/core.mjs';
 import { parseArgs } from '../bin/code-ratchet.mjs';
@@ -432,5 +434,120 @@ test('--json CLI output, boolean flag ordering, --dry-run tighten, and .ratchet.
     assert.equal(tightenJson.tightenHints.length, 0);
     const afterCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     assert.deepEqual(afterCfg.customMetadata, { owner: 'keylo' });
+  });
+});
+
+test('upgrade command non-destructively backfills v1.2 rules & functionSize across single and batch workspace projects', () => {
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
+
+  withTempDir(workspace => {
+    // Project A: legacy v1.0 config (no functionSize, no tierMaxLines, only rust-unwrap; has legacy silent discard + long line + custom extraChecks)
+    const projA = path.join(workspace, 'proj-a');
+    fs.mkdirSync(path.join(projA, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(projA, 'Cargo.toml'), '[package]\nname = "a"\n');
+    const longLine = `pub fn legacy() -> i32 { let _ = Some(1); let msg = "${'a'.repeat(165)}"; msg.len() as i32 }`;
+    fs.writeFileSync(path.join(projA, 'src', 'lib.rs'), `${longLine}\n`);
+    fs.writeFileSync(
+      path.join(projA, '.ratchet.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          roots: ['src'],
+          extensions: ['.rs'],
+          ignore: ['custom-ignore'],
+          fileSize: {
+            defaultMaxLines: 800,
+            roots: ['src'],
+            exclude: ['_tests.rs'],
+            maxLines: { 'src/old_removed.rs': 950 },
+          },
+          patterns: [
+            {
+              id: 'rust-unwrap',
+              roots: ['src'],
+              extensions: ['.rs'],
+              pattern: '\\.unwrap\\s*\\(\\s*\\)',
+              budget: { 'src/lib.rs': 3 },
+            },
+          ],
+          extraChecks: [{ name: 'echo', command: 'node -e "process.exit(0)"' }],
+        },
+        null,
+        2
+      )
+    );
+
+    // Project B: legacy TS/React project with 500-line .tsx (under old flat 800 cap, over new 450 .tsx tier cap) and empty catch
+    const projB = path.join(workspace, 'proj-b');
+    fs.mkdirSync(path.join(projB, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(projB, 'tsconfig.json'), '{}');
+    const tsxLines = Array.from({ length: 500 }, (_, i) => `export const v${i} = ${i};`).join('\n');
+    fs.writeFileSync(
+      path.join(projB, 'src', 'View.tsx'),
+      `${tsxLines}\nexport function swallow(p: Promise<void>) { p.catch(() => {}); }\n`
+    );
+    fs.writeFileSync(
+      path.join(projB, '.ratchet.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          roots: ['src'],
+          extensions: ['.ts', '.tsx'],
+          fileSize: { defaultMaxLines: 800, roots: ['src'], maxLines: {} },
+          patterns: [
+            {
+              id: 'ts-explicit-any',
+              roots: ['src'],
+              extensions: ['.ts', '.tsx'],
+              pattern: '(?::\\s*any\\b|\\bas\\s+any\\b)',
+              budget: {},
+            },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    const discovered = discoverRatchetProjects(workspace);
+    assert.equal(discovered.length, 2);
+
+    // 1. Batch --dry-run across parent workspace directory touches nothing on disk
+    const beforeA = fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8');
+    const dryBatch = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'upgrade', workspace, '--dry-run', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(dryBatch.dryRun, true);
+    assert.equal(dryBatch.upgradedCount, 2);
+    assert.equal(fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8'), beforeA);
+
+    // 2. Real batch upgrade across parent workspace directory
+    const liveBatch = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'upgrade', workspace, '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(liveBatch.ok, true);
+    assert.equal(liveBatch.upgradedCount, 2);
+
+    // Verify Project A preserved custom ignore/extraChecks, tightened rust-unwrap (3 -> 0), removed stale file watermark, and froze rust-silent-discard + long-line!
+    const cfgA = JSON.parse(fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8'));
+    assert.deepEqual(cfgA.ignore, ['custom-ignore']);
+    assert.equal(cfgA.extraChecks.length, 1);
+    assert.ok(cfgA.functionSize.enabled);
+    assert.deepEqual(cfgA.fileSize.maxLines, {});
+    assert.deepEqual(cfgA.patterns.find(p => p.id === 'rust-unwrap').budget, {});
+    assert.equal(cfgA.patterns.find(p => p.id === 'rust-silent-discard').budget['src/lib.rs'], 1);
+    assert.equal(cfgA.patterns.find(p => p.id === 'long-line').budget['src/lib.rs'], 1);
+    assert.equal(runCheck(projA).ok, true);
+
+    // Verify Project B froze 502-line View.tsx under new .tsx=450 tier cap AND froze ts-empty-catch=1 so check passes 100%!
+    const cfgB = JSON.parse(fs.readFileSync(path.join(projB, '.ratchet.json'), 'utf8'));
+    assert.equal(cfgB.fileSize.maxLines['src/View.tsx'], 502);
+    assert.equal(cfgB.patterns.find(p => p.id === 'ts-empty-catch').budget['src/View.tsx'], 1);
+    assert.equal(runCheck(projB).ok, true);
+
+    // Confirm upgradeConfig direct API also stays idempotent on second run
+    const secondRun = upgradeConfig(projA);
+    assert.deepEqual(secondRun.addedRules, []);
+    assert.deepEqual(secondRun.changes, []);
   });
 });

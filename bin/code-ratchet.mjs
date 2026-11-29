@@ -1,9 +1,18 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { CONFIG_NAME, initConfig, relPath, runCheck, tightenConfig } from '../src/core.mjs';
+import {
+  CONFIG_NAME,
+  discoverRatchetProjects,
+  initConfig,
+  relPath,
+  runCheck,
+  tightenConfig,
+  upgradeConfig,
+} from '../src/core.mjs';
 
-const VALUE_FLAGS = new Set(['harness']);
+const VALUE_FLAGS = new Set(['harness', 'max-depth']);
 
 export function parseArgs(argv) {
   const positional = [];
@@ -35,14 +44,15 @@ function printHelp() {
   console.log(`code-ratchet — Zero-dependency polyglot quality ratchet for AI coding harnesses
 
 Usage:
-  code-ratchet init [dir] [--json]                     Auto-detect stack & freeze legacy baselines in .ratchet.json
-  code-ratchet check [dir] [--changed] [--json]        Verify no file-size or anti-pattern baseline regressed
-  code-ratchet tighten [dir] [--dry-run] [--json]      Lower watermarks permanently after refactoring
-  code-ratchet update [dir] [--dry-run] [--json]       Re-measure baselines after editing .ratchet.json rules
-  code-ratchet status [dir] [--repo-only] [--json]     Show repo ratchet status & detected AI harnesses
-  code-ratchet install [options]                       Install hooks (--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook)
-  code-ratchet uninstall [options]                     Cleanly remove installed hooks
-  code-ratchet hook [--harness <name>]                 Stdin/stdout hook adapter (invoked automatically by harnesses)
+  code-ratchet init [dir] [--json]                             Auto-detect stack & freeze legacy baselines in .ratchet.json
+  code-ratchet check [dir] [--changed] [--json]                Verify no file-size or anti-pattern baseline regressed
+  code-ratchet tighten [dir] [--dry-run] [--json]              Lower watermarks permanently after refactoring
+  code-ratchet update [dir] [--dry-run] [--json]               Re-measure baselines after editing .ratchet.json rules
+  code-ratchet upgrade [dir] [--dry-run] [--format] [--json]   Upgrade single project or scan workspace dir to backfill new rules & tighten
+  code-ratchet status [dir] [--repo-only] [--json]             Show repo ratchet status & detected AI harnesses
+  code-ratchet install [options]                               Install hooks (--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook)
+  code-ratchet uninstall [options]                             Cleanly remove installed hooks
+  code-ratchet hook [--harness <name>]                         Stdin/stdout hook adapter (invoked automatically by harnesses)
 `);
 }
 
@@ -207,6 +217,60 @@ async function main() {
         return;
       }
       console.log(`[code-ratchet] ${cmd === 'update' ? 'Updated' : 'Tightened'} baseline ${relPath(root, cfgPath)} (${changes.length} change(s))`);
+      return;
+    }
+
+    if (cmd === 'upgrade') {
+      const dryRun = Boolean(flags['dry-run']);
+      const format = Boolean(flags.format || flags.fmt);
+      const maxDepth = flags['max-depth'] ? Number(flags['max-depth']) : 4;
+      const singleProject = fs.existsSync(path.join(root, CONFIG_NAME)) && !flags.scan;
+      const targets = singleProject ? [root] : discoverRatchetProjects(root, { maxDepth });
+
+      if (targets.length === 0) {
+        if (flags.json) {
+          process.stdout.write(`${JSON.stringify({ ok: true, dryRun, upgradedCount: 0, projects: [] })}\n`);
+        } else {
+          console.log(`[code-ratchet] No ${CONFIG_NAME} projects found under ${root}.`);
+        }
+        return;
+      }
+
+      const projects = targets.map(projRoot => {
+        const up = upgradeConfig(projRoot, { dryRun, format });
+        const status = dryRun ? null : runCheck(projRoot, { skipExtraChecks: true });
+        return {
+          project: singleProject ? '.' : relPath(root, projRoot) || path.basename(projRoot),
+          path: projRoot,
+          addedRules: up.addedRules,
+          upgradedFields: up.upgradedFields,
+          formattedWith: up.formattedWith,
+          changeCount: up.changes.length,
+          changes: up.changes,
+          ok: status ? status.ok : true,
+          errors: status ? status.errors : [],
+        };
+      });
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify({ ok: projects.every(p => p.ok), dryRun, upgradedCount: projects.length, projects })}\n`
+        );
+        return;
+      }
+
+      const verb = dryRun ? 'Dry-run preview for' : 'Upgraded';
+      console.log(`[code-ratchet] ${verb} ${projects.length} project(s)${singleProject ? '' : ` under ${root}`}:`);
+      for (const p of projects) {
+        const parts = [];
+        if (p.formattedWith.length > 0) parts.push(`formatted(${p.formattedWith.join(', ')})`);
+        if (p.upgradedFields.length > 0) parts.push(`+${p.upgradedFields.join(', +')}`);
+        if (p.addedRules.length > 0) parts.push(`+rules(${p.addedRules.join(', ')})`);
+        if (p.changeCount > 0) parts.push(`${p.changeCount} baseline adjustment(s)`);
+        const detail = parts.length > 0 ? parts.join(' · ') : 'already up to date';
+        const state = dryRun ? 'PREVIEW' : p.ok ? 'PASS' : `WARN (${p.errors.length} existing violation(s))`;
+        console.log(`  - ${p.project.padEnd(28)} ${detail} [${state}]`);
+      }
       return;
     }
 

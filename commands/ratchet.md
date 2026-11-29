@@ -1,6 +1,6 @@
 ---
-description: Initialize, check, or tighten code-ratchet guardrails (.ratchet.json)
-argument-hint: "[init | check | tighten | update | status]"
+description: Initialize, check, tighten, or upgrade code-ratchet guardrails (.ratchet.json)
+argument-hint: "[init | check | tighten | upgrade | update | status]"
 ---
 
 Run `code-ratchet` for the current workspace based on `$ARGUMENTS` (if `$ARGUMENTS` is empty: run `check` when `.ratchet.json` exists, or `init` when `.ratchet.json` is absent):

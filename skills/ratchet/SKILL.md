@@ -1,7 +1,7 @@
 ---
 name: ratchet
-description: Manage code-ratchet guardrails (.ratchet.json) via /ratchet — initialize tiered file & function-size baselines, run checks, tighten watermarks, or inspect harness status across frontend and backend languages. Also triggered by the /ratchet slash command.
-argument-hint: "[init | check | tighten | update | status]"
+description: Manage code-ratchet guardrails (.ratchet.json) via /ratchet — initialize tiered file & function-size baselines, run checks, tighten watermarks, upgrade legacy projects, or inspect harness status across frontend and backend languages. Also triggered by the /ratchet slash command.
+argument-hint: "[init | check | tighten | upgrade | update | status]"
 license: MIT
 ---
 
@@ -27,6 +27,8 @@ Interpret `/ratchet [subcommand]` (default to `check` when `.ratchet.json` exist
   Run `<runner> check .` and fix every reported regression before finishing.
 - **`/ratchet tighten`**:
   Run `<runner> tighten .` after refactoring to permanently lower watermarks.
+- **`/ratchet upgrade [dir]`**:
+  Run `<runner> upgrade [dir]` (supports a single project or a parent directory like `~/Projects`, plus `--dry-run` / `--format`) to non-destructively backfill newly added rules into legacy `.ratchet.json` projects and tighten watermarks.
 - **`/ratchet update`**:
   Run `<runner> update .` after manually editing rules in `.ratchet.json`.
 - **`/ratchet status`**:

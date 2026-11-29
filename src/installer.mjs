@@ -120,8 +120,8 @@ export default CodeRatchetPlugin;
 function buildSlashCommandMarkdown(binPath) {
   const cmd = quoteCmdPath(binPath);
   return `---
-description: Initialize, check, or tighten code-ratchet guardrails (.ratchet.json)
-argument-hint: "[init | check | tighten | update | status]"
+description: Initialize, check, tighten, or upgrade code-ratchet guardrails (.ratchet.json)
+argument-hint: "[init | check | tighten | upgrade | update | status]"
 ---
 
 Run \`code-ratchet\` against the current workspace using \`$ARGUMENTS\` (default: \`init\` if \`.ratchet.json\` does not exist yet, otherwise \`check\`):
@@ -130,7 +130,8 @@ Run \`code-ratchet\` against the current workspace using \`$ARGUMENTS\` (default
 node ${cmd} \${ARGUMENTS:-check} .
 \`\`\`
 
-If violations are reported, fix them (split oversized files/functions or remove anti-patterns) and re-run \`check\`. When metrics improve below baseline, run \`tighten\` to lock them in.
+- Use \`upgrade\` (or \`upgrade <parent-dir>\`) to non-destructively backfill newly added rules & tighten legacy \`.ratchet.json\` projects.
+- If violations are reported, fix them (split oversized files/functions or remove anti-patterns) and re-run \`check\`. When metrics improve below baseline, run \`tighten\` to lock them in.
 `;
 }
 
@@ -138,8 +139,8 @@ function buildCodexSkillMarkdown(binPath) {
   const cmd = quoteCmdPath(binPath);
   return `---
 name: ratchet
-description: Manage code-ratchet guardrails (.ratchet.json) via /ratchet — initialize tiered file & function-size baselines, run checks, tighten watermarks, or inspect harness status across frontend and backend languages.
-argument-hint: "[init | check | tighten | update | status]"
+description: Manage code-ratchet guardrails (.ratchet.json) via /ratchet — initialize tiered file & function-size baselines, run checks, tighten watermarks, upgrade legacy projects, or inspect harness status across frontend and backend languages.
+argument-hint: "[init | check | tighten | upgrade | update | status]"
 license: MIT
 ---
 
@@ -148,9 +149,10 @@ license: MIT
 Run \`code-ratchet\` in the current workspace according to the subcommand argument (default to \`check\` if \`.ratchet.json\` exists, or \`init\` if \`.ratchet.json\` does not exist yet):
 
 \`\`\`bash
-node ${cmd} <init|check|tighten|update|status> .
+node ${cmd} <init|check|tighten|upgrade|update|status> .
 \`\`\`
 
+- \`upgrade [dir] [--dry-run] [--format]\`: Non-destructively upgrade single or batch legacy \`.ratchet.json\` projects with newly added rules (freezing legacy counts) and tighten watermarks.
 - If \`check\` reports regressions, refactor and fix every reported file-size, function-size, or anti-pattern violation, then re-run \`check\`.
 - After refactoring reduces violations or line counts below baseline, run \`tighten\` to lock in the lower watermarks.
 `;
