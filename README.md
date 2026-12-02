@@ -42,6 +42,7 @@ Type **`/ratchet`** directly in **Codex**, **Claude Code**, **Cursor**, **OpenCo
 - `/ratchet init` — Initialize `.ratchet.json` and freeze current legacy baselines
 - `/ratchet check` — Scan for regressions and fix any violations
 - `/ratchet tighten` — Permanently lower watermarks after refactoring
+- `/ratchet upgrade` — Non-destructively backfill new rules & tighten across single or batch legacy projects
 - `/ratchet status` — Check hook installation status across harnesses
 
 Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` are completely ignored (<25ms silent exit).
@@ -75,30 +76,32 @@ Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` a
 - **Single-Function Length Ratchet (`functionSize`)**: Blocks newly written >**120-line** mega-functions across brace languages and Python while freezing existing legacy long functions in place.
 - **Smart Auto-Exemptions**: Unit test files (`_tests.rs`, `_test.go`, `.test.ts`, etc.), pure DTO/contract/schema definitions (`dto.rs`, `contracts.ts`, `schema.ts`), migrations, and generated code (`*.gen.*`, `*.pb.*`) are automatically excluded from size caps.
 - **Pragmatic Escape Hatches**: Add `// ratchet-max-lines: 1500` or `// ratchet-ignore-file` in the first 10 lines for legitimately large cohesive modules, or `// ratchet-max-fn-lines: 200` above a function.
-- **TypeScript / JavaScript / Tailwind / UI**:
+- **TypeScript / JavaScript / CSS / Tailwind / UI**:
   - `ts-explicit-any`: Blocks new `: any` / `as any`.
-  - `tailwind-arbitrary-px`: Blocks new magic pixel/rem utilities (`text-[11px]`, `rounded-[14px]`) and suggests your CSS theme tokens.
+  - `ts-empty-catch`: Blocks empty `catch {}` blocks and silent `.catch(() => {})` handlers.
+  - `tailwind-arbitrary-px`: Blocks new magic pixel/rem utilities (`text-[11px]`, `rounded-[14px]`) and suggests your CSS theme tokens (falls back to `css-important` blocking `!important` in non-Tailwind CSS projects).
   - `nestedButton`: Blocks invalid HTML `<button>` inside `<button>` or nested `role="button"`.
   - `tauriIpc`: Bidirectional check ensuring every frontend Tauri `invoke()` matches `tauri::generate_handler![]` in Rust.
-- **Rust**: `rust-unwrap` — Blocks new `.unwrap()` in production code while automatically stopping at `#[cfg(test)]` / `#[cfg(all(test, ...))]` so inline unit tests remain unrestricted.
+- **Rust**: `rust-unwrap` & `rust-silent-discard` — Blocks new `.unwrap()` and silent `let _ = ...` Result discards in production code while automatically stopping at `#[cfg(test)]` / `#[cfg(all(test, ...))]` so inline unit tests remain unrestricted.
 - **Go**: `go-panic` — Blocks new `panic(` in business packages (excludes `cmd/` and `_test.go`).
 - **Python**: `python-bare-except` & `python-bare-type-ignore` — Blocks bare `except:` and uncoded `# type: ignore`.
 - **Java / Kotlin**: `jvm-print-stacktrace` & `kotlin-not-null-assert` (`!!`).
 - **C# / .NET**: `csharp-empty-catch` — Blocks empty `catch {}` blocks.
 - **C / C++**: `cpp-unsafe-cstr` — Blocks `gets`, `strcpy`, `strcat`, `sprintf`.
 - **PHP / Ruby**: Blocks leftover `var_dump`/`dd` and `binding.pry`/`debugger`.
+- **Cross-Language Line Packing**: `long-line` — Blocks newly added >160-character single-line logic packing (excluding comments, tests, and generated definitions).
 
 ---
 
 ## CLI Reference
 
 ```bash
-code-ratchet init [dir]                  # Create .ratchet.json & freeze current baselines
-code-ratchet check [dir] [--changed]     # Check baselines (--changed scans only git-modified files)
-code-ratchet tighten [dir]               # Lower watermarks permanently after cleaning up debt
-code-ratchet upgrade [dir] [--dry-run]   # Upgrade single or batch legacy .ratchet.json projects (pass --format to uncompress formatted code)
-code-ratchet update [dir]                # Re-baseline after editing rules in .ratchet.json
-code-ratchet status                      # Show detected harnesses & hook status
+code-ratchet init [dir] [--out <file>]            # Create .ratchet.json & freeze current baselines
+code-ratchet check [dir] [--changed] [--verbose]  # Check baselines (caps output at 15 items; --changed scans git-modified files)
+code-ratchet tighten [dir] [--dry-run]            # Lower watermarks permanently after cleaning up debt
+code-ratchet upgrade [dir] [--dry-run] [--format] # Upgrade single or batch legacy .ratchet.json projects (--out <file> saves full JSON)
+code-ratchet update [dir] [--dry-run]             # Re-baseline after editing rules in .ratchet.json
+code-ratchet status [dir] [--repo-only]           # Show detected harnesses & hook status
 code-ratchet install [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 ```

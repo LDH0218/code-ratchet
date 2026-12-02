@@ -43,6 +43,7 @@ codex plugin add ratchet@code-ratchet
 - `/ratchet init` —— 自动识别语言并冻结当前老文件与老函数基线
 - `/ratchet check` —— 执行检查并自动修复违规项
 - `/ratchet tighten` —— 重构瘦身后把水位线永久往下锁死
+- `/ratchet upgrade` —— 无损为单个或批量存量项目补齐新规则并收紧水位线
 - `/ratchet status` —— 查看本机各 Harness 挂载状态
 
 生成 `.ratchet.json` 后即可全自动运行——每次 AI 改完代码准备收工时，若违规会自动把报错塞回给 AI 逼它当场拆文件、修干净再交差。**没有 `.ratchet.json` 的其他项目 25ms 内静默跳过，零打扰。**
@@ -76,27 +77,28 @@ codex plugin add ratchet@code-ratchet
 - **抓「单函数长度」棘轮（`functionSize`）**：默认严禁新写出超过 **120 行** 的巨无霸函数（存量超长老函数自动拍照免死、只降不升）。
 - **测试、DTO、生成代码自动免检**：全语言单测文件、纯数据结构定义（`dto.rs`、`contracts.ts`、`schema.ts`）、数据库迁移与自动生成代码（`*.gen.*`、`*.pb.*`）默认豁免体积限制。
 - **文件头/函数头特批口子**：遇到确实内聚偏长的特殊大模块，在文件前 10 行写 `// ratchet-max-lines: 1500` 或 `// ratchet-ignore-file`（函数上方写 `// ratchet-max-fn-lines: 200`）即可单独扩容放行。
-- **前端 / TS / Tailwind / Tauri**：禁止新增 `: any` / `as any`、禁止新增 Tailwind 任意像素魔法值（自动提示项目 CSS Token）、禁止 `<button>` 非法嵌套、Tauri 前后端 IPC 命令双向对账。
-- **Rust**：禁止在生产代码新增 `.unwrap()`（遇到 `#[cfg(test)]` 或 `#[cfg(all(test, ...))]` 自动停手，绝不误伤单测）。
+- **前端 / TS / CSS / Tailwind / Tauri**：禁止新增 `: any` / `as any`、禁止空 `catch {}` 或静默 `.catch(() => {})`、禁止新增 Tailwind 任意像素魔法值（自动提示项目 CSS Token；非 Tailwind 项目自动拦截新增 `!important`）、禁止 `<button>` 非法嵌套、Tauri 前后端 IPC 命令双向对账。
+- **Rust**：禁止在生产代码新增 `.unwrap()` 与静默丢弃结果的 `let _ = ...`（遇到 `#[cfg(test)]` 或 `#[cfg(all(test, ...))]` 自动停手，绝不误伤单测）。
 - **Go**：禁止在非 `cmd/` 业务包新增 `panic(`。
 - **Python**：禁止新增裸 `except:` 吞异常与无错误码的裸 `# type: ignore`。
 - **Java / Kotlin**：禁止新增 `.printStackTrace()` 与 Kotlin `!!` 强行非空断言。
 - **C# / .NET**：禁止新增空 `catch {}` 块。
 - **C / C++**：禁止新增 `gets / strcpy / strcat / sprintf` 高危调用。
 - **PHP / Ruby**：禁止遗留 `var_dump / dd`、`binding.pry / debugger` 调试代码。
+- **跨语言超长单行拦截（`long-line`）**：禁止新增超过 160 字符的单行逻辑堆砌（注释、测试与生成代码自动豁免）。
 
 ---
 
 ## 常用命令
 
 ```bash
-npx code-ratchet init [dir]              # 初始化项目并冻结现有历史基线
-npx code-ratchet check [dir] [--changed] # 检查是否违规（超大仓库可加 --changed 仅扫改动文件）
-npx code-ratchet tighten [dir]           # 重构清理后永久下调水位线
-npx code-ratchet upgrade [dir]           # 无损升级单个或整个父目录（如 ~/Projects）下的老项目配置（加 --format 可先格式化展开单行再锁基线）
-npx code-ratchet update [dir]            # 手动调整规则后重新测量基线
-npx code-ratchet status                  # 查看本机各 Harness 钩子安装状态
-npx code-ratchet uninstall --all         # 一键干净卸载所有已挂载钩子
+npx code-ratchet init [dir] [--out <file>]            # 初始化项目并冻结现有历史基线
+npx code-ratchet check [dir] [--changed] [--verbose]  # 检查是否违规（默认最多展示 15 条；--changed 仅扫改动文件）
+npx code-ratchet tighten [dir] [--dry-run]            # 重构清理后永久下调水位线
+npx code-ratchet upgrade [dir] [--dry-run] [--format] # 无损升级单个或整个父目录老项目配置（--out <file> 可将全量报告落盘）
+npx code-ratchet update [dir] [--dry-run]             # 手动调整规则后重新测量基线
+npx code-ratchet status [dir] [--repo-only]           # 查看本机各 Harness 钩子安装状态
+npx code-ratchet uninstall --all                      # 一键干净卸载所有已挂载钩子
 ```
 
 单行豁免：若某一行确实需要特殊写法，在该行注释里加上 `ratchet-ignore`（或 `ratchet-ignore:<规则ID>`）即可精准放行。

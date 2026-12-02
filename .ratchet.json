@@ -1,0 +1,190 @@
+{
+  "version": 1,
+  "roots": [
+    "src",
+    "bin/code-ratchet.mjs",
+    "scripts"
+  ],
+  "extensions": [
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".vue",
+    ".svelte",
+    ".rs",
+    ".go",
+    ".py",
+    ".java",
+    ".kt",
+    ".kts",
+    ".scala",
+    ".cs",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hpp",
+    ".rb",
+    ".php",
+    ".swift",
+    ".dart",
+    ".ex",
+    ".exs",
+    ".zig",
+    ".css",
+    ".scss"
+  ],
+  "ignore": [],
+  "fileSize": {
+    "defaultMaxLines": 800,
+    "tierMaxLines": {
+      ".tsx": 450,
+      ".jsx": 450,
+      ".vue": 450,
+      ".svelte": 450,
+      ".ts": 600,
+      ".js": 600,
+      ".mjs": 600,
+      ".rs": 900,
+      ".go": 900,
+      ".py": 900,
+      ".java": 900,
+      ".kt": 900,
+      ".cs": 900,
+      ".cpp": 900
+    },
+    "roots": [
+      "src",
+      "bin/code-ratchet.mjs",
+      "scripts"
+    ],
+    "exclude": [
+      "_tests.rs",
+      "tests.rs",
+      "_test.rs",
+      "_test.go",
+      "_test.py",
+      "/test_",
+      ".test.",
+      ".spec.",
+      "Test.java",
+      "Test.kt",
+      "/tests/",
+      "/Tests/",
+      "/__tests__/",
+      "dto.rs",
+      "dto.ts",
+      "dto.py",
+      "dto.go",
+      "contracts.ts",
+      "schema.ts",
+      "schema.rs",
+      "types.ts",
+      ".d.ts",
+      ".gen.",
+      ".pb.",
+      "_generated.",
+      "/generated/",
+      "/migrations/"
+    ],
+    "maxLines": {
+      "src/core.mjs": 1532,
+      "src/installer.mjs": 619
+    }
+  },
+  "functionSize": {
+    "enabled": true,
+    "defaultMaxLines": 120,
+    "maxLines": {
+      "src/core.mjs::detectProjectProfile": 281,
+      "src/core.mjs::runCheck": 145,
+      "src/core.mjs::computeUpgradedConfig": 150,
+      "src/installer.mjs::installHarness": 188
+    }
+  },
+  "nestedButton": false,
+  "patterns": [
+    {
+      "id": "ts-empty-catch",
+      "description": "Disallow empty catch blocks or silent .catch(() => {}) handlers",
+      "roots": [
+        "src",
+        "bin/code-ratchet.mjs",
+        "scripts"
+      ],
+      "extensions": [
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs"
+      ],
+      "exclude": [
+        ".test.",
+        ".spec.",
+        "__tests__/",
+        "tests/"
+      ],
+      "pattern": "(?:\\bcatch\\s*(?:\\([^)]*\\))?\\s*\\{\\s*\\}|\\.catch\\s*\\(\\s*(?:\\(\\s*\\)|[A-Za-z_$][\\w$]*)\\s*=>\\s*\\{\\s*\\}\\s*\\))",
+      "budget": {
+        "src/core.mjs": 2
+      }
+    },
+    {
+      "id": "long-line",
+      "description": "Disallow overly long lines (> 160 chars) that pack logic onto a single line",
+      "roots": [
+        "src",
+        "bin/code-ratchet.mjs",
+        "scripts"
+      ],
+      "extensions": [
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".rs",
+        ".go",
+        ".py",
+        ".java",
+        ".kt",
+        ".cs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp"
+      ],
+      "exclude": [
+        "tests/",
+        "_tests.rs",
+        "tests.rs",
+        "_test.rs",
+        ".test.",
+        ".spec.",
+        ".d.ts",
+        ".gen."
+      ],
+      "stopAtPattern": "^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)",
+      "skipCommentLines": true,
+      "pattern": "^.{161,}$",
+      "budget": {
+        "src/core.mjs": 3
+      }
+    }
+  ],
+  "extraChecks": [
+    {
+      "name": "check-meta",
+      "command": "node scripts/check-meta.mjs",
+      "timeoutSec": 5
+    }
+  ]
+}

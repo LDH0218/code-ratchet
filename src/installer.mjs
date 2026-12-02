@@ -6,9 +6,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_PATH = path.join(PKG_ROOT, 'bin', 'code-ratchet.mjs');
 const CORE_PATH = path.join(PKG_ROOT, 'src', 'core.mjs');
+const CMD_TEMPLATE_PATH = path.join(PKG_ROOT, 'commands', 'ratchet.md');
+const SKILL_TEMPLATE_PATH = path.join(PKG_ROOT, 'skills', 'ratchet', 'SKILL.md');
 const MARKER = 'code-ratchet';
 const BLOCK_START = '# >>> code-ratchet >>>';
 const BLOCK_END = '# <<< code-ratchet <<<';
+const PLUGIN_COPY_SKIP = new Set([
+  '.git',
+  'node_modules',
+  'test',
+  '.agents',
+  'AGENTS.md',
+  'CLAUDE.md',
+  '.ratchet.json',
+  '.ratchet.json.lock',
+]);
 
 export const GLOBAL_HARNESSES = [
   'claude',
@@ -51,13 +63,13 @@ function isOurEntry(entry) {
   return JSON.stringify(entry ?? '').includes(MARKER);
 }
 
-function copyDirRecursive(srcDir, destDir) {
+function copyDirRecursive(srcDir, destDir, skipNames = PLUGIN_COPY_SKIP) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    if (skipNames.has(entry.name)) continue;
     const s = path.join(srcDir, entry.name);
     const d = path.join(destDir, entry.name);
-    if (entry.isDirectory()) copyDirRecursive(s, d);
+    if (entry.isDirectory()) copyDirRecursive(s, d, skipNames);
     else fs.copyFileSync(s, d);
   }
 }
@@ -117,45 +129,31 @@ export default CodeRatchetPlugin;
 `;
 }
 
-function buildSlashCommandMarkdown(binPath) {
+export function buildSlashCommandMarkdown(binPath) {
   const cmd = quoteCmdPath(binPath);
-  return `---
-description: Initialize, check, tighten, or upgrade code-ratchet guardrails (.ratchet.json)
-argument-hint: "[init | check | tighten | upgrade | update | status]"
----
-
-Run \`code-ratchet\` against the current workspace using \`$ARGUMENTS\` (default: \`init\` if \`.ratchet.json\` does not exist yet, otherwise \`check\`):
-
-\`\`\`bash
-node ${cmd} \${ARGUMENTS:-check} .
-\`\`\`
-
-- Use \`upgrade\` (or \`upgrade <parent-dir>\`) to non-destructively backfill newly added rules & tighten legacy \`.ratchet.json\` projects.
-- If violations are reported, fix them (split oversized files/functions or remove anti-patterns) and re-run \`check\`. When metrics improve below baseline, run \`tighten\` to lock them in.
-`;
+  const template = fs.readFileSync(CMD_TEMPLATE_PATH, 'utf8');
+  const directBash = [
+    '```bash',
+    'RATCHET_ARGS="${ARGUMENTS:-$([ -f .ratchet.json ] && echo check || echo init)}"',
+    `node ${cmd} $RATCHET_ARGS`,
+    '```',
+  ].join('\n');
+  return template.replace(/```bash[\s\S]*?```/, directBash);
 }
 
-function buildCodexSkillMarkdown(binPath) {
+export function buildCodexSkillMarkdown(binPath) {
   const cmd = quoteCmdPath(binPath);
-  return `---
-name: ratchet
-description: Manage code-ratchet guardrails (.ratchet.json) via /ratchet — initialize tiered file & function-size baselines, run checks, tighten watermarks, upgrade legacy projects, or inspect harness status across frontend and backend languages.
-argument-hint: "[init | check | tighten | upgrade | update | status]"
-license: MIT
----
-
-# /ratchet — Code Ratchet Guardrails
-
-Run \`code-ratchet\` in the current workspace according to the subcommand argument (default to \`check\` if \`.ratchet.json\` exists, or \`init\` if \`.ratchet.json\` does not exist yet):
-
-\`\`\`bash
-node ${cmd} <init|check|tighten|upgrade|update|status> .
-\`\`\`
-
-- \`upgrade [dir] [--dry-run] [--format]\`: Non-destructively upgrade single or batch legacy \`.ratchet.json\` projects with newly added rules (freezing legacy counts) and tighten watermarks.
-- If \`check\` reports regressions, refactor and fix every reported file-size, function-size, or anti-pattern violation, then re-run \`check\`.
-- After refactoring reduces violations or line counts below baseline, run \`tighten\` to lock in the lower watermarks.
-`;
+  const template = fs.readFileSync(SKILL_TEMPLATE_PATH, 'utf8');
+  const directRunner = [
+    '## Resolve CLI Runner',
+    '',
+    'Run the installed zero-dependency CLI directly:',
+    '',
+    '```bash',
+    `node ${cmd} <subcommand> [options]`,
+    '```',
+  ].join('\n');
+  return template.replace(/## Resolve CLI Runner[\s\S]*?(?=\n## )/, `${directRunner}\n`);
 }
 
 export function ensureManagedRuntime(homeDir, options = {}) {

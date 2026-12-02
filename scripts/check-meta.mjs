@@ -1,0 +1,58 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildCodexSkillMarkdown, buildSlashCommandMarkdown } from '../src/installer.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function readJson(rel) {
+  const full = path.join(ROOT, rel);
+  assert.ok(fs.existsSync(full), `Missing required file: ${rel}`);
+  return JSON.parse(fs.readFileSync(full, 'utf8'));
+}
+
+const manifests = [
+  'package.json',
+  'plugin.json',
+  '.claude-plugin/plugin.json',
+  '.codex-plugin/plugin.json',
+];
+
+const parsed = manifests.map(rel => ({ rel, data: readJson(rel) }));
+const expectedVersion = parsed[0].data.version;
+assert.match(expectedVersion ?? '', /^\d+\.\d+\.\d+/, 'package.json must declare a semver version');
+
+for (const { rel, data } of parsed) {
+  assert.equal(
+    data.version,
+    expectedVersion,
+    `Version drift in ${rel}: expected ${expectedVersion}, got ${data.version}`
+  );
+}
+
+assert.equal(
+  Object.keys(parsed[0].data.dependencies ?? {}).length,
+  0,
+  'package.json must remain zero-dependency (no dependencies allowed)'
+);
+
+const rootHooks = readJson('hooks.json');
+const pluginHooks = readJson('hooks/hooks.json');
+assert.ok(Array.isArray(rootHooks['code-ratchet']?.Stop), 'hooks.json must define code-ratchet.Stop');
+assert.ok(Array.isArray(pluginHooks.hooks?.Stop), 'hooks/hooks.json must define hooks.Stop');
+
+for (const logoRel of [parsed[1].data.logo, parsed[3].data.interface?.logo, parsed[3].data.interface?.composerIcon]) {
+  assert.ok(logoRel, 'Logo path missing in plugin manifest');
+  assert.ok(fs.existsSync(path.join(ROOT, logoRel)), `Referenced logo asset missing: ${logoRel}`);
+}
+
+const slashMd = buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
+const skillMd = buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
+assert.ok(!slashMd.includes('${ARGUMENTS:-check} .'), 'Slash command must not hardcode check fallback on empty repo');
+assert.ok(slashMd.includes('[ -f .ratchet.json ]'), 'Slash command must auto-select check vs init');
+assert.ok(slashMd.includes('ratchet-max-lines'), 'Slash command must preserve escape hatch guidance');
+assert.ok(skillMd.includes('ratchet-max-lines'), 'Codex skill must preserve escape hatch guidance');
+
+console.log(`[check-meta] PASS (version=${expectedVersion} synced across ${manifests.length} manifests, hooks & templates verified)`);

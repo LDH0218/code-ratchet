@@ -191,7 +191,7 @@ test('OpenCode native plugin prompts session on session.idle when regressions ex
   });
 });
 
-test('installer idempotently installs and cleanly uninstalls all 7 global harnesses + Copilot + Git hooks', () => {
+test('installer idempotently installs and cleanly uninstalls all 9 global harnesses + Copilot + Git hooks', () => {
   withTempDir(fakeHome => {
     fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
     fs.writeFileSync(
@@ -223,7 +223,7 @@ test('installer idempotently installs and cleanly uninstalls all 7 global harnes
     }
 
     const after = detectInstalledHarnesses({ homeDir: fakeHome });
-    assert.ok(after.every(s => !s.configured), 'All 7 global harnesses should be cleanly uninstalled');
+    assert.ok(after.every(s => !s.configured), 'All 9 global harnesses should be cleanly uninstalled');
 
     const repo = path.join(fakeHome, 'repo');
     fs.mkdirSync(repo, { recursive: true });
@@ -549,5 +549,73 @@ test('upgrade command non-destructively backfills v1.2 rules & functionSize acro
     const secondRun = upgradeConfig(projA);
     assert.deepEqual(secondRun.addedRules, []);
     assert.deepEqual(secondRun.changes, []);
+  });
+});
+
+test('scripts/ratchet.mjs forwards CLI args, CLI caps output by default, supports --out, and syncs templates', () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const cliPath = path.join(rootDir, 'bin', 'code-ratchet.mjs');
+  const scriptRunner = path.join(rootDir, 'scripts', 'ratchet.mjs');
+
+  // 1. scripts/ratchet.mjs forwards CLI invocation instead of silently exiting
+  const helpOut = execFileSync(process.execPath, [scriptRunner, '--help'], { encoding: 'utf8' });
+  assert.match(helpOut, /Usage:\s+code-ratchet init/);
+
+  withTempDir(root => {
+    // 2. Output truncation (>15 violations) + --verbose + --out <file>
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    for (let i = 0; i < 20; i++) {
+      fs.writeFileSync(path.join(root, 'src', `f${i}.ts`), 'export const v = 1;\n');
+    }
+    initConfig(root);
+    for (let i = 0; i < 20; i++) {
+      fs.writeFileSync(path.join(root, 'src', `f${i}.ts`), 'export const v: any = 1;\n');
+    }
+
+    let defaultStderr = '';
+    try {
+      execFileSync(process.execPath, [cliPath, 'check', root], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      assert.fail('check should exit non-zero on violations');
+    } catch (err) {
+      defaultStderr = err.stderr;
+    }
+    assert.match(defaultStderr, /\.\.\. and 5 more violation\(s\) omitted/);
+
+    let verboseStderr = '';
+    try {
+      execFileSync(process.execPath, [cliPath, 'check', root, '--verbose'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      verboseStderr = err.stderr;
+    }
+    assert.ok(!verboseStderr.includes('more violation(s) omitted'));
+
+    const reportPath = path.join(root, 'reports', 'ratchet-report.json');
+    let outStdout = '';
+    try {
+      execFileSync(process.execPath, [cliPath, 'check', root, '--json', '--out', reportPath], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      outStdout = err.stdout;
+    }
+    const summaryJson = JSON.parse(outStdout);
+    assert.equal(summaryJson.ok, false);
+    assert.equal(summaryJson.errorCount, 20);
+    const savedReport = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(savedReport.errors.length, 20);
+
+    // 3. Installed slash command auto-selects init vs check and excludes repo dev files from Antigravity plugin copy
+    const fakeHome = path.join(root, 'home');
+    installHarness('claude', { homeDir: fakeHome });
+    installHarness('antigravity', { homeDir: fakeHome });
+    const claudeCmd = fs.readFileSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md'), 'utf8');
+    assert.ok(claudeCmd.includes('[ -f .ratchet.json ]'));
+    assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'test')));
+    assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'AGENTS.md')));
   });
 });
