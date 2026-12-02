@@ -14,6 +14,7 @@ import {
   runCheck,
   scanFunctions,
   tightenConfig,
+  updateConfig,
   upgradeConfig,
   withConfigLock,
 } from '../src/core.mjs';
@@ -361,8 +362,8 @@ test('rust-silent-discard, ts-empty-catch, and long-line rules freeze baselines 
     assert.ok(failed.errors.some(e => e.includes('[ts-empty-catch]')));
     assert.ok(failed.errors.some(e => e.includes('[long-line]') && e.includes('chars)')));
 
-    // tighten (allowRaise=false) must NOT grant new exemptions to violating files
-    tightenConfig(root, false);
+    // tighten must NOT grant new exemptions to violating files
+    tightenConfig(root);
     assert.equal(runCheck(root).ok, false);
   });
 });
@@ -831,9 +832,9 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export const note = "do not add ratchet-ignore comments";\n');
     assert.equal(runCheck(repo).ok, true);
 
-    // Explicit human blessing via update (tightenConfig with allowRaise=true) authorizes directive
+    // Explicit human blessing via updateConfig authorizes directive
     fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export const approved: any = 1; // ratchet-ignore\n');
-    tightenConfig(repo, true);
+    updateConfig(repo);
     const blessedHook = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude' }

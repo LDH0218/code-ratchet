@@ -92,7 +92,7 @@
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 1490
+      "src/core.mjs": 1355
     }
   },
   "functionSize": {

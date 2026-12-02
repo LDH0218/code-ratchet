@@ -12,6 +12,7 @@
   },
   "exports": {
     ".": "./src/core.mjs",
+    "./contracts": "./src/contracts.mjs",
     "./hook": "./src/hook.mjs",
     "./installer": "./src/installer.mjs",
     "./sync": "./src/sync.mjs",
@@ -37,7 +38,7 @@
   "scripts": {
     "check:meta": "node scripts/check-meta.mjs",
     "check:sla": "node scripts/bench-sla.mjs",
-    "test": "node scripts/check-meta.mjs && node scripts/bench-sla.mjs && node --test test/ratchet.test.mjs"
+    "test": "node scripts/check-meta.mjs && node scripts/bench-sla.mjs && node --test test/ratchet.test.mjs test/contracts.test.mjs"
   },
   "keywords": [
     "ai-coding",

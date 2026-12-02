@@ -9,12 +9,39 @@ import {
   relPath,
   runCheck,
   tightenConfig,
+  updateConfig,
   upgradeConfig,
 } from '../src/core.mjs';
+import { makeContractError } from '../src/contracts.mjs';
+import { HARNESS_NAMES } from '../src/hook-proto.mjs';
 
 const VALUE_FLAGS = new Set(['harness', 'max-depth', 'out']);
 const DEFAULT_CLI_LIMIT = 15;
 const DEFAULT_UPGRADE_LIMIT = 25;
+const GLOBAL_HARNESS_FLAGS = [
+  'claude',
+  'codex',
+  'opencode',
+  'droid',
+  'cursor',
+  'cline',
+  'windsurf',
+  'kiro',
+  'antigravity',
+];
+const COMMAND_FLAGS = {
+  help: new Set(['help']),
+  init: new Set(['help', 'json', 'out']),
+  check: new Set(['help', 'changed', 'skip-extra', 'verbose', 'json', 'out']),
+  tighten: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
+  update: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
+  upgrade: new Set(['help', 'dry-run', 'format', 'fmt', 'scan', 'max-depth', 'verbose', 'json', 'out']),
+  sync: new Set(['help', 'link', 'copy', 'dry-run', 'format', 'fmt', 'include-dirty', 'max-depth', 'verbose', 'json', 'out']),
+  status: new Set(['help', 'repo-only', 'skip-extra', 'json', 'out']),
+  install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
+  uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
+  hook: new Set(['help', 'harness']),
+};
 
 export function parseArgs(argv) {
   const positional = [];
@@ -28,20 +55,61 @@ export function parseArgs(argv) {
     } else if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+        const key = arg.slice(2, eq);
+        const val = arg.slice(eq + 1);
+        if (VALUE_FLAGS.has(key) && val.trim().length === 0) {
+          throw makeContractError('INVALID_ARGUMENT', `Flag --${key} requires a non-empty value`);
+        }
+        flags[key] = val;
       } else {
         const key = arg.slice(2);
-        if (VALUE_FLAGS.has(key) && i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+        if (VALUE_FLAGS.has(key)) {
+          const next = argv[i + 1];
+          if (next === undefined || next.startsWith('-')) {
+            throw makeContractError('INVALID_ARGUMENT', `Flag --${key} requires a value`);
+          }
           flags[key] = argv[++i];
         } else {
           flags[key] = true;
         }
       }
+    } else if (arg.startsWith('-') && arg.length > 1) {
+      throw makeContractError('INVALID_ARGUMENT', `Unknown short flag: ${arg}`);
     } else {
       positional.push(arg);
     }
   }
   return { positional, flags };
+}
+
+export function validateCommandArgs(cmd, flags) {
+  const allowed = COMMAND_FLAGS[cmd];
+  if (!allowed) {
+    throw makeContractError('INVALID_ARGUMENT', `Unknown command: ${cmd}`);
+  }
+  for (const key of Object.keys(flags)) {
+    if (!allowed.has(key)) {
+      throw makeContractError('INVALID_ARGUMENT', `Unknown or unsupported flag --${key} for '${cmd}'`);
+    }
+  }
+  if (flags.link && flags.copy) {
+    throw makeContractError('INVALID_ARGUMENT', 'Cannot combine --link and --copy');
+  }
+  if (flags['max-depth'] !== undefined) {
+    const raw = String(flags['max-depth']);
+    if (!/^\d+$/.test(raw)) {
+      throw makeContractError('INVALID_ARGUMENT', `Flag --max-depth must be a non-negative integer (got '${raw}')`);
+    }
+  }
+  if (flags.harness !== undefined) {
+    const norm = String(flags.harness).trim().toLowerCase();
+    if (!HARNESS_NAMES.includes(norm)) {
+      throw makeContractError(
+        'INVALID_ARGUMENT',
+        `Unsupported --harness '${flags.harness}' (expected one of: ${HARNESS_NAMES.join(', ')})`
+      );
+    }
+  }
 }
 
 function printHelp() {
@@ -262,13 +330,13 @@ function handleUpgrade(root, flags) {
 
 async function handleSync(root, flags) {
   const { syncWorkspace } = await import('../src/sync.mjs');
+  const runtimeMode = flags.link ? 'link' : flags.copy ? 'copy' : 'preserve';
   const res = syncWorkspace(root, {
-    link: Boolean(flags.link),
-    copy: Boolean(flags.copy),
+    runtimeMode,
     dryRun: Boolean(flags['dry-run']),
     format: Boolean(flags.format || flags.fmt),
     includeDirty: Boolean(flags['include-dirty']),
-    maxDepth: flags['max-depth'] ? Number(flags['max-depth']) : 4,
+    maxDepth: flags['max-depth'] !== undefined ? Number(flags['max-depth']) : 4,
   });
   if (
     emitJsonOrOut(flags, res, {
@@ -297,15 +365,17 @@ async function handleSync(root, flags) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
-  const { positional, flags } = parseArgs(argv);
-  const cmd = positional[0] ?? (flags.help ? 'help' : 'check');
-
-  if (cmd === 'help' || flags.help) {
-    printHelp();
-    return;
-  }
-
+  let positional = [];
+  let flags = {};
   try {
+    ({ positional, flags } = parseArgs(argv));
+    const cmd = positional[0] ?? (flags.help ? 'help' : 'check');
+
+    if (cmd === 'help' || flags.help) {
+      printHelp();
+      return;
+    }
+    validateCommandArgs(cmd, flags);
     if (cmd === 'hook') {
       const { runHookCliFast } = await import('../src/hook-proto.mjs');
       await runHookCliFast(typeof flags.harness === 'string' ? flags.harness : undefined);
@@ -335,7 +405,8 @@ export async function main(argv = process.argv.slice(2)) {
 
     if (cmd === 'tighten' || cmd === 'update') {
       const dryRun = Boolean(flags['dry-run']);
-      const { cfgPath, changes } = tightenConfig(root, cmd === 'update', { dryRun });
+      const { cfgPath, changes } =
+        cmd === 'update' ? updateConfig(root, { dryRun }) : tightenConfig(root, { dryRun });
       if (flags.json || flags.out) {
         const status = runCheck(root, { skipExtraChecks: true });
         const payload = { ...status, cfgPath: relPath(root, cfgPath), dryRun, changes };

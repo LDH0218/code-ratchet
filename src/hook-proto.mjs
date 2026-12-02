@@ -4,149 +4,170 @@ import process from 'node:process';
 
 const RATCHET_CFG_FILE = '.ratchet.json';
 
-export const HARNESS_NAMES = [
-  'antigravity',
-  'claude',
-  'codex',
-  'droid',
-  'opencode',
-  'cursor',
-  'cline',
-  'copilot',
-  'windsurf',
-  'kiro',
-];
+function makeInvalidHarnessError(harness) {
+  const err = new Error(`Unsupported harness '${harness}' (expected one of: ${HARNESS_NAMES.join(', ')})`);
+  err.code = 'INVALID_ARGUMENT';
+  return err;
+}
+
+const allowEmpty = () => ({ stdout: '', stderr: '', exitCode: 0 });
+const allowEmptyJson = () => ({ stdout: '{}\n', stderr: '', exitCode: 0 });
+const blockJsonDecision = decision => reason => ({
+  stdout: `${JSON.stringify({ decision, reason })}\n`,
+  stderr: '',
+  exitCode: 0,
+});
+const blockExit2 = reason => ({ stdout: '', stderr: `${reason}\n`, exitCode: 2 });
+const bypassStopHookActive = payload => payload.stop_hook_active === true;
+
+export const HARNESS_PROTOCOLS = Object.freeze({
+  antigravity: Object.freeze({
+    allow: allowEmptyJson,
+    block: blockJsonDecision('continue'),
+    shouldBypass: payload =>
+      Boolean(
+        (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') ||
+          (payload.continuationActive && Number(payload.executionNum ?? 0) >= 2)
+      ),
+    matchPayload: payload =>
+      'terminationReason' in payload ||
+      'continuationActive' in payload ||
+      Array.isArray(payload.workspacePaths),
+  }),
+  claude: Object.freeze({
+    allow: allowEmpty,
+    block: blockJsonDecision('block'),
+    shouldBypass: bypassStopHookActive,
+    matchPayload: payload => payload.hook_event_name === 'Stop' || 'stop_hook_active' in payload,
+  }),
+  codex: Object.freeze({
+    allow: allowEmpty,
+    block: blockJsonDecision('block'),
+    shouldBypass: bypassStopHookActive,
+    matchPayload: () => false,
+  }),
+  droid: Object.freeze({
+    allow: allowEmpty,
+    block: blockJsonDecision('block'),
+    shouldBypass: bypassStopHookActive,
+    matchPayload: () => false,
+  }),
+  opencode: Object.freeze({
+    allow: allowEmptyJson,
+    block: blockJsonDecision('continue'),
+    shouldBypass: bypassStopHookActive,
+    matchPayload: () => false,
+  }),
+  cursor: Object.freeze({
+    allow: allowEmptyJson,
+    block: reason => ({ stdout: `${JSON.stringify({ followup_message: reason })}\n`, stderr: '', exitCode: 0 }),
+    shouldBypass: payload =>
+      Boolean((payload.status && payload.status !== 'completed') || Number(payload.loop_count ?? 0) >= 2),
+    matchPayload: payload =>
+      payload.hook_event_name === 'stop' || 'loop_count' in payload || Array.isArray(payload.workspace_roots),
+  }),
+  cline: Object.freeze({
+    allow: () => ({ stdout: `${JSON.stringify({ cancel: false })}\n`, stderr: '', exitCode: 0 }),
+    block: reason => ({
+      stdout: `${JSON.stringify({ cancel: true, errorMessage: reason })}\n`,
+      stderr: '',
+      exitCode: 0,
+    }),
+    shouldBypass: payload => {
+      const toolName = payload.toolName ?? payload.preToolUse?.toolName ?? payload.tool_call?.name ?? '';
+      return Boolean(toolName && toolName !== 'attempt_completion');
+    },
+    matchPayload: payload =>
+      'clineVersion' in payload || 'preToolUse' in payload || Array.isArray(payload.workspaceRoots),
+  }),
+  copilot: Object.freeze({
+    allow: allowEmpty,
+    block: blockExit2,
+    shouldBypass: bypassStopHookActive,
+    matchPayload: () => false,
+  }),
+  windsurf: Object.freeze({
+    allow: allowEmpty,
+    block: blockExit2,
+    shouldBypass: payload => {
+      const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
+      return Boolean(cmdLine && !/\bgit\s+commit\b/.test(cmdLine));
+    },
+    matchPayload: payload =>
+      typeof payload.hook_event_name === 'string' &&
+      (payload.hook_event_name.includes('cascade') || payload.hook_event_name.startsWith('pre_')),
+  }),
+  kiro: Object.freeze({
+    allow: allowEmpty,
+    block: blockExit2,
+    shouldBypass: bypassStopHookActive,
+    matchPayload: () => false,
+  }),
+});
+
+export const HARNESS_NAMES = Object.freeze(Object.keys(HARNESS_PROTOCOLS));
+
+const DETECT_ORDER = ['cline', 'windsurf', 'cursor', 'antigravity', 'claude'];
+
+function normalizeHarnessName(name) {
+  if (typeof name !== 'string') throw makeInvalidHarnessError(name);
+  const norm = name.trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(HARNESS_PROTOCOLS, norm)) {
+    throw makeInvalidHarnessError(name);
+  }
+  return norm;
+}
+
+function getHarnessProtocol(harness) {
+  return HARNESS_PROTOCOLS[normalizeHarnessName(harness)];
+}
 
 export function detectHarness(payload, explicitHarness) {
-  if (explicitHarness) {
-    const norm = explicitHarness.toLowerCase();
-    if (HARNESS_NAMES.includes(norm)) {
-      return norm;
-    }
+  if (explicitHarness !== undefined) {
+    return normalizeHarnessName(explicitHarness);
   }
   if (!payload || typeof payload !== 'object') return 'antigravity';
-  if ('clineVersion' in payload || 'preToolUse' in payload || Array.isArray(payload.workspaceRoots)) {
-    return 'cline';
-  }
-  if (
-    typeof payload.hook_event_name === 'string' &&
-    (payload.hook_event_name.includes('cascade') || payload.hook_event_name.startsWith('pre_'))
-  ) {
-    return 'windsurf';
-  }
-  if (
-    payload.hook_event_name === 'stop' ||
-    'loop_count' in payload ||
-    Array.isArray(payload.workspace_roots)
-  ) {
-    return 'cursor';
-  }
-  if (
-    'terminationReason' in payload ||
-    'continuationActive' in payload ||
-    Array.isArray(payload.workspacePaths)
-  ) {
-    return 'antigravity';
-  }
-  if (payload.hook_event_name === 'Stop' || 'stop_hook_active' in payload) {
-    return 'claude';
+  for (const name of DETECT_ORDER) {
+    if (HARNESS_PROTOCOLS[name].matchPayload(payload)) return name;
   }
   return 'antigravity';
 }
 
 export function shouldBypassHook(harness, payload) {
+  const proto = getHarnessProtocol(harness);
   if (!payload || typeof payload !== 'object') return false;
-  if (harness === 'antigravity') {
-    if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
-      return true;
-    }
-    if (payload.continuationActive && Number(payload.executionNum ?? 0) >= 2) {
-      return true;
-    }
-    return false;
-  }
-  if (harness === 'cursor') {
-    if (payload.status && payload.status !== 'completed') return true;
-    if (Number(payload.loop_count ?? 0) >= 2) return true;
-    return false;
-  }
-  if (harness === 'cline') {
-    const toolName =
-      payload.toolName ??
-      payload.preToolUse?.toolName ??
-      payload.tool_call?.name ??
-      '';
-    if (toolName && toolName !== 'attempt_completion') {
-      return true;
-    }
-    return false;
-  }
-  if (harness === 'windsurf') {
-    const cmdLine =
-      payload.tool_info?.command_line ??
-      payload.tool_info?.command ??
-      payload.command ??
-      '';
-    if (cmdLine && !/\bgit\s+commit\b/.test(cmdLine)) {
-      return true;
-    }
-    return false;
-  }
-  if (payload.stop_hook_active === true) {
-    return true;
-  }
-  return false;
+  return proto.shouldBypass(payload);
 }
 
 export function collectCandidateDirs(payload, fallbackCwd = process.cwd()) {
-  const candidates = [
+  const raw = [
     payload?.cwd,
     payload?.workspaceInfo?.rootPath,
     ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
     ...(Array.isArray(payload?.workspace_roots) ? payload.workspace_roots : []),
     ...(Array.isArray(payload?.workspaceRoots) ? payload.workspaceRoots : []),
-  ].filter(Boolean);
-  if (candidates.length === 0 && fallbackCwd) {
+  ];
+  const candidates = raw.filter(d => typeof d === 'string' && d.trim().length > 0);
+  if (candidates.length === 0 && typeof fallbackCwd === 'string' && fallbackCwd.trim().length > 0) {
     candidates.push(fallbackCwd);
   }
   return [...new Set(candidates.map(d => path.resolve(d)))];
 }
 
 export function formatAllowResult(harness) {
-  if (
-    harness === 'claude' ||
-    harness === 'codex' ||
-    harness === 'droid' ||
-    harness === 'copilot' ||
-    harness === 'windsurf' ||
-    harness === 'kiro'
-  ) {
-    return { stdout: '', stderr: '', exitCode: 0 };
-  }
-  if (harness === 'cline') {
-    return { stdout: `${JSON.stringify({ cancel: false })}\n`, stderr: '', exitCode: 0 };
-  }
-  return { stdout: '{}\n', stderr: '', exitCode: 0 };
+  return getHarnessProtocol(harness).allow();
 }
 
 export function formatBlockResult(harness, reason) {
-  if (harness === 'claude' || harness === 'codex' || harness === 'droid') {
-    return { stdout: `${JSON.stringify({ decision: 'block', reason })}\n`, stderr: '', exitCode: 0 };
+  return getHarnessProtocol(harness).block(reason);
+}
+
+function resolveSafeFallbackHarness(explicitHarness) {
+  if (typeof explicitHarness === 'string') {
+    const norm = explicitHarness.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(HARNESS_PROTOCOLS, norm)) return norm;
   }
-  if (harness === 'cursor') {
-    return { stdout: `${JSON.stringify({ followup_message: reason })}\n`, stderr: '', exitCode: 0 };
-  }
-  if (harness === 'cline') {
-    return {
-      stdout: `${JSON.stringify({ cancel: true, errorMessage: reason })}\n`,
-      stderr: '',
-      exitCode: 0,
-    };
-  }
-  if (harness === 'copilot' || harness === 'windsurf' || harness === 'kiro') {
-    return { stdout: '', stderr: `${reason}\n`, exitCode: 2 };
-  }
-  return { stdout: `${JSON.stringify({ decision: 'continue', reason })}\n`, stderr: '', exitCode: 0 };
+  return 'antigravity';
 }
 
 export async function runHookCliFast(explicitHarness) {
@@ -176,9 +197,12 @@ export async function runHookCliFast(explicitHarness) {
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
     if (res.exitCode !== 0) process.exit(res.exitCode);
-  } catch {
-    const fallback = detectHarness({}, explicitHarness);
+  } catch (err) {
+    const fallback = resolveSafeFallbackHarness(explicitHarness);
     const allow = formatAllowResult(fallback);
     if (allow.stdout) process.stdout.write(allow.stdout);
+    if (err?.code === 'INVALID_ARGUMENT') {
+      process.stderr.write(`[code-ratchet] skipped: ${err.message}\n`);
+    }
   }
 }

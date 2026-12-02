@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { makeContractError } from './contracts.mjs';
 import {
   CONFIG_NAME,
   DISCOVERY_SKIP_DIRS,
@@ -21,8 +22,32 @@ import {
 
 const HOOK_MARKER = '# >>> code-ratchet >>>';
 
+const RUNTIME_MODES = new Set(['preserve', 'link', 'copy']);
+
+function resolveSyncRuntimeLinkOption(options) {
+  if (options.link && options.copy) {
+    throw makeContractError('INVALID_ARGUMENT', 'Cannot set both link and copy options');
+  }
+  if (options.runtimeMode !== undefined) {
+    if (!RUNTIME_MODES.has(options.runtimeMode)) {
+      throw makeContractError(
+        'INVALID_ARGUMENT',
+        `Invalid runtimeMode '${options.runtimeMode}' (expected 'preserve' | 'link' | 'copy')`
+      );
+    }
+    if ((options.runtimeMode === 'link' && options.copy) || (options.runtimeMode === 'copy' && options.link)) {
+      throw makeContractError('INVALID_ARGUMENT', 'Conflicting runtimeMode and link/copy flags');
+    }
+    return options.runtimeMode === 'link' ? true : options.runtimeMode === 'copy' ? false : undefined;
+  }
+  return options.copy ? false : options.link ? true : undefined;
+}
+
 export function discoverSyncTargets(baseDir, options = {}) {
   const maxDepth = options.maxDepth ?? 4;
+  if (!Number.isInteger(maxDepth) || maxDepth < 0) {
+    throw makeContractError('INVALID_ARGUMENT', `maxDepth must be a non-negative integer (got ${maxDepth})`);
+  }
   const ratchetDirs = [];
   const copilotHookDirs = [];
   const gitHookDirs = [];
@@ -74,7 +99,10 @@ export function syncWorkspace(baseDir, options = {}) {
   const dryRun = Boolean(options.dryRun);
   const format = Boolean(options.format);
   const maxDepth = options.maxDepth ?? 4;
-  const linkOpt = options.copy ? false : options.link ? true : undefined;
+  if (!Number.isInteger(maxDepth) || maxDepth < 0) {
+    throw makeContractError('INVALID_ARGUMENT', `maxDepth must be a non-negative integer (got ${maxDepth})`);
+  }
+  const linkOpt = resolveSyncRuntimeLinkOption(options);
 
   const statuses = detectInstalledHarnesses({ homeDir: home });
   const configuredTargets = statuses.filter(s => s.configured).map(s => s.target);

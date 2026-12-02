@@ -56,10 +56,15 @@ function parseContractCommands(contractsTs) {
 }
 
 export function checkTauriIpcWithHelpers(root, cfg, walkSourceFilesFn, relPathFn) {
-  const rustEntry = path.resolve(root, cfg.rustEntry ?? 'src-tauri/src/lib.rs');
-  if (!fs.existsSync(rustEntry)) return { errors: [], count: 0 };
+  const entryLabel = cfg.rustEntry ?? 'src-tauri/src/lib.rs';
+  const rustEntry = path.resolve(root, entryLabel);
+  if (!fs.existsSync(rustEntry)) {
+    return { errors: [`[tauri-ipc] configured rustEntry not found: ${entryLabel}`], count: 0 };
+  }
   const rustCommands = parseRustHandlers(fs.readFileSync(rustEntry, 'utf8'));
-  if (!rustCommands) return { errors: [], count: 0 };
+  if (!rustCommands) {
+    return { errors: [`[tauri-ipc] no tauri::generate_handler![...] block found in ${entryLabel}`], count: 0 };
+  }
 
   const contractsFile = path.resolve(root, cfg.contractsFile ?? 'src/lib/contracts.ts');
   const contractCommands = fs.existsSync(contractsFile)

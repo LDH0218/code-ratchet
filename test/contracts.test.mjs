@@ -1,0 +1,428 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  initConfig,
+  parseFileDirectives,
+  parseRatchetConfig,
+  reconcileBudgets,
+  runCheck,
+  tightenConfig,
+  updateConfig,
+} from '../src/core.mjs';
+import {
+  HARNESS_NAMES,
+  HARNESS_PROTOCOLS,
+  collectCandidateDirs,
+  detectHarness,
+  evaluateHookResult,
+  formatAllowResult,
+  formatBlockResult,
+  shouldBypassHook,
+} from '../src/hook.mjs';
+import { syncWorkspace } from '../src/sync.mjs';
+import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
+
+const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-contract-'));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('Contract 1: parseRatchetConfig (Crash Early), Tauri IPC non-silent check, and Stop-Hook fail-open stderr', () => {
+  const validCases = [
+    {
+      name: 'minimal v1.0 legacy config',
+      raw: { version: 1, roots: ['src'], extensions: ['.ts'], patterns: [] },
+    },
+    {
+      name: 'preserves unknown top-level metadata',
+      raw: { version: 1, roots: ['src'], customMetadata: { owner: 'team-x' }, patterns: [] },
+      check: cfg => assert.deepEqual(cfg.customMetadata, { owner: 'team-x' }),
+    },
+    {
+      name: 'full v2 config with valid regex and extraChecks',
+      raw: {
+        version: 1,
+        engineGen: 2,
+        roots: ['src'],
+        fileSize: { defaultMaxLines: 600, tierMaxLines: { '.tsx': 450 }, maxLines: { 'src/a.ts': 700 } },
+        functionSize: { enabled: true, defaultMaxLines: 120, maxLines: { 'src/a.ts::big': 150 } },
+        patterns: [{ id: 'no-any', pattern: ':\\s*any\\b', flags: 'g', budget: { 'src/a.ts': 1 } }],
+        extraChecks: [{ name: 'meta', command: 'node -v', timeoutSec: 5 }],
+      },
+    },
+  ];
+
+  for (const tc of validCases) {
+    const cfg = parseRatchetConfig(tc.raw, tc.name);
+    assert.equal(typeof cfg, 'object');
+    tc.check?.(cfg);
+  }
+
+  const invalidCases = [
+    { name: 'null root', raw: null, match: /plain object/i },
+    { name: 'array root', raw: [], match: /plain object/i },
+    { name: 'empty roots array', raw: { roots: [] }, match: /roots/i },
+    { name: 'zero defaultMaxLines', raw: { fileSize: { defaultMaxLines: 0 } }, match: /defaultMaxLines/i },
+    { name: 'negative tierMaxLines', raw: { fileSize: { tierMaxLines: { '.ts': -10 } } }, match: /tierMaxLines/i },
+    { name: 'patterns is object', raw: { patterns: {} }, match: /patterns/i },
+    { name: 'pattern missing id', raw: { patterns: [{ pattern: 'foo' }] }, match: /patterns\[0\]\.id/i },
+    { name: 'uncompilable regex', raw: { patterns: [{ id: 'bad', pattern: '[unclosed' }] }, match: /patterns\[0\]\.pattern/i },
+    { name: 'negative budget count', raw: { patterns: [{ id: 'x', pattern: 'a', budget: { 'a.ts': -1 } }] }, match: /budget/i },
+    { name: 'extraCheck missing command', raw: { extraChecks: [{ name: 'empty' }] }, match: /extraChecks\[0\]\.command/i },
+    { name: 'tauriIpc non-string rustEntry', raw: { tauriIpc: { rustEntry: '' } }, match: /tauriIpc\.rustEntry/i },
+  ];
+
+  for (const tc of invalidCases) {
+    assert.throws(
+      () => parseRatchetConfig(tc.raw, tc.name),
+      err => err?.code === 'VALIDATION_ERROR' && tc.match.test(err.message),
+      `Expected VALIDATION_ERROR for ${tc.name}`
+    );
+  }
+
+  // Tauri IPC explicit config must fail loudly when rustEntry is missing (never silent 0 errors)
+  withTempDir(root => {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(
+      path.join(root, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        roots: ['src'],
+        extensions: ['.ts'],
+        tauriIpc: { rustEntry: 'src-tauri/src/missing.rs', srcRoot: 'src' },
+        patterns: [],
+      })
+    );
+    const res = runCheck(root);
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some(e => e.includes('[tauri-ipc]') && e.includes('missing.rs')));
+  });
+
+  // Stop-Hook fail-open on corrupt .ratchet.json: exitCode 0 + valid allow stdout + diagnostic on stderr
+  withTempDir(root => {
+    fs.writeFileSync(path.join(root, '.ratchet.json'), JSON.stringify({ fileSize: { defaultMaxLines: 0 } }));
+    const claudeRes = evaluateHookResult(
+      JSON.stringify({ cwd: root, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(claudeRes.exitCode, 0);
+    assert.equal(claudeRes.stdout, '');
+    assert.match(claudeRes.stderr, /\[code-ratchet\] skipped: invalid \.ratchet\.json/i);
+
+    const agyRes = evaluateHookResult(
+      JSON.stringify({ cwd: root, terminationReason: 'NO_TOOL_CALL' }),
+      { harness: 'antigravity' }
+    );
+    assert.equal(agyRes.exitCode, 0);
+    assert.deepEqual(JSON.parse(agyRes.stdout), {});
+    assert.match(agyRes.stderr, /invalid \.ratchet\.json/i);
+  });
+});
+
+test('Contract 2: single-source directive parser blocks string/template spoofing & honors block comments', () => {
+  const directiveCases = [
+    {
+      name: 'multiline block comment header directive',
+      src: '/**\n * @license MIT\n * ratchet-max-lines: 950\n */\nexport const x = 1;\n',
+      expect: { ignoreFile: false, maxLines: 950, inlineIgnores: 0, total: 1 },
+    },
+    {
+      name: 'Rust lifetime on same line as real comment directive',
+      src: "pub fn parse<'a>(s: &'a str) -> &'a str { s } // ratchet-ignore:rust-unwrap\n",
+      expect: { ignoreFile: false, maxLines: null, inlineIgnores: 1, total: 1 },
+    },
+    {
+      name: 'double-quoted string literal spoofing ratchet-ignore-file',
+      src: 'const decoy = "ratchet-ignore-file";\nexport const bad: any = 1;\n',
+      expect: { ignoreFile: false, maxLines: null, inlineIgnores: 0, total: 0 },
+    },
+    {
+      name: 'multiline template literal spoofing line comment directive',
+      src: 'const bait = `\n// ratchet-ignore-file\n// ratchet-max-lines: 9999\n`;\nexport const bad: any = 1;\n',
+      expect: { ignoreFile: false, maxLines: null, inlineIgnores: 0, total: 0 },
+    },
+    {
+      name: 'string literal spoofing ratchet-max-fn-lines',
+      src: 'const hint = "ratchet-max-fn-lines: 999";\nexport function f() { return 1; }\n',
+      expect: { ignoreFile: false, maxLines: null, inlineIgnores: 0, total: 0 },
+    },
+  ];
+
+  for (const tc of directiveCases) {
+    const d = parseFileDirectives(tc.src);
+    assert.equal(d.ignoreFile, tc.expect.ignoreFile, `${tc.name}: ignoreFile`);
+    assert.equal(d.maxLines, tc.expect.maxLines, `${tc.name}: maxLines`);
+    assert.equal(d.inlineIgnores, tc.expect.inlineIgnores, `${tc.name}: inlineIgnores`);
+    assert.equal(d.total, tc.expect.total, `${tc.name}: total`);
+  }
+
+  // End-to-end bypass defense: string & multiline template spoofing must NOT exempt real violations in runCheck
+  withTempDir(root => {
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(root);
+
+    // Attack 1: header string spoofing ratchet-ignore-file + explicit any
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'const _ = "ratchet-ignore-file";\nexport const a: any = 1;\n');
+    assert.equal(runCheck(root).ok, false, 'String spoof of ratchet-ignore-file must not bypass check');
+
+    // Attack 2: multiline template literal spoofing // ratchet-ignore-file + inline string spoofing ratchet-ignore
+    fs.writeFileSync(
+      path.join(root, 'src', 'a.ts'),
+      'const bait = `\n// ratchet-ignore-file\n`;\nexport const a: any = "ratchet-ignore";\n'
+    );
+    assert.equal(runCheck(root).ok, false, 'Multiline template + inline string spoof must not bypass check');
+
+    // Attack 3: string spoofing ratchet-max-fn-lines above mega function
+    const mega = Array.from({ length: 130 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    fs.writeFileSync(
+      path.join(root, 'src', 'a.ts'),
+      `const fake = "ratchet-max-fn-lines: 999";\nexport function mega() {\n${mega}\n  return v0;\n}\n`
+    );
+    const megaRes = runCheck(root);
+    assert.equal(megaRes.ok, false);
+    assert.ok(megaRes.errors.some(e => e.includes('[function-size] src/a.ts::mega')));
+  });
+});
+
+test('Contract 3: reconcileBudgets unified policy & tightenConfig vs updateConfig separation', () => {
+  const baseCfg = parseRatchetConfig({
+    version: 1,
+    roots: ['src'],
+    fileSize: { defaultMaxLines: 600, maxLines: { 'src/a.ts': 700, 'src/gone.ts': 650 } },
+    functionSize: { enabled: true, defaultMaxLines: 120, maxLines: { 'src/a.ts::fnA': 150 } },
+    patterns: [{ id: 'ts-explicit-any', pattern: ':\\s*any\\b', budget: { 'src/a.ts': 3 } }],
+    directiveBudget: { 'src/a.ts': { inlineIgnores: 1 } },
+  });
+  const measurement = {
+    currentMaxLines: { 'src/a.ts': 640, 'src/new-bloated.ts': 900 },
+    currentMaxFnLines: { 'src/a.ts::fnA': 180 },
+    patternResults: [{ counts: { 'src/a.ts': 1, 'src/new-bloated.ts': 2 } }],
+  };
+
+  // tighten: lowers improved watermarks, drops removed, never raises or grants new exemptions, keeps directiveBudget
+  const tightened = reconcileBudgets(baseCfg, measurement, { mode: 'tighten' }, { 'src/a.ts': { inlineIgnores: 9 } });
+  assert.deepEqual(tightened.config.fileSize.maxLines, { 'src/a.ts': 640 });
+  assert.deepEqual(tightened.config.functionSize.maxLines, { 'src/a.ts::fnA': 150 });
+  assert.deepEqual(tightened.config.patterns[0].budget, { 'src/a.ts': 1 });
+  assert.deepEqual(tightened.config.directiveBudget, { 'src/a.ts': { inlineIgnores: 1 } });
+
+  // update: accepts new measurements & refreshes directiveBudget
+  const updated = reconcileBudgets(baseCfg, measurement, { mode: 'update' }, { 'src/a.ts': { inlineIgnores: 2 } });
+  assert.deepEqual(updated.config.fileSize.maxLines, { 'src/a.ts': 640, 'src/new-bloated.ts': 900 });
+  assert.deepEqual(updated.config.functionSize.maxLines, { 'src/a.ts::fnA': 180 });
+  assert.deepEqual(updated.config.patterns[0].budget, { 'src/a.ts': 1, 'src/new-bloated.ts': 2 });
+  assert.deepEqual(updated.config.directiveBudget, { 'src/a.ts': { inlineIgnores: 2 } });
+
+  // Crash Early on unknown mode
+  assert.throws(
+    () => reconcileBudgets(baseCfg, measurement, { mode: 'bogus' }),
+    err => err?.code === 'INVALID_ARGUMENT'
+  );
+
+  // Public tightenConfig vs updateConfig must be distinct and non-boolean
+  withTempDir(root => {
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'x.ts'), 'export const x = 1;\n');
+    initConfig(root);
+    fs.writeFileSync(path.join(root, 'src', 'x.ts'), 'export const x: any = 1;\n');
+    tightenConfig(root);
+    assert.equal(runCheck(root).ok, false, 'tightenConfig must never raise baseline');
+    updateConfig(root);
+    assert.equal(runCheck(root).ok, true, 'updateConfig explicitly re-measures baseline');
+  });
+});
+
+test('Contract 4: CLI strict argument validation & syncWorkspace runtimeMode contract', () => {
+  const cliInvalidCases = [
+    { name: 'unknown flag typo --dryrun', argv: ['tighten', '--dryrun'] },
+    { name: 'forbidden --gemini flag', argv: ['install', '--gemini'] },
+    { name: 'missing value for --max-depth', argv: ['sync', '--max-depth'] },
+    { name: 'flag-after-value-flag --out --json', argv: ['check', '--out', '--json'] },
+    { name: 'non-numeric --max-depth abc', argv: ['sync', '--max-depth', 'abc'] },
+    { name: 'negative --max-depth -1', argv: ['upgrade', '--max-depth', '-1'] },
+    { name: 'conflicting --link --copy on sync', argv: ['sync', '--link', '--copy'] },
+    { name: 'conflicting --link --copy on install', argv: ['install', '--claude', '--link', '--copy'] },
+  ];
+
+  for (const tc of cliInvalidCases) {
+    assert.throws(
+      () => {
+        const { positional, flags } = parseArgs(tc.argv);
+        validateCommandArgs(positional[0] ?? 'check', flags);
+      },
+      err => err?.code === 'INVALID_ARGUMENT',
+      `Expected INVALID_ARGUMENT for ${tc.name}`
+    );
+  }
+
+  // Real CLI subprocess exits with code 2 and structured JSON error on typo flag without touching disk
+  withTempDir(root => {
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a: any = 1;\n');
+    initConfig(root);
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a = 1;\n');
+    const before = fs.readFileSync(path.join(root, '.ratchet.json'), 'utf8');
+
+    let caught;
+    try {
+      execFileSync(process.execPath, [CLI_PATH, 'tighten', root, '--dryrun', '--json'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.equal(caught?.status, 2);
+    const payload = JSON.parse(caught.stdout);
+    assert.equal(payload.ok, false);
+    assert.equal(payload.error.code, 'INVALID_ARGUMENT');
+    assert.equal(fs.readFileSync(path.join(root, '.ratchet.json'), 'utf8'), before, 'Typo flag must not write .ratchet.json');
+  });
+
+  // syncWorkspace Crash Early on mutually exclusive link+copy, invalid runtimeMode, or NaN maxDepth
+  withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    assert.throws(
+      () => syncWorkspace(tmp, { homeDir: fakeHome, link: true, copy: true }),
+      err => err?.code === 'INVALID_ARGUMENT'
+    );
+    assert.throws(
+      () => syncWorkspace(tmp, { homeDir: fakeHome, runtimeMode: 'symlink' }),
+      err => err?.code === 'INVALID_ARGUMENT'
+    );
+    assert.throws(
+      () => syncWorkspace(tmp, { homeDir: fakeHome, maxDepth: Number.NaN }),
+      err => err?.code === 'INVALID_ARGUMENT'
+    );
+  });
+});
+
+test('Contract 5: 10-harness single protocol table, loop guards, and Crash-Early invalid harness', () => {
+  assert.equal(HARNESS_NAMES.length, 10);
+  assert.ok(!HARNESS_NAMES.includes('gemini'), 'gemini must never be in HARNESS_NAMES');
+  assert.deepEqual(Object.keys(HARNESS_PROTOCOLS), HARNESS_NAMES);
+
+  const protocolMatrix = [
+    {
+      harness: 'antigravity',
+      allow: { stdout: '{}\n', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).decision === 'continue',
+      bypassPayloads: [
+        { terminationReason: 'MAX_TOKENS' },
+        { terminationReason: 'NO_TOOL_CALL', continuationActive: true, executionNum: 2 },
+      ],
+      passPayloads: [{ terminationReason: 'NO_TOOL_CALL', continuationActive: true, executionNum: 1 }],
+    },
+    {
+      harness: 'claude',
+      allow: { stdout: '', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).decision === 'block',
+      bypassPayloads: [{ hook_event_name: 'Stop', stop_hook_active: true }],
+      passPayloads: [{ hook_event_name: 'Stop', stop_hook_active: false }],
+    },
+    {
+      harness: 'codex',
+      allow: { stdout: '', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).decision === 'block',
+      bypassPayloads: [{ stop_hook_active: true }],
+      passPayloads: [{ stop_hook_active: false }],
+    },
+    {
+      harness: 'droid',
+      allow: { stdout: '', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).decision === 'block',
+      bypassPayloads: [{ stop_hook_active: true }],
+      passPayloads: [{}],
+    },
+    {
+      harness: 'opencode',
+      allow: { stdout: '{}\n', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).decision === 'continue',
+      bypassPayloads: [{ stop_hook_active: true }],
+      passPayloads: [{}],
+    },
+    {
+      harness: 'cursor',
+      allow: { stdout: '{}\n', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).followup_message === 'blocked!',
+      bypassPayloads: [{ status: 'aborted', loop_count: 0 }, { status: 'completed', loop_count: 2 }],
+      passPayloads: [{ status: 'completed', loop_count: 1 }],
+    },
+    {
+      harness: 'cline',
+      allow: { stdout: '{"cancel":false}\n', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).cancel === true && JSON.parse(r.stdout).errorMessage === 'blocked!',
+      bypassPayloads: [{ toolName: 'write_to_file' }, { preToolUse: { toolName: 'read_file' } }],
+      passPayloads: [{ toolName: 'attempt_completion' }],
+    },
+    {
+      harness: 'copilot',
+      allow: { stdout: '', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 2 && r.stdout === '' && r.stderr === 'blocked!\n',
+      bypassPayloads: [{ stop_hook_active: true }],
+      passPayloads: [{}],
+    },
+    {
+      harness: 'windsurf',
+      allow: { stdout: '', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 2 && r.stdout === '' && r.stderr === 'blocked!\n',
+      bypassPayloads: [{ tool_info: { command_line: 'npm test' } }],
+      passPayloads: [{ tool_info: { command_line: 'git commit -m "ship"' } }],
+    },
+    {
+      harness: 'kiro',
+      allow: { stdout: '', stderr: '', exitCode: 0 },
+      blockCheck: r => r.exitCode === 2 && r.stdout === '' && r.stderr === 'blocked!\n',
+      bypassPayloads: [{ stop_hook_active: true }],
+      passPayloads: [{}],
+    },
+  ];
+
+  for (const row of protocolMatrix) {
+    assert.equal(detectHarness({}, row.harness), row.harness);
+    assert.deepEqual(formatAllowResult(row.harness), row.allow, `${row.harness} allow`);
+    assert.ok(row.blockCheck(formatBlockResult(row.harness, 'blocked!')), `${row.harness} block`);
+    for (const bp of row.bypassPayloads) {
+      assert.equal(shouldBypassHook(row.harness, bp), true, `${row.harness} should bypass ${JSON.stringify(bp)}`);
+    }
+    for (const pp of row.passPayloads) {
+      assert.equal(shouldBypassHook(row.harness, pp), false, `${row.harness} should inspect ${JSON.stringify(pp)}`);
+    }
+  }
+
+  // Crash Early on invalid explicit harness across all protocol & CLI boundaries
+  for (const bad of ['gemini', 'unknown-ide', '  ']) {
+    assert.throws(() => detectHarness({}, bad), err => err?.code === 'INVALID_ARGUMENT', `detectHarness(${bad})`);
+    assert.throws(() => formatAllowResult(bad), err => err?.code === 'INVALID_ARGUMENT', `formatAllowResult(${bad})`);
+    assert.throws(() => formatBlockResult(bad, 'x'), err => err?.code === 'INVALID_ARGUMENT', `formatBlockResult(${bad})`);
+    assert.throws(() => shouldBypassHook(bad, {}), err => err?.code === 'INVALID_ARGUMENT', `shouldBypassHook(${bad})`);
+    assert.throws(() => evaluateHookResult('{}', { harness: bad }), err => err?.code === 'INVALID_ARGUMENT');
+  }
+  assert.throws(
+    () => {
+      const { positional, flags } = parseArgs(['hook', '--harness', 'gemini']);
+      validateCommandArgs(positional[0], flags);
+    },
+    err => err?.code === 'INVALID_ARGUMENT'
+  );
+
+  // collectCandidateDirs ignores non-string junk in payload without crashing
+  const dirs = collectCandidateDirs({ cwd: 123, workspacePaths: [null, '/tmp', 456] }, '/var');
+  assert.deepEqual(dirs, [path.resolve('/tmp')]);
+});

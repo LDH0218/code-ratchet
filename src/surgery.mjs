@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { parseFileDirectives } from './contracts.mjs';
 
 const JS_STOPWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'return',
   'function', 'const', 'let', 'var', 'class', 'new', 'try', 'catch', 'finally', 'throw',
   'async', 'await', 'import', 'export', 'from', 'default', 'typeof', 'instanceof', 'in',
   'of', 'true', 'false', 'null', 'undefined', 'this', 'super', 'void', 'delete', 'yield',
-  'pub', 'fn', 'mod', 'use', ' impl', 'struct', 'enum', 'match', 'mut', 'ref', 'self',
+  'pub', 'fn', 'mod', 'use', 'impl', 'struct', 'enum', 'match', 'mut', 'ref', 'self',
   'func', 'package', 'defer', 'go', 'chan', 'select', 'def', 'elif', 'except', 'None',
   'True', 'False', 'String', 'Number', 'Boolean', 'Object', 'Array', 'Map', 'Set', 'Promise',
   'Error', 'JSON', 'Math', 'Date', 'RegExp', 'Buffer', 'console', 'process', 'fs', 'path',
@@ -21,64 +22,15 @@ function stripCommentsAndStrings(text) {
     .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, ' ');
 }
 
-function extractCommentText(line) {
-  let inSingle = false;
-  let inDouble = false;
-  let inTick = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    const next = line[i + 1];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (!inSingle && !inDouble && !inTick) {
-      if ((ch === '/' && (next === '/' || next === '*')) || ch === '#') {
-        return line.slice(i);
-      }
-      if (ch === '-' && next === '-' && /\s/.test(line[i + 2] ?? '')) {
-        return line.slice(i);
-      }
-      if (ch === '<' && line.slice(i, i + 4) === '<!--') {
-        return line.slice(i);
-      }
-    }
-    if (!inDouble && !inTick && ch === "'") inSingle = !inSingle;
-    else if (!inSingle && !inTick && ch === '"') inDouble = !inDouble;
-    else if (!inSingle && !inDouble && ch === '`') inTick = !inTick;
-  }
-  return '';
-}
-
 export function extractDirectives(content) {
-  if (!content || !content.includes('ratchet-')) {
-    return { ignoreFile: false, maxLines: null, maxFnLines: [], inlineIgnores: 0, total: 0 };
-  }
-  const lines = content.split('\n');
-  let ignoreFile = false;
-  let maxLines = null;
-  const maxFnLines = [];
-  let inlineIgnores = 0;
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    if (!raw.includes('ratchet-')) continue;
-    const comment = extractCommentText(raw);
-    if (!comment || !comment.includes('ratchet-')) continue;
-    if (i < 10) {
-      if (comment.includes('ratchet-ignore-file')) ignoreFile = true;
-      const mFile = comment.match(/ratchet-max-lines:\s*(\d+)/);
-      if (mFile) maxLines = Math.max(maxLines ?? 0, Number(mFile[1]));
-    }
-    const mFn = comment.match(/ratchet-max-fn-lines:\s*(\d+)/);
-    if (mFn) maxFnLines.push(Number(mFn[1]));
-    if (/ratchet-ignore(?!-file)\b/.test(comment)) {
-      inlineIgnores++;
-    }
-  }
-
-  const total = (ignoreFile ? 1 : 0) + (maxLines !== null ? 1 : 0) + maxFnLines.length + inlineIgnores;
-  return { ignoreFile, maxLines, maxFnLines, inlineIgnores, total };
+  const d = parseFileDirectives(content);
+  return {
+    ignoreFile: d.ignoreFile,
+    maxLines: d.maxLines,
+    maxFnLines: d.maxFnLines.map(item => item.value),
+    inlineIgnores: d.inlineIgnores,
+    total: d.total,
+  };
 }
 
 export function measureDirectiveBudget(root, files, relPathFn) {

@@ -2,6 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { execSync } from 'node:child_process';
+import {
+  getFnDirectiveCap,
+  isLineIgnoredByDirective,
+  makeContractError,
+  parseFileDirectives,
+  parseRatchetConfig,
+  reconcileBudgets,
+} from './contracts.mjs';
 import { runProjectFormatters } from './formatters.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import {
@@ -11,6 +19,8 @@ import {
   suggestFileSplit,
   suggestFunctionSplit,
 } from './surgery.mjs';
+
+export { parseFileDirectives, parseRatchetConfig, reconcileBudgets };
 
 export const CONFIG_NAME = '.ratchet.json';
 export const LOCK_NAME = '.ratchet.json.lock';
@@ -197,19 +207,19 @@ const BRACE_FN_EXTS = new Set([
   '.rs', '.go', '.java', '.kt', '.cs', '.c', '.cc', '.cpp', '.cxx', '.swift', '.dart', '.php',
 ]);
 
-export function parseHeaderDirectives(content) {
-  let ignoreFile = false;
-  let customMaxLines = null;
-  const head = content.split('\n', 10);
-  for (const line of head) {
-    if (line.includes('ratchet-ignore-file')) ignoreFile = true;
-    const m = line.match(/ratchet-max-lines:\s*(\d+)/);
-    if (m) {
-      const n = Number(m[1]);
-      if (n > 0) customMaxLines = n;
-    }
+function readValidatedConfig(cfgPath) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch (err) {
+    throw makeContractError('VALIDATION_ERROR', `Invalid JSON in ${CONFIG_NAME}: ${err.message}`);
   }
-  return { ignoreFile, customMaxLines };
+  return parseRatchetConfig(raw, CONFIG_NAME);
+}
+
+export function parseHeaderDirectives(content) {
+  const d = parseFileDirectives(content);
+  return { ignoreFile: d.ignoreFile, customMaxLines: d.maxLines };
 }
 
 export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
@@ -259,8 +269,9 @@ function detectBraceFnName(trimmed) {
   return null;
 }
 
-export function scanFunctions(content, ext) {
-  if (parseHeaderDirectives(content).ignoreFile) return [];
+export function scanFunctions(content, ext, precomputedDirectives) {
+  const directives = precomputedDirectives ?? parseFileDirectives(content);
+  if (directives.ignoreFile) return [];
   const lines = content.split('\n');
   const rustTestStop = ext === '.rs' ? /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/ : null;
 
@@ -268,14 +279,18 @@ export function scanFunctions(content, ext) {
     const fns = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      const prevLine = i > 0 ? lines[i - 1] : '';
-      if (line.includes('ratchet-ignore') || prevLine.includes('ratchet-ignore')) continue;
+      const lineNum = i + 1;
+      if (
+        isLineIgnoredByDirective(directives, lineNum, 'function-size') ||
+        isLineIgnoredByDirective(directives, lineNum - 1, 'function-size')
+      ) {
+        continue;
+      }
       const m = line.match(/^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
       if (!m) continue;
       const indent = m[1].length;
       const name = m[2];
-      const overrideMatch = `${prevLine}\n${line}`.match(/ratchet-max-fn-lines:\s*(\d+)/);
-      const customCap = overrideMatch ? Number(overrideMatch[1]) : null;
+      const customCap = getFnDirectiveCap(directives, lineNum);
       let lastCodeLine = i;
       for (let j = i + 1; j < lines.length; j++) {
         const sub = lines[j];
@@ -285,7 +300,7 @@ export function scanFunctions(content, ext) {
         if (subIndent <= indent) break;
         lastCodeLine = j;
       }
-      fns.push({ name, startLine: i + 1, lines: lastCodeLine - i + 1, customCap });
+      fns.push({ name, startLine: lineNum, lines: lastCodeLine - i + 1, customCap });
     }
     return fns;
   }
@@ -302,14 +317,14 @@ export function scanFunctions(content, ext) {
       continue;
     }
 
-    const prevLine = i > 0 ? lines[i - 1] : '';
+    const lineNum = i + 1;
     const candidateName = braceDepth <= 1 ? detectBraceFnName(trimmed) : null;
     const cleaned = stripStringsAndLineComment(raw);
 
     if (
       candidateName &&
-      !raw.includes('ratchet-ignore') &&
-      !prevLine.includes('ratchet-ignore')
+      !isLineIgnoredByDirective(directives, lineNum, 'function-size') &&
+      !isLineIgnoredByDirective(directives, lineNum - 1, 'function-size')
     ) {
       // Find opening brace on this line or within next 6 signature lines
       let openLine = -1;
@@ -337,11 +352,10 @@ export function scanFunctions(content, ext) {
             break;
           }
         }
-        const overrideMatch = `${prevLine}\n${raw}`.match(/ratchet-max-fn-lines:\s*(\d+)/);
-        const customCap = overrideMatch ? Number(overrideMatch[1]) : null;
+        const customCap = getFnDirectiveCap(directives, lineNum);
         fns.push({
           name: candidateName,
-          startLine: i + 1,
+          startLine: lineNum,
           lines: endLine - i + 1,
           customCap,
         });
@@ -463,8 +477,9 @@ function fileMatchesRule(rel, rule) {
   return true;
 }
 
-export function scanPattern(content, rule) {
-  if (parseHeaderDirectives(content).ignoreFile) return [];
+export function scanPattern(content, rule, precomputedDirectives) {
+  const directives = precomputedDirectives ?? parseFileDirectives(content);
+  if (directives.ignoreFile) return [];
   const re = new RegExp(rule.pattern, rule.flags ?? 'g');
   const stopRe = rule.stopAtPattern ? new RegExp(rule.stopAtPattern) : null;
   const hits = [];
@@ -472,7 +487,7 @@ export function scanPattern(content, rule) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (stopRe && stopRe.test(line)) break;
-    if (line.includes('ratchet-ignore') && (!line.includes('ratchet-ignore:') || line.includes(`ratchet-ignore:${rule.id}`))) {
+    if (isLineIgnoredByDirective(directives, i + 1, rule.id)) {
       continue;
     }
     if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(line)) {
@@ -486,13 +501,15 @@ export function scanPattern(content, rule) {
   return hits;
 }
 
-export function scanNestedButton(content) {
+export function scanNestedButton(content, precomputedDirectives) {
+  const directives = precomputedDirectives ?? parseFileDirectives(content);
+  if (directives.ignoreFile) return [];
   const issues = [];
   const lines = content.split('\n');
   let depth = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*\/\//.test(line) || line.includes('ratchet-ignore')) continue;
+    if (/^\s*\/\//.test(line) || isLineIgnoredByDirective(directives, i + 1, 'nested-button')) continue;
     const opens = [...line.matchAll(/<button(?=\s|>|$)/g)].length;
     const closes = [...line.matchAll(/<\/button>/g)].length;
     const nestedRole =
@@ -741,7 +758,10 @@ export function detectProjectProfile(root) {
   const hasTailwind = Boolean(allDeps.tailwindcss || allDeps['@tailwindcss/vite'] || allDeps['@tailwindcss/postcss']);
   const hasTs = fs.existsSync(path.join(root, 'tsconfig.json')) || Boolean(allDeps.typescript) || hasAnyExt(allFiles, ['.ts', '.tsx']);
   const hasJsOrTs = hasTs || hasAnyExt(allFiles, ['.js', '.jsx', '.mjs', '.cjs']);
-  const hasTauri = fs.existsSync(path.join(root, 'src-tauri', 'src', 'lib.rs'));
+  const tauriLibPath = path.join(root, 'src-tauri', 'src', 'lib.rs');
+  const hasTauri =
+    fs.existsSync(tauriLibPath) &&
+    fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
   const hasRust = fs.existsSync(path.join(root, 'Cargo.toml')) || hasTauri || hasAnyExt(allFiles, ['.rs']);
   const hasGo = fs.existsSync(path.join(root, 'go.mod')) || hasAnyExt(allFiles, ['.go']);
   const hasPython =
@@ -848,16 +868,16 @@ export function measureConfig(root, config, filterRelSet = null) {
   for (const file of rawSizeFiles) {
     const key = relPath(root, file);
     const content = fs.readFileSync(file, 'utf8');
-    const { ignoreFile, customMaxLines } = parseHeaderDirectives(content);
-    if (ignoreFile) continue;
-    if (customMaxLines) customLineCaps[key] = customMaxLines;
+    const directives = parseFileDirectives(content);
+    if (directives.ignoreFile) continue;
+    if (directives.maxLines) customLineCaps[key] = directives.maxLines;
     const lines = content.split('\n').length;
     allLineCounts[key] = lines;
-    const effDefault = customMaxLines ?? defaultCapForFile(key, config.fileSize);
+    const effDefault = directives.maxLines ?? defaultCapForFile(key, config.fileSize);
     if (lines > effDefault) currentMaxLines[key] = lines;
 
     if (fnEnabled) {
-      const fns = scanFunctions(content, path.extname(key));
+      const fns = scanFunctions(content, path.extname(key), directives);
       fnsByFile[key] = fns;
       for (const fn of fns) {
         const fnKey = `${key}::${fn.name}`;
@@ -886,8 +906,9 @@ export function measureConfig(root, config, filterRelSet = null) {
       if (!MARKUP_EXTS.has(path.extname(file))) continue;
       const key = relPath(root, file);
       const content = fs.readFileSync(file, 'utf8');
-      if (parseHeaderDirectives(content).ignoreFile) continue;
-      for (const issue of scanNestedButton(content)) {
+      const directives = parseFileDirectives(content);
+      if (directives.ignoreFile) continue;
+      for (const issue of scanNestedButton(content, directives)) {
         nestedIssues.push({ file: key, ...issue });
       }
     }
@@ -947,121 +968,35 @@ export function initConfig(root) {
   });
 }
 
-function applyTightenMeasurement(root, config, allowRaise) {
-  const m = measureConfig(root, config);
-  const changes = [];
-
-  const prevMaxLines = config.fileSize?.maxLines ?? {};
-  const nextMaxLines = {};
-  for (const [file, lines] of Object.entries(m.currentMaxLines)) {
-    const prev = prevMaxLines[file];
-    if (allowRaise) {
-      nextMaxLines[file] = lines;
-      if (prev !== lines) {
-        changes.push({ kind: 'fileSize', key: file, from: prev ?? null, to: lines });
-      }
-    } else if (prev !== undefined) {
-      const capped = Math.min(prev, lines);
-      nextMaxLines[file] = capped;
-      if (capped !== prev) {
-        changes.push({ kind: 'fileSize', key: file, from: prev, to: capped });
-      }
-    }
+function applyReconcileForProject(root, policy, options = {}) {
+  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+    throw makeContractError(
+      'INVALID_ARGUMENT',
+      'options must be an object (use updateConfig() instead of boolean allowRaise)'
+    );
   }
-  for (const [file, prev] of Object.entries(prevMaxLines)) {
-    if (!(file in nextMaxLines)) {
-      changes.push({ kind: 'fileSize', key: file, from: prev, to: null });
-    }
-  }
-  config.fileSize = { ...(config.fileSize ?? {}), maxLines: nextMaxLines };
-
-  if (config.functionSize?.enabled !== false) {
-    const prevMaxFns = config.functionSize?.maxLines ?? {};
-    const nextMaxFns = {};
-    for (const [fnKey, lines] of Object.entries(m.currentMaxFnLines)) {
-      const prev = prevMaxFns[fnKey];
-      if (allowRaise) {
-        nextMaxFns[fnKey] = lines;
-        if (prev !== lines) {
-          changes.push({ kind: 'functionSize', key: fnKey, from: prev ?? null, to: lines });
-        }
-      } else if (prev !== undefined) {
-        const capped = Math.min(prev, lines);
-        nextMaxFns[fnKey] = capped;
-        if (capped !== prev) {
-          changes.push({ kind: 'functionSize', key: fnKey, from: prev, to: capped });
-        }
-      }
-    }
-    for (const [fnKey, prev] of Object.entries(prevMaxFns)) {
-      if (!(fnKey in nextMaxFns)) {
-        changes.push({ kind: 'functionSize', key: fnKey, from: prev, to: null });
-      }
-    }
-    config.functionSize = {
-      enabled: true,
-      defaultMaxLines: config.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES,
-      ...(config.functionSize ?? {}),
-      maxLines: nextMaxFns,
-    };
-  }
-
-  for (let i = 0; i < (config.patterns ?? []).length; i++) {
-    const rule = config.patterns[i];
-    const prevBudget = rule.budget ?? {};
-    const counts = m.patternResults[i].counts;
-    const nextBudget = {};
-    for (const [file, count] of Object.entries(counts)) {
-      const prev = prevBudget[file];
-      if (allowRaise) {
-        if (count > 0) nextBudget[file] = count;
-        if ((prev ?? 0) !== count) {
-          changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev ?? 0, to: count });
-        }
-      } else if (prev !== undefined) {
-        const capped = Math.min(prev, count);
-        if (capped > 0) nextBudget[file] = capped;
-        if (capped !== prev) {
-          changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: capped });
-        }
-      }
-    }
-    for (const [file, prev] of Object.entries(prevBudget)) {
-      if (!(file in nextBudget)) {
-        changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: 0 });
-      }
-    }
-    rule.budget = nextBudget;
-  }
-
-  if (allowRaise) {
-    const dirBudget = measureDirectiveBudget(root, m.allScannedFiles, relPath);
-    if (Object.keys(dirBudget).length > 0) config.directiveBudget = dirBudget;
-    else delete config.directiveBudget;
-  }
-
-  return changes;
-}
-
-export function tightenConfig(root, allowRaise = false, options = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
-    const err = new Error(`${CONFIG_NAME} not found; run 'code-ratchet init' first`);
-    err.code = 'NOT_FOUND';
-    throw err;
+    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found; run 'code-ratchet init' first`);
   }
   const dryRun = Boolean(options.dryRun);
-  if (dryRun) {
-    const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    const changes = applyTightenMeasurement(root, config, allowRaise);
-    return { cfgPath, config, dryRun: true, changes };
-  }
-  return withConfigLock(root, () => {
-    const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    const changes = applyTightenMeasurement(root, config, allowRaise);
-    writeConfigAtomic(cfgPath, config);
-    return { cfgPath, config, dryRun: false, changes };
-  });
+  const execute = () => {
+    const config = readValidatedConfig(cfgPath);
+    const m = measureConfig(root, config);
+    const dirBudget = policy.mode === 'update' ? measureDirectiveBudget(root, m.allScannedFiles, relPath) : undefined;
+    const { config: nextConfig, changes } = reconcileBudgets(config, m, policy, dirBudget);
+    if (!dryRun) writeConfigAtomic(cfgPath, nextConfig);
+    return { cfgPath, config: nextConfig, dryRun, changes };
+  };
+  return dryRun ? execute() : withConfigLock(root, execute);
+}
+
+export function tightenConfig(root, options = {}) {
+  return applyReconcileForProject(root, { mode: 'tighten' }, options);
+}
+
+export function updateConfig(root, options = {}) {
+  return applyReconcileForProject(root, { mode: 'update' }, options);
 }
 
 function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHints) {
@@ -1132,7 +1067,7 @@ export function runCheck(root, options = {}) {
       summary: 'no .ratchet.json',
     };
   }
-  const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  const config = readValidatedConfig(cfgPath);
   const precomputedChanged = options.changedRelSet !== undefined ? options.changedRelSet : undefined;
   const filterRelSet = options.changedOnly
     ? (precomputedChanged !== undefined ? precomputedChanged : listGitChangedRelFiles(root))
@@ -1248,6 +1183,9 @@ export const DISCOVERY_SKIP_DIRS = new Set([
 
 export function discoverRatchetProjects(baseDir, options = {}) {
   const maxDepth = options.maxDepth ?? 4;
+  if (!Number.isInteger(maxDepth) || maxDepth < 0) {
+    throw makeContractError('INVALID_ARGUMENT', `maxDepth must be a non-negative integer (got ${maxDepth})`);
+  }
   const found = [];
 
   function walk(dir, depth) {
@@ -1273,87 +1211,11 @@ export function discoverRatchetProjects(baseDir, options = {}) {
   return [...new Set(found)].sort();
 }
 
-function reconcileUpgradedBudgets(config, opts, m, changes) {
-  const { prevFileSize, addedTierMaxLines, oldDefaultCap, addedFnSize, allowSizeRaise, newlyAddedRuleIds } = opts;
-
-  const prevMaxLines = prevFileSize.maxLines ?? {};
-  const nextMaxLines = {};
-  for (const [file, lines] of Object.entries(m.currentMaxLines)) {
-    const prev = prevMaxLines[file];
-    if (allowSizeRaise) {
-      nextMaxLines[file] = lines;
-      if (prev !== lines) changes.push({ kind: 'fileSize', key: file, from: prev ?? null, to: lines });
-    } else if (prev !== undefined) {
-      const capped = Math.min(prev, lines);
-      nextMaxLines[file] = capped;
-      if (capped !== prev) changes.push({ kind: 'fileSize', key: file, from: prev, to: capped });
-    } else if (addedTierMaxLines && lines <= oldDefaultCap) {
-      nextMaxLines[file] = lines;
-      changes.push({ kind: 'fileSize', key: file, from: null, to: lines });
-    }
-  }
-  for (const [file, prev] of Object.entries(prevMaxLines)) {
-    if (!(file in nextMaxLines)) changes.push({ kind: 'fileSize', key: file, from: prev, to: null });
-  }
-  config.fileSize = { ...config.fileSize, maxLines: nextMaxLines };
-
-  if (config.functionSize?.enabled !== false) {
-    const prevMaxFns = config.functionSize?.maxLines ?? {};
-    const nextMaxFns = {};
-    for (const [fnKey, lines] of Object.entries(m.currentMaxFnLines)) {
-      const prev = prevMaxFns[fnKey];
-      if (addedFnSize || allowSizeRaise) {
-        nextMaxFns[fnKey] = lines;
-        if (prev !== lines) changes.push({ kind: 'functionSize', key: fnKey, from: prev ?? null, to: lines });
-      } else if (prev !== undefined) {
-        const capped = Math.min(prev, lines);
-        nextMaxFns[fnKey] = capped;
-        if (capped !== prev) changes.push({ kind: 'functionSize', key: fnKey, from: prev, to: capped });
-      }
-    }
-    for (const [fnKey, prev] of Object.entries(prevMaxFns)) {
-      if (!(fnKey in nextMaxFns)) changes.push({ kind: 'functionSize', key: fnKey, from: prev, to: null });
-    }
-    config.functionSize = {
-      enabled: true,
-      defaultMaxLines: config.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES,
-      ...config.functionSize,
-      maxLines: nextMaxFns,
-    };
-  }
-
-  for (let i = 0; i < config.patterns.length; i++) {
-    const rule = config.patterns[i];
-    const isNewRule = newlyAddedRuleIds.has(rule.id);
-    const prevBudget = rule.budget ?? {};
-    const counts = m.patternResults[i].counts;
-    const nextBudget = {};
-    for (const [file, count] of Object.entries(counts)) {
-      const prev = prevBudget[file];
-      if (isNewRule) {
-        if (count > 0) nextBudget[file] = count;
-        changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: null, to: count });
-      } else if (prev !== undefined) {
-        const capped = Math.min(prev, count);
-        if (capped > 0) nextBudget[file] = capped;
-        if (capped !== prev) changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: capped });
-      }
-    }
-    if (!isNewRule) {
-      for (const [file, prev] of Object.entries(prevBudget)) {
-        if (!(file in nextBudget)) changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: 0 });
-      }
-    }
-    rule.budget = nextBudget;
-  }
-}
-
 function computeUpgradedConfig(root, config, options = {}) {
   const { stackTags, config: detected } = detectProjectProfile(root);
   const allowSizeRaise = Boolean(options.allowSizeRaise);
   const addedRules = [];
   const upgradedFields = [];
-  const changes = [];
 
   const prevEngineGen = config.engineGen ?? 1;
   if (prevEngineGen < CURRENT_ENGINE_GEN) {
@@ -1421,42 +1283,45 @@ function computeUpgradedConfig(root, config, options = {}) {
   }
 
   const m = measureConfig(root, config);
-  reconcileUpgradedBudgets(
+  const refreshDirectiveBudget = prevEngineGen < CURRENT_ENGINE_GEN && !config.directiveBudget;
+  const dirBudget = refreshDirectiveBudget ? measureDirectiveBudget(root, m.allScannedFiles, relPath) : undefined;
+  const { config: nextConfig, changes } = reconcileBudgets(
     config,
-    { prevFileSize, addedTierMaxLines, oldDefaultCap, addedFnSize, allowSizeRaise, newlyAddedRuleIds },
     m,
-    changes
+    {
+      mode: 'upgrade',
+      allowSizeRaise,
+      addedTierMaxLines,
+      oldDefaultCap,
+      addedFnSize,
+      newlyAddedRuleIds,
+      refreshDirectiveBudget,
+    },
+    dirBudget
   );
 
-  if (prevEngineGen < CURRENT_ENGINE_GEN && !config.directiveBudget) {
-    const dirBudget = measureDirectiveBudget(root, m.allScannedFiles, relPath);
-    if (Object.keys(dirBudget).length > 0) config.directiveBudget = dirBudget;
-  }
-
-  return { stackTags, addedRules, upgradedFields, changes };
+  return { config: nextConfig, stackTags, addedRules, upgradedFields, changes };
 }
 
 export function upgradeConfig(root, options = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
-    const err = new Error(`${CONFIG_NAME} not found in ${root}; run 'code-ratchet init' first`);
-    err.code = 'NOT_FOUND';
-    throw err;
+    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found in ${root}; run 'code-ratchet init' first`);
   }
   const dryRun = Boolean(options.dryRun);
   if (dryRun) {
-    const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const config = readValidatedConfig(cfgPath);
     const res = computeUpgradedConfig(root, config, { allowSizeRaise: Boolean(options.format) });
-    return { root: path.resolve(root), cfgPath, config, dryRun: true, formattedWith: [], ...res };
+    return { root: path.resolve(root), cfgPath, dryRun: true, formattedWith: [], ...res };
   }
   return withConfigLock(root, () => {
-    const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const config = readValidatedConfig(cfgPath);
     const formattedWith = options.format ? runProjectFormatters(root, config) : [];
     const res = computeUpgradedConfig(root, config, {
       allowSizeRaise: formattedWith.length > 0 || Boolean(options.allowSizeRaise),
     });
-    writeConfigAtomic(cfgPath, config);
-    return { root: path.resolve(root), cfgPath, config, dryRun: false, formattedWith, ...res };
+    writeConfigAtomic(cfgPath, res.config);
+    return { root: path.resolve(root), cfgPath, dryRun: false, formattedWith, ...res };
   });
 }
 
@@ -1464,7 +1329,7 @@ export function maybeAutoEvolveRepo(dir) {
   const cfgPath = path.join(dir, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) return { autoUpgraded: false, autoTighten: false };
   try {
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const cfg = readValidatedConfig(cfgPath);
     let autoUpgraded = false;
     if (cfg.autoUpgrade !== false && (cfg.engineGen ?? 1) < CURRENT_ENGINE_GEN) {
       upgradeConfig(dir);
@@ -1481,7 +1346,7 @@ export function maybeAutoTightenAfterPass(dir, res, evolveState) {
     return false;
   }
   try {
-    tightenConfig(dir, false);
+    tightenConfig(dir);
     return true;
   } catch {
     return false;

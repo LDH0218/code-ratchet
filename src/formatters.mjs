@@ -32,7 +32,6 @@ export function runProjectFormatters(root, config) {
     'prettier.config.js',
     '.prettierrc.toml',
     'prettier.config.mjs',
-    '.prettierrc.cjs',
   ];
   const pkgPath = path.join(root, 'package.json');
   const hasPkgPrettier =

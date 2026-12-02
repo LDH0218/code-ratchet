@@ -9,6 +9,7 @@ import {
 } from './core.mjs';
 import {
   HARNESS_NAMES,
+  HARNESS_PROTOCOLS,
   collectCandidateDirs,
   detectHarness,
   formatAllowResult,
@@ -19,6 +20,7 @@ import {
 
 export {
   HARNESS_NAMES,
+  HARNESS_PROTOCOLS,
   collectCandidateDirs,
   detectHarness,
   formatAllowResult,
@@ -28,6 +30,9 @@ export {
 };
 
 export function evaluateHookResult(rawStdin, options = {}) {
+  if (options.harness !== undefined) {
+    detectHarness({}, options.harness);
+  }
   let payload = {};
   const trimmed = (rawStdin ?? '').trim();
   if (trimmed) {
@@ -58,9 +63,21 @@ export function evaluateHookResult(rawStdin, options = {}) {
   }
 
   const allErrors = [];
+  const diagNotes = [];
   for (const { dir, changed } of activeTargets) {
     const evolve = options.disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
-    const res = runCheck(dir, { changedRelSet: changed });
+    let res;
+    try {
+      res = runCheck(dir, { changedRelSet: changed });
+    } catch (err) {
+      if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
+        diagNotes.push(
+          `[code-ratchet] skipped: invalid .ratchet.json in ${path.basename(dir)} (${err.message})`
+        );
+        continue;
+      }
+      throw err;
+    }
     if (!res.ok && !res.skipped) {
       const prefix = activeTargets.length > 1 ? `[${path.basename(dir)}] ` : '';
       allErrors.push(...res.errors.map(e => `${prefix}${e}`));
@@ -70,7 +87,11 @@ export function evaluateHookResult(rawStdin, options = {}) {
   }
 
   if (allErrors.length === 0) {
-    return formatAllowResult(harness);
+    const allow = formatAllowResult(harness);
+    if (diagNotes.length > 0) {
+      return { ...allow, stderr: `${allow.stderr}${diagNotes.join('\n')}\n` };
+    }
+    return allow;
   }
 
   const details = allErrors.slice(0, 10).map(e => `- ${e}`).join('\n');
