@@ -3,8 +3,9 @@
 Zero-dependency polyglot quality ratchet (`.ratchet.json`) and cross-harness completion-hook guardrails for AI coding agents.
 
 ## Commands
-- Full verification (metadata sync + unit tests): `npm test`
-- Metadata & manifest sync check only: `npm run check:meta`
+- Full verification (metadata + SLA benchmark + unit tests): `npm test`
+- Metadata / SLA gates individually: `npm run check:meta` · `npm run check:sla`
+- Full-stack local sync (live-links runtime & upgrades workspace repos): `node bin/code-ratchet.mjs sync ~/Projects --link`
 - Local CLI dogfooding: `node bin/code-ratchet.mjs check .` (pass `--out <file>` when inspecting large JSON reports)
 
 ## Non-Obvious Gotchas

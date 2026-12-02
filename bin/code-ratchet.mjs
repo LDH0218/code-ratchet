@@ -51,10 +51,11 @@ Usage:
   code-ratchet init [dir] [--json] [--out <file>]                           Auto-detect stack & freeze legacy baselines in .ratchet.json
   code-ratchet check [dir] [--changed] [--verbose] [--json] [--out <file>]  Verify no file-size or anti-pattern baseline regressed
   code-ratchet tighten [dir] [--dry-run] [--verbose] [--json] [--out <file>] Lower watermarks permanently after refactoring
-  code-ratchet update [dir] [--dry-run] [--verbose] [--json] [--out <file>]  Re-measure baselines after editing .ratchet.json rules
+  code-ratchet sync [dir] [--link] [--dry-run] [--format] [--json] [--out <file>] Refresh runtime/hooks (--link live-symlinks) & upgrade all workspace repos
+  code-ratchet update [dir] [--dry-run] [--verbose] [--json] [--out <file>]  Re-measure baselines & bless directives after editing .ratchet.json
   code-ratchet upgrade [dir] [--dry-run] [--format] [--json] [--out <file>]  Upgrade single project or workspace dir to backfill rules & tighten
   code-ratchet status [dir] [--repo-only] [--json] [--out <file>]            Show repo ratchet status & detected AI harnesses
-  code-ratchet install [options]                                             Install hooks (--all | --claude | --codex | --t3code | --opencode |
+  code-ratchet install [--link] [options]                                    Install hooks (--all | --claude | --codex | --t3code | --opencode |
                                                                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
                                                                              --copilot | --git-hook)
   code-ratchet uninstall [options]                                           Cleanly remove installed hooks
@@ -165,12 +166,13 @@ async function handleInstallUninstall(cmd, positional, flags) {
       p => !GLOBAL_HARNESSES.includes(p) && p !== 'install' && p !== 'copilot' && p !== 't3code'
     );
     const repo = path.resolve(repoArg ?? process.cwd());
+    const linkOpt = flags.link ? true : flags.copy ? false : undefined;
     if (flags['git-hook']) {
       const res = installGitHook(repo);
       console.log(`[code-ratchet] Installed Git pre-commit hook -> ${res.path}`);
     }
     if (flags.copilot || positional.includes('copilot')) {
-      const res = installCopilotRepoHook(repo);
+      const res = installCopilotRepoHook(repo, { link: linkOpt });
       console.log(`[code-ratchet] Installed Copilot / VS Code Agent Stop hook -> ${res.path}`);
     }
     const targets = resolveGlobalTargets(positional.slice(1), flags, GLOBAL_HARNESSES, detectInstalledHarnesses);
@@ -179,8 +181,8 @@ async function handleInstallUninstall(cmd, positional, flags) {
       return;
     }
     for (const target of targets) {
-      const res = installHarness(target);
-      console.log(`[code-ratchet] Installed ${res.target} hook -> ${res.path}`);
+      const res = installHarness(target, { link: linkOpt });
+      console.log(`[code-ratchet] Installed ${res.target} hook${res.mode === 'link' ? ' (linked)' : ''} -> ${res.path}`);
       if (res.note) console.log(`  Note: ${res.note}`);
     }
     return;
@@ -202,6 +204,22 @@ async function handleInstallUninstall(cmd, positional, flags) {
     const res = uninstallHarness(target);
     if (res.removed) console.log(`[code-ratchet] Uninstalled ${res.target} hook (${res.path})`);
   }
+}
+
+function renderProjectLine(dryRun) {
+  return p => {
+    if (p.skippedDirty) {
+      return `  - ${p.project.padEnd(28)} active WIP (${p.dirtyCount} uncommitted file(s), untouched) [SKIPPED-WIP]`;
+    }
+    const parts = [];
+    if (p.formattedWith.length > 0) parts.push(`formatted(${p.formattedWith.join(', ')})`);
+    if (p.upgradedFields.length > 0) parts.push(`+${p.upgradedFields.join(', +')}`);
+    if (p.addedRules.length > 0) parts.push(`+rules(${p.addedRules.join(', ')})`);
+    if (p.changeCount > 0) parts.push(`${p.changeCount} baseline adjustment(s)`);
+    const detail = parts.length > 0 ? parts.join(' · ') : 'already up to date';
+    const state = dryRun ? 'PREVIEW' : p.ok ? 'PASS' : `WARN (${p.errors.length} existing violation(s))`;
+    return `  - ${p.project.padEnd(28)} ${detail} [${state}]`;
+  };
 }
 
 function handleUpgrade(root, flags) {
@@ -239,23 +257,43 @@ function handleUpgrade(root, flags) {
 
   const verb = dryRun ? 'Dry-run preview for' : 'Upgraded';
   console.log(`[code-ratchet] ${verb} ${projects.length} project(s)${singleProject ? '' : ` under ${root}`}:`);
-  printCappedLines(
-    projects,
-    p => {
-      const parts = [];
-      if (p.formattedWith.length > 0) parts.push(`formatted(${p.formattedWith.join(', ')})`);
-      if (p.upgradedFields.length > 0) parts.push(`+${p.upgradedFields.join(', +')}`);
-      if (p.addedRules.length > 0) parts.push(`+rules(${p.addedRules.join(', ')})`);
-      if (p.changeCount > 0) parts.push(`${p.changeCount} baseline adjustment(s)`);
-      const detail = parts.length > 0 ? parts.join(' · ') : 'already up to date';
-      const state = dryRun ? 'PREVIEW' : p.ok ? 'PASS' : `WARN (${p.errors.length} existing violation(s))`;
-      return `  - ${p.project.padEnd(28)} ${detail} [${state}]`;
-    },
-    'project(s)',
-    flags,
-    console.log,
-    DEFAULT_UPGRADE_LIMIT
+  printCappedLines(projects, renderProjectLine(dryRun), 'project(s)', flags, console.log, DEFAULT_UPGRADE_LIMIT);
+}
+
+async function handleSync(root, flags) {
+  const { syncWorkspace } = await import('../src/sync.mjs');
+  const res = syncWorkspace(root, {
+    link: Boolean(flags.link),
+    copy: Boolean(flags.copy),
+    dryRun: Boolean(flags['dry-run']),
+    format: Boolean(flags.format || flags.fmt),
+    includeDirty: Boolean(flags['include-dirty']),
+    maxDepth: flags['max-depth'] ? Number(flags['max-depth']) : 4,
+  });
+  if (
+    emitJsonOrOut(flags, res, {
+      dryRun: res.dryRun,
+      runtimeMode: res.runtimeMode,
+      harnessesRefreshed: res.harnessesRefreshed.length,
+      upgradedCount: res.upgradedCount,
+    })
+  ) {
+    return;
+  }
+  const verb = res.dryRun ? 'Dry-run sync preview' : 'Synced';
+  console.log(
+    `[code-ratchet] ${verb} (runtime=${res.runtimeMode}, harnesses=${res.harnessesRefreshed.length}, repos=${res.upgradedCount}):`
   );
+  if (res.harnessesRefreshed.length > 0) {
+    console.log(`  Harnesses : ${res.harnessesRefreshed.join(', ')}`);
+  }
+  if (res.copilotHooksRefreshed.length > 0 || res.gitHooksRefreshed.length > 0) {
+    const hookParts = [];
+    if (res.copilotHooksRefreshed.length > 0) hookParts.push(`copilot(${res.copilotHooksRefreshed.length})`);
+    if (res.gitHooksRefreshed.length > 0) hookParts.push(`git-pre-commit(${res.gitHooksRefreshed.length})`);
+    console.log(`  Repo hooks: ${hookParts.join(', ')}`);
+  }
+  printCappedLines(res.projects, renderProjectLine(res.dryRun), 'project(s)', flags, console.log, DEFAULT_UPGRADE_LIMIT);
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -269,8 +307,8 @@ export async function main(argv = process.argv.slice(2)) {
 
   try {
     if (cmd === 'hook') {
-      const { runHookCli } = await import('../src/hook.mjs');
-      runHookCli(typeof flags.harness === 'string' ? flags.harness : undefined);
+      const { runHookCliFast } = await import('../src/hook-proto.mjs');
+      await runHookCliFast(typeof flags.harness === 'string' ? flags.harness : undefined);
       return;
     }
     if (cmd === 'status') return await handleStatus(positional, flags);
@@ -315,6 +353,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
 
     if (cmd === 'upgrade') return handleUpgrade(root, flags);
+    if (cmd === 'sync') return await handleSync(root, flags);
 
     if (cmd === 'check') {
       const res = runCheck(root, {
@@ -336,6 +375,9 @@ export async function main(argv = process.argv.slice(2)) {
         process.exit(1);
       }
       console.log(`[code-ratchet] PASS (${res.summary})`);
+      if ((res.warnings?.length ?? 0) > 0) {
+        printCappedLines(res.warnings, w => `  ⚠ ${w}`, 'warning(s)', flags);
+      }
       if (res.tightenHints.length > 0) {
         console.log(
           `[code-ratchet] ${res.tightenHints.length} metric(s) improved below baseline — run 'code-ratchet tighten' to lock them in.`

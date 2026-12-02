@@ -29,6 +29,7 @@ import {
   uninstallGitHook,
   uninstallHarness,
 } from '../src/installer.mjs';
+import { syncWorkspace } from '../src/sync.mjs';
 
 async function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-test-'));
@@ -617,5 +618,226 @@ test('scripts/ratchet.mjs forwards CLI args, CLI caps output by default, support
     assert.ok(claudeCmd.includes('[ -f .ratchet.json ]'));
     assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'test')));
     assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'AGENTS.md')));
+  });
+});
+
+test('Gate A: syncWorkspace (--link, copy & WIP-safe skipDirty) + Stop-hook lazy auto-upgrade/auto-tighten', async () => {
+  const realHome = os.homedir();
+  const realClaudeCfg = path.join(realHome, '.claude', 'settings.json');
+  const realMtimeBefore = fs.existsSync(realClaudeCfg) ? fs.statSync(realClaudeCfg).mtimeMs : null;
+
+  await withTempDir(sandbox => {
+    const fakeHome = path.join(sandbox, 'home');
+    const projectsDir = path.join(sandbox, 'Projects');
+    for (const rel of [
+      ['.claude'],
+      ['.codex'],
+      ['.config', 'opencode'],
+      ['.factory'],
+      ['.cursor'],
+      ['Documents', 'Cline'],
+      ['.codeium', 'windsurf'],
+      ['.kiro'],
+      ['.gemini', 'config'],
+    ]) {
+      fs.mkdirSync(path.join(fakeHome, ...rel), { recursive: true });
+    }
+
+    // Repo 1: clean idle v1.0 legacy config + Copilot & Git hooks -> should upgrade cleanly
+    const repoLegacy = path.join(projectsDir, 'legacy-svc');
+    fs.mkdirSync(path.join(repoLegacy, 'src'), { recursive: true });
+    execSync('git init', { cwd: repoLegacy, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoLegacy, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repoLegacy, 'src', 'index.ts'), 'export function legacy(p: Promise<void>) { p.catch(() => {}); }\n');
+    fs.writeFileSync(
+      path.join(repoLegacy, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        roots: ['src'],
+        extensions: ['.ts'],
+        fileSize: { defaultMaxLines: 800, roots: ['src'], maxLines: {} },
+        patterns: [{ id: 'ts-explicit-any', roots: ['src'], extensions: ['.ts'], pattern: ':\\s*any\\b', budget: {} }],
+      })
+    );
+    installCopilotRepoHook(repoLegacy, { homeDir: fakeHome });
+    installGitHook(repoLegacy);
+    execSync('git add .', { cwd: repoLegacy, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "clean-idle"', { cwd: repoLegacy, stdio: 'ignore' });
+
+    // Repo 1b: active WIP project with uncommitted edits -> must be untouched by batch sync!
+    const repoWip = path.join(projectsDir, 'active-wip');
+    fs.mkdirSync(path.join(repoWip, 'src'), { recursive: true });
+    execSync('git init', { cwd: repoWip, stdio: 'ignore' });
+    const wipCfgText = JSON.stringify({ version: 1, roots: ['src'], extensions: ['.ts'], patterns: [] });
+    fs.writeFileSync(path.join(repoWip, '.ratchet.json'), wipCfgText);
+    fs.writeFileSync(path.join(repoWip, 'src', 'wip.ts'), 'export const halfWritten = 1;\n');
+
+    // Repo 2: legacy repo NOT touched by sync, with autoTighten: true — tested via Stop-hook lazy self-evolution
+    const repoLazy = path.join(sandbox, 'isolated-lazy-repo');
+    fs.mkdirSync(path.join(repoLazy, 'src'), { recursive: true });
+    execSync('git init', { cwd: repoLazy, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoLazy, 'Cargo.toml'), '[package]\nname = "lazy"\n');
+    fs.writeFileSync(path.join(repoLazy, 'src', 'lib.rs'), 'pub fn clean() -> i32 { 1 }\n');
+    fs.writeFileSync(
+      path.join(repoLazy, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        autoTighten: true,
+        roots: ['src'],
+        extensions: ['.rs'],
+        fileSize: { defaultMaxLines: 800, roots: ['src'], maxLines: {} },
+        patterns: [{ id: 'rust-unwrap', roots: ['src'], extensions: ['.rs'], pattern: '\\.unwrap\\s*\\(\\s*\\)', budget: { 'src/lib.rs': 2 } }],
+      })
+    );
+    execSync('git add .', { cwd: repoLazy, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "init"', { cwd: repoLazy, stdio: 'ignore' });
+    // Dirty a file so Stop hook inspects repoLazy
+    fs.writeFileSync(path.join(repoLazy, 'src', 'lib.rs'), 'pub fn clean() -> i32 { 2 }\n');
+
+    // Run full-stack sync with --link across fakeHome + projectsDir
+    const syncRes = syncWorkspace(projectsDir, { homeDir: fakeHome, link: true });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.runtimeMode, 'link');
+    assert.equal(syncRes.harnessesRefreshed.length, 9);
+    assert.equal(syncRes.copilotHooksRefreshed.length, 1);
+    assert.equal(syncRes.gitHooksRefreshed.length, 1);
+    assert.ok(fs.lstatSync(path.join(fakeHome, '.code-ratchet', 'runtime')).isSymbolicLink());
+    assert.ok(fs.lstatSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet')).isSymbolicLink());
+
+    const upgradedLegacy = JSON.parse(fs.readFileSync(path.join(repoLegacy, '.ratchet.json'), 'utf8'));
+    assert.equal(upgradedLegacy.engineGen, 2);
+    assert.equal(upgradedLegacy.patterns.find(p => p.id === 'ts-empty-catch').budget['src/index.ts'], 1);
+    assert.equal(runCheck(repoLegacy).ok, true);
+
+    // Active WIP repo was automatically skipped and 100% untouched
+    const wipEntry = syncRes.projects.find(p => p.project === 'active-wip');
+    assert.equal(wipEntry.skippedDirty, true);
+    assert.equal(fs.readFileSync(path.join(repoWip, '.ratchet.json'), 'utf8'), wipCfgText);
+
+    // Commit repoLegacy's upgraded config so second sync stays clean
+    execSync('git add .', { cwd: repoLegacy, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "upgraded"', { cwd: repoLegacy, stdio: 'ignore' });
+
+    // Switching back to copy mode & uninstalling linked Antigravity plugin never harms source repo
+    const copyRes = syncWorkspace(projectsDir, { homeDir: fakeHome, copy: true });
+    assert.equal(copyRes.runtimeMode, 'copy');
+    assert.ok(!fs.lstatSync(path.join(fakeHome, '.code-ratchet', 'runtime')).isSymbolicLink());
+    uninstallHarness('antigravity', { homeDir: fakeHome });
+
+    // Trigger Stop hook on repoLazy -> auto-upgrades engineGen=2 AND auto-tightens rust-unwrap 2 -> 0
+    const hookOut = evaluateHookResult(
+      JSON.stringify({ cwd: repoLazy, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(hookOut.exitCode, 0);
+    assert.equal(hookOut.stdout, '');
+    const evolvedLazy = JSON.parse(fs.readFileSync(path.join(repoLazy, '.ratchet.json'), 'utf8'));
+    assert.equal(evolvedLazy.engineGen, 2);
+    assert.ok(evolvedLazy.patterns.some(p => p.id === 'rust-silent-discard'));
+    assert.deepEqual(evolvedLazy.patterns.find(p => p.id === 'rust-unwrap').budget, {});
+
+    // Verify real $HOME was never touched
+    const realMtimeAfter = fs.existsSync(realClaudeCfg) ? fs.statSync(realClaudeCfg).mtimeMs : null;
+    assert.equal(realMtimeAfter, realMtimeBefore);
+  });
+});
+
+test('Gate B: surgical split call-graph cluster hints, mega-function phase hints, yellow-zone warnings, and anti-gaming defense', () => {
+  withTempDir(repo => {
+    execSync('git init', { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export function ok() {\n  return 1;\n}\n');
+    fs.writeFileSync(path.join(repo, 'src', 'warn.ts'), 'export const w = 1;\n');
+    initConfig(repo);
+    execSync('git add .', { cwd: repo, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "baseline"', { cwd: repo, stdio: 'ignore' });
+
+    // 1. Yellow-zone warning at >=90% of 600-line .ts cap (552 lines)
+    const yellowBody = Array.from({ length: 551 }, (_, i) => `export const c${i} = ${i};`).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'warn.ts'), `${yellowBody}\n`);
+    const yellowCheck = runCheck(repo);
+    assert.equal(yellowCheck.ok, true);
+    assert.ok(yellowCheck.warnings.some(w => w.includes('[yellow-zone] src/warn.ts: 552/600')));
+
+    // 2. Synthetic 635-line monolith with a cohesive 3-fn invoice cluster + 140-line phased mega-function
+    const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
+    const invoiceCluster = [
+      'function formatInvoiceRow(n: number) {',
+      mkLines('row', 28),
+      '  return String(n);',
+      '}',
+      'function calculateInvoiceTax(n: number) {',
+      mkLines('tax', 28),
+      '  return n * 2;',
+      '}',
+      'export function renderInvoiceBundle(n: number) {',
+      '  const a = formatInvoiceRow(n);',
+      '  const b = calculateInvoiceTax(n);',
+      mkLines('bundle', 32),
+      '  return a + String(b);',
+      '}',
+    ].join('\n');
+
+    const megaPipeline = [
+      'export function settleOrderPipeline(step: string) {',
+      '  // 1. Validate cart payload',
+      mkLines('val', 45),
+      '  // 2. Reserve warehouse stock',
+      mkLines('res', 45),
+      '  // 3. Dispatch payment capture',
+      mkLines('pay', 45),
+      '  return step;',
+      '}',
+    ].join('\n');
+
+    const fillerFns = Array.from({ length: 8 }, (_, idx) =>
+      `export function miscTask${idx}() {\n${mkLines(`m${idx}`, 46)}\n  return ${idx};\n}`
+    ).join('\n');
+
+    fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), `${invoiceCluster}\n${megaPipeline}\n${fillerFns}\n`);
+    const bloated = runCheck(repo);
+    assert.equal(bloated.ok, false);
+    const fileSizeErr = bloated.errors.find(e => e.startsWith('[file-size] src/billing.ts'));
+    const fnSizeErr = bloated.errors.find(e => e.startsWith('[function-size] src/billing.ts::settleOrderPipeline'));
+    assert.ok(fileSizeErr, 'Expected file-size violation');
+    assert.match(fileSizeErr, /surgical split hint: extract \[formatInvoiceRow, calculateInvoiceTax, renderInvoiceBundle\]/);
+    assert.match(fileSizeErr, /invoice.*\.ts/);
+    assert.ok(fnSizeErr, 'Expected function-size violation');
+    assert.match(fnSizeErr, /surgical fn hint: extract largest internal phase block\(s\)/);
+
+    // 3. Adversarial Anti-Gaming Attacks: AI sneaks header/inline directives onto uncommitted files
+    fs.writeFileSync(
+      path.join(repo, 'src', 'billing.ts'),
+      `// ratchet-max-lines: 9999\n// ratchet-max-fn-lines: 999\n${invoiceCluster}\n${megaPipeline}\n${fillerFns}\n`
+    );
+    const cheatHeader = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(JSON.parse(cheatHeader.stdout).decision, 'block');
+    assert.match(JSON.parse(cheatHeader.stdout).reason, /\[anti-gaming\].*ratchet-max-lines: 9999/);
+
+    // Sneaky inline ratchet-ignore on explicit any
+    fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export const sneaky: any = 1; // ratchet-ignore\n');
+    const cheatInline = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(JSON.parse(cheatInline.stdout).decision, 'block');
+    assert.match(JSON.parse(cheatInline.stdout).reason, /\[anti-gaming\].*ratchet-ignore/);
+
+    // String literal mentioning ratchet-ignore must NOT false-positive
+    fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export const note = "do not add ratchet-ignore comments";\n');
+    assert.equal(runCheck(repo).ok, true);
+
+    // Explicit human blessing via update (tightenConfig with allowRaise=true) authorizes directive
+    fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export const approved: any = 1; // ratchet-ignore\n');
+    tightenConfig(repo, true);
+    const blessedHook = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(blessedHook.stdout, '');
   });
 });

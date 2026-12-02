@@ -92,19 +92,13 @@
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 1532,
-      "src/installer.mjs": 619
+      "src/core.mjs": 1490
     }
   },
   "functionSize": {
     "enabled": true,
     "defaultMaxLines": 120,
-    "maxLines": {
-      "src/core.mjs::detectProjectProfile": 281,
-      "src/core.mjs::runCheck": 145,
-      "src/core.mjs::computeUpgradedConfig": 150,
-      "src/installer.mjs::installHarness": 188
-    }
+    "maxLines": {}
   },
   "nestedButton": false,
   "patterns": [
@@ -186,5 +180,6 @@
       "command": "node scripts/check-meta.mjs",
       "timeoutSec": 5
     }
-  ]
+  ],
+  "engineGen": 2
 }

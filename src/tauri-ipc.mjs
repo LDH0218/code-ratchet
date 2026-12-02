@@ -1,0 +1,99 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+function parseRustHandlers(libRs) {
+  const blockMatch = libRs.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
+  if (!blockMatch) return null;
+  const names = new Set();
+  for (const rawLine of blockMatch[1].split('\n')) {
+    const line = rawLine.replace(/\/\/.*$/, '').trim();
+    if (!line) continue;
+    for (const part of line.split(',')) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const ident = cleaned.split('::').pop()?.trim();
+      if (ident && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ident)) names.add(ident);
+    }
+  }
+  return names;
+}
+
+function parseContractCommands(contractsTs) {
+  const start = contractsTs.indexOf('export interface CommandMap {');
+  if (start === -1) return new Set();
+  let braceDepth = 0;
+  let bodyStart = -1;
+  let bodyEnd = -1;
+  for (let i = start; i < contractsTs.length; i++) {
+    const ch = contractsTs[i];
+    if (ch === '{') {
+      if (braceDepth === 0) bodyStart = i + 1;
+      braceDepth++;
+    } else if (ch === '}') {
+      braceDepth--;
+      if (braceDepth === 0) {
+        bodyEnd = i;
+        break;
+      }
+    }
+  }
+  if (bodyStart === -1 || bodyEnd === -1) return new Set();
+  const body = contractsTs.slice(bodyStart, bodyEnd);
+  const names = new Set();
+  let depth = 0;
+  for (const rawLine of body.split('\n')) {
+    const line = rawLine.replace(/\/\/.*$/, '');
+    if (depth === 0) {
+      const m = line.match(/^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:/);
+      if (m) names.add(m[1]);
+    }
+    for (const ch of line) {
+      if (ch === '{') depth++;
+      else if (ch === '}') depth = Math.max(0, depth - 1);
+    }
+  }
+  return names;
+}
+
+export function checkTauriIpcWithHelpers(root, cfg, walkSourceFilesFn, relPathFn) {
+  const rustEntry = path.resolve(root, cfg.rustEntry ?? 'src-tauri/src/lib.rs');
+  if (!fs.existsSync(rustEntry)) return { errors: [], count: 0 };
+  const rustCommands = parseRustHandlers(fs.readFileSync(rustEntry, 'utf8'));
+  if (!rustCommands) return { errors: [], count: 0 };
+
+  const contractsFile = path.resolve(root, cfg.contractsFile ?? 'src/lib/contracts.ts');
+  const contractCommands = fs.existsSync(contractsFile)
+    ? parseContractCommands(fs.readFileSync(contractsFile, 'utf8'))
+    : new Set();
+
+  const srcFiles = walkSourceFilesFn(root, [cfg.srcRoot ?? 'src'], ['.ts', '.tsx', '.js', '.jsx', '.vue', '.svelte']);
+  const directInvokes = new Map();
+  const re = /\binvoke\s*(?:<[^>]*>)?\s*\(\s*['"]([a-zA-Z0-9_]+)['"]/g;
+  for (const file of srcFiles) {
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      for (const m of lines[i].matchAll(re)) {
+        const cmd = m[1];
+        if (!directInvokes.has(cmd)) directInvokes.set(cmd, []);
+        directInvokes.get(cmd).push(`${relPathFn(root, file)}:${i + 1}`);
+      }
+    }
+  }
+
+  const allFrontend = new Set([...contractCommands, ...directInvokes.keys()]);
+  const errors = [];
+  for (const cmd of allFrontend) {
+    if (!rustCommands.has(cmd)) {
+      const sites = directInvokes.get(cmd)?.join(', ') ?? (cfg.contractsFile ?? 'src/lib/contracts.ts');
+      const entryLabel = cfg.rustEntry ?? 'src-tauri/src/lib.rs';
+      errors.push(`[tauri-ipc] Frontend invokes/declares '${cmd}' (${sites}), missing in ${entryLabel}`);
+    }
+  }
+  for (const cmd of rustCommands) {
+    if (!allFrontend.has(cmd)) {
+      const entryLabel = cfg.rustEntry ?? 'src-tauri/src/lib.rs';
+      errors.push(`[tauri-ipc] Rust registers '${cmd}' in ${entryLabel}, unused/undeclared in frontend`);
+    }
+  }
+  return { errors, count: rustCommands.size };
+}

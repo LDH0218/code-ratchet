@@ -1,7 +1,7 @@
 ---
 name: ratchet
-description: Manage .ratchet.json quality watermarks via /ratchet (init, check, tighten, upgrade, update, status) and inspect AI harness hooks.
-argument-hint: "[init | check | tighten | upgrade | update | status]"
+description: Manage .ratchet.json quality watermarks via /ratchet (init, check, tighten, sync, upgrade, update, status) and inspect AI harness hooks.
+argument-hint: "[init | check | tighten | sync | upgrade | update | status]"
 license: MIT
 ---
 
@@ -24,6 +24,7 @@ Default subcommand when `/ratchet` has no arguments: `check` if `.ratchet.json` 
 - `init [dir]` — Auto-detect stack and freeze existing file/function/anti-pattern baselines.
 - `check [dir] [--changed]` — Verify baselines (`--changed` scans only Git-modified files on large repos).
 - `tighten [dir] [--dry-run]` — Permanently lower watermarks after refactoring reduces debt.
+- `sync [dir] [--link] [--dry-run] [--format]` — One-command full-stack sync: refreshes `~/.code-ratchet/runtime` (`--link` live-symlinks local source), updates installed global AI harnesses, upgrades all `.ratchet.json` projects under `dir`, and refreshes Copilot / Git repo hooks.
 - `upgrade [dir] [--dry-run] [--format]` — Non-destructively backfill newly added rules across a project or parent workspace directory (`--format` runs formatters before locking baselines).
 - `update [dir] [--dry-run]` — Re-measure baselines after manually editing `.ratchet.json` rules.
 - `status [dir] [--repo-only]` — Inspect repo ratchet health and local AI harness hook installation.
@@ -31,7 +32,7 @@ Default subcommand when `/ratchet` has no arguments: `check` if `.ratchet.json` 
 
 ## Resolution & Escape Hatches
 
-Refactor bloated modules/functions or remove new anti-patterns by default, then re-run `check` (and `tighten` if improved). Reserve escape hatches strictly for genuinely cohesive code or intentional one-offs:
+Refactor bloated modules/functions (guided by the automatic `surgical split hint` cluster suggestions) or remove new anti-patterns by default, then re-run `check` (and `tighten` if improved). Uncommitted directive additions are blocked by `[anti-gaming]` against Git `HEAD`; only when the user explicitly approves an exemption for genuinely cohesive code, add the directive and run `update` to bless it:
 - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`
 - Above function signature: `// ratchet-max-fn-lines: <N>`
 - Single intentional line: `ratchet-ignore:<rule-id>` (or `ratchet-ignore`)

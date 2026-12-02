@@ -63,7 +63,33 @@ function isOurEntry(entry) {
   return JSON.stringify(entry ?? '').includes(MARKER);
 }
 
+function isSymbolicLinkSafe(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function removePathSafe(targetPath) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(targetPath);
+      return true;
+    }
+    fs.rmSync(targetPath, { recursive: true, force: true });
+    return true;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
 function copyDirRecursive(srcDir, destDir, skipNames = PLUGIN_COPY_SKIP) {
+  if (isSymbolicLinkSafe(destDir)) {
+    fs.unlinkSync(destDir);
+  }
   fs.mkdirSync(destDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     if (skipNames.has(entry.name)) continue;
@@ -74,12 +100,24 @@ function copyDirRecursive(srcDir, destDir, skipNames = PLUGIN_COPY_SKIP) {
   }
 }
 
+function linkDirectoryAtomic(srcDir, destDir) {
+  removePathSafe(destDir);
+  fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  fs.symlinkSync(srcDir, destDir, 'junction');
+}
+
 function buildOpenCodePluginSource(corePath) {
   const coreUrl = pathToFileURL(corePath).href;
   return `// Managed by code-ratchet — zero-dependency OpenCode Stop/Idle guardrail plugin
 import fs from 'node:fs';
 import path from 'node:path';
-import { CONFIG_NAME, listGitChangedRelFiles, runCheck } from ${JSON.stringify(coreUrl)};
+import {
+  CONFIG_NAME,
+  listGitChangedRelFiles,
+  maybeAutoEvolveRepo,
+  maybeAutoTightenAfterPass,
+  runCheck,
+} from ${JSON.stringify(coreUrl)};
 
 export const CodeRatchetPlugin = async ({ client, directory }) => {
   const retries = new Map();
@@ -97,8 +135,10 @@ export const CodeRatchetPlugin = async ({ client, directory }) => {
         return;
       }
 
-      const res = runCheck(root);
+      const evolve = maybeAutoEvolveRepo(root);
+      const res = runCheck(root, { changedRelSet: changed });
       if (res.ok || res.skipped) {
+        maybeAutoTightenAfterPass(root, res, evolve);
         retries.delete(sessionID);
         return;
       }
@@ -158,24 +198,97 @@ export function buildCodexSkillMarkdown(binPath) {
 
 export function ensureManagedRuntime(homeDir, options = {}) {
   if (options.binPath && options.corePath) {
-    return { binPath: options.binPath, corePath: options.corePath };
+    return { binPath: options.binPath, corePath: options.corePath, mode: 'custom' };
   }
   const runtimeRoot = path.join(homeDir, '.code-ratchet', 'runtime');
-  fs.mkdirSync(runtimeRoot, { recursive: true });
-  for (const sub of ['bin', 'src', 'scripts', 'skills', 'commands']) {
-    const srcSub = path.join(PKG_ROOT, sub);
-    if (fs.existsSync(srcSub)) {
-      copyDirRecursive(srcSub, path.join(runtimeRoot, sub));
+  const alreadyLinked = isSymbolicLinkSafe(runtimeRoot) && fs.existsSync(runtimeRoot);
+  const useLink = options.link === true || (options.link === undefined && alreadyLinked);
+
+  if (useLink) {
+    linkDirectoryAtomic(PKG_ROOT, runtimeRoot);
+  } else {
+    if (isSymbolicLinkSafe(runtimeRoot)) fs.unlinkSync(runtimeRoot);
+    fs.mkdirSync(runtimeRoot, { recursive: true });
+    for (const sub of ['bin', 'src', 'scripts', 'skills', 'commands']) {
+      const srcSub = path.join(PKG_ROOT, sub);
+      if (fs.existsSync(srcSub)) {
+        copyDirRecursive(srcSub, path.join(runtimeRoot, sub));
+      }
+    }
+    const pkgJson = path.join(PKG_ROOT, 'package.json');
+    if (fs.existsSync(pkgJson)) {
+      fs.copyFileSync(pkgJson, path.join(runtimeRoot, 'package.json'));
     }
   }
-  const pkgJson = path.join(PKG_ROOT, 'package.json');
-  if (fs.existsSync(pkgJson)) {
-    fs.copyFileSync(pkgJson, path.join(runtimeRoot, 'package.json'));
-  }
+  writeJsonAtomic(path.join(homeDir, '.code-ratchet', 'runtime-meta.json'), {
+    mode: useLink ? 'link' : 'copy',
+    sourceRoot: PKG_ROOT,
+    updatedAt: new Date().toISOString(),
+  });
   return {
     binPath: options.binPath ?? path.join(runtimeRoot, 'bin', 'code-ratchet.mjs'),
     corePath: options.corePath ?? path.join(runtimeRoot, 'src', 'core.mjs'),
+    mode: useLink ? 'link' : 'copy',
   };
+}
+
+function writeSlashCommandFile(cmdFile, binPath) {
+  fs.mkdirSync(path.dirname(cmdFile), { recursive: true });
+  fs.writeFileSync(cmdFile, buildSlashCommandMarkdown(binPath), 'utf8');
+}
+
+function installCodexHarness(home, binPath) {
+  const cfgPath = path.join(home, '.codex', 'config.toml');
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  let content = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
+  content = stripManagedBlock(content).trimEnd();
+
+  let featuresSnippet = '';
+  if (!/^\s*\[features\]/m.test(content)) {
+    featuresSnippet = '[features]\nhooks = true\n\n';
+  } else if (!/^\s*hooks\s*=\s*true/m.test(content)) {
+    content = content.replace(/^(\s*\[features\]\s*)$/m, '$1\nhooks = true');
+  }
+
+  const cmd = buildHookCommand('codex', binPath).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const block = [
+    BLOCK_START,
+    `${featuresSnippet}[[hooks.Stop]]`,
+    'matcher = ""',
+    '[[hooks.Stop.hooks]]',
+    'type = "command"',
+    `command = "${cmd}"`,
+    'timeout = 20',
+    'statusMessage = "Running code-ratchet guardrails..."',
+    BLOCK_END,
+  ].join('\n');
+
+  fs.writeFileSync(cfgPath, content ? `${content}\n\n${block}\n` : `${block}\n`, 'utf8');
+  fs.rmSync(path.join(home, '.codex', 'prompts', 'ratchet.md'), { force: true });
+  const skillFile = path.join(home, '.codex', 'skills', 'ratchet', 'SKILL.md');
+  fs.mkdirSync(path.dirname(skillFile), { recursive: true });
+  fs.writeFileSync(skillFile, buildCodexSkillMarkdown(binPath), 'utf8');
+  return { target: 'codex', path: cfgPath, slashCommand: '/ratchet', installed: true, note: 'Run /hooks once in Codex TUI to trust the hook.' };
+}
+
+function installClineHarness(home, binPath) {
+  const hookFile = path.join(home, 'Documents', 'Cline', 'Hooks', 'PreToolUse');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  const existing = fs.existsSync(hookFile) ? fs.readFileSync(hookFile, 'utf8') : '';
+  if (existing && !existing.includes(MARKER)) {
+    throw new Error(
+      `Existing custom Cline PreToolUse hook found at ${hookFile}; chain '${buildHookCommand('cline', binPath)}' manually to avoid overwriting.`
+    );
+  }
+  const script = ['#!/usr/bin/env sh', BLOCK_START, `exec ${buildHookCommand('cline', binPath)}`, BLOCK_END, ''].join('\n');
+  fs.writeFileSync(hookFile, script, { encoding: 'utf8', mode: 0o755 });
+  try {
+    fs.chmodSync(hookFile, 0o755);
+  } catch {
+    /* ignore on Windows */
+  }
+  writeSlashCommandFile(path.join(home, 'Documents', 'Cline', 'Workflows', 'ratchet.md'), binPath);
+  return { target: 'cline', path: hookFile, slashCommand: '/ratchet.md', installed: true };
 }
 
 export function installHarness(target, options = {}) {
@@ -187,8 +300,11 @@ export function installHarness(target, options = {}) {
 
   if (target === 'antigravity') {
     const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'code-ratchet');
-    copyDirRecursive(PKG_ROOT, pluginDir);
-    return { target, path: pluginDir, slashCommand: '/ratchet', installed: true };
+    const alreadyLinked = isSymbolicLinkSafe(pluginDir) && fs.existsSync(pluginDir);
+    const useLink = options.link === true || (options.link === undefined && alreadyLinked);
+    if (useLink) linkDirectoryAtomic(PKG_ROOT, pluginDir);
+    else copyDirRecursive(PKG_ROOT, pluginDir);
+    return { target, path: pluginDir, slashCommand: '/ratchet', installed: true, mode: useLink ? 'link' : 'copy' };
   }
 
   if (target === 'claude') {
@@ -208,55 +324,17 @@ export function installHarness(target, options = {}) {
     });
     data.hooks.Stop = list;
     writeJsonAtomic(cfgPath, data);
-    const cmdFile = path.join(home, '.claude', 'commands', 'ratchet.md');
-    fs.mkdirSync(path.dirname(cmdFile), { recursive: true });
-    fs.writeFileSync(cmdFile, buildSlashCommandMarkdown(binPath), 'utf8');
+    writeSlashCommandFile(path.join(home, '.claude', 'commands', 'ratchet.md'), binPath);
     return { target, path: cfgPath, slashCommand: '/ratchet', installed: true };
   }
 
-  if (target === 'codex') {
-    const cfgPath = path.join(home, '.codex', 'config.toml');
-    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-    let content = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
-    content = stripManagedBlock(content).trimEnd();
-
-    let featuresSnippet = '';
-    if (!/^\s*\[features\]/m.test(content)) {
-      featuresSnippet = '[features]\nhooks = true\n\n';
-    } else if (!/^\s*hooks\s*=\s*true/m.test(content)) {
-      content = content.replace(/^(\s*\[features\]\s*)$/m, '$1\nhooks = true');
-    }
-
-    const cmd = buildHookCommand('codex', binPath).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const block = [
-      BLOCK_START,
-      `${featuresSnippet}[[hooks.Stop]]`,
-      'matcher = ""',
-      '[[hooks.Stop.hooks]]',
-      'type = "command"',
-      `command = "${cmd}"`,
-      'timeout = 20',
-      'statusMessage = "Running code-ratchet guardrails..."',
-      BLOCK_END,
-    ].join('\n');
-
-    const finalText = content ? `${content}\n\n${block}\n` : `${block}\n`;
-    fs.writeFileSync(cfgPath, finalText, 'utf8');
-    // Remove legacy ~/.codex/prompts/ratchet.md if present and install modern ~/.codex/skills/ratchet/SKILL.md
-    fs.rmSync(path.join(home, '.codex', 'prompts', 'ratchet.md'), { force: true });
-    const skillFile = path.join(home, '.codex', 'skills', 'ratchet', 'SKILL.md');
-    fs.mkdirSync(path.dirname(skillFile), { recursive: true });
-    fs.writeFileSync(skillFile, buildCodexSkillMarkdown(binPath), 'utf8');
-    return { target, path: cfgPath, slashCommand: '/ratchet', installed: true, note: 'Run /hooks once in Codex TUI to trust the hook.' };
-  }
+  if (target === 'codex') return installCodexHarness(home, binPath);
 
   if (target === 'opencode') {
     const pluginPath = path.join(home, '.config', 'opencode', 'plugins', 'code-ratchet.mjs');
     fs.mkdirSync(path.dirname(pluginPath), { recursive: true });
     fs.writeFileSync(pluginPath, buildOpenCodePluginSource(corePath), 'utf8');
-    const cmdFile = path.join(home, '.config', 'opencode', 'commands', 'ratchet.md');
-    fs.mkdirSync(path.dirname(cmdFile), { recursive: true });
-    fs.writeFileSync(cmdFile, buildSlashCommandMarkdown(binPath), 'utf8');
+    writeSlashCommandFile(path.join(home, '.config', 'opencode', 'commands', 'ratchet.md'), binPath);
     return { target, path: pluginPath, slashCommand: '/ratchet', installed: true };
   }
 
@@ -265,20 +343,10 @@ export function installHarness(target, options = {}) {
     const data = readJsonSafe(cfgPath);
     data.hooks = data.hooks ?? {};
     const list = Array.isArray(data.hooks.Stop) ? data.hooks.Stop.filter(item => !isOurEntry(item)) : [];
-    list.push({
-      matcher: '*',
-      hooks: [
-        {
-          type: 'command',
-          command: buildHookCommand('droid', binPath),
-        },
-      ],
-    });
+    list.push({ matcher: '*', hooks: [{ type: 'command', command: buildHookCommand('droid', binPath) }] });
     data.hooks.Stop = list;
     writeJsonAtomic(cfgPath, data);
-    const cmdFile = path.join(home, '.factory', 'commands', 'ratchet.md');
-    fs.mkdirSync(path.dirname(cmdFile), { recursive: true });
-    fs.writeFileSync(cmdFile, buildSlashCommandMarkdown(binPath), 'utf8');
+    writeSlashCommandFile(path.join(home, '.factory', 'commands', 'ratchet.md'), binPath);
     return { target, path: cfgPath, slashCommand: '/ratchet', installed: true };
   }
 
@@ -286,16 +354,7 @@ export function installHarness(target, options = {}) {
     const cfgPath = path.join(home, '.kiro', 'hooks', 'code-ratchet.json');
     writeJsonAtomic(cfgPath, {
       version: 'v1',
-      hooks: [
-        {
-          name: 'code-ratchet',
-          trigger: 'Stop',
-          action: {
-            type: 'command',
-            command: buildHookCommand('kiro', binPath),
-          },
-        },
-      ],
+      hooks: [{ name: 'code-ratchet', trigger: 'Stop', action: { type: 'command', command: buildHookCommand('kiro', binPath) } }],
     });
     return { target, path: cfgPath, installed: true };
   }
@@ -306,44 +365,14 @@ export function installHarness(target, options = {}) {
     if (!data.version) data.version = 1;
     data.hooks = data.hooks ?? {};
     const list = Array.isArray(data.hooks.stop) ? data.hooks.stop.filter(item => !isOurEntry(item)) : [];
-    list.push({
-      command: buildHookCommand('cursor', binPath),
-    });
+    list.push({ command: buildHookCommand('cursor', binPath) });
     data.hooks.stop = list;
     writeJsonAtomic(cfgPath, data);
-    const cmdFile = path.join(home, '.cursor', 'commands', 'ratchet.md');
-    fs.mkdirSync(path.dirname(cmdFile), { recursive: true });
-    fs.writeFileSync(cmdFile, buildSlashCommandMarkdown(binPath), 'utf8');
+    writeSlashCommandFile(path.join(home, '.cursor', 'commands', 'ratchet.md'), binPath);
     return { target, path: cfgPath, slashCommand: '/ratchet', installed: true };
   }
 
-  if (target === 'cline') {
-    const hookFile = path.join(home, 'Documents', 'Cline', 'Hooks', 'PreToolUse');
-    fs.mkdirSync(path.dirname(hookFile), { recursive: true });
-    let existing = fs.existsSync(hookFile) ? fs.readFileSync(hookFile, 'utf8') : '';
-    if (existing && !existing.includes(MARKER)) {
-      throw new Error(
-        `Existing custom Cline PreToolUse hook found at ${hookFile}; chain '${buildHookCommand('cline', binPath)}' manually to avoid overwriting.`
-      );
-    }
-    const script = [
-      '#!/usr/bin/env sh',
-      BLOCK_START,
-      `exec ${buildHookCommand('cline', binPath)}`,
-      BLOCK_END,
-      '',
-    ].join('\n');
-    fs.writeFileSync(hookFile, script, { encoding: 'utf8', mode: 0o755 });
-    try {
-      fs.chmodSync(hookFile, 0o755);
-    } catch {
-      /* ignore on Windows */
-    }
-    const wfFile = path.join(home, 'Documents', 'Cline', 'Workflows', 'ratchet.md');
-    fs.mkdirSync(path.dirname(wfFile), { recursive: true });
-    fs.writeFileSync(wfFile, buildSlashCommandMarkdown(binPath), 'utf8');
-    return { target, path: hookFile, slashCommand: '/ratchet.md', installed: true };
-  }
+  if (target === 'cline') return installClineHarness(home, binPath);
 
   if (target === 'windsurf') {
     const cfgPath = path.join(home, '.codeium', 'windsurf', 'hooks.json');
@@ -352,19 +381,26 @@ export function installHarness(target, options = {}) {
     const list = Array.isArray(data.hooks.pre_run_command)
       ? data.hooks.pre_run_command.filter(item => !isOurEntry(item))
       : [];
-    list.push({
-      command: buildHookCommand('windsurf', binPath),
-      show_output: true,
-    });
+    list.push({ command: buildHookCommand('windsurf', binPath), show_output: true });
     data.hooks.pre_run_command = list;
     writeJsonAtomic(cfgPath, data);
-    const wfFile = path.join(home, '.codeium', 'windsurf', 'global_workflows', 'ratchet.md');
-    fs.mkdirSync(path.dirname(wfFile), { recursive: true });
-    fs.writeFileSync(wfFile, buildSlashCommandMarkdown(binPath), 'utf8');
+    writeSlashCommandFile(path.join(home, '.codeium', 'windsurf', 'global_workflows', 'ratchet.md'), binPath);
     return { target, path: cfgPath, slashCommand: '/ratchet', installed: true };
   }
 
   throw new Error(`Unsupported global harness target: ${target}`);
+}
+
+function removeManagedStopEntries(cfgPath, key = 'Stop') {
+  if (!fs.existsSync(cfgPath)) return { path: cfgPath, removed: false };
+  const data = readJsonSafe(cfgPath);
+  if (Array.isArray(data.hooks?.[key])) {
+    data.hooks[key] = data.hooks[key].filter(item => !isOurEntry(item));
+    if (data.hooks[key].length === 0) delete data.hooks[key];
+    if (data.hooks && Object.keys(data.hooks).length === 0) delete data.hooks;
+    writeJsonAtomic(cfgPath, data);
+  }
+  return { path: cfgPath, removed: true };
 }
 
 export function uninstallHarness(target, options = {}) {
@@ -372,24 +408,13 @@ export function uninstallHarness(target, options = {}) {
 
   if (target === 'antigravity') {
     const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'code-ratchet');
-    if (fs.existsSync(pluginDir)) {
-      fs.rmSync(pluginDir, { recursive: true, force: true });
-    }
+    removePathSafe(pluginDir);
     return { target, path: pluginDir, removed: true };
   }
 
   if (target === 'claude') {
     fs.rmSync(path.join(home, '.claude', 'commands', 'ratchet.md'), { force: true });
-    const cfgPath = path.join(home, '.claude', 'settings.json');
-    if (!fs.existsSync(cfgPath)) return { target, path: cfgPath, removed: false };
-    const data = readJsonSafe(cfgPath);
-    if (Array.isArray(data.hooks?.Stop)) {
-      data.hooks.Stop = data.hooks.Stop.filter(item => !isOurEntry(item));
-      if (data.hooks.Stop.length === 0) delete data.hooks.Stop;
-      if (data.hooks && Object.keys(data.hooks).length === 0) delete data.hooks;
-      writeJsonAtomic(cfgPath, data);
-    }
-    return { target, path: cfgPath, removed: true };
+    return { target, ...removeManagedStopEntries(path.join(home, '.claude', 'settings.json'), 'Stop') };
   }
 
   if (target === 'codex') {
@@ -412,16 +437,7 @@ export function uninstallHarness(target, options = {}) {
 
   if (target === 'droid') {
     fs.rmSync(path.join(home, '.factory', 'commands', 'ratchet.md'), { force: true });
-    const cfgPath = path.join(home, '.factory', 'settings.json');
-    if (!fs.existsSync(cfgPath)) return { target, path: cfgPath, removed: false };
-    const data = readJsonSafe(cfgPath);
-    if (Array.isArray(data.hooks?.Stop)) {
-      data.hooks.Stop = data.hooks.Stop.filter(item => !isOurEntry(item));
-      if (data.hooks.Stop.length === 0) delete data.hooks.Stop;
-      if (data.hooks && Object.keys(data.hooks).length === 0) delete data.hooks;
-      writeJsonAtomic(cfgPath, data);
-    }
-    return { target, path: cfgPath, removed: true };
+    return { target, ...removeManagedStopEntries(path.join(home, '.factory', 'settings.json'), 'Stop') };
   }
 
   if (target === 'kiro') {
@@ -433,15 +449,7 @@ export function uninstallHarness(target, options = {}) {
 
   if (target === 'cursor') {
     fs.rmSync(path.join(home, '.cursor', 'commands', 'ratchet.md'), { force: true });
-    const cfgPath = path.join(home, '.cursor', 'hooks.json');
-    if (!fs.existsSync(cfgPath)) return { target, path: cfgPath, removed: false };
-    const data = readJsonSafe(cfgPath);
-    if (Array.isArray(data.hooks?.stop)) {
-      data.hooks.stop = data.hooks.stop.filter(item => !isOurEntry(item));
-      if (data.hooks.stop.length === 0) delete data.hooks.stop;
-      writeJsonAtomic(cfgPath, data);
-    }
-    return { target, path: cfgPath, removed: true };
+    return { target, ...removeManagedStopEntries(path.join(home, '.cursor', 'hooks.json'), 'stop') };
   }
 
   if (target === 'cline') {
@@ -458,16 +466,7 @@ export function uninstallHarness(target, options = {}) {
 
   if (target === 'windsurf') {
     fs.rmSync(path.join(home, '.codeium', 'windsurf', 'global_workflows', 'ratchet.md'), { force: true });
-    const cfgPath = path.join(home, '.codeium', 'windsurf', 'hooks.json');
-    if (!fs.existsSync(cfgPath)) return { target, path: cfgPath, removed: false };
-    const data = readJsonSafe(cfgPath);
-    if (Array.isArray(data.hooks?.pre_run_command)) {
-      data.hooks.pre_run_command = data.hooks.pre_run_command.filter(item => !isOurEntry(item));
-      if (data.hooks.pre_run_command.length === 0) delete data.hooks.pre_run_command;
-      if (data.hooks && Object.keys(data.hooks).length === 0) delete data.hooks;
-      writeJsonAtomic(cfgPath, data);
-    }
-    return { target, path: cfgPath, removed: true };
+    return { target, ...removeManagedStopEntries(path.join(home, '.codeium', 'windsurf', 'hooks.json'), 'pre_run_command') };
   }
 
   throw new Error(`Unsupported global harness target: ${target}`);
@@ -541,78 +540,33 @@ export function uninstallGitHook(repoRoot) {
   return { path: hookFile, removed: true };
 }
 
+function fileContainsMarker(filePath) {
+  return fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8').includes(MARKER);
+}
+
 export function detectInstalledHarnesses(options = {}) {
   const home = options.homeDir ?? os.homedir();
-  return [
-    {
-      target: 'claude',
-      detected: fs.existsSync(path.join(home, '.claude')),
-      configured:
-        fs.existsSync(path.join(home, '.claude', 'settings.json')) &&
-        fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8').includes(MARKER),
-      configPath: path.join(home, '.claude', 'settings.json'),
-    },
-    {
-      target: 'codex',
-      detected: fs.existsSync(path.join(home, '.codex')),
-      configured:
-        fs.existsSync(path.join(home, '.codex', 'config.toml')) &&
-        fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8').includes(MARKER),
-      configPath: path.join(home, '.codex', 'config.toml'),
-    },
-    {
-      target: 'opencode',
-      detected:
-        fs.existsSync(path.join(home, '.config', 'opencode')) ||
-        fs.existsSync(path.join(home, '.local', 'share', 'opencode')),
-      configured: fs.existsSync(path.join(home, '.config', 'opencode', 'plugins', 'code-ratchet.mjs')),
-      configPath: path.join(home, '.config', 'opencode', 'plugins', 'code-ratchet.mjs'),
-    },
-    {
-      target: 'droid',
-      detected: fs.existsSync(path.join(home, '.factory')),
-      configured:
-        fs.existsSync(path.join(home, '.factory', 'settings.json')) &&
-        fs.readFileSync(path.join(home, '.factory', 'settings.json'), 'utf8').includes(MARKER),
-      configPath: path.join(home, '.factory', 'settings.json'),
-    },
-    {
-      target: 'cursor',
-      detected: fs.existsSync(path.join(home, '.cursor')),
-      configured:
-        fs.existsSync(path.join(home, '.cursor', 'hooks.json')) &&
-        fs.readFileSync(path.join(home, '.cursor', 'hooks.json'), 'utf8').includes(MARKER),
-      configPath: path.join(home, '.cursor', 'hooks.json'),
-    },
-    {
-      target: 'cline',
-      detected: fs.existsSync(path.join(home, 'Documents', 'Cline')),
-      configured:
-        fs.existsSync(path.join(home, 'Documents', 'Cline', 'Hooks', 'PreToolUse')) &&
-        fs.readFileSync(path.join(home, 'Documents', 'Cline', 'Hooks', 'PreToolUse'), 'utf8').includes(MARKER),
-      configPath: path.join(home, 'Documents', 'Cline', 'Hooks', 'PreToolUse'),
-    },
-    {
-      target: 'windsurf',
-      detected: fs.existsSync(path.join(home, '.codeium', 'windsurf')),
-      configured:
-        fs.existsSync(path.join(home, '.codeium', 'windsurf', 'hooks.json')) &&
-        fs.readFileSync(path.join(home, '.codeium', 'windsurf', 'hooks.json'), 'utf8').includes(MARKER),
-      configPath: path.join(home, '.codeium', 'windsurf', 'hooks.json'),
-    },
-    {
-      target: 'kiro',
-      detected: fs.existsSync(path.join(home, '.kiro')),
-      configured: fs.existsSync(path.join(home, '.kiro', 'hooks', 'code-ratchet.json')),
-      configPath: path.join(home, '.kiro', 'hooks', 'code-ratchet.json'),
-    },
-    {
-      target: 'antigravity',
-      detected:
-        fs.existsSync(path.join(home, '.gemini', 'antigravity')) ||
-        fs.existsSync(path.join(home, '.gemini', 'config')),
-      configured: fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', 'code-ratchet', 'plugin.json')),
-      configPath: path.join(home, '.gemini', 'config', 'plugins', 'code-ratchet'),
-    },
+  const specs = [
+    ['claude', ['.claude'], ['.claude', 'settings.json'], true],
+    ['codex', ['.codex'], ['.codex', 'config.toml'], true],
+    ['opencode', [['.config', 'opencode'], ['.local', 'share', 'opencode']], ['.config', 'opencode', 'plugins', 'code-ratchet.mjs'], false],
+    ['droid', ['.factory'], ['.factory', 'settings.json'], true],
+    ['cursor', ['.cursor'], ['.cursor', 'hooks.json'], true],
+    ['cline', ['Documents', 'Cline'], ['Documents', 'Cline', 'Hooks', 'PreToolUse'], true],
+    ['windsurf', ['.codeium', 'windsurf'], ['.codeium', 'windsurf', 'hooks.json'], true],
+    ['kiro', ['.kiro'], ['.kiro', 'hooks', 'code-ratchet.json'], false],
+    ['antigravity', [['.gemini', 'antigravity'], ['.gemini', 'config']], ['.gemini', 'config', 'plugins', 'code-ratchet'], false],
   ];
+  return specs.map(([target, detectRels, cfgRel, checkMarker]) => {
+    const detectList = Array.isArray(detectRels[0]) ? detectRels : [detectRels];
+    const detected = detectList.some(segs => fs.existsSync(path.join(home, ...segs)));
+    const configPath = path.join(home, ...cfgRel);
+    const configured =
+      target === 'antigravity'
+        ? fs.existsSync(path.join(configPath, 'plugin.json'))
+        : checkMarker
+          ? fileContainsMarker(configPath)
+          : fs.existsSync(configPath);
+    return { target, detected, configured, configPath };
+  });
 }

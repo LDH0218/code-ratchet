@@ -40,8 +40,9 @@ codex plugin add ratchet@code-ratchet
 
 Type **`/ratchet`** directly in **Codex**, **Claude Code**, **Cursor**, **OpenCode**, **Factory Droid**, **Windsurf**, **VS Code Copilot**, or **Antigravity** (or run `npx code-ratchet init` in your terminal):
 - `/ratchet init` — Initialize `.ratchet.json` and freeze current legacy baselines
-- `/ratchet check` — Scan for regressions and fix any violations
+- `/ratchet check` — Scan for regressions (with surgical call-graph split hints & yellow-zone warnings)
 - `/ratchet tighten` — Permanently lower watermarks after refactoring
+- `/ratchet sync` — One-command full-stack sync: refresh runtime (`--link` for live dev symlinks), global harnesses, `.ratchet.json` repos, and Copilot/Git hooks
 - `/ratchet upgrade` — Non-destructively backfill new rules & tighten across single or batch legacy projects
 - `/ratchet status` — Check hook installation status across harnesses
 
@@ -75,7 +76,8 @@ Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` a
 - **Tiered File-Size Caps (`tierMaxLines`)**: Tight on UI components (`.tsx/.jsx/.vue/.svelte`: **450 lines**), moderate on general scripts (`.ts/.js/.css`: **600 lines**), and generous on cohesive backend engines (`.rs/.go/.py/.java/.kt/.cs/.cpp`: **900 lines**).
 - **Single-Function Length Ratchet (`functionSize`)**: Blocks newly written >**120-line** mega-functions across brace languages and Python while freezing existing legacy long functions in place.
 - **Smart Auto-Exemptions**: Unit test files (`_tests.rs`, `_test.go`, `.test.ts`, etc.), pure DTO/contract/schema definitions (`dto.rs`, `contracts.ts`, `schema.ts`), migrations, and generated code (`*.gen.*`, `*.pb.*`) are automatically excluded from size caps.
-- **Pragmatic Escape Hatches**: Add `// ratchet-max-lines: 1500` or `// ratchet-ignore-file` in the first 10 lines for legitimately large cohesive modules, or `// ratchet-max-fn-lines: 200` above a function.
+- **Surgical Call-Graph Split Hints & Yellow-Zone Early Warnings**: Oversized file/function violations automatically report cohesive helper clusters and line spans to extract (`surgical split hint`), while files reaching 90% of their cap surface early warnings before breaking.
+- **Anti-Gaming Directive Guard & Pragmatic Escape Hatches**: Stop hooks block AI agents from sneaking unauthorized `// ratchet-ignore` or `// ratchet-max-lines` comments onto uncommitted changes relative to Git `HEAD` (`[anti-gaming]`). When a human approves an exemption for a genuinely cohesive module, run `code-ratchet update` to bless it in `.ratchet.json`.
 - **TypeScript / JavaScript / CSS / Tailwind / UI**:
   - `ts-explicit-any`: Blocks new `: any` / `as any`.
   - `ts-empty-catch`: Blocks empty `catch {}` blocks and silent `.catch(() => {})` handlers.
@@ -99,6 +101,7 @@ Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` a
 code-ratchet init [dir] [--out <file>]            # Create .ratchet.json & freeze current baselines
 code-ratchet check [dir] [--changed] [--verbose]  # Check baselines (caps output at 15 items; --changed scans git-modified files)
 code-ratchet tighten [dir] [--dry-run]            # Lower watermarks permanently after cleaning up debt
+code-ratchet sync [dir] [--link] [--dry-run]      # Refresh runtime/harnesses (--link live-symlinks) & upgrade all repos/hooks under dir
 code-ratchet upgrade [dir] [--dry-run] [--format] # Upgrade single or batch legacy .ratchet.json projects (--out <file> saves full JSON)
 code-ratchet update [dir] [--dry-run]             # Re-baseline after editing rules in .ratchet.json
 code-ratchet status [dir] [--repo-only]           # Show detected harnesses & hook status

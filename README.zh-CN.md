@@ -41,8 +41,9 @@ codex plugin add ratchet@code-ratchet
 
 直接在 **Codex**、**Claude Code**、**Cursor**、**OpenCode**、**Factory Droid**、**Windsurf**、**VS Code Copilot**、**Antigravity** 对话框里输入 **`/ratchet`**（或终端执行 `npx code-ratchet init`）：
 - `/ratchet init` —— 自动识别语言并冻结当前老文件与老函数基线
-- `/ratchet check` —— 执行检查并自动修复违规项
+- `/ratchet check` —— 执行检查（超标时自动给出调用簇级“手术刀拆分处方”与 90% 黄灯预警）
 - `/ratchet tighten` —— 重构瘦身后把水位线永久往下锁死
+- `/ratchet sync` —— 全栈一键自治同步：刷新本机运行时（`--link` 支持源码软链秒级生效）、9 大全局钩子、子项目 `.ratchet.json` 与仓库级钩子
 - `/ratchet upgrade` —— 无损为单个或批量存量项目补齐新规则并收紧水位线
 - `/ratchet status` —— 查看本机各 Harness 挂载状态
 
@@ -76,7 +77,8 @@ codex plugin add ratchet@code-ratchet
 - **前紧后松，按职责分级（`tierMaxLines`）**：UI 界面组件（`.tsx/.jsx/.vue/.svelte`）严卡 **450 行**；通用脚本与样式（`.ts/.js/.css`）**600 行**；后端核心引擎与状态机（`.rs/.go/.py/.java/.kt/.cs/.cpp`）放宽到 **900 行**。
 - **抓「单函数长度」棘轮（`functionSize`）**：默认严禁新写出超过 **120 行** 的巨无霸函数（存量超长老函数自动拍照免死、只降不升）。
 - **测试、DTO、生成代码自动免检**：全语言单测文件、纯数据结构定义（`dto.rs`、`contracts.ts`、`schema.ts`）、数据库迁移与自动生成代码（`*.gen.*`、`*.pb.*`）默认豁免体积限制。
-- **文件头/函数头特批口子**：遇到确实内聚偏长的特殊大模块，在文件前 10 行写 `// ratchet-max-lines: 1500` 或 `// ratchet-ignore-file`（函数上方写 `// ratchet-max-fn-lines: 200`）即可单独扩容放行。
+- **手术刀级拆分导航 & 90% 黄灯早鸟预警**：文件或函数超标时自动分析局部调用图闭包，直接指出耦合度最低、最适合独立抽离的函数簇与行号区间（`surgical split hint`）；接近上限 90% 时提前亮黄灯提醒。
+- **反 AI 作弊守卫（`[anti-gaming]`）与受控特批口子**：对比 Git `HEAD` 自动拦截 AI 偷偷塞入 `// ratchet-max-lines: 9999` 或 `ratchet-ignore` 逃避检查的行为；若确属人类认可的高内聚特例，执行 `code-ratchet update` 即可登记放行。
 - **前端 / TS / CSS / Tailwind / Tauri**：禁止新增 `: any` / `as any`、禁止空 `catch {}` 或静默 `.catch(() => {})`、禁止新增 Tailwind 任意像素魔法值（自动提示项目 CSS Token；非 Tailwind 项目自动拦截新增 `!important`）、禁止 `<button>` 非法嵌套、Tauri 前后端 IPC 命令双向对账。
 - **Rust**：禁止在生产代码新增 `.unwrap()` 与静默丢弃结果的 `let _ = ...`（遇到 `#[cfg(test)]` 或 `#[cfg(all(test, ...))]` 自动停手，绝不误伤单测）。
 - **Go**：禁止在非 `cmd/` 业务包新增 `panic(`。
@@ -95,6 +97,7 @@ codex plugin add ratchet@code-ratchet
 npx code-ratchet init [dir] [--out <file>]            # 初始化项目并冻结现有历史基线
 npx code-ratchet check [dir] [--changed] [--verbose]  # 检查是否违规（默认最多展示 15 条；--changed 仅扫改动文件）
 npx code-ratchet tighten [dir] [--dry-run]            # 重构清理后永久下调水位线
+npx code-ratchet sync [dir] [--link] [--dry-run]      # 全栈同步本机运行时（--link 软链热更新）、全局钩子与目录下所有项目配置
 npx code-ratchet upgrade [dir] [--dry-run] [--format] # 无损升级单个或整个父目录老项目配置（--out <file> 可将全量报告落盘）
 npx code-ratchet update [dir] [--dry-run]             # 手动调整规则后重新测量基线
 npx code-ratchet status [dir] [--repo-only]           # 查看本机各 Harness 钩子安装状态
