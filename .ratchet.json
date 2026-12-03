@@ -92,7 +92,7 @@
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 1129
+      "src/core.mjs": 1127
     }
   },
   "functionSize": {
@@ -184,7 +184,6 @@
     "maxScores": {
       "bin/code-ratchet.mjs::parseArgs": 23,
       "bin/code-ratchet.mjs::handleInstallUninstall": 35,
-      "bin/code-ratchet.mjs::main": 54,
       "src/complexity.mjs::advanceStrippedState": 39,
       "src/complexity.mjs::handleBraceToken": 27,
       "src/contracts.mjs::parseRatchetConfig": 46,
@@ -206,7 +205,6 @@
       "src/surgery.mjs::checkAntiGaming": 26,
       "src/surgery.mjs::suggestFileSplit": 47,
       "src/surgery.mjs::computeYellowZoneWarnings": 26,
-      "src/sync.mjs::syncWorkspace": 40,
       "src/tauri-ipc.mjs::parseContractCommands": 25
     }
   }

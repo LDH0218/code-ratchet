@@ -16,7 +16,6 @@
     "./contracts": "./src/contracts.mjs",
     "./hook": "./src/hook.mjs",
     "./installer": "./src/installer.mjs",
-    "./sync": "./src/sync.mjs",
     "./surgery": "./src/surgery.mjs"
   },
   "files": [

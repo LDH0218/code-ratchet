@@ -174,8 +174,7 @@ export function buildSlashCommandMarkdown(binPath) {
   const template = fs.readFileSync(CMD_TEMPLATE_PATH, 'utf8');
   const directBash = [
     '```bash',
-    'RATCHET_ARGS="${ARGUMENTS:-$([ -f .ratchet.json ] && echo check || echo init)}"',
-    `node ${cmd} $RATCHET_ARGS`,
+    `node ${cmd} \${ARGUMENTS:-check}`,
     '```',
   ].join('\n');
   return template.replace(/```bash[\s\S]*?```/, directBash);

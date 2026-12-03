@@ -5,7 +5,7 @@ Zero-dependency polyglot quality ratchet (`.ratchet.json`) and cross-harness com
 ## Commands
 - Full verification (metadata + SLA benchmark + unit tests): `npm test`
 - Metadata / SLA gates individually: `npm run check:meta` · `npm run check:sla`
-- Full-stack local sync (live-links runtime & upgrades workspace repos): `node bin/code-ratchet.mjs sync ~/Projects --link`
+- Refresh local live-linked runtime & hooks: `node bin/code-ratchet.mjs install --all --link`
 - Local CLI dogfooding: `node bin/code-ratchet.mjs check .` (pass `--out <file>` when inspecting large JSON reports)
 
 ## Non-Obvious Gotchas

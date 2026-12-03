@@ -31,7 +31,6 @@ import {
   uninstallGitHook,
   uninstallHarness,
 } from '../src/installer.mjs';
-import { syncWorkspace } from '../src/sync.mjs';
 
 async function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-test-'));
@@ -420,27 +419,29 @@ test('--json CLI output, boolean flag ordering, --dry-run tighten, and .ratchet.
     assert.equal(statusJson.ok, true);
     assert.ok(statusJson.tightenHints.length >= 1);
 
-    // --dry-run reports changes without modifying .ratchet.json on disk
+    // --readonly check reports tightenHints without modifying .ratchet.json on disk
     const beforeText = fs.readFileSync(cfgPath, 'utf8');
-    const dryJson = JSON.parse(
-      execFileSync(process.execPath, [cliPath, 'tighten', '--dry-run', '--json', root], { encoding: 'utf8' })
+    const roJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'check', '--readonly', '--json', root], { encoding: 'utf8' })
     );
-    assert.equal(dryJson.dryRun, true);
-    assert.ok(dryJson.changes.some(c => c.kind === 'pattern' && c.ruleId === 'rust-unwrap' && c.from === 1 && c.to === 0));
-    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeText, '--dry-run must not write .ratchet.json');
+    assert.equal(roJson.ok, true);
+    assert.equal(roJson.autoTightened, 0);
+    assert.ok(roJson.tightenHints.length >= 1);
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeText, '--readonly must not write .ratchet.json');
 
-    // Real tighten writes .ratchet.json and preserves unknown fields
-    const tightenJson = JSON.parse(
-      execFileSync(process.execPath, [cliPath, 'tighten', '--json', root], { encoding: 'utf8' })
+    // Normal check auto-tightens .ratchet.json and preserves unknown fields
+    const autoJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'check', '--json', root], { encoding: 'utf8' })
     );
-    assert.equal(tightenJson.dryRun, false);
-    assert.equal(tightenJson.tightenHints.length, 0);
+    assert.equal(autoJson.ok, true);
+    assert.ok(autoJson.autoTightened >= 1);
     const afterCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     assert.deepEqual(afterCfg.customMetadata, { owner: 'keylo' });
+    assert.deepEqual(afterCfg.patterns.find(p => p.id === 'rust-unwrap').budget, {});
   });
 });
 
-test('upgrade command non-destructively backfills v1.2 rules & functionSize across single and batch workspace projects', () => {
+test('auto-upgrade non-destructively backfills v1.2+/complexity rules & functionSize across legacy projects', () => {
   const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
 
   withTempDir(workspace => {
@@ -515,27 +516,30 @@ test('upgrade command non-destructively backfills v1.2 rules & functionSize acro
     const discovered = discoverRatchetProjects(workspace);
     assert.equal(discovered.length, 2);
 
-    // 1. Batch --dry-run across parent workspace directory touches nothing on disk
+    // 1. upgradeConfig dryRun touches nothing on disk
     const beforeA = fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8');
-    const dryBatch = JSON.parse(
-      execFileSync(process.execPath, [cliPath, 'upgrade', workspace, '--dry-run', '--json'], { encoding: 'utf8' })
-    );
-    assert.equal(dryBatch.dryRun, true);
-    assert.equal(dryBatch.upgradedCount, 2);
+    const dryRes = upgradeConfig(projA, { dryRun: true });
+    assert.equal(dryRes.dryRun, true);
     assert.equal(fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8'), beforeA);
 
-    // 2. Real batch upgrade across parent workspace directory
-    const liveBatch = JSON.parse(
-      execFileSync(process.execPath, [cliPath, 'upgrade', workspace, '--json'], { encoding: 'utf8' })
+    // 2. Running standard `code-ratchet check` auto-upgrades both legacy projects non-destructively
+    const liveA = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'check', projA, '--json'], { encoding: 'utf8' })
     );
-    assert.equal(liveBatch.ok, true);
-    assert.equal(liveBatch.upgradedCount, 2);
+    const liveB = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'check', projB, '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(liveA.ok, true);
+    assert.equal(liveA.autoUpgraded, true);
+    assert.equal(liveB.ok, true);
+    assert.equal(liveB.autoUpgraded, true);
 
     // Verify Project A preserved custom ignore/extraChecks, tightened rust-unwrap (3 -> 0), removed stale file watermark, and froze rust-silent-discard + long-line!
     const cfgA = JSON.parse(fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8'));
     assert.deepEqual(cfgA.ignore, ['custom-ignore']);
     assert.equal(cfgA.extraChecks.length, 1);
     assert.ok(cfgA.functionSize.enabled);
+    assert.ok(cfgA.complexity.enabled);
     assert.deepEqual(cfgA.fileSize.maxLines, {});
     assert.deepEqual(cfgA.patterns.find(p => p.id === 'rust-unwrap').budget, {});
     assert.equal(cfgA.patterns.find(p => p.id === 'rust-silent-discard').budget['src/lib.rs'], 1);
@@ -562,7 +566,7 @@ test('scripts/ratchet.mjs forwards CLI args, CLI caps output by default, support
 
   // 1. scripts/ratchet.mjs forwards CLI invocation instead of silently exiting
   const helpOut = execFileSync(process.execPath, [scriptRunner, '--help'], { encoding: 'utf8' });
-  assert.match(helpOut, /Usage:\s+code-ratchet init/);
+  assert.match(helpOut, /Usage:\s+code-ratchet \[check\]/);
 
   withTempDir(root => {
     // 2. Output truncation (>15 violations) + --verbose + --out <file>
@@ -612,69 +616,38 @@ test('scripts/ratchet.mjs forwards CLI args, CLI caps output by default, support
     const savedReport = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
     assert.equal(savedReport.errors.length, 20);
 
-    // 3. Installed slash command auto-selects init vs check and excludes repo dev files from Antigravity plugin copy
+    // 3. Installed slash command defaults to auto-evolving check and excludes repo dev files from Antigravity plugin copy
     const fakeHome = path.join(root, 'home');
     installHarness('claude', { homeDir: fakeHome });
     installHarness('antigravity', { homeDir: fakeHome });
     const claudeCmd = fs.readFileSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md'), 'utf8');
-    assert.ok(claudeCmd.includes('[ -f .ratchet.json ]'));
+    assert.ok(claudeCmd.includes('${ARGUMENTS:-check}'));
     assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'test')));
     assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'AGENTS.md')));
   });
 });
 
-test('Gate A: syncWorkspace (--link, copy & WIP-safe skipDirty) + Stop-hook lazy auto-upgrade/auto-tighten', async () => {
+test('Gate A: installHarness (--link vs copy) + Stop-hook default auto-upgrade & auto-tighten', async () => {
   const realHome = os.homedir();
   const realClaudeCfg = path.join(realHome, '.claude', 'settings.json');
   const realMtimeBefore = fs.existsSync(realClaudeCfg) ? fs.statSync(realClaudeCfg).mtimeMs : null;
 
   await withTempDir(sandbox => {
     const fakeHome = path.join(sandbox, 'home');
-    const projectsDir = path.join(sandbox, 'Projects');
-    for (const rel of [
-      ['.claude'],
-      ['.codex'],
-      ['.config', 'opencode'],
-      ['.factory'],
-      ['.cursor'],
-      ['Documents', 'Cline'],
-      ['.codeium', 'windsurf'],
-      ['.kiro'],
-      ['.gemini', 'config'],
-    ]) {
-      fs.mkdirSync(path.join(fakeHome, ...rel), { recursive: true });
-    }
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
 
-    // Repo 1: clean idle v1.0 legacy config + Copilot & Git hooks -> should upgrade cleanly
-    const repoLegacy = path.join(projectsDir, 'legacy-svc');
-    fs.mkdirSync(path.join(repoLegacy, 'src'), { recursive: true });
-    execSync('git init', { cwd: repoLegacy, stdio: 'ignore' });
-    fs.writeFileSync(path.join(repoLegacy, 'tsconfig.json'), '{}');
-    fs.writeFileSync(path.join(repoLegacy, 'src', 'index.ts'), 'export function legacy(p: Promise<void>) { p.catch(() => {}); }\n');
-    fs.writeFileSync(
-      path.join(repoLegacy, '.ratchet.json'),
-      JSON.stringify({
-        version: 1,
-        roots: ['src'],
-        extensions: ['.ts'],
-        fileSize: { defaultMaxLines: 800, roots: ['src'], maxLines: {} },
-        patterns: [{ id: 'ts-explicit-any', roots: ['src'], extensions: ['.ts'], pattern: ':\\s*any\\b', budget: {} }],
-      })
-    );
-    installCopilotRepoHook(repoLegacy, { homeDir: fakeHome });
-    installGitHook(repoLegacy);
-    execSync('git add .', { cwd: repoLegacy, stdio: 'ignore' });
-    execSync('git -c user.name="t" -c user.email="t@t" commit -m "clean-idle"', { cwd: repoLegacy, stdio: 'ignore' });
+    // Live-link runtime & Antigravity plugin, then switch cleanly back to copy mode without touching source
+    installHarness('claude', { homeDir: fakeHome, link: true });
+    installHarness('antigravity', { homeDir: fakeHome, link: true });
+    assert.ok(fs.lstatSync(path.join(fakeHome, '.code-ratchet', 'runtime')).isSymbolicLink());
+    assert.ok(fs.lstatSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet')).isSymbolicLink());
 
-    // Repo 1b: active WIP project with uncommitted edits -> must be untouched by batch sync!
-    const repoWip = path.join(projectsDir, 'active-wip');
-    fs.mkdirSync(path.join(repoWip, 'src'), { recursive: true });
-    execSync('git init', { cwd: repoWip, stdio: 'ignore' });
-    const wipCfgText = JSON.stringify({ version: 1, roots: ['src'], extensions: ['.ts'], patterns: [] });
-    fs.writeFileSync(path.join(repoWip, '.ratchet.json'), wipCfgText);
-    fs.writeFileSync(path.join(repoWip, 'src', 'wip.ts'), 'export const halfWritten = 1;\n');
+    installHarness('claude', { homeDir: fakeHome, link: false });
+    assert.ok(!fs.lstatSync(path.join(fakeHome, '.code-ratchet', 'runtime')).isSymbolicLink());
+    uninstallHarness('antigravity', { homeDir: fakeHome });
 
-    // Repo 2: legacy repo NOT touched by sync, with autoTighten: true — tested via Stop-hook lazy self-evolution
+    // Legacy v1.0 repo (WITHOUT explicit autoTighten: true) -> Stop hook auto-upgrades AND auto-tightens by default
     const repoLazy = path.join(sandbox, 'isolated-lazy-repo');
     fs.mkdirSync(path.join(repoLazy, 'src'), { recursive: true });
     execSync('git init', { cwd: repoLazy, stdio: 'ignore' });
@@ -684,7 +657,6 @@ test('Gate A: syncWorkspace (--link, copy & WIP-safe skipDirty) + Stop-hook lazy
       path.join(repoLazy, '.ratchet.json'),
       JSON.stringify({
         version: 1,
-        autoTighten: true,
         roots: ['src'],
         extensions: ['.rs'],
         fileSize: { defaultMaxLines: 800, roots: ['src'], maxLines: {} },
@@ -693,40 +665,8 @@ test('Gate A: syncWorkspace (--link, copy & WIP-safe skipDirty) + Stop-hook lazy
     );
     execSync('git add .', { cwd: repoLazy, stdio: 'ignore' });
     execSync('git -c user.name="t" -c user.email="t@t" commit -m "init"', { cwd: repoLazy, stdio: 'ignore' });
-    // Dirty a file so Stop hook inspects repoLazy
     fs.writeFileSync(path.join(repoLazy, 'src', 'lib.rs'), 'pub fn clean() -> i32 { 2 }\n');
 
-    // Run full-stack sync with --link across fakeHome + projectsDir
-    const syncRes = syncWorkspace(projectsDir, { homeDir: fakeHome, link: true });
-    assert.equal(syncRes.ok, true);
-    assert.equal(syncRes.runtimeMode, 'link');
-    assert.equal(syncRes.harnessesRefreshed.length, 9);
-    assert.equal(syncRes.copilotHooksRefreshed.length, 1);
-    assert.equal(syncRes.gitHooksRefreshed.length, 1);
-    assert.ok(fs.lstatSync(path.join(fakeHome, '.code-ratchet', 'runtime')).isSymbolicLink());
-    assert.ok(fs.lstatSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet')).isSymbolicLink());
-
-    const upgradedLegacy = JSON.parse(fs.readFileSync(path.join(repoLegacy, '.ratchet.json'), 'utf8'));
-    assert.equal(upgradedLegacy.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(upgradedLegacy.patterns.find(p => p.id === 'ts-empty-catch').budget['src/index.ts'], 1);
-    assert.equal(runCheck(repoLegacy).ok, true);
-
-    // Active WIP repo was automatically skipped and 100% untouched
-    const wipEntry = syncRes.projects.find(p => p.project === 'active-wip');
-    assert.equal(wipEntry.skippedDirty, true);
-    assert.equal(fs.readFileSync(path.join(repoWip, '.ratchet.json'), 'utf8'), wipCfgText);
-
-    // Commit repoLegacy's upgraded config so second sync stays clean
-    execSync('git add .', { cwd: repoLegacy, stdio: 'ignore' });
-    execSync('git -c user.name="t" -c user.email="t@t" commit -m "upgraded"', { cwd: repoLegacy, stdio: 'ignore' });
-
-    // Switching back to copy mode & uninstalling linked Antigravity plugin never harms source repo
-    const copyRes = syncWorkspace(projectsDir, { homeDir: fakeHome, copy: true });
-    assert.equal(copyRes.runtimeMode, 'copy');
-    assert.ok(!fs.lstatSync(path.join(fakeHome, '.code-ratchet', 'runtime')).isSymbolicLink());
-    uninstallHarness('antigravity', { homeDir: fakeHome });
-
-    // Trigger Stop hook on repoLazy -> auto-upgrades engineGen=2 AND auto-tightens rust-unwrap 2 -> 0
     const hookOut = evaluateHookResult(
       JSON.stringify({ cwd: repoLazy, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude' }

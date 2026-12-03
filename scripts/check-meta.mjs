@@ -50,8 +50,8 @@ for (const logoRel of [parsed[1].data.logo, parsed[3].data.interface?.logo, pars
 
 const slashMd = buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
 const skillMd = buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
-assert.ok(!slashMd.includes('${ARGUMENTS:-check} .'), 'Slash command must not hardcode check fallback on empty repo');
-assert.ok(slashMd.includes('[ -f .ratchet.json ]'), 'Slash command must auto-select check vs init');
+assert.ok(slashMd.includes('${ARGUMENTS:-check}'), 'Slash command must default to auto-evolving check');
+assert.ok(slashMd.includes('approve'), 'Slash command must reference approve sign-off command');
 assert.ok(slashMd.includes('ratchet-max-lines'), 'Slash command must preserve escape hatch guidance');
 assert.ok(skillMd.includes('ratchet-max-lines'), 'Codex skill must preserve escape hatch guidance');
 

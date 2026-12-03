@@ -17,7 +17,6 @@ import {
   reconcileBudgets,
 } from './contracts.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
-import { runProjectFormatters } from './formatters.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import {
   checkAntiGaming,
@@ -733,6 +732,8 @@ export function updateConfig(root, options = {}) {
   return applyReconcileForProject(root, { mode: 'update' }, options);
 }
 
+export { updateConfig as approveConfig };
+
 function evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints) {
   if (!config.complexity || config.complexity.enabled === false) return;
   const compDefault = config.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY;
@@ -1080,22 +1081,19 @@ function computeUpgradedConfig(root, config, options = {}) {
 export function upgradeConfig(root, options = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
-    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found in ${root}; run 'code-ratchet init' first`);
+    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found in ${root}; run 'code-ratchet' first`);
   }
   const dryRun = Boolean(options.dryRun);
   if (dryRun) {
     const config = readValidatedConfig(cfgPath);
-    const res = computeUpgradedConfig(root, config, { allowSizeRaise: Boolean(options.format) });
-    return { root: path.resolve(root), cfgPath, dryRun: true, formattedWith: [], ...res };
+    const res = computeUpgradedConfig(root, config, { allowSizeRaise: Boolean(options.allowSizeRaise) });
+    return { root: path.resolve(root), cfgPath, dryRun: true, ...res };
   }
   return withConfigLock(root, () => {
     const config = readValidatedConfig(cfgPath);
-    const formattedWith = options.format ? runProjectFormatters(root, config) : [];
-    const res = computeUpgradedConfig(root, config, {
-      allowSizeRaise: formattedWith.length > 0 || Boolean(options.allowSizeRaise),
-    });
+    const res = computeUpgradedConfig(root, config, { allowSizeRaise: Boolean(options.allowSizeRaise) });
     writeConfigAtomic(cfgPath, res.config);
-    return { root: path.resolve(root), cfgPath, dryRun: false, formattedWith, ...res };
+    return { root: path.resolve(root), cfgPath, dryRun: false, ...res };
   });
 }
 
@@ -1109,7 +1107,7 @@ export function maybeAutoEvolveRepo(dir) {
       upgradeConfig(dir);
       autoUpgraded = true;
     }
-    return { autoUpgraded, autoTighten: cfg.autoTighten === true };
+    return { autoUpgraded, autoTighten: cfg.autoTighten !== false };
   } catch {
     return { autoUpgraded: false, autoTighten: false };
   }

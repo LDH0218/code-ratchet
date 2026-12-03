@@ -112,13 +112,13 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     const allowedIgnoreFile = Boolean(base.ignoreFile || blessed.ignoreFile);
     if (cur.ignoreFile && !allowedIgnoreFile) {
       const msg = "unauthorized 'ratchet-ignore-file' added";
-      errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet update' if user-approved)`);
+      errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet approve' if user-approved)`);
     }
 
     const allowedMaxLines = Math.max(base.maxLines ?? 0, blessed.maxLines ?? 0);
     if (cur.maxLines !== null && cur.maxLines > allowedMaxLines) {
       const msg = `unauthorized 'ratchet-max-lines: ${cur.maxLines}' added/raised`;
-      errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet update' if user-approved)`);
+      errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet approve' if user-approved)`);
     }
 
     const allowedFnCount = Math.max(base.maxFnLines.length, blessed.fnCount ?? 0);
@@ -129,7 +129,7 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     const curFnCap = cur.maxFnLines.length > 0 ? Math.max(...cur.maxFnLines) : 0;
     if (cur.maxFnLines.length > allowedFnCount || curFnCap > allowedFnCap) {
       const msg = `unauthorized 'ratchet-max-fn-lines: ${curFnCap}' added/raised`;
-      errors.push(`[anti-gaming] ${rel}: ${msg} (split function instead; run 'code-ratchet update' if user-approved)`);
+      errors.push(`[anti-gaming] ${rel}: ${msg} (split function instead; run 'code-ratchet approve' if user-approved)`);
     }
 
     const allowedCompCount = Math.max(base.maxComplexity.length, blessed.complexityCount ?? 0);
@@ -140,13 +140,13 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     const curCompCap = cur.maxComplexity.length > 0 ? Math.max(...cur.maxComplexity) : 0;
     if (cur.maxComplexity.length > allowedCompCount || curCompCap > allowedCompCap) {
       const msg = `unauthorized 'ratchet-max-complexity: ${curCompCap}' added/raised`;
-      errors.push(`[anti-gaming] ${rel}: ${msg} (flatten nesting instead; run 'code-ratchet update' if user-approved)`);
+      errors.push(`[anti-gaming] ${rel}: ${msg} (flatten nesting instead; run 'code-ratchet approve' if user-approved)`);
     }
 
     const allowedInline = Math.max(base.inlineIgnores, blessed.inlineIgnores ?? 0);
     if (cur.inlineIgnores > allowedInline) {
       const msg = `unauthorized 'ratchet-ignore' comment added (${cur.inlineIgnores} > baseline ${allowedInline})`;
-      errors.push(`[anti-gaming] ${rel}: ${msg}; fix root cause or run 'code-ratchet update'`);
+      errors.push(`[anti-gaming] ${rel}: ${msg}; fix root cause or run 'code-ratchet approve'`);
     }
   }
   return errors;

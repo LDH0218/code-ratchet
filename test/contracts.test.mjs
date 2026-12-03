@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  CURRENT_ENGINE_GEN,
   initConfig,
   measureFunctionComplexity,
   parseFileDirectives,
@@ -25,7 +26,6 @@ import {
   formatBlockResult,
   shouldBypassHook,
 } from '../src/hook.mjs';
-import { syncWorkspace } from '../src/sync.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
@@ -248,16 +248,16 @@ test('Contract 3: reconcileBudgets unified policy & tightenConfig vs updateConfi
   });
 });
 
-test('Contract 4: CLI strict argument validation & syncWorkspace runtimeMode contract', () => {
+test('Contract 4: minimalist 5-command CLI strict validation & auto-evolve/auto-tighten loop', () => {
   const cliInvalidCases = [
-    { name: 'unknown flag typo --dryrun', argv: ['tighten', '--dryrun'] },
+    { name: 'unknown flag typo --dryrun on approve', argv: ['approve', '--dryrun'] },
     { name: 'forbidden --gemini flag', argv: ['install', '--gemini'] },
-    { name: 'missing value for --max-depth', argv: ['sync', '--max-depth'] },
     { name: 'flag-after-value-flag --out --json', argv: ['check', '--out', '--json'] },
-    { name: 'non-numeric --max-depth abc', argv: ['sync', '--max-depth', 'abc'] },
-    { name: 'negative --max-depth -1', argv: ['upgrade', '--max-depth', '-1'] },
-    { name: 'conflicting --link --copy on sync', argv: ['sync', '--link', '--copy'] },
     { name: 'conflicting --link --copy on install', argv: ['install', '--claude', '--link', '--copy'] },
+    { name: 'removed legacy command tighten', argv: ['tighten'] },
+    { name: 'removed legacy command upgrade', argv: ['upgrade'] },
+    { name: 'removed legacy command update', argv: ['update'] },
+    { name: 'removed legacy command sync', argv: ['sync'] },
   ];
 
   for (const tc of cliInvalidCases) {
@@ -271,18 +271,60 @@ test('Contract 4: CLI strict argument validation & syncWorkspace runtimeMode con
     );
   }
 
-  // Real CLI subprocess exits with code 2 and structured JSON error on typo flag without touching disk
+  // Real CLI subprocess: auto-init on empty repo, --readonly skips without writing,
+  // check auto-upgrades + auto-tightens, approve --dry-run/typo never writes accidentally
   withTempDir(root => {
     fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a: any = 1;\n');
-    initConfig(root);
-    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a = 1;\n');
-    const before = fs.readFileSync(path.join(root, '.ratchet.json'), 'utf8');
 
+    // 1. --readonly on empty repo skips without creating .ratchet.json
+    const roSkip = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'check', root, '--readonly', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(roSkip.skipped, true);
+    assert.equal(fs.existsSync(path.join(root, '.ratchet.json')), false);
+
+    // 2. Default bare command `code-ratchet <root>` auto-initializes empty repo
+    const autoInit = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, root, '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(autoInit.initialized, true);
+    assert.equal(autoInit.ok, true);
+    assert.equal(fs.existsSync(path.join(root, '.ratchet.json')), true);
+
+    // 3. Downgrade config to engineGen=1 & clean legacy any -> `check` auto-upgrades + auto-tightens
+    const cfgPath = path.join(root, '.ratchet.json');
+    const downgraded = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    downgraded.engineGen = 1;
+    delete downgraded.complexity;
+    fs.writeFileSync(cfgPath, JSON.stringify(downgraded, null, 2));
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a = 1;\n');
+
+    // --readonly must NOT modify .ratchet.json
+    const beforeRo = fs.readFileSync(cfgPath, 'utf8');
+    const roCheck = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'check', root, '--readonly', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(roCheck.ok, true);
+    assert.equal(roCheck.autoTightened, 0);
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeRo);
+
+    // Real check auto-upgrades to CURRENT_ENGINE_GEN & auto-tightens ts-explicit-any 1 -> 0
+    const liveCheck = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'check', root, '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(liveCheck.ok, true);
+    assert.equal(liveCheck.autoUpgraded, true);
+    const afterCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(afterCfg.engineGen, CURRENT_ENGINE_GEN);
+    assert.deepEqual(afterCfg.patterns.find(p => p.id === 'ts-explicit-any').budget, {});
+
+    // 4. Typo flag on approve exits 2 without writing disk
+    const beforeApprove = fs.readFileSync(cfgPath, 'utf8');
     let caught;
     try {
-      execFileSync(process.execPath, [CLI_PATH, 'tighten', root, '--dryrun', '--json'], {
+      execFileSync(process.execPath, [CLI_PATH, 'approve', root, '--dryrun', '--json'], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -293,24 +335,20 @@ test('Contract 4: CLI strict argument validation & syncWorkspace runtimeMode con
     const payload = JSON.parse(caught.stdout);
     assert.equal(payload.ok, false);
     assert.equal(payload.error.code, 'INVALID_ARGUMENT');
-    assert.equal(fs.readFileSync(path.join(root, '.ratchet.json'), 'utf8'), before, 'Typo flag must not write .ratchet.json');
-  });
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeApprove);
 
-  // syncWorkspace Crash Early on mutually exclusive link+copy, invalid runtimeMode, or NaN maxDepth
-  withTempDir(tmp => {
-    const fakeHome = path.join(tmp, 'home');
-    assert.throws(
-      () => syncWorkspace(tmp, { homeDir: fakeHome, link: true, copy: true }),
-      err => err?.code === 'INVALID_ARGUMENT'
+    // 5. approve --dry-run previews without writing; real approve blesses
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const a: any = 1;\n');
+    const dryApprove = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'approve', root, '--dry-run', '--json'], { encoding: 'utf8' })
     );
-    assert.throws(
-      () => syncWorkspace(tmp, { homeDir: fakeHome, runtimeMode: 'symlink' }),
-      err => err?.code === 'INVALID_ARGUMENT'
+    assert.equal(dryApprove.dryRun, true);
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeApprove);
+    const realApprove = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'approve', root, '--json'], { encoding: 'utf8' })
     );
-    assert.throws(
-      () => syncWorkspace(tmp, { homeDir: fakeHome, maxDepth: Number.NaN }),
-      err => err?.code === 'INVALID_ARGUMENT'
-    );
+    assert.equal(realApprove.dryRun, false);
+    assert.equal(runCheck(root).ok, true);
   });
 });
 
