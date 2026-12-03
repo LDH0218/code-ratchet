@@ -92,7 +92,7 @@
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 1355
+      "src/core.mjs": 1129
     }
   },
   "functionSize": {
@@ -125,9 +125,7 @@
         "tests/"
       ],
       "pattern": "(?:\\bcatch\\s*(?:\\([^)]*\\))?\\s*\\{\\s*\\}|\\.catch\\s*\\(\\s*(?:\\(\\s*\\)|[A-Za-z_$][\\w$]*)\\s*=>\\s*\\{\\s*\\}\\s*\\))",
-      "budget": {
-        "src/core.mjs": 2
-      }
+      "budget": {}
     },
     {
       "id": "long-line",
@@ -169,9 +167,7 @@
       "stopAtPattern": "^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)",
       "skipCommentLines": true,
       "pattern": "^.{161,}$",
-      "budget": {
-        "src/core.mjs": 3
-      }
+      "budget": {}
     }
   ],
   "extraChecks": [
@@ -181,5 +177,37 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 2
+  "engineGen": 3,
+  "complexity": {
+    "enabled": true,
+    "defaultMaxScore": 20,
+    "maxScores": {
+      "bin/code-ratchet.mjs::parseArgs": 23,
+      "bin/code-ratchet.mjs::handleInstallUninstall": 35,
+      "bin/code-ratchet.mjs::main": 54,
+      "src/complexity.mjs::advanceStrippedState": 39,
+      "src/complexity.mjs::handleBraceToken": 27,
+      "src/contracts.mjs::parseRatchetConfig": 46,
+      "src/contracts.mjs::scanCommentSlicesByLine": 56,
+      "src/contracts.mjs::parseFileDirectives": 32,
+      "src/contracts.mjs::reconcileBudgets": 52,
+      "src/core.mjs::withConfigLock": 40,
+      "src/core.mjs::detectBraceFnName": 23,
+      "src/core.mjs::scanFunctions": 62,
+      "src/core.mjs::walkSourceFiles": 21,
+      "src/core.mjs::measureSizeAndFunctions": 59,
+      "src/core.mjs::measureConfig": 27,
+      "src/core.mjs::evaluatePatternBudgets": 32,
+      "src/core.mjs::evaluateSizeBudgets": 28,
+      "src/core.mjs::computeUpgradedConfig": 27,
+      "src/hook.mjs::evaluateHookResult": 27,
+      "src/installer.mjs::installHarness": 28,
+      "src/installer.mjs::uninstallHarness": 21,
+      "src/surgery.mjs::checkAntiGaming": 26,
+      "src/surgery.mjs::suggestFileSplit": 47,
+      "src/surgery.mjs::computeYellowZoneWarnings": 26,
+      "src/sync.mjs::syncWorkspace": 40,
+      "src/tauri-ipc.mjs::parseContractCommands": 25
+    }
+  }
 }

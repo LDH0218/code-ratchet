@@ -28,6 +28,7 @@ export function extractDirectives(content) {
     ignoreFile: d.ignoreFile,
     maxLines: d.maxLines,
     maxFnLines: d.maxFnLines.map(item => item.value),
+    maxComplexity: d.maxComplexity.map(item => item.value),
     inlineIgnores: d.inlineIgnores,
     total: d.total,
   };
@@ -44,6 +45,8 @@ export function measureDirectiveBudget(root, files, relPathFn) {
         maxLines: d.maxLines ?? undefined,
         maxFnCap: d.maxFnLines.length > 0 ? Math.max(...d.maxFnLines) : undefined,
         fnCount: d.maxFnLines.length || undefined,
+        maxComplexityCap: d.maxComplexity.length > 0 ? Math.max(...d.maxComplexity) : undefined,
+        complexityCount: d.maxComplexity.length || undefined,
         inlineIgnores: d.inlineIgnores || undefined,
       };
     }
@@ -100,7 +103,10 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
   for (const { file, cur } of candidates) {
     const rel = relPathFn(root, file);
     const headRaw = readGitHeadFile(root, rel);
-    const base = headRaw !== null ? extractDirectives(headRaw) : { ignoreFile: false, maxLines: null, maxFnLines: [], inlineIgnores: 0 };
+    const base =
+      headRaw !== null
+        ? extractDirectives(headRaw)
+        : { ignoreFile: false, maxLines: null, maxFnLines: [], maxComplexity: [], inlineIgnores: 0 };
     const blessed = blessedMap[rel] ?? {};
 
     const allowedIgnoreFile = Boolean(base.ignoreFile || blessed.ignoreFile);
@@ -124,6 +130,17 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     if (cur.maxFnLines.length > allowedFnCount || curFnCap > allowedFnCap) {
       const msg = `unauthorized 'ratchet-max-fn-lines: ${curFnCap}' added/raised`;
       errors.push(`[anti-gaming] ${rel}: ${msg} (split function instead; run 'code-ratchet update' if user-approved)`);
+    }
+
+    const allowedCompCount = Math.max(base.maxComplexity.length, blessed.complexityCount ?? 0);
+    const allowedCompCap = Math.max(
+      base.maxComplexity.length > 0 ? Math.max(...base.maxComplexity) : 0,
+      blessed.maxComplexityCap ?? 0
+    );
+    const curCompCap = cur.maxComplexity.length > 0 ? Math.max(...cur.maxComplexity) : 0;
+    if (cur.maxComplexity.length > allowedCompCount || curCompCap > allowedCompCap) {
+      const msg = `unauthorized 'ratchet-max-complexity: ${curCompCap}' added/raised`;
+      errors.push(`[anti-gaming] ${rel}: ${msg} (flatten nesting instead; run 'code-ratchet update' if user-approved)`);
     }
 
     const allowedInline = Math.max(base.inlineIgnores, blessed.inlineIgnores ?? 0);

@@ -3,6 +3,12 @@ import path from 'node:path';
 import process from 'node:process';
 import { execSync } from 'node:child_process';
 import {
+  DEFAULT_MAX_COMPLEXITY,
+  measureFunctionComplexity,
+  stripCodeByLine,
+} from './complexity.mjs';
+import {
+  getFnComplexityCap,
   getFnDirectiveCap,
   isLineIgnoredByDirective,
   makeContractError,
@@ -10,6 +16,7 @@ import {
   parseRatchetConfig,
   reconcileBudgets,
 } from './contracts.mjs';
+import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { runProjectFormatters } from './formatters.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import {
@@ -20,13 +27,13 @@ import {
   suggestFunctionSplit,
 } from './surgery.mjs';
 
-export { parseFileDirectives, parseRatchetConfig, reconcileBudgets };
+export { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity, parseFileDirectives, parseRatchetConfig, reconcileBudgets };
 
 export const CONFIG_NAME = '.ratchet.json';
 export const LOCK_NAME = '.ratchet.json.lock';
-export const CURRENT_ENGINE_GEN = 2;
+export const CURRENT_ENGINE_GEN = 3;
 export const DEFAULT_MAX_LINES = 800;
-export const DEFAULT_MAX_FN_LINES = 120;
+export const DEFAULT_MAX_FN_LINES = 160;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 function sleepSync(ms) {
@@ -378,19 +385,6 @@ export function relPath(root, full) {
   return toPosix(path.relative(root, full));
 }
 
-function hasAnyExt(files, exts) {
-  const set = new Set(exts);
-  return files.some(f => set.has(path.extname(f)));
-}
-
-function hasRootFileWithSuffix(root, suffix) {
-  try {
-    return fs.readdirSync(root).some(name => name.endsWith(suffix));
-  } catch {
-    return false;
-  }
-}
-
 export function listGitChangedRelFiles(root) {
   if (!fs.existsSync(path.join(root, '.git'))) return null;
   try {
@@ -533,313 +527,95 @@ export function checkTauriIpc(root, cfg) {
   return checkTauriIpcWithHelpers(root, cfg, walkSourceFiles, relPath);
 }
 
-function detectThemeHints(root) {
-  const hints = {};
-  const candidates = ['src/index.css', 'src/app.css', 'src/globals.css', 'app/globals.css', 'src/styles/globals.css'];
-  for (const rel of candidates) {
-    const full = path.join(root, rel);
-    if (!fs.existsSync(full)) continue;
-    const css = fs.readFileSync(full, 'utf8');
-    for (const m of css.matchAll(/--text-([a-z0-9-]+)\s*:\s*(\d+(?:\.\d+)?px)\s*;/gi)) {
-      hints[`text-[${m[2]}]`] = `text-${m[1]}`;
-    }
-    for (const m of css.matchAll(/--radius-([a-z0-9-]+)\s*:\s*(\d+(?:\.\d+)?px)\s*;/gi)) {
-      hints[`rounded-[${m[2]}]`] = `rounded-${m[1]}`;
-    }
-  }
-  if (!hints['rounded-[14px]']) hints['rounded-[14px]'] = 'rounded-xl';
-  return hints;
-}
-
-function buildWebAndRustPatterns(ctx) {
-  const { root, roots, frontendSizeRoots, hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs, hasRust } = ctx;
-  const patterns = [];
-  if (hasTailwind) {
-    patterns.push({
-      id: 'tailwind-arbitrary-px',
-      description: 'Disallow new Tailwind arbitrary px/rem values (prefer theme tokens)',
-      roots: frontendSizeRoots.length ? frontendSizeRoots : roots,
-      extensions: ['.tsx', '.jsx', '.vue', '.svelte', '.ts', '.js'],
-      pattern: '(?<![\\w-])(text|rounded|p|px|py|pt|pr|pb|pl|m|mx|my|mt|mr|mb|ml|gap|gap-x|gap-y|space-x|space-y|h|w|min-h|max-h|min-w|max-w)-\\[\\d+(?:\\.\\d+)?(?:px|rem|em)\\]',
-      hints: detectThemeHints(root),
-      budget: {},
-    });
-  } else if (hasCss && hasMarkup) {
-    patterns.push({
-      id: 'css-important',
-      description: 'Disallow new !important overrides',
-      roots,
-      extensions: ['.css', '.scss', '.vue', '.svelte'],
-      pattern: '!important\\b',
-      budget: {},
-    });
-  }
-  if (hasTs) {
-    patterns.push({
-      id: 'ts-explicit-any',
-      description: 'Disallow new explicit any annotations',
-      roots,
-      extensions: ['.ts', '.tsx'],
-      exclude: ['.d.ts'],
-      pattern: '(?::\\s*any\\b|\\bas\\s+any\\b)',
-      budget: {},
-    });
-  }
-  if (hasJsOrTs) {
-    patterns.push({
-      id: 'ts-empty-catch',
-      description: 'Disallow empty catch blocks or silent .catch(() => {}) handlers',
-      roots,
-      extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
-      exclude: ['.test.', '.spec.', '__tests__/', 'tests/'],
-      pattern: '(?:\\bcatch\\s*(?:\\([^)]*\\))?\\s*\\{\\s*\\}|\\.catch\\s*\\(\\s*(?:\\(\\s*\\)|[A-Za-z_$][\\w$]*)\\s*=>\\s*\\{\\s*\\}\\s*\\))',
-      budget: {},
-    });
-  }
-  if (hasRust) {
-    const rustStop = '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)';
-    patterns.push(
-      {
-        id: 'rust-unwrap',
-        description: 'Disallow new .unwrap() in production Rust code (use ?, unwrap_or, or explicit error handling)',
-        roots,
-        extensions: ['.rs'],
-        exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs'],
-        stopAtPattern: rustStop,
-        pattern: '\\.unwrap\\s*\\(\\s*\\)',
-        budget: {},
-      },
-      {
-        id: 'rust-silent-discard',
-        description: 'Disallow new silent Result/error discards (let _ = ...) in production Rust code',
-        roots,
-        extensions: ['.rs'],
-        exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs'],
-        stopAtPattern: rustStop,
-        pattern: '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)',
-        budget: {},
-      }
-    );
-  }
-  return patterns;
-}
-
-function buildBackendPatterns(ctx) {
-  const { roots, effectiveSizeRoots, hasGo, hasPython, hasJvm, hasKotlin, hasDotnet, hasCpp, hasPhp, hasRuby } = ctx;
-  const patterns = [];
-  if (hasGo) {
-    patterns.push({
-      id: 'go-panic',
-      description: 'Disallow new panic() in Go business logic (return error instead)',
-      roots,
-      extensions: ['.go'],
-      exclude: ['_test.go', 'cmd/'],
-      pattern: '\\bpanic\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasPython) {
-    patterns.push(
-      {
-        id: 'python-bare-except',
-        description: 'Disallow new bare except: clauses (catch specific Exception types)',
-        roots,
-        extensions: ['.py'],
-        exclude: ['tests/', 'test_', '_test.py'],
-        pattern: '^\\s*except\\s*:',
-        budget: {},
-      },
-      {
-        id: 'python-bare-type-ignore',
-        description: 'Disallow new bare # type: ignore without error codes',
-        roots,
-        extensions: ['.py'],
-        skipCommentLines: false,
-        pattern: '#\\s*type:\\s*ignore(?!\\[)',
-        budget: {},
-      }
-    );
-  }
-  if (hasJvm) {
-    patterns.push({
-      id: 'jvm-print-stacktrace',
-      description: 'Disallow new .printStackTrace() calls (use structured logger)',
-      roots,
-      extensions: ['.java', '.kt'],
-      exclude: ['src/test/', 'Test.java', 'Test.kt'],
-      pattern: '\\.printStackTrace\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasKotlin) {
-    patterns.push({
-      id: 'kotlin-not-null-assert',
-      description: 'Disallow new !! non-null assertions in Kotlin production code',
-      roots,
-      extensions: ['.kt'],
-      exclude: ['src/test/', 'Test.kt'],
-      pattern: '!!(?!=)',
-      budget: {},
-    });
-  }
-  if (hasDotnet) {
-    patterns.push({
-      id: 'csharp-empty-catch',
-      description: 'Disallow new empty catch {} blocks',
-      roots,
-      extensions: ['.cs'],
-      exclude: ['Tests/', '.Tests/'],
-      pattern: '\\bcatch\\b[^\\{]*\\{\\s*\\}',
-      budget: {},
-    });
-  }
-  if (hasCpp) {
-    patterns.push({
-      id: 'cpp-unsafe-cstr',
-      description: 'Disallow unsafe C buffer functions (gets/strcpy/strcat/sprintf)',
-      roots,
-      extensions: ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp'],
-      pattern: '\\b(gets|strcpy|strcat|sprintf)\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasPhp) {
-    patterns.push({
-      id: 'php-debug-dump',
-      description: 'Disallow leftover var_dump/dd debug calls',
-      roots,
-      extensions: ['.php'],
-      exclude: ['tests/'],
-      pattern: '\\b(var_dump|dd)\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasRuby) {
-    patterns.push({
-      id: 'ruby-binding-pry',
-      description: 'Disallow leftover binding.pry / debugger breakpoints',
-      roots,
-      extensions: ['.rb'],
-      exclude: ['spec/', 'test/'],
-      pattern: '\\b(binding\\.pry|byebug|debugger)\\b',
-      budget: {},
-    });
-  }
-  patterns.push({
-    id: 'long-line',
-    description: `Disallow overly long lines (> ${DEFAULT_MAX_LINE_CHARS} chars) that pack logic onto a single line`,
-    roots: effectiveSizeRoots,
-    extensions: [
-      '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
-      '.rs', '.go', '.py', '.java', '.kt', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp',
-    ],
-    exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '.test.', '.spec.', '.d.ts', '.gen.'],
-    stopAtPattern: '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)',
-    skipCommentLines: true,
-    pattern: `^.{${DEFAULT_MAX_LINE_CHARS + 1},}$`,
-    budget: {},
-  });
-  return patterns;
-}
-
 export function detectProjectProfile(root) {
-  const pkgPath = path.join(root, 'package.json');
-  const pkg = fs.existsSync(pkgPath) ? JSON.parse(fs.readFileSync(pkgPath, 'utf8')) : null;
-  const allDeps = { ...(pkg?.dependencies ?? {}), ...(pkg?.devDependencies ?? {}) };
+  return detectProjectProfileWithDeps(root, {
+    walkSourceFiles,
+    CURRENT_ENGINE_GEN,
+    DEFAULT_SOURCE_EXTS,
+    DEFAULT_SIZE_EXCLUDES,
+    DEFAULT_MAX_LINES,
+    DEFAULT_MAX_FN_LINES,
+    DEFAULT_MAX_COMPLEXITY,
+    DEFAULT_MAX_LINE_CHARS,
+    MARKUP_EXTS,
+  });
+}
 
-  const candidateDirs = [
-    'src', 'src-tauri/src', 'crates', 'internal', 'cmd', 'pkg', 'app',
-    'backend', 'server', 'services', 'lib', 'Sources', 'packages',
-  ];
-  const discoveredRoots = candidateDirs.filter(d => fs.existsSync(path.join(root, d)));
-  const roots = discoveredRoots.length > 0 ? discoveredRoots : ['.'];
+function measureSizeAndFunctions(root, config, rawSizeFiles) {
+  const currentMaxLines = {};
+  const allLineCounts = {};
+  const customLineCaps = {};
+  const fnEnabled = config.functionSize?.enabled !== false;
+  const fnDefaultCap = config.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES;
+  const complexityEnabled = Boolean(config.complexity && config.complexity.enabled !== false);
+  const compDefaultCap = config.complexity?.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY;
+  const allFnLengths = {};
+  const currentMaxFnLines = {};
+  const customFnCaps = {};
+  const allComplexity = {};
+  const complexityMeta = {};
+  const customComplexityCaps = {};
+  const currentMaxComplexity = {};
+  const fnsByFile = {};
 
-  const allFiles = walkSourceFiles(root, roots, DEFAULT_SOURCE_EXTS);
-  const hasTailwind = Boolean(allDeps.tailwindcss || allDeps['@tailwindcss/vite'] || allDeps['@tailwindcss/postcss']);
-  const hasTs = fs.existsSync(path.join(root, 'tsconfig.json')) || Boolean(allDeps.typescript) || hasAnyExt(allFiles, ['.ts', '.tsx']);
-  const hasJsOrTs = hasTs || hasAnyExt(allFiles, ['.js', '.jsx', '.mjs', '.cjs']);
-  const tauriLibPath = path.join(root, 'src-tauri', 'src', 'lib.rs');
-  const hasTauri =
-    fs.existsSync(tauriLibPath) &&
-    fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
-  const hasRust = fs.existsSync(path.join(root, 'Cargo.toml')) || hasTauri || hasAnyExt(allFiles, ['.rs']);
-  const hasGo = fs.existsSync(path.join(root, 'go.mod')) || hasAnyExt(allFiles, ['.go']);
-  const hasPython =
-    fs.existsSync(path.join(root, 'pyproject.toml')) ||
-    fs.existsSync(path.join(root, 'requirements.txt')) ||
-    hasAnyExt(allFiles, ['.py']);
-  const hasJvm =
-    fs.existsSync(path.join(root, 'pom.xml')) ||
-    fs.existsSync(path.join(root, 'build.gradle')) ||
-    fs.existsSync(path.join(root, 'build.gradle.kts')) ||
-    hasAnyExt(allFiles, ['.java', '.kt']);
-  const hasKotlin = hasAnyExt(allFiles, ['.kt']);
-  const hasDotnet = hasRootFileWithSuffix(root, '.sln') || hasRootFileWithSuffix(root, '.csproj') || hasAnyExt(allFiles, ['.cs']);
-  const hasCpp = fs.existsSync(path.join(root, 'CMakeLists.txt')) || hasAnyExt(allFiles, ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
-  const hasPhp = fs.existsSync(path.join(root, 'composer.json')) || hasAnyExt(allFiles, ['.php']);
-  const hasRuby = fs.existsSync(path.join(root, 'Gemfile')) || hasAnyExt(allFiles, ['.rb']);
-  const hasMarkup = hasAnyExt(allFiles, [...MARKUP_EXTS]);
-  const hasCss = hasAnyExt(allFiles, ['.css', '.scss']);
+  for (const file of rawSizeFiles) {
+    const key = relPath(root, file);
+    const content = fs.readFileSync(file, 'utf8');
+    const directives = parseFileDirectives(content);
+    if (directives.ignoreFile) continue;
+    if (directives.maxLines) customLineCaps[key] = directives.maxLines;
+    const lines = content.split('\n').length;
+    allLineCounts[key] = lines;
+    const effDefault = directives.maxLines ?? defaultCapForFile(key, config.fileSize);
+    if (lines > effDefault) currentMaxLines[key] = lines;
 
-  const frontendSizeRoots = fs.existsSync(path.join(root, 'src', 'features'))
-    ? ['src/features']
-    : discoveredRoots.includes('src')
-      ? ['src']
-      : [];
-  const fileSizeRoots = [...new Set([...frontendSizeRoots, ...roots.filter(r => r !== 'src')])];
-  const effectiveSizeRoots = fileSizeRoots.length > 0 ? fileSizeRoots : roots;
-  const ctx = {
-    root, roots, frontendSizeRoots, effectiveSizeRoots,
-    hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs, hasRust,
-    hasGo, hasPython, hasJvm, hasKotlin, hasDotnet, hasCpp, hasPhp, hasRuby,
-  };
-  const patterns = [...buildWebAndRustPatterns(ctx), ...buildBackendPatterns(ctx)];
-
-  const stackTags = [
-    hasTailwind && 'tailwind',
-    hasTs && 'typescript',
-    hasMarkup && 'frontend-markup',
-    hasTauri && 'tauri',
-    hasRust && 'rust',
-    hasGo && 'go',
-    hasPython && 'python',
-    hasJvm && 'jvm',
-    hasKotlin && 'kotlin',
-    hasDotnet && 'dotnet',
-    hasCpp && 'c/c++',
-    hasPhp && 'php',
-    hasRuby && 'ruby',
-  ].filter(Boolean);
+    if (fnEnabled || complexityEnabled) {
+      const ext = path.extname(key);
+      const fns = scanFunctions(content, ext, directives);
+      fnsByFile[key] = fns;
+      const strippedLines = complexityEnabled && fns.length > 0 ? stripCodeByLine(content) : null;
+      for (const fn of fns) {
+        const fnKey = `${key}::${fn.name}`;
+        if (fnEnabled) {
+          const prev = allFnLengths[fnKey] ?? 0;
+          if (fn.lines > prev) {
+            allFnLengths[fnKey] = fn.lines;
+            if (fn.customCap) customFnCaps[fnKey] = fn.customCap;
+          }
+          const effFnCap = fn.customCap ?? fnDefaultCap;
+          if (fn.lines > effFnCap) {
+            currentMaxFnLines[fnKey] = Math.max(currentMaxFnLines[fnKey] ?? 0, fn.lines);
+          }
+        }
+        if (complexityEnabled && strippedLines) {
+          const comp = measureFunctionComplexity(strippedLines, fn, ext);
+          const compCapOverride = getFnComplexityCap(directives, fn.startLine);
+          if (comp.score >= (allComplexity[fnKey] ?? 0)) {
+            allComplexity[fnKey] = comp.score;
+            complexityMeta[fnKey] = comp;
+            if (compCapOverride) customComplexityCaps[fnKey] = compCapOverride;
+          }
+          const effCompCap = compCapOverride ?? compDefaultCap;
+          if (comp.score > effCompCap) {
+            currentMaxComplexity[fnKey] = Math.max(currentMaxComplexity[fnKey] ?? 0, comp.score);
+          }
+        }
+      }
+    }
+  }
 
   return {
-    stackTags,
-    config: {
-      version: 1,
-      engineGen: CURRENT_ENGINE_GEN,
-      roots,
-      extensions: DEFAULT_SOURCE_EXTS,
-      ignore: ['src-tauri/target', 'scripts'],
-      fileSize: {
-        defaultMaxLines: DEFAULT_MAX_LINES,
-        tierMaxLines: {
-          '.tsx': 450, '.jsx': 450, '.vue': 450, '.svelte': 450,
-          '.ts': 600, '.js': 600, '.mjs': 600,
-          '.rs': 900, '.go': 900, '.py': 900, '.java': 900, '.kt': 900, '.cs': 900, '.cpp': 900,
-        },
-        roots: effectiveSizeRoots,
-        exclude: DEFAULT_SIZE_EXCLUDES,
-        maxLines: {},
-      },
-      functionSize: {
-        enabled: true,
-        defaultMaxLines: DEFAULT_MAX_FN_LINES,
-        maxLines: {},
-      },
-      nestedButton: hasMarkup,
-      ...(hasTauri ? { tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', srcRoot: 'src', contractsFile: 'src/lib/contracts.ts' } } : {}),
-      patterns,
-      extraChecks: [],
-    },
+    fnsByFile,
+    allLineCounts,
+    customLineCaps,
+    currentMaxLines,
+    allFnLengths,
+    customFnCaps,
+    currentMaxFnLines,
+    allComplexity,
+    complexityMeta,
+    customComplexityCaps,
+    currentMaxComplexity,
   };
 }
 
@@ -855,44 +631,7 @@ export function measureConfig(root, config, filterRelSet = null) {
     return !filterRelSet || filterRelSet.has(key);
   });
 
-  const currentMaxLines = {};
-  const allLineCounts = {};
-  const customLineCaps = {};
-  const fnEnabled = config.functionSize?.enabled !== false;
-  const fnDefaultCap = config.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES;
-  const allFnLengths = {};
-  const currentMaxFnLines = {};
-  const customFnCaps = {};
-  const fnsByFile = {};
-
-  for (const file of rawSizeFiles) {
-    const key = relPath(root, file);
-    const content = fs.readFileSync(file, 'utf8');
-    const directives = parseFileDirectives(content);
-    if (directives.ignoreFile) continue;
-    if (directives.maxLines) customLineCaps[key] = directives.maxLines;
-    const lines = content.split('\n').length;
-    allLineCounts[key] = lines;
-    const effDefault = directives.maxLines ?? defaultCapForFile(key, config.fileSize);
-    if (lines > effDefault) currentMaxLines[key] = lines;
-
-    if (fnEnabled) {
-      const fns = scanFunctions(content, path.extname(key), directives);
-      fnsByFile[key] = fns;
-      for (const fn of fns) {
-        const fnKey = `${key}::${fn.name}`;
-        const prev = allFnLengths[fnKey] ?? 0;
-        if (fn.lines > prev) {
-          allFnLengths[fnKey] = fn.lines;
-          if (fn.customCap) customFnCaps[fnKey] = fn.customCap;
-        }
-        const effFnCap = fn.customCap ?? fnDefaultCap;
-        if (fn.lines > effFnCap) {
-          currentMaxFnLines[fnKey] = Math.max(currentMaxFnLines[fnKey] ?? 0, fn.lines);
-        }
-      }
-    }
-  }
+  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles);
 
   const allRoots = config.roots ?? ['.'];
   const allFiles = walkSourceFiles(root, allRoots, config.extensions ?? DEFAULT_SOURCE_EXTS, ignore).filter(file => {
@@ -939,13 +678,7 @@ export function measureConfig(root, config, filterRelSet = null) {
   return {
     sizeFiles: rawSizeFiles,
     allScannedFiles: allFiles,
-    fnsByFile,
-    allLineCounts,
-    customLineCaps,
-    currentMaxLines,
-    allFnLengths,
-    customFnCaps,
-    currentMaxFnLines,
+    ...sizeMetrics,
     nestedIssues,
     patternResults,
   };
@@ -957,6 +690,7 @@ export function initConfig(root) {
     const m = measureConfig(root, config);
     config.fileSize.maxLines = m.currentMaxLines;
     config.functionSize.maxLines = m.currentMaxFnLines;
+    if (config.complexity) config.complexity.maxScores = m.currentMaxComplexity;
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
     }
@@ -997,6 +731,31 @@ export function tightenConfig(root, options = {}) {
 
 export function updateConfig(root, options = {}) {
   return applyReconcileForProject(root, { mode: 'update' }, options);
+}
+
+function evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints) {
+  if (!config.complexity || config.complexity.enabled === false) return;
+  const compDefault = config.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY;
+  for (const [fnKey, score] of Object.entries(m.allComplexity ?? {})) {
+    const cap = m.customComplexityCaps?.[fnKey] ?? config.complexity.maxScores?.[fnKey] ?? compDefault;
+    if (score > cap) {
+      const meta = m.complexityMeta?.[fnKey];
+      const nestInfo = meta ? ` (maxNesting=${meta.maxNesting} at L${meta.deepestLine})` : '';
+      const advice =
+        'flatten nesting with early returns/guard clauses; do NOT split into single-use multi-param helpers ' +
+        "(or ask user for '// ratchet-max-complexity: <N>')";
+      errors.push(`[complexity] ${fnKey}: score=${score}${nestInfo} > cap ${cap} — ${advice}`);
+    } else if (config.complexity.maxScores?.[fnKey] && score < config.complexity.maxScores[fnKey] && !m.customComplexityCaps?.[fnKey]) {
+      tightenHints.push(`complexity ${fnKey} reduced to ${score} (watermark ${config.complexity.maxScores[fnKey]})`);
+    }
+  }
+  if (!filterRelSet) {
+    for (const [fnKey, prev] of Object.entries(config.complexity.maxScores ?? {})) {
+      if (!(fnKey in (m.allComplexity ?? {}))) {
+        tightenHints.push(`complexity ${fnKey} removed (watermark ${prev})`);
+      }
+    }
+  }
 }
 
 function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHints) {
@@ -1049,6 +808,52 @@ function runProjectExtraChecks(root, config, skipExtraChecks, errors) {
   }
 }
 
+function evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints) {
+  for (const [file, lines] of Object.entries(m.allLineCounts)) {
+    const tierCap = defaultCapForFile(file, config.fileSize);
+    const cap = m.customLineCaps?.[file] ?? config.fileSize?.maxLines?.[file] ?? tierCap;
+    if (lines > cap) {
+      const content = fs.readFileSync(path.join(root, file), 'utf8');
+      const hint = suggestFileSplit(file, content, path.extname(file), m.fnsByFile?.[file], cap);
+      const advice =
+        'extract only cohesive modules with narrow interfaces; do NOT create fragment helpers/part2 files — ' +
+        "ask user for '// ratchet-max-lines: <N>' if genuinely cohesive";
+      errors.push(`[file-size] ${file}: ${lines} lines > cap ${cap} lines (${advice})${hint ? `\n    ${hint}` : ''}`);
+    } else if (config.fileSize?.maxLines?.[file] && lines < config.fileSize.maxLines[file] && !m.customLineCaps?.[file]) {
+      tightenHints.push(`${file} reduced to ${lines} lines (watermark ${config.fileSize.maxLines[file]})`);
+    }
+  }
+  if (!filterRelSet) {
+    for (const [file, prev] of Object.entries(config.fileSize?.maxLines ?? {})) {
+      if (!(file in m.allLineCounts)) tightenHints.push(`${file} removed or exempt (watermark ${prev})`);
+    }
+  }
+
+  if (config.functionSize && config.functionSize.enabled !== false) {
+    const fnDefault = config.functionSize.defaultMaxLines ?? DEFAULT_MAX_FN_LINES;
+    for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
+      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? fnDefault;
+      if (lines > cap) {
+        const [relFile, fnName] = fnKey.split('::');
+        const content = fs.readFileSync(path.join(root, relFile), 'utf8');
+        const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
+        const fnHint = suggestFunctionSplit(content, fnObj);
+        const advice =
+          'split only meaningful sub-steps; do NOT create single-use multi-param helpers — ' +
+          "ask user for '// ratchet-max-fn-lines: <N>' if cohesive";
+        errors.push(`[function-size] ${fnKey}: ${lines} lines > cap ${cap} lines (${advice})${fnHint ? `\n    ${fnHint}` : ''}`);
+      } else if (config.functionSize.maxLines?.[fnKey] && lines < config.functionSize.maxLines[fnKey] && !m.customFnCaps?.[fnKey]) {
+        tightenHints.push(`fn ${fnKey} reduced to ${lines} lines (watermark ${config.functionSize.maxLines[fnKey]})`);
+      }
+    }
+    if (!filterRelSet) {
+      for (const [fnKey, prev] of Object.entries(config.functionSize.maxLines ?? {})) {
+        if (!(fnKey in m.allFnLengths)) tightenHints.push(`fn ${fnKey} removed (watermark ${prev})`);
+      }
+    }
+  }
+}
+
 export function runCheck(root, options = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
@@ -1076,53 +881,11 @@ export function runCheck(root, options = {}) {
   const errors = [];
   const tightenHints = [];
 
-  // 1. Tiered file line-count watermarks
-  for (const [file, lines] of Object.entries(m.allLineCounts)) {
-    const tierCap = defaultCapForFile(file, config.fileSize);
-    const cap = m.customLineCaps?.[file] ?? config.fileSize?.maxLines?.[file] ?? tierCap;
-    if (lines > cap) {
-      const content = fs.readFileSync(path.join(root, file), 'utf8');
-      const hint = suggestFileSplit(file, content, path.extname(file), m.fnsByFile?.[file], cap);
-      errors.push(
-        `[file-size] ${file}: ${lines} lines > cap ${cap} lines (extract focused modules, or add '// ratchet-max-lines: <N>' in the file header if genuinely cohesive)${hint ? `\n    ${hint}` : ''}`
-      );
-    } else if (config.fileSize?.maxLines?.[file] && lines < config.fileSize.maxLines[file] && !m.customLineCaps?.[file]) {
-      tightenHints.push(`${file} reduced to ${lines} lines (watermark ${config.fileSize.maxLines[file]})`);
-    }
-  }
-  if (!filterRelSet) {
-    for (const [file, prev] of Object.entries(config.fileSize?.maxLines ?? {})) {
-      if (!(file in m.allLineCounts)) {
-        tightenHints.push(`${file} removed or exempt (watermark ${prev})`);
-      }
-    }
-  }
+  // 1 & 2. Tiered file & function line-count watermarks
+  evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints);
 
-  // 2. Single-function length watermarks (only enforced when functionSize section is present in .ratchet.json)
-  if (config.functionSize && config.functionSize.enabled !== false) {
-    const fnDefault = config.functionSize.defaultMaxLines ?? DEFAULT_MAX_FN_LINES;
-    for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
-      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? fnDefault;
-      if (lines > cap) {
-        const [relFile, fnName] = fnKey.split('::');
-        const content = fs.readFileSync(path.join(root, relFile), 'utf8');
-        const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
-        const fnHint = suggestFunctionSplit(content, fnObj);
-        errors.push(
-          `[function-size] ${fnKey}: ${lines} lines > cap ${cap} lines (split into smaller helper functions, or add '// ratchet-max-fn-lines: <N>' above signature)${fnHint ? `\n    ${fnHint}` : ''}`
-        );
-      } else if (config.functionSize.maxLines?.[fnKey] && lines < config.functionSize.maxLines[fnKey] && !m.customFnCaps?.[fnKey]) {
-        tightenHints.push(`fn ${fnKey} reduced to ${lines} lines (watermark ${config.functionSize.maxLines[fnKey]})`);
-      }
-    }
-    if (!filterRelSet) {
-      for (const [fnKey, prev] of Object.entries(config.functionSize.maxLines ?? {})) {
-        if (!(fnKey in m.allFnLengths)) {
-          tightenHints.push(`fn ${fnKey} removed (watermark ${prev})`);
-        }
-      }
-    }
-  }
+  // 2b. Cognitive complexity watermarks
+  evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints);
 
   // 3. Anti-pattern ratchets
   evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHints);
@@ -1248,6 +1011,16 @@ function computeUpgradedConfig(root, config, options = {}) {
     upgradedFields.push('functionSize');
   }
 
+  const addedComplexity = !config.complexity;
+  if (addedComplexity) {
+    config.complexity = {
+      enabled: true,
+      defaultMaxScore: DEFAULT_MAX_COMPLEXITY,
+      maxScores: {},
+    };
+    upgradedFields.push('complexity');
+  }
+
   if (detected.nestedButton && config.nestedButton === undefined) {
     const probe = measureConfig(root, { ...config, nestedButton: true });
     if (probe.nestedIssues.length === 0) {
@@ -1294,6 +1067,7 @@ function computeUpgradedConfig(root, config, options = {}) {
       addedTierMaxLines,
       oldDefaultCap,
       addedFnSize,
+      addedComplexity,
       newlyAddedRuleIds,
       refreshDirectiveBudget,
     },

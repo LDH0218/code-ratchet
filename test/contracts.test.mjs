@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   initConfig,
+  measureFunctionComplexity,
   parseFileDirectives,
   parseRatchetConfig,
   reconcileBudgets,
@@ -186,8 +187,8 @@ test('Contract 2: single-source directive parser blocks string/template spoofing
     );
     assert.equal(runCheck(root).ok, false, 'Multiline template + inline string spoof must not bypass check');
 
-    // Attack 3: string spoofing ratchet-max-fn-lines above mega function
-    const mega = Array.from({ length: 130 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    // Attack 3: string spoofing ratchet-max-fn-lines above mega function (>160 default cap)
+    const mega = Array.from({ length: 170 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     fs.writeFileSync(
       path.join(root, 'src', 'a.ts'),
       `const fake = "ratchet-max-fn-lines: 999";\nexport function mega() {\n${mega}\n  return v0;\n}\n`
@@ -425,4 +426,116 @@ test('Contract 5: 10-harness single protocol table, loop guards, and Crash-Early
   // collectCandidateDirs ignores non-string junk in payload without crashing
   const dirs = collectCandidateDirs({ cwd: 123, workspacePaths: [null, '/tmp', 456] }, '/var');
   assert.deepEqual(dirs, [path.resolve('/tmp')]);
+});
+
+test('Contract 6: cognitive complexity scoring, anti-fragmentation, anti-gaming, and config validation', () => {
+  // 1. Config Crash Early on invalid complexity section
+  for (const bad of [
+    { complexity: { defaultMaxScore: 0 } },
+    { complexity: { enabled: 'yes' } },
+    { complexity: { maxScores: { 'src/a.ts::f': -3 } } },
+  ]) {
+    assert.throws(() => parseRatchetConfig(bad), err => err?.code === 'VALIDATION_ERROR');
+  }
+
+  // 2. Table-driven scoring: flat tables stay low; deep nesting spikes; early-return drops score; strings/comments ignored
+  const flatSwitchCases = Array.from({ length: 25 }, (_, i) => `    case 'k${i}': return ${i};`).join('\n');
+  const flatSwitchSrc = `export function route(k: string) {\n  switch (k) {\n${flatSwitchCases}\n    default: return -1;\n  }\n}\n`;
+
+  const deepNestedSrc = [
+    'export function tangled(users: any[]) {',
+    '  for (const u of users) {',
+    '    if (u.active) {',
+    '      for (const o of u.orders) {',
+    '        if (o.paid && o.verified || o.force) {',
+    '          if (o.amount > 0) {',
+    '            for (const item of o.items) {',
+    '              if (item.valid) { console.log(item); }',
+    '            }',
+    '          }',
+    '        }',
+    '      }',
+    '    }',
+    '  }',
+    '}',
+  ].join('\n');
+
+  const flattenedEarlyReturnSrc = [
+    'export function clean(users: any[]) {',
+    '  for (const u of users) {',
+    '    if (!u.active) continue;',
+    '    for (const o of u.orders) {',
+    '      if (!o.paid) continue;',
+    '      if (o.amount <= 0) continue;',
+    '      console.log(o);',
+    '    }',
+    '  }',
+    '}',
+  ].join('\n');
+
+  const stringNoiseSrc = [
+    'export function pureData() {',
+    '  const txt = "if (a) { for (b) { while (c) { if (d && e || f) {} } } }";',
+    '  // if (a) { for (b) { if (c) {} } }',
+    '  return { a: { b: { c: { d: txt } } } };',
+    '}',
+  ].join('\n');
+
+  const pyNestedSrc = [
+    'def py_deep(items):',
+    '    for x in items:',
+    '        if x > 0:',
+    '            for y in range(x):',
+    '                if y % 2 == 0 and x > 1 or y == 3:',
+    '                    return y',
+    '    return 0',
+  ].join('\n');
+
+  const flatScore = measureFunctionComplexity(flatSwitchSrc, { startLine: 1, lines: flatSwitchSrc.split('\n').length }, '.ts');
+  const deepScore = measureFunctionComplexity(deepNestedSrc, { startLine: 1, lines: deepNestedSrc.split('\n').length }, '.ts');
+  const cleanScore = measureFunctionComplexity(
+    flattenedEarlyReturnSrc,
+    { startLine: 1, lines: flattenedEarlyReturnSrc.split('\n').length },
+    '.ts'
+  );
+  const noiseScore = measureFunctionComplexity(stringNoiseSrc, { startLine: 1, lines: stringNoiseSrc.split('\n').length }, '.ts');
+  const pyScore = measureFunctionComplexity(pyNestedSrc, { startLine: 1, lines: pyNestedSrc.split('\n').length }, '.py');
+
+  assert.ok(flatScore.score <= 2, `Flat 25-case switch must stay low (got ${flatScore.score})`);
+  assert.ok(deepScore.score > 20 && deepScore.maxNesting >= 5, `Deep nesting must exceed 20 (got ${JSON.stringify(deepScore)})`);
+  assert.ok(cleanScore.score < deepScore.score / 2, `Early-return version (${cleanScore.score}) must score far lower than nested (${deepScore.score})`);
+  assert.equal(noiseScore.score, 0, 'Comments, strings, and nested object literals must score 0');
+  assert.ok(pyScore.score >= 10 && pyScore.maxNesting >= 4, `Python nesting must be scored (got ${JSON.stringify(pyScore)})`);
+
+  // 3. End-to-end ratchet + anti-gaming + explicit human blessing for ratchet-max-complexity
+  withTempDir(root => {
+    execFileSync('git', ['init'], { cwd: root, stdio: 'ignore' });
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'engine.ts'), 'export function ok() { return 1; }\n');
+    initConfig(root);
+    execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: root, stdio: 'ignore' });
+
+    // Adding a deeply nested function triggers [complexity] with early-return / anti-fragmentation guidance
+    fs.writeFileSync(path.join(root, 'src', 'engine.ts'), `${deepNestedSrc.replace(/: any\[\]/g, ': unknown[]')}\n`);
+    const failed = runCheck(root);
+    assert.equal(failed.ok, false);
+    const compErr = failed.errors.find(e => e.startsWith('[complexity] src/engine.ts::tangled'));
+    assert.ok(compErr, `Expected [complexity] error, got: ${failed.errors.join('; ')}`);
+    assert.match(compErr, /early return|guard/i);
+
+    // Sneaking // ratchet-max-complexity: 999 is blocked by [anti-gaming]
+    fs.writeFileSync(
+      path.join(root, 'src', 'engine.ts'),
+      `// ratchet-max-complexity: 999\n${deepNestedSrc.replace(/: any\[\]/g, ': unknown[]')}\n`
+    );
+    const cheat = runCheck(root);
+    assert.equal(cheat.ok, false);
+    assert.ok(cheat.errors.some(e => e.includes('[anti-gaming]') && e.includes('ratchet-max-complexity')));
+
+    // Human blessing via updateConfig authorizes the directive
+    updateConfig(root);
+    assert.equal(runCheck(root).ok, true);
+  });
 });

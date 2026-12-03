@@ -1,4 +1,5 @@
-export const DEFAULT_FN_MAX_LINES = 120;
+export const DEFAULT_FN_MAX_LINES = 160;
+export const DEFAULT_COMPLEXITY_MAX_SCORE = 20;
 
 export function makeContractError(code, message) {
   const err = new Error(message);
@@ -135,6 +136,19 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     }
     if (raw.functionSize.maxLines !== undefined) {
       assertIntMap(raw.functionSize.maxLines, `${sourceLabel}.functionSize.maxLines`, false);
+    }
+  }
+
+  if (raw.complexity !== undefined) {
+    assertPlainObject(raw.complexity, `${sourceLabel}.complexity`);
+    if (raw.complexity.enabled !== undefined && typeof raw.complexity.enabled !== 'boolean') {
+      throw makeContractError('VALIDATION_ERROR', `${sourceLabel}.complexity.enabled must be a boolean`);
+    }
+    if (raw.complexity.defaultMaxScore !== undefined) {
+      assertPositiveInt(raw.complexity.defaultMaxScore, `${sourceLabel}.complexity.defaultMaxScore`);
+    }
+    if (raw.complexity.maxScores !== undefined) {
+      assertIntMap(raw.complexity.maxScores, `${sourceLabel}.complexity.maxScores`, false);
     }
   }
 
@@ -304,6 +318,8 @@ export function parseFileDirectives(content) {
     maxLines: null,
     maxFnLines: [],
     maxFnCapByLine: new Map(),
+    maxComplexity: [],
+    maxComplexityByLine: new Map(),
     inlineIgnoresByLine: new Map(),
     inlineIgnores: 0,
     total: 0,
@@ -317,6 +333,8 @@ export function parseFileDirectives(content) {
   let maxLines = null;
   const maxFnLines = [];
   const maxFnCapByLine = new Map();
+  const maxComplexity = [];
+  const maxComplexityByLine = new Map();
   const inlineIgnoresByLine = new Map();
   let inlineIgnores = 0;
 
@@ -342,6 +360,14 @@ export function parseFileDirectives(content) {
       }
     }
 
+    for (const mComp of comment.matchAll(/\bratchet-max-complexity:\s*(\d+)/g)) {
+      const n = Number(mComp[1]);
+      if (n > 0) {
+        maxComplexity.push({ line: lineNum, value: n });
+        maxComplexityByLine.set(lineNum, Math.max(maxComplexityByLine.get(lineNum) ?? 0, n));
+      }
+    }
+
     for (const mIgn of comment.matchAll(/\bratchet-ignore(?!-file)(?::([A-Za-z0-9_-]+))?\b/g)) {
       inlineIgnores++;
       const ruleId = mIgn[1] ?? null;
@@ -356,8 +382,23 @@ export function parseFileDirectives(content) {
     }
   }
 
-  const total = (ignoreFile ? 1 : 0) + (maxLines !== null ? 1 : 0) + maxFnLines.length + inlineIgnores;
-  return { ignoreFile, maxLines, maxFnLines, maxFnCapByLine, inlineIgnoresByLine, inlineIgnores, total };
+  const total =
+    (ignoreFile ? 1 : 0) +
+    (maxLines !== null ? 1 : 0) +
+    maxFnLines.length +
+    maxComplexity.length +
+    inlineIgnores;
+  return {
+    ignoreFile,
+    maxLines,
+    maxFnLines,
+    maxFnCapByLine,
+    maxComplexity,
+    maxComplexityByLine,
+    inlineIgnoresByLine,
+    inlineIgnores,
+    total,
+  };
 }
 
 export function isLineIgnoredByDirective(directives, lineNumber, ruleId) {
@@ -371,6 +412,14 @@ export function getFnDirectiveCap(directives, fnStartLine) {
   if (!directives?.maxFnCapByLine?.size) return null;
   const same = directives.maxFnCapByLine.get(fnStartLine) ?? 0;
   const prev = directives.maxFnCapByLine.get(fnStartLine - 1) ?? 0;
+  const cap = Math.max(same, prev);
+  return cap > 0 ? cap : null;
+}
+
+export function getFnComplexityCap(directives, fnStartLine) {
+  if (!directives?.maxComplexityByLine?.size) return null;
+  const same = directives.maxComplexityByLine.get(fnStartLine) ?? 0;
+  const prev = directives.maxComplexityByLine.get(fnStartLine - 1) ?? 0;
   const cap = Math.max(same, prev);
   return cap > 0 ? cap : null;
 }
@@ -435,6 +484,25 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
       defaultMaxLines: next.functionSize?.defaultMaxLines ?? DEFAULT_FN_MAX_LINES,
       ...(next.functionSize ?? {}),
       maxLines: nextFnMax,
+    };
+  }
+
+  if (next.complexity && next.complexity.enabled !== false) {
+    const prevComp = next.complexity.maxScores ?? {};
+    const nextComp = reconcileKeyedWatermarks(
+      prevComp,
+      measurement.currentMaxComplexity ?? {},
+      'complexity',
+      {
+        acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedComplexity) || Boolean(policy.allowSizeRaise))),
+      },
+      changes
+    );
+    next.complexity = {
+      enabled: true,
+      defaultMaxScore: next.complexity.defaultMaxScore ?? DEFAULT_COMPLEXITY_MAX_SCORE,
+      ...next.complexity,
+      maxScores: nextComp,
     };
   }
 

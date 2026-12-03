@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  CURRENT_ENGINE_GEN,
   LOCK_NAME,
   defaultCapForFile,
   discoverRatchetProjects,
@@ -273,7 +274,7 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     initConfig(root);
     assert.equal(runCheck(root).ok, true);
 
-    const megaBody = Array.from({ length: 130 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const megaBody = Array.from({ length: 170 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     fs.writeFileSync(path.join(root, 'src', 'svc.ts'), `export function megaFn() {\n${megaBody}\n  return v0;\n}\n`);
     const res = runCheck(root);
     assert.equal(res.ok, false);
@@ -282,7 +283,7 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     // Function-level escape hatch allows intentional cohesive function
     fs.writeFileSync(
       path.join(root, 'src', 'svc.ts'),
-      `// ratchet-max-fn-lines: 160\nexport function megaFn() {\n${megaBody}\n  return v0;\n}\n`
+      `// ratchet-max-fn-lines: 200\nexport function megaFn() {\n${megaBody}\n  return v0;\n}\n`
     );
     assert.equal(runCheck(root).ok, true);
     assert.equal(scanFunctions('def py_fn():\n  a = 1\n  return a\n', '.py')[0].lines, 3);
@@ -706,7 +707,7 @@ test('Gate A: syncWorkspace (--link, copy & WIP-safe skipDirty) + Stop-hook lazy
     assert.ok(fs.lstatSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet')).isSymbolicLink());
 
     const upgradedLegacy = JSON.parse(fs.readFileSync(path.join(repoLegacy, '.ratchet.json'), 'utf8'));
-    assert.equal(upgradedLegacy.engineGen, 2);
+    assert.equal(upgradedLegacy.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(upgradedLegacy.patterns.find(p => p.id === 'ts-empty-catch').budget['src/index.ts'], 1);
     assert.equal(runCheck(repoLegacy).ok, true);
 
@@ -733,7 +734,7 @@ test('Gate A: syncWorkspace (--link, copy & WIP-safe skipDirty) + Stop-hook lazy
     assert.equal(hookOut.exitCode, 0);
     assert.equal(hookOut.stdout, '');
     const evolvedLazy = JSON.parse(fs.readFileSync(path.join(repoLazy, '.ratchet.json'), 'utf8'));
-    assert.equal(evolvedLazy.engineGen, 2);
+    assert.equal(evolvedLazy.engineGen, CURRENT_ENGINE_GEN);
     assert.ok(evolvedLazy.patterns.some(p => p.id === 'rust-silent-discard'));
     assert.deepEqual(evolvedLazy.patterns.find(p => p.id === 'rust-unwrap').budget, {});
 
@@ -783,11 +784,11 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     const megaPipeline = [
       'export function settleOrderPipeline(step: string) {',
       '  // 1. Validate cart payload',
-      mkLines('val', 45),
+      mkLines('val', 55),
       '  // 2. Reserve warehouse stock',
-      mkLines('res', 45),
+      mkLines('res', 55),
       '  // 3. Dispatch payment capture',
-      mkLines('pay', 45),
+      mkLines('pay', 55),
       '  return step;',
       '}',
     ].join('\n');

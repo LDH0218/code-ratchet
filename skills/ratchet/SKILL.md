@@ -32,7 +32,7 @@ Default subcommand when `/ratchet` has no arguments: `check` if `.ratchet.json` 
 
 ## Resolution & Escape Hatches
 
-Refactor bloated modules/functions (guided by the automatic `surgical split hint` cluster suggestions) or remove new anti-patterns by default, then re-run `check` (and `tighten` if improved). Uncommitted directive additions are blocked by `[anti-gaming]` against Git `HEAD`; only when the user explicitly approves an exemption for genuinely cohesive code, add the directive and run `update` to bless it:
+On `[complexity]` violations, flatten deep nesting with early returns / guard clauses first. On `[file-size]` / `[function-size]` violations, extract only cohesive modules with narrow interfaces (guided by `surgical split hint`)—**never** create single-use multi-param `helpers`/`part2` fragments just to satisfy a line count. If a module or flat table is genuinely cohesive, ask the user before adding an exemption. Uncommitted directive additions are blocked by `[anti-gaming]` against Git `HEAD`; only when the user explicitly approves, add the directive and run `update` to bless it:
 - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`
-- Above function signature: `// ratchet-max-fn-lines: <N>`
+- Above function signature: `// ratchet-max-fn-lines: <N>` or `// ratchet-max-complexity: <N>`
 - Single intentional line: `ratchet-ignore:<rule-id>` (or `ratchet-ignore`)
