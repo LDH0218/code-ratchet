@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseFileDirectives } from './contracts.mjs';
+import { stripCodeByLine } from './lexer.mjs';
 
 const JS_STOPWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'return',
@@ -14,13 +15,6 @@ const JS_STOPWORDS = new Set([
   'Error', 'JSON', 'Math', 'Date', 'RegExp', 'Buffer', 'console', 'process', 'fs', 'path',
 ]);
 
-function stripCommentsAndStrings(text) {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/(^|\s)\/\/.*$/gm, '$1 ')
-    .replace(/(^|\s)#.*$/gm, '$1 ')
-    .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, ' ');
-}
 
 export function extractDirectives(content) {
   const d = parseFileDirectives(content);
@@ -177,9 +171,10 @@ function suggestModuleName(fnNames, ext) {
 export function suggestFileSplit(relFile, content, ext, fns, cap) {
   if (!fns || fns.length < 2) return null;
   const allLines = content.split('\n');
+  const strippedLines = stripCodeByLine(content);
   const nodes = fns.map(fn => {
     const endLine = fn.startLine + fn.lines - 1;
-    const body = stripCommentsAndStrings(allLines.slice(fn.startLine - 1, endLine).join('\n'));
+    const body = strippedLines.slice(fn.startLine - 1, endLine).join('\n');
     return { ...fn, endLine, body, callees: new Set(), callers: new Set() };
   });
 

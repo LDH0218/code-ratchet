@@ -1,88 +1,9 @@
+import { stripCodeByLine } from './lexer.mjs';
+
+export { stripCodeByLine };
 export const DEFAULT_MAX_COMPLEXITY = 20;
 
 const NESTING_KEYWORDS = new Set(['if', 'for', 'while', 'do', 'switch', 'match', 'catch']);
-
-function findQuoteEnd(line, start, quote) {
-  for (let i = start + 1; i < line.length; i++) {
-    if (line[i] === '\\') {
-      i++;
-      continue;
-    }
-    if (line[i] === quote) return i;
-  }
-  return -1;
-}
-
-function advanceStrippedState(line, state) {
-  let out = '';
-  let i = 0;
-  while (i < line.length) {
-    if (state.inBlock) {
-      const end = line.indexOf('*/', i);
-      if (end === -1) break;
-      state.inBlock = false;
-      i = end + 2;
-      out += ' ';
-      continue;
-    }
-    if (state.tripleQuote) {
-      const end = line.indexOf(state.tripleQuote, i);
-      if (end === -1) break;
-      state.tripleQuote = null;
-      i = end + 3;
-      out += ' ';
-      continue;
-    }
-    if (state.inTick) {
-      if (line[i] === '\\') {
-        i += 2;
-        continue;
-      }
-      if (line[i] === '`') state.inTick = false;
-      i++;
-      out += ' ';
-      continue;
-    }
-    const ch = line[i];
-    const next = line[i + 1];
-    if ((ch === '"' || ch === "'") && line.slice(i, i + 3) === ch.repeat(3)) {
-      state.tripleQuote = ch.repeat(3);
-      i += 3;
-      out += ' ';
-      continue;
-    }
-    if (ch === '`') {
-      state.inTick = true;
-      i++;
-      out += ' ';
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      const close = findQuoteEnd(line, i, ch);
-      if (close !== -1) {
-        i = close + 1;
-        out += ' ';
-        continue;
-      }
-    }
-    if (ch === '/' && next === '*') {
-      state.inBlock = true;
-      i += 2;
-      out += ' ';
-      continue;
-    }
-    if ((ch === '/' && next === '/') || (ch === '#' && next !== '[')) break;
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-export function stripCodeByLine(content) {
-  const lines = content.split('\n');
-  const state = { inBlock: false, inTick: false, tripleQuote: null };
-  return lines.map(line => advanceStrippedState(line, state));
-}
 
 function scorePythonBoolOps(line) {
   let score = 0;
