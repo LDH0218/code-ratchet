@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { makeContractError } from './contracts.mjs';
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_PATH = path.join(PKG_ROOT, 'bin', 'code-ratchet.mjs');
@@ -18,6 +19,7 @@ const PLUGIN_COPY_SKIP = new Set([
   '.agents',
   'AGENTS.md',
   'CLAUDE.md',
+  'HANDOFF.md',
   '.ratchet.json',
   '.ratchet.json.lock',
 ]);
@@ -46,7 +48,11 @@ function readJsonSafe(filePath) {
   if (!fs.existsSync(filePath)) return {};
   const raw = fs.readFileSync(filePath, 'utf8').trim();
   if (!raw) return {};
-  return JSON.parse(raw);
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw makeContractError('VALIDATION_ERROR', `Invalid JSON in ${filePath}: ${err.message}`);
+  }
 }
 
 function writeJsonAtomic(filePath, obj) {
@@ -136,7 +142,16 @@ export const CodeRatchetPlugin = async ({ client, directory }) => {
       }
 
       const evolve = maybeAutoEvolveRepo(root);
-      const res = runCheck(root, { changedRelSet: changed });
+      let res;
+      try {
+        res = runCheck(root, { changedRelSet: changed });
+      } catch (err) {
+        if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
+          console.error('[code-ratchet] skipped: invalid .ratchet.json (' + err.message + ')');
+          return;
+        }
+        throw err;
+      }
       if (res.ok || res.skipped) {
         maybeAutoTightenAfterPass(root, res, evolve);
         retries.delete(sessionID);
@@ -504,7 +519,8 @@ export function uninstallCopilotRepoHook(repoRoot) {
 }
 
 export function installGitHook(repoRoot, options = {}) {
-  const binPath = options.binPath ?? BIN_PATH;
+  const home = options.homeDir ?? os.homedir();
+  const binPath = options.binPath ?? ensureManagedRuntime(home, options).binPath;
   const hooksDir = path.join(repoRoot, '.git', 'hooks');
   if (!fs.existsSync(path.join(repoRoot, '.git'))) {
     throw new Error(`Not a Git repository: ${repoRoot}`);
