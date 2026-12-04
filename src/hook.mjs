@@ -25,7 +25,6 @@ export {
   detectHarness,
   formatAllowResult,
   formatBlockResult,
-  runHookCliFast as runHookCli,
   shouldBypassHook,
 };
 
@@ -100,6 +99,4 @@ export function evaluateHookResult(rawStdin, options = {}) {
   return formatBlockResult(harness, reason);
 }
 
-export function evaluateHookPayload(rawStdin, options = {}) {
-  return evaluateHookResult(rawStdin, options).stdout;
-}
+

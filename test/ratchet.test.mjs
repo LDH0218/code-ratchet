@@ -9,7 +9,6 @@ import {
   CURRENT_ENGINE_GEN,
   LOCK_NAME,
   defaultCapForFile,
-  discoverRatchetProjects,
   initConfig,
   isSizeExemptPath,
   runCheck,
@@ -190,6 +189,11 @@ test('OpenCode native plugin prompts session on session.idle when regressions ex
     assert.equal(prompts.length, 2);
     assert.equal(prompts[0].path.id, 's1');
     assert.match(prompts[0].body.parts[0].text, /ts-explicit-any/);
+
+    // Corrupt .ratchet.json fails open without throwing or prompting
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), '{broken json');
+    await pluginInstance.event({ event: { type: 'session.idle', properties: { sessionID: 's2' } } });
+    assert.equal(prompts.length, 2);
   });
 });
 
@@ -231,7 +235,9 @@ test('installer idempotently installs and cleanly uninstalls all 9 global harnes
     fs.mkdirSync(repo, { recursive: true });
     execSync('git init', { cwd: repo, stdio: 'ignore' });
     installCopilotRepoHook(repo, { homeDir: fakeHome });
-    installGitHook(repo);
+    installGitHook(repo, { homeDir: fakeHome });
+    const gitHookBody = fs.readFileSync(path.join(repo, '.git', 'hooks', 'pre-commit'), 'utf8');
+    assert.ok(gitHookBody.includes('.code-ratchet'), 'Git hook must reference managed runtime');
     assert.ok(fs.existsSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json')));
     assert.ok(fs.existsSync(path.join(repo, '.github', 'prompts', 'ratchet.prompt.md')));
     assert.ok(fs.existsSync(path.join(repo, '.git', 'hooks', 'pre-commit')));
@@ -266,7 +272,7 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     assert.equal(isSizeExemptPath('api/service.pb.go'), true);
     assert.equal(isSizeExemptPath('src/features/chat.tsx'), false);
 
-    // 3. Function-size ratchet blocks newly added >120-line mega-functions
+    // 3. Function-size ratchet blocks newly added >160-line mega-functions
     fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src', 'svc.ts'), 'export function small() {\n  return 1;\n}\n');
@@ -368,7 +374,7 @@ test('rust-silent-discard, ts-empty-catch, and long-line rules freeze baselines 
   });
 });
 
-test('--json CLI output, boolean flag ordering, --dry-run tighten, and .ratchet.json.lock recovery work cleanly', () => {
+test('--json CLI output, boolean flag ordering, --readonly check, and .ratchet.json.lock recovery work cleanly', () => {
   const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
 
   // Boolean flags before positional dir must NOT swallow the directory
@@ -513,8 +519,6 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
       )
     );
 
-    const discovered = discoverRatchetProjects(workspace);
-    assert.equal(discovered.length, 2);
 
     // 1. upgradeConfig dryRun touches nothing on disk
     const beforeA = fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8');

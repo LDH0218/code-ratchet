@@ -223,10 +223,6 @@ function readValidatedConfig(cfgPath) {
   return parseRatchetConfig(raw, CONFIG_NAME);
 }
 
-export function parseHeaderDirectives(content) {
-  const d = parseFileDirectives(content);
-  return { ignoreFile: d.ignoreFile, customMaxLines: d.maxLines };
-}
 
 export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
   const normalized = `/${rel}`;
@@ -710,7 +706,7 @@ function applyReconcileForProject(root, policy, options = {}) {
   }
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
-    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found; run 'code-ratchet init' first`);
+    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found; run 'code-ratchet' first`);
   }
   const dryRun = Boolean(options.dryRun);
   const execute = () => {
@@ -934,46 +930,6 @@ export function runCheck(root, options = {}) {
   };
 }
 
-export const DISCOVERY_SKIP_DIRS = new Set([
-  ...IGNORED_DIRS,
-  'worktrees',
-  '.worktrees',
-  'resources',
-  '.code-ratchet',
-  '.gemini',
-  '.claude',
-  '.codex',
-]);
-
-export function discoverRatchetProjects(baseDir, options = {}) {
-  const maxDepth = options.maxDepth ?? 4;
-  if (!Number.isInteger(maxDepth) || maxDepth < 0) {
-    throw makeContractError('INVALID_ARGUMENT', `maxDepth must be a non-negative integer (got ${maxDepth})`);
-  }
-  const found = [];
-
-  function walk(dir, depth) {
-    if (depth > maxDepth || !fs.existsSync(dir)) return;
-    if (fs.existsSync(path.join(dir, CONFIG_NAME))) {
-      found.push(path.resolve(dir));
-    }
-    if (depth === maxDepth) return;
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (DISCOVERY_SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-      walk(path.join(dir, entry.name), depth + 1);
-    }
-  }
-
-  walk(path.resolve(baseDir), 0);
-  return [...new Set(found)].sort();
-}
 
 function computeUpgradedConfig(root, config, options = {}) {
   const { stackTags, config: detected } = detectProjectProfile(root);
