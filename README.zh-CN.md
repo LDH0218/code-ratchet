@@ -1,32 +1,54 @@
-# code-ratchet（代码棘轮）
+<div align="center">
+  <img src="./assets/logo.svg" alt="code-ratchet logo" width="68" height="68" />
+  <h1>code-ratchet（代码棘轮）</h1>
+  <p><strong>用 20 毫秒、零依赖的收工门禁，拦住 AI 把你的代码库越写越烂。</strong></p>
+  <p>
+    <a href="./README.md">English</a> ·
+    <a href="#三十秒上手">三十秒上手</a> ·
+    <a href="#拦什么垃圾">核心护栏</a> ·
+    <a href="#已适配的-ai-harness">支持工具</a> ·
+    <a href="#真实性能实测">性能实测</a>
+  </p>
+  <p><code>0 第三方依赖</code> · <code>Node ≥ 18</code> · <code>通吃 10+ AI Harness</code> · <code>MIT</code></p>
+</div>
 
-[English](./README.md) | 简体中文
+---
 
-**零依赖、全语言通用的 AI 编程质量棘轮与跨 Harness 收工门禁插件。**
+用 AI 写代码最怕的不是编译不过，而是**测试全绿、代码却在悄悄腐化**：往 1500 行老文件继续硬塞 300 行、重构完留下 0 引用死导出和 1 行兼容转发壳、换个变量名直接复制粘贴重复函数、偷懒塞 `// ... existing code ...` 占位符，甚至为了过检查偷偷往代码里塞 `// ignore` 注释。
 
-用 AI 写代码最头疼的不是它不会写，而是它为了图省事经常干这些事：
-- 往已经 1200 行的老文件里继续硬塞 300 行，造成改不动的巨石文件；
-- 随手糊 `text-[11px]`、`: any`、生产环境的 `.unwrap()` 或裸 `except:` 吞报错；
-- 写在 `CLAUDE.md` / `AGENTS.md` 里的软提示词一到上下文变长就被当耳旁风；而传统 Linter 往老项目里一放就报几百个红错，逼你停工返工。
+写在 `CLAUDE.md` / `AGENTS.md` 里的软约束，上下文一长就会被模型忘光；而把传统严格 Linter 直接套进老项目，瞬间爆出几百个历史红错，根本没法干活。
 
-**`code-ratchet` 用两个核心设计彻底治好这个痛点：**
-1. **老债原地免死，新债零容忍，收紧全自动**：首次运行 `code-ratchet` 自动将老文件行数、函数复杂度和历史坏味道拍照记入 `.ratchet.json`。老代码不动永远绿灯；新增坏味道或深嵌套当场拦截；工具升级或代码变干净后，下一次检查自动补齐新规则并把水位线永久往下锁死。
-2. **一套代码，通吃主流 AI Harness**：内置多协议原生适配器，完整支持 **Claude Code**、**Codex CLI**、**OpenCode**、**Cursor**、**Cline**、**GitHub Copilot / VS Code Agent**、**Windsurf**、**Antigravity** 以及 **Git `pre-commit`**（兼容 Aider 等终端工具），纯 Node 原生实现、**0 第三方依赖**、单次检查仅需约 **30 毫秒**。
+**每次 AI 改完代码准备收工，`code-ratchet` 通过原生 `Stop` Hook 毫秒级拦截，并把自带 `FIX:` 修法的报错直接打回让它当场改干净：**
+
+```text
+[code-ratchet] Blocked 5 new regression(s). Fix them before finishing:
+- [anti-gaming] src/billing.ts: unauthorized 'ratchet-ignore' added; fix root cause or run 'code-ratchet approve'
+- [placeholder] src/billing.ts: 1 > baseline 0 (L42 [lazy-omission-comment] // ... existing code ...) — FIX: replace stub with real implementation
+- [dead-exports] src/ledger.ts:18 'formatOldTelemetry' has 0 references anywhere — FIX: delete this dead export instead of leaving unused code
+- [thin-shim] src/routes.ts:64 'legacyChapterHref' forwards directly to imported 'dailyChapterHref' — FIX: Hard Cutover by migrating callers and deleting this shim
+- [duplicate-code] src/cart.ts:12::summarizeCart duplicates src/order.ts:15::computeDigest (12 lines, 63 tokens) — FIX: extract a shared helper
+```
+
+### 为什么用 `code-ratchet`？
+
+- **老债原地冻结，新债零容忍，变干净自动锁紧**：首次运行把存量超标文件、复杂函数、旧转发壳和重复代码拍快照记入 `.ratchet.json`。老代码不动永远绿灯；任何新增腐化当场打回；只要你清掉一点旧债，水位线自动永久往下压低。
+- **专治 AI 编程时代的新型“屎山”**：补齐传统 Linter 管不到的盲区——偷懒省略注释/空实现桩、重构死导出、还被老测试调着的 1 行透传壳、改名复制粘贴的重复函数，以及对比 Git `HEAD` 拦住 AI 自己偷加豁免注释作弊。
+- **零依赖一套通吃 10+ AI Harness**：原生适配 **Claude Code**、**Codex CLI**、**Antigravity**、**Cursor**、**OpenCode**、**Cline**、**Factory Droid**、**GitHub Copilot**、**Windsurf**、**AWS Kiro** 与 **Git `pre-commit`**，自带循环防呆，绝不卡死会话或无限烧额度。
 
 ---
 
 ## 三十秒上手
 
-### 1. 在电脑上安装插件（每台电脑只需跑一次）
+### 1. 本机安装钩子（每台电脑只需跑一次）
 
-**方式 A：一键通装本机所有已检测到的 AI 工具（推荐）**
 ```bash
+# 一键识别并挂载本机全部 AI 工具（自动持久化离线运行时到 ~/.code-ratchet/runtime）
 npx github:LDH0218/code-ratchet install
 npx github:LDH0218/code-ratchet status
 ```
-> 安装时会自动将零依赖运行时持久化到 `~/.code-ratchet/runtime/`，即便后续清理 npm 缓存或断网离线，钩子与 `/ratchet` 命令也永久秒开。
 
-**方式 B：通过 Codex / Claude 原生插件市场安装**
+或者通过 Codex / Claude 原生插件市场安装：
+
 ```bash
 # OpenAI Codex CLI / Codex App
 codex plugin marketplace add LDH0218/code-ratchet
@@ -37,85 +59,102 @@ codex plugin add ratchet@code-ratchet
 /plugin install ratchet@code-ratchet
 ```
 
-### 2. 在任意项目中开启保护（每个项目只需跑一次）
+### 2. 在项目里开启保护（每个仓库只需跑一次）
 
-直接在 **Codex**、**Claude Code**、**Cursor**、**OpenCode**、**Factory Droid**、**Windsurf**、**VS Code Copilot**、**Antigravity** 对话框里输入 **`/ratchet`**（或终端执行 `npx code-ratchet`）：
-- `/ratchet`（或 `code-ratchet check`）—— **唯一日常命令**：空仓自动初始化、工具升级自动补新规则、违规报错拦截、修完过关自动压低水位线
-- `/ratchet approve` —— 人工盖章放行：你亲手加了 `ratchet-*` 豁免注释或手改规则后，重新采样基线
-- `/ratchet status` —— 查看当前仓库健康度与本机各 Harness 挂载状态
+直接在 AI 对话框里敲 **`/ratchet`**（或终端执行 `npx code-ratchet`），把生成的 `.ratchet.json` 提交即可：
 
-生成 `.ratchet.json` 后即可全自动运行——每次 AI 改完代码准备收工时，若违规会自动把报错塞回给 AI 逼它当场拆文件、修干净再交差。**没有 `.ratchet.json` 的其他项目 25ms 内静默跳过，零打扰。**
+- **`/ratchet`**（`code-ratchet check`）—— 唯一日常命令：空仓自动初始化、插件升级自动补规则、违规打回、修完过关自动压低水位线。
+- **`/ratchet approve`** —— 人工盖章：你亲手加了 `ratchet-*` 豁免注释后，登记放行并重采基线。
+- **`/ratchet status`** —— 查看仓库健康度与本机各 Harness 挂载状态。
+
+> **零打扰**：没有 `.ratchet.json` 的其他仓库在 **< 5ms** 内静默跳过，绝不擅自写入任何文件。
 
 ---
 
-## 已适配的主流 Harness 列表
+## 拦什么垃圾？
 
-| Harness | 原生拦截机制 | `code-ratchet install` 挂载位置 | 打回返工协议 |
+### AI Anti-Slop 与结构棘轮（Stop Hook 被动实时拦截）
+
+| 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
+| :--- | :--- | :---: | :--- |
+| **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩函数 | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 工具函数 |
+| **`deadExports`** | 新增的全仓 0 引用 JS/TS 具名导出（引用扫描覆盖全仓含 `tests/` 与 `bin/`） | 自动冻结 | 自动豁免 Next.js 路由入口（`page.*`/`layout.*`/`route.*`/`middleware.*` 等）、`index.*`、`*.config.*`、`*.d.ts`、`bin/*` 与测试；仅本文件自用的多余 `export` 走 `[yellow-zone]` 提醒（配 `"mode": "strict"` 可硬拦） |
+| **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |
+| **`duplicateCode`** | 跨文件复制粘贴且改了函数名/局部变量的重复函数（Baker Type-2 归一化哈希） | 自动冻结 | 多语言通用（默认 `>= 10` 行、`>= 40` tokens）；借助 `.git/code-ratchet.cache.json` + 锚点词预筛，745 文件增量检查仅 **~5–22ms** |
+| **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
+| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **450 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py/.java/.kt/.cs/.cpp` **900 行**）、函数 **160 行**、认知复杂度 **20** | 自动冻结 | 超标时自动算局部调用图闭包给出 **`surgical split hint`** 拆分建议；自动豁免测试、DTO、Schema、迁移与生成代码 |
+| **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
+
+### 开箱自动识别的多语言反模式
+
+| 技术栈 | 自动开启的规则 |
+| :--- | :--- |
+| **TS / JS / React / Tailwind / Tauri** | `ts-explicit-any`（`: any` / `as any`）、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
+| **Rust** | 生产代码禁止新增 `.unwrap()` 与 `let _ = ...`（遇到 `#[cfg(test)]` / `#[cfg(all(test, ...))]` 自动停手） |
+| **Go** | 业务包禁止新增 `panic(`（豁免 `cmd/` 与 `_test.go`） |
+| **Python** | 禁止裸 `except:` 与无错误码的裸 `# type: ignore` |
+| **Java / Kotlin** | 禁止 `.printStackTrace()` 与 Kotlin `!!` 强行非空断言 |
+| **C# / C / C++ / PHP / Ruby** | 空 `catch {}`、`gets/strcpy/strcat/sprintf`、`var_dump/dd`、`binding.pry/debugger` |
+| **全语言通用** | `long-line` — 禁止新增 `> 160` 字符的单行逻辑压缩堆砌 |
+
+---
+
+## 和 ESLint / Oxlint / Knip 怎么配合？
+
+定位互补，各管一段：
+
+- **Oxlint / Biome / ESLint / Clippy / Ruff** → 管语法风格与单文件正确性。
+- **`code-ratchet`** → **20ms 级跨 Harness `Stop` Hook 贴身门禁**（棘轮冻结老债 + 占位符 / 死导出 / 1 行兼容壳 / 改名重复函数 / 反 AI 作弊）。
+- **Knip / 编译器全量审计** → 跑在 CI 或定期大扫除，深挖孤立死文件链与无用 npm 依赖。
+
+---
+
+## 已适配的 AI Harness
+
+| Harness | 原生机制 | `install` 挂载位置 | 打回返工协议 |
 | :--- | :--- | :--- | :--- |
 | **Claude Code** | `Stop` 钩子 / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
-| **Codex CLI** | `Stop` 钩子 | `~/.codex/config.toml` (`[[hooks.Stop]]`) | `{"decision":"block","reason":"..."}` |
-| **T3 Code / Botdeck 等编排台** | 穿透复用底层 CLI 钩子 (`--t3code`) | 自动同时配置 `~/.claude` + `~/.codex` | 子进程每轮收工自动拦截返工 |
-| **OpenCode** | 原生 JS 插件 (`session.idle`) | `~/.config/opencode/plugins/code-ratchet.mjs` | 调用 `client.session.prompt` 自动追问重修 |
-| **Factory Droid** | `Stop` 钩子 | `~/.factory/settings.json` (`hooks.Stop`) | `{"decision":"block","reason":"..."}` |
+| **Codex CLI** | `Stop` 钩子 / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
+| **Antigravity** | `Stop` 原生插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` 钩子 | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
-| **Cline** | `PreToolUse` (拦截 `attempt_completion`) | `~/Documents/Cline/Hooks/PreToolUse` | `{"cancel":true,"errorMessage":"..."}` |
-| **GitHub Copilot / VS Code** | 项目级 `Stop` 钩子 | `npx code-ratchet install --copilot .` | `exit 2` + `stderr` 自动打回 |
-| **Windsurf (Cascade)** | `pre_run_command` (守门 `git commit`) | `~/.codeium/windsurf/hooks.json` | `exit 2` + `stderr` (`show_output: true`) |
-| **AWS Kiro** | `Stop` 钩子 (`v1`) | `~/.kiro/hooks/code-ratchet.json` | `exit 2` + `stderr` |
-| **Antigravity** | `Stop` 钩子插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
-| **Git / Aider / Augment (通用兜底)** | `pre-commit` 钩子 | `npx code-ratchet install --git-hook .` | 非零退出码拦截脏提交 |
+| **OpenCode** | `session.idle` 插件 | `~/.config/opencode/plugins/code-ratchet.mjs` | `client.session.prompt(...)` |
+| **Factory Droid** | `Stop` 钩子 | `~/.factory/settings.json` | `{"decision":"block","reason":"..."}` |
+| **Cline** | `PreToolUse`（`attempt_completion`） | `~/Documents/Cline/Hooks/PreToolUse` | `{"cancel":true,"errorMessage":"..."}` |
+| **GitHub Copilot / VS Code** | 项目级 `Stop`（`--copilot`） | `.github/hooks/code-ratchet.json` | `exit 2` + `stderr` |
+| **Windsurf (Cascade)** | `pre_run_command`（`git commit`） | `~/.codeium/windsurf/hooks.json` | `exit 2` + `stderr` |
+| **AWS Kiro** | `Stop` 钩子（`v1`） | `~/.kiro/hooks/code-ratchet.json` | `exit 2` + `stderr` |
+| **T3 Code / 编排台** | 复用底层 Claude + Codex（`--t3code`） | `~/.claude` + `~/.codex` | 子进程自动继承 |
+| **Git / Aider / Augment** | `pre-commit`（`--git-hook`） | `.git/hooks/pre-commit` | 非零退出码拦截 |
 
 ---
 
-## 开箱自动识别的前后端语言规则
+## 真实性能实测
 
-首次运行 `code-ratchet`（`check`）会自动扫描 `src`、`src-tauri/src`、`crates`、`internal`、`cmd`、`pkg`、`backend`、`server`、`services` 等前后端目录：
+纯 Node.js ESM 零依赖实现，被动 `Stop` Hook 默认走 `changedOnly` 增量检查 + 共享 `lexCache` + 锚点词预筛 + `.git/code-ratchet.cache.json`（`mtime + size`）本地索引：
 
-- **前紧后松，按职责分级（`tierMaxLines`）**：UI 界面组件（`.tsx/.jsx/.vue/.svelte`）严卡 **450 行**；通用脚本与样式（`.ts/.js/.css`）**600 行**；后端核心引擎与状态机（`.rs/.go/.py/.java/.kt/.cs/.cpp`）放宽到 **900 行**。
-- **认知复杂度 + 函数长度双棘轮（`complexity`, `functionSize`）**：按控制流嵌套深度打分（默认上限 **20**），平铺配置表/大 `switch` 零误伤，深层嵌套屎山当场拦截并提示用早返回（early return）拉平；函数行数上限放宽至 **160 行**并禁止 AI 为了凑行数造 `helpers`/`part2` 假拆分。
-- **测试、DTO、生成代码自动免检**：全语言单测文件、纯数据结构定义（`dto.rs`、`contracts.ts`、`schema.ts`）、数据库迁移与自动生成代码（`*.gen.*`、`*.pb.*`）默认豁免体积限制。
-- **手术刀级拆分导航 & 90% 黄灯早鸟预警**：文件或函数超标时自动分析局部调用图闭包，直接指出耦合度最低、最适合独立抽离的函数簇与行号区间（`surgical split hint`）；接近上限 90% 时提前亮黄灯提醒。
-- **反 AI 作弊守卫（`[anti-gaming]`）与受控特批口子**：对比 Git `HEAD` 自动拦截 AI 偷偷塞入 `// ratchet-max-lines: 9999`、`// ratchet-max-complexity: 999` 或 `ratchet-ignore` 逃避检查的行为；若确属人类认可的高内聚特例，执行 `code-ratchet approve` 即可登记放行。
-- **重构防留垃圾双棘轮（`deadExports`, `thinShim`）**：
-  - `deadExports`：Stop Hook 毫秒级增量拦截新增的全仓 0 引用 JS/TS 具名导出（引用扫描覆盖全仓含 `tests/` 与 `bin/`），自动豁免 Next.js 等框架入口（`page.*`、`layout.*`、`route.*`、`middleware.*` 等）、`index.*` 桶文件、`*.config.*`、`bin/*`、`*.d.ts` 与测试文件；老仓存量自动冻结进 `.ratchet.json` 水位线，清理后自动收紧；仅本文件内部使用的多余 `export` 默认走 `[yellow-zone]` 提醒（配 `"mode": "strict"` 可切全量硬拦）。
-  - `thinShim`：精准识别并硬拦截新增的跨仓内模块 1 行纯形参透传转发壳（`export function oldFn(a) { return importedNewFn(a); }`，自动冻结老仓存量、清理自动收紧，排除第三方库/`node:` 包装与 DI 注入；支持设为 `"warn"`/`"off"` 或行内 `// ratchet-ignore:thin-shim` 豁免）。
-- **反偷懒占位符 & 重复逻辑检测（`placeholder`, `duplicateCode`）**：
-  - `placeholder`：硬拦截 AI 偷懒留下的省略注释（`// ... existing code ...`、`/* ... rest of ... */`）、`throw new Error("TODO / not implemented")`、Rust `todo!()` / `unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")` 及空导出桩函数（老仓基线自动冻结、清理即收紧）。
-  - `duplicateCode`：跨语言 Type-2 重复函数检测（参数化局部变量归一化哈希 + `.git/code-ratchet.cache.json` 增量索引与锚点词预筛），即使 AI 复制粘贴后改了函数名和局部变量名也能在 Stop Hook 毫秒级拦截（老仓存量重复对自动冻结，去重即自动收紧；支持设为 `"warn"`/`"off"`）。
-- **前端 / TS / CSS / Tailwind / Tauri**：禁止新增 `: any` / `as any`、禁止空 `catch {}` 或静默 `.catch(() => {})`、禁止新增 Tailwind 任意像素魔法值（自动提示项目 CSS Token；非 Tailwind 项目自动拦截新增 `!important`）、禁止 `<button>` 非法嵌套、Tauri 前后端 IPC 命令双向对账。
-- **Rust**：禁止在生产代码新增 `.unwrap()` 与静默丢弃结果的 `let _ = ...`（遇到 `#[cfg(test)]` 或 `#[cfg(all(test, ...))]` 自动停手，绝不误伤单测）。
-- **Go**：禁止在非 `cmd/` 业务包新增 `panic(`。
-- **Python**：禁止新增裸 `except:` 吞异常与无错误码的裸 `# type: ignore`。
-- **Java / Kotlin**：禁止新增 `.printStackTrace()` 与 Kotlin `!!` 强行非空断言。
-- **C# / .NET**：禁止新增空 `catch {}` 块。
-- **C / C++**：禁止新增 `gets / strcpy / strcat / sprintf` 高危调用。
-- **PHP / Ruby**：禁止遗留 `var_dump / dd`、`binding.pry / debugger` 调试代码。
-- **跨语言超长单行拦截（`long-line`）**：禁止新增超过 160 字符的单行逻辑堆砌（注释、测试与生成代码自动豁免）。
-
-- **按后缀过滤的自定义门禁（`extraChecks`）**：支持为项目自定义命令（如 `cargo fmt --check`）配置 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时不白启后端工具链。
+| 实测场景（Apple Silicon） | 纯引擎耗时 | 备注 |
+| :--- | :---: | :--- |
+| 未开启 `.ratchet.json` 的仓库跳过 | **0.01 ms** | 相对裸 Node 启动净开销 `< 5 ms` |
+| 40 文件增量 SLA 基准（`npm run check:sla`） | **~2.6 ms** | CI 强门禁红线 `< 10 ms` |
+| 228 文件 Rust + React 仓库（Stop Hook 改 1 文件） | **~16 ms** | 全部 Anti-Slop 硬门禁全开 |
+| 745 文件 Next.js/TS 仓库（Stop Hook 改 1 文件） | **~22 ms** | `.git/` 热缓存（无缓存冷跑锚点预筛 **~31 ms**） |
 
 ---
 
-## 常用命令（仅 5 个）
+## 常用命令 & 特批豁免
 
 ```bash
-npx code-ratchet [check] [dir] [--changed] [--readonly] [--verbose] [--out <file>]
-             # 唯一日常命令：检查报错；空仓自动初始化、升级自动补规则、过关自动收紧（--readonly 或 CI 只读）
-npx code-ratchet approve [dir] [--dry-run]   # 人工盖章：批准手动添加的豁免注释并重采基线
-npx code-ratchet status [dir] [--repo-only]  # 查看仓库健康度与本机各 Harness 挂载状态
-npx code-ratchet install [--link] [--all]    # 一键安装/刷新本机 AI 钩子（--link 软链源码）
-npx code-ratchet uninstall --all             # 一键干净卸载所有已挂载钩子
+code-ratchet [check] [dir] [--changed] [--readonly] [--verbose] [--json] [--out <file>]
+code-ratchet approve [dir] [--dry-run] [--json]
+code-ratchet status [dir] [--repo-only] [--json]
+code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
+code-ratchet uninstall [--all | ...]
 ```
 
-单行豁免：若某一行确实需要特殊写法，在该行注释里加上 `ratchet-ignore`（或 `ratchet-ignore:<规则ID>`）即可精准放行。
-
-## 性能实测
-
-纯 Node.js ESM 零依赖实现，被动 `Stop` Hook 默认走增量 `changedOnly` + 共享 `lexCache` + 锚点词预筛 + `.git/code-ratchet.cache.json`（`mtime + size`）本地索引：
-- 未开启 `.ratchet.json` 的项目跳过：净开销 **< 5ms**（进程内 `0.01ms`）
-- 40 文件增量 SLA 基准：纯引擎 **~2.6ms**（红线 `< 10ms`）
-- 228 文件 Rust + React 仓库 Stop Hook 全护栏增量检查：纯引擎 **~16ms**
-- 745 文件 Next.js/TS 仓库 Stop Hook 全护栏增量检查：热缓存 **~22ms**（冷启锚点预筛 **~31ms**）
+确属人工认可的合理特例，在代码里加上豁免注释并运行 `code-ratchet approve` 即可登记放行：
+- 文件头前 10 行：`// ratchet-max-lines: <N>` 或 `// ratchet-ignore-file`
+- 函数签名上方：`// ratchet-max-fn-lines: <N>` 或 `// ratchet-max-complexity: <N>`
+- 单行精准豁免：`// ratchet-ignore:<规则ID>`（如 `dead-exports`、`thin-shim`、`placeholder`、`duplicate-code`）或 `// ratchet-ignore`
 
 ## 开源协议
 
