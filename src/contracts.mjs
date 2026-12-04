@@ -1,5 +1,6 @@
-export const DEFAULT_FN_MAX_LINES = 160;
-export const DEFAULT_COMPLEXITY_MAX_SCORE = 20;
+import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
+
+const DEFAULT_FN_MAX_LINES = 160;
 
 export function makeContractError(code, message) {
   const err = new Error(message);
@@ -112,6 +113,29 @@ function validateExtraChecks(extraChecks, prefix) {
   }
 }
 
+const DIRECTIVE_INT_KEYS = [
+  'maxLines',
+  'maxFnCap',
+  'fnCount',
+  'maxComplexityCap',
+  'complexityCount',
+  'inlineIgnores',
+];
+
+function validateDirectiveBudget(directiveBudget, prefix) {
+  assertPlainObject(directiveBudget, `${prefix}.directiveBudget`);
+  for (const [file, entry] of Object.entries(directiveBudget)) {
+    const label = `${prefix}.directiveBudget["${file}"]`;
+    assertPlainObject(entry, label);
+    if (entry.ignoreFile !== undefined && typeof entry.ignoreFile !== 'boolean') {
+      throw makeContractError('VALIDATION_ERROR', `${label}.ignoreFile must be a boolean`);
+    }
+    for (const k of DIRECTIVE_INT_KEYS) {
+      if (entry[k] !== undefined) assertPositiveInt(entry[k], `${label}.${k}`);
+    }
+  }
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -184,10 +208,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   }
 
   if (raw.directiveBudget !== undefined) {
-    assertPlainObject(raw.directiveBudget, `${sourceLabel}.directiveBudget`);
-    for (const [file, entry] of Object.entries(raw.directiveBudget)) {
-      assertPlainObject(entry, `${sourceLabel}.directiveBudget["${file}"]`);
-    }
+    validateDirectiveBudget(raw.directiveBudget, sourceLabel);
   }
 
   return raw;
@@ -500,7 +521,7 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
     );
     next.complexity = {
       enabled: true,
-      defaultMaxScore: next.complexity.defaultMaxScore ?? DEFAULT_COMPLEXITY_MAX_SCORE,
+      defaultMaxScore: next.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY,
       ...next.complexity,
       maxScores: nextComp,
     };

@@ -82,6 +82,9 @@ test('Contract 1: parseRatchetConfig (Crash Early), Tauri IPC non-silent check, 
     { name: 'negative budget count', raw: { patterns: [{ id: 'x', pattern: 'a', budget: { 'a.ts': -1 } }] }, match: /budget/i },
     { name: 'extraCheck missing command', raw: { extraChecks: [{ name: 'empty' }] }, match: /extraChecks\[0\]\.command/i },
     { name: 'tauriIpc non-string rustEntry', raw: { tauriIpc: { rustEntry: '' } }, match: /tauriIpc\.rustEntry/i },
+    { name: 'directiveBudget non-int maxLines', raw: { directiveBudget: { 'src/a.ts': { maxLines: '999' } } }, match: /directiveBudget.*maxLines/i },
+    { name: 'directiveBudget negative inlineIgnores', raw: { directiveBudget: { 'src/a.ts': { inlineIgnores: -1 } } }, match: /directiveBudget.*inlineIgnores/i },
+    { name: 'directiveBudget non-bool ignoreFile', raw: { directiveBudget: { 'src/a.ts': { ignoreFile: 'yes' } } }, match: /directiveBudget.*ignoreFile/i },
   ];
 
   for (const tc of invalidCases) {
@@ -109,6 +112,30 @@ test('Contract 1: parseRatchetConfig (Crash Early), Tauri IPC non-silent check, 
     const res = runCheck(root);
     assert.equal(res.ok, false);
     assert.ok(res.errors.some(e => e.includes('[tauri-ipc]') && e.includes('missing.rs')));
+
+    // Explicit contractsFile missing must also fail loudly (symmetric with rustEntry)
+    fs.mkdirSync(path.join(root, 'src-tauri', 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'src-tauri', 'src', 'lib.rs'),
+      'fn run() { tauri::generate_handler![ping]; }\n'
+    );
+    fs.writeFileSync(
+      path.join(root, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        roots: ['src'],
+        extensions: ['.ts'],
+        tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', contractsFile: 'src/lib/missing-contracts.ts', srcRoot: 'src' },
+        patterns: [],
+      })
+    );
+    const res2 = runCheck(root);
+    assert.equal(res2.ok, false);
+    assert.ok(res2.errors.some(e => e.includes('[tauri-ipc]') && e.includes('missing-contracts.ts')));
+
+    // Corrupt package.json must throw structured VALIDATION_ERROR during initConfig
+    fs.writeFileSync(path.join(root, 'package.json'), '{bad json');
+    assert.throws(() => initConfig(root), err => err?.code === 'VALIDATION_ERROR' && /package\.json/i.test(err.message));
   });
 
   // Stop-Hook fail-open on corrupt .ratchet.json: exitCode 0 + valid allow stdout + diagnostic on stderr
@@ -349,6 +376,15 @@ test('Contract 4: minimalist 5-command CLI strict validation & auto-evolve/auto-
     );
     assert.equal(realApprove.dryRun, false);
     assert.equal(runCheck(root).ok, true);
+
+    // 6. uninstall --t3code removes only claude & codex without touching other harnesses
+    const fakeHome = path.join(root, 'home');
+    const env = { ...process.env, HOME: fakeHome };
+    execFileSync(process.execPath, [CLI_PATH, 'install', '--claude', '--codex', '--cursor'], { env, stdio: 'ignore' });
+    execFileSync(process.execPath, [CLI_PATH, 'uninstall', '--t3code'], { env, stdio: 'ignore' });
+    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')), false);
+    assert.equal(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'ratchet', 'SKILL.md')), false);
+    assert.equal(fs.existsSync(path.join(fakeHome, '.cursor', 'commands', 'ratchet.md')), true);
   });
 });
 

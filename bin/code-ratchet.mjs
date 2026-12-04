@@ -173,6 +173,16 @@ function resolveGlobalTargets(positional, flags, globalHarnesses, detectInstalle
   return [...chosen];
 }
 
+function resolveUninstallTargets(positional, flags, globalHarnesses) {
+  const chosen = new Set(globalHarnesses.filter(name => flags[name] || positional.includes(name)));
+  if (flags.t3code || positional.includes('t3code')) {
+    chosen.add('claude');
+    chosen.add('codex');
+  }
+  if (chosen.size > 0) return [...chosen];
+  return flags.all || (!flags['git-hook'] && !flags.copilot) ? globalHarnesses : [];
+}
+
 function formatChangeLine(change) {
   const label = change.kind === 'pattern' ? `${change.ruleId} · ${change.key}` : `[${change.kind}] ${change.key}`;
   const from = change.from ?? 'none';
@@ -335,7 +345,9 @@ async function handleInstallUninstall(cmd, positional, flags) {
     return;
   }
 
-  const repoArg = positional.find(p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot');
+  const repoArg = positional.find(
+    p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot' && p !== 't3code'
+  );
   const repo = path.resolve(repoArg ?? process.cwd());
   if (flags['git-hook']) {
     const res = uninstallGitHook(repo);
@@ -345,8 +357,7 @@ async function handleInstallUninstall(cmd, positional, flags) {
     const res = uninstallCopilotRepoHook(repo);
     if (res.removed) console.log(`[code-ratchet] Removed Copilot Stop hook (${res.path})`);
   }
-  const explicit = GLOBAL_HARNESSES.filter(name => flags[name] || positional.includes(name));
-  const list = explicit.length > 0 ? explicit : flags.all || (!flags['git-hook'] && !flags.copilot) ? GLOBAL_HARNESSES : [];
+  const list = resolveUninstallTargets(positional, flags, GLOBAL_HARNESSES);
   for (const target of list) {
     const res = uninstallHarness(target);
     if (res.removed) console.log(`[code-ratchet] Uninstalled ${res.target} hook (${res.path})`);

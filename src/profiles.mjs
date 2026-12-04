@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { makeContractError } from './contracts.mjs';
 
 function hasAnyExt(files, exts) {
   const set = new Set(exts);
@@ -230,12 +231,21 @@ function buildBackendPatterns(ctx, maxLineChars) {
   return patterns;
 }
 
+function readPackageJsonSafe(root) {
+  const pkgPath = path.join(root, 'package.json');
+  if (!fs.existsSync(pkgPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  } catch (err) {
+    throw makeContractError('VALIDATION_ERROR', `Invalid JSON in package.json: ${err.message}`);
+  }
+}
+
 export function detectProjectProfileWithDeps(root, deps) {
   const { walkSourceFiles, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES, MARKUP_EXTS } = deps;
   const { DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_LINE_CHARS } = deps;
 
-  const pkgPath = path.join(root, 'package.json');
-  const pkg = fs.existsSync(pkgPath) ? JSON.parse(fs.readFileSync(pkgPath, 'utf8')) : null;
+  const pkg = readPackageJsonSafe(root);
   const allDeps = { ...(pkg?.dependencies ?? {}), ...(pkg?.devDependencies ?? {}) };
 
   const candidateDirs = [

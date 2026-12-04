@@ -18,26 +18,24 @@ function parseRustHandlers(libRs) {
   return names;
 }
 
+const COMMAND_MAP_RE = /export\s+(?:interface\s+CommandMap|type\s+CommandMap\s*=)\s*\{/;
+
 function parseContractCommands(contractsTs) {
-  const start = contractsTs.indexOf('export interface CommandMap {');
-  if (start === -1) return new Set();
-  let braceDepth = 0;
-  let bodyStart = -1;
+  const hdr = contractsTs.match(COMMAND_MAP_RE);
+  if (!hdr) return new Set();
+  const bodyStart = hdr.index + hdr[0].length;
+  let braceDepth = 1;
   let bodyEnd = -1;
-  for (let i = start; i < contractsTs.length; i++) {
+  for (let i = bodyStart; i < contractsTs.length; i++) {
     const ch = contractsTs[i];
-    if (ch === '{') {
-      if (braceDepth === 0) bodyStart = i + 1;
-      braceDepth++;
-    } else if (ch === '}') {
-      braceDepth--;
-      if (braceDepth === 0) {
-        bodyEnd = i;
-        break;
-      }
+    if (ch === '{') braceDepth++;
+    else if (ch === '}') braceDepth--;
+    if (braceDepth === 0) {
+      bodyEnd = i;
+      break;
     }
   }
-  if (bodyStart === -1 || bodyEnd === -1) return new Set();
+  if (bodyEnd === -1) return new Set();
   const body = contractsTs.slice(bodyStart, bodyEnd);
   const names = new Set();
   let depth = 0;
@@ -66,7 +64,11 @@ export function checkTauriIpcWithHelpers(root, cfg, walkSourceFilesFn, relPathFn
     return { errors: [`[tauri-ipc] no tauri::generate_handler![...] block found in ${entryLabel}`], count: 0 };
   }
 
-  const contractsFile = path.resolve(root, cfg.contractsFile ?? 'src/lib/contracts.ts');
+  const contractsRel = cfg.contractsFile ?? 'src/lib/contracts.ts';
+  const contractsFile = path.resolve(root, contractsRel);
+  if (cfg.contractsFile && !fs.existsSync(contractsFile)) {
+    return { errors: [`[tauri-ipc] configured contractsFile not found: ${contractsRel}`], count: rustCommands.size };
+  }
   const contractCommands = fs.existsSync(contractsFile)
     ? parseContractCommands(fs.readFileSync(contractsFile, 'utf8'))
     : new Set();
