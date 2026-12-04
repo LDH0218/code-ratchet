@@ -103,6 +103,8 @@ codex plugin add ratchet@code-ratchet
 
 `code-ratchet` 与编译级工具定位互补：**Oxlint / Biome / Ruff / Clippy** 管语法与单文件正确性，**`code-ratchet`** 当 20ms 跨 Harness 的 `Stop` Hook 贴身门禁，**Knip / CI** 做定期全图死文件与依赖审计：
 
+![主动 vs 被动护栏边界与工具链分工](./assets/workflow-layers.zh-CN.svg)
+
 | 能力 | **code-ratchet** | **slopguard** | **aislop** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | 零依赖（0 npm / 无外部二进制） | **✔** | ✔ | ✖ | ✖ | ✖ | ✖ |
@@ -139,7 +141,7 @@ codex plugin add ratchet@code-ratchet
 
 纯 Node.js ESM 零依赖实现，被动 `Stop` Hook 默认走 `changedOnly` 增量检查 + 共享 `lexCache` + 锚点词预筛 + `.git/code-ratchet.cache.json`（`mtime + size`）本地索引：
 
-![Real-World Stop-Hook Performance](./assets/benchmark-perf.svg)
+![真实仓库 Stop-Hook 性能实测](./assets/benchmark-perf.zh-CN.svg)
 
 | 实测场景（Apple Silicon） | 纯引擎耗时 | 备注 |
 | :--- | :---: | :--- |

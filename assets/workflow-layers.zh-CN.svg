@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 436" width="960" height="436" fill="none">
+  <title>主动与被动护栏边界及工具链分工对比</title>
+  <defs>
+    <linearGradient id="ratchetGlow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.03"/>
+    </linearGradient>
+    <marker id="arrGray" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#52525B"/>
+    </marker>
+    <marker id="arrEmerald" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#10B981"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="2" y="2" width="956" height="432" rx="18" fill="#111114" stroke="#27272A" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#FAFAFA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="18" font-weight="700">主动 vs 被动护栏边界 &amp; 工具链分工</text>
+  <text x="32" y="61" fill="#A1A1AA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12.5">哪些门禁每轮 AI 对话自动静默执行，哪些严格留给人类手动命令或 CI 深度扫除</text>
+
+  <!-- Top Band Labels -->
+  <rect x="28" y="78" width="466" height="24" rx="6" fill="#064E3B" fill-opacity="0.45" stroke="#10B981" stroke-opacity="0.45"/>
+  <text x="261" y="94" fill="#6EE7B7" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11" font-weight="700" text-anchor="middle" letter-spacing="0.4">被动护栏 · 自动执行（每轮 AI 静默拦截，零心智负担）</text>
+
+  <rect x="514" y="78" width="418" height="24" rx="6" fill="#1E1B4B" fill-opacity="0.55" stroke="#6366F1" stroke-opacity="0.45"/>
+  <text x="723" y="94" fill="#A5B4FC" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11" font-weight="700" text-anchor="middle" letter-spacing="0.4">主动控制 · 显式人工命令 &amp; CI 深度审计</text>
+
+  <!-- Vertical Boundary Divider -->
+  <line x1="504" y1="78" x2="504" y2="394" stroke="#3F3F46" stroke-width="1.5" stroke-dasharray="5 5"/>
+
+  <!-- STAGE 1: IDE / Single-File Linter -->
+  <rect x="28" y="114" width="188" height="248" rx="12" fill="#18181B" stroke="#27272A" stroke-width="1.5"/>
+  <rect x="42" y="128" width="102" height="20" rx="5" fill="#27272A"/>
+  <text x="93" y="142" fill="#D4D4D8" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">1 · 编码瞬间</text>
+  <text x="42" y="172" fill="#FAFAFA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="14" font-weight="700">Oxlint / Biome</text>
+  <text x="42" y="190" fill="#A1A1AA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">Ruff · Clippy · IDE</text>
+  <line x1="42" y1="204" x2="202" y2="204" stroke="#27272A"/>
+  <g fill="#D4D4D8" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">
+    <text x="42" y="226">• 语法与代码格式化</text>
+    <text x="42" y="246">• 单文件静态 Lint 规则</text>
+    <text x="42" y="266">• 局部未使用变量</text>
+  </g>
+  <g fill="#71717A" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11">
+    <text x="42" y="294">盲区：老仓基线、1 行壳、</text>
+    <text x="42" y="310">AI 偷加 ignore 注释作弊</text>
+  </g>
+  <rect x="42" y="328" width="92" height="20" rx="5" fill="#1E293B"/>
+  <text x="88" y="342" fill="#93C5FD" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">~50–100 ms</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="216" y1="238" x2="234" y2="238" stroke="#10B981" stroke-width="2" marker-end="url(#arrEmerald)"/>
+
+  <!-- STAGE 2: code-ratchet PASSIVE Stop Hook (HERO) -->
+  <rect x="238" y="114" width="256" height="248" rx="12" fill="url(#ratchetGlow)" stroke="#10B981" stroke-width="2"/>
+  <rect x="252" y="128" width="128" height="20" rx="5" fill="#064E3B"/>
+  <text x="316" y="142" fill="#6EE7B7" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">2 · AI 收工钩子</text>
+  <rect x="388" y="128" width="92" height="20" rx="5" fill="#10B981"/>
+  <text x="434" y="142" fill="#052E16" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">~20ms 引擎</text>
+
+  <text x="252" y="172" fill="#FAFAFA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="15" font-weight="700">code-ratchet（被动）</text>
+  <text x="252" y="190" fill="#A7F3D0" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">10+ AI Harness · Git pre-commit</text>
+  <line x1="252" y1="204" x2="480" y2="204" stroke="#10B981" stroke-opacity="0.35"/>
+
+  <g fill="#FAFAFA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">
+    <text x="252" y="226">✓ 占位假实现 &amp; // ... existing</text>
+    <text x="252" y="246">✓ deadExports &amp; 1 行薄转发壳</text>
+    <text x="252" y="266">✓ duplicateCode（.git/ 热缓存）</text>
+    <text x="252" y="286">✓ 防作弊（对比 HEAD 拦 ignore）</text>
+    <text x="252" y="306">✓ 体积 / 复杂度上限 + 自动锁紧 ↓</text>
+  </g>
+  <rect x="252" y="324" width="228" height="24" rx="6" fill="#052E16" stroke="#10B981" stroke-opacity="0.5"/>
+  <text x="366" y="340" fill="#6EE7B7" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">↻ 违规自动附带 FIX: 打回返工</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="494" y1="238" x2="514" y2="238" stroke="#52525B" stroke-width="2" marker-end="url(#arrGray)"/>
+
+  <!-- STAGE 3: code-ratchet ACTIVE CLI -->
+  <rect x="518" y="114" width="202" height="248" rx="12" fill="#18181B" stroke="#4F46E5" stroke-width="1.5"/>
+  <rect x="532" y="128" width="110" height="20" rx="5" fill="#1E1B4B"/>
+  <text x="587" y="142" fill="#C7D2FE" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">3 · 人类命令</text>
+  <text x="532" y="172" fill="#FAFAFA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="14" font-weight="700">code-ratchet（主动）</text>
+  <text x="532" y="190" fill="#A5B4FC" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">/ratchet · approve</text>
+  <line x1="532" y1="204" x2="706" y2="204" stroke="#27272A"/>
+
+  <g fill="#E4E4E7" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">
+    <text x="532" y="226">• init（按仓显式接入，绝不</text>
+    <text x="541" y="242" fill="#A1A1AA">污染未配置的其他仓库）</text>
+    <text x="532" y="264">• approve（人工盖章登记</text>
+    <text x="541" y="280" fill="#A1A1AA">ratchet-* 特批豁免）</text>
+    <text x="532" y="302">• [yellow-zone] 柔和预警</text>
+    <text x="541" y="318" fill="#A1A1AA">90% 红线 &amp; 仅本文件导出</text>
+  </g>
+  <rect x="532" y="332" width="102" height="20" rx="5" fill="#1E1B4B"/>
+  <text x="583" y="346" fill="#C7D2FE" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">显式按需触发</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="720" y1="238" x2="736" y2="238" stroke="#52525B" stroke-width="2" marker-end="url(#arrGray)"/>
+
+  <!-- STAGE 4: CI / Full-Graph Audits -->
+  <rect x="740" y="114" width="192" height="248" rx="12" fill="#18181B" stroke="#27272A" stroke-width="1.5"/>
+  <rect x="754" y="128" width="120" height="20" rx="5" fill="#27272A"/>
+  <text x="814" y="142" fill="#D4D4D8" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">4 · CI &amp; 定期 GC</text>
+  <text x="754" y="172" fill="#FAFAFA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="14" font-weight="700">Knip · tsc · 测试</text>
+  <text x="754" y="190" fill="#A1A1AA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">PR 门禁 &amp; 周期性扫除</text>
+  <line x1="754" y1="204" x2="918" y2="204" stroke="#27272A"/>
+
+  <g fill="#D4D4D8" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">
+    <text x="754" y="226">• 全量 AST 类型推导校验</text>
+    <text x="754" y="246">• 全仓孤儿文件可达性图</text>
+    <text x="754" y="266">• 未使用的 npm 依赖包</text>
+    <text x="754" y="286">• 集成测试 / E2E 回归</text>
+  </g>
+  <g fill="#71717A" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11">
+    <text x="754" y="310">每轮对话触发耗时过长</text>
+  </g>
+  <rect x="754" y="328" width="90" height="20" rx="5" fill="#4C0519"/>
+  <text x="799" y="342" fill="#FDA4AF" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">2 s – 30 s+</text>
+
+  <!-- Bottom takeaway bar -->
+  <text x="32" y="408" fill="#A1A1AA" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5">设计原则：<tspan fill="#FAFAFA" font-weight="600">极速、高确定性的防倒退门禁走被动拦截</tspan>；<tspan fill="#C7D2FE" font-weight="600">仓库接入、人工特批豁免与秒级全图审计严格留在主动层。</tspan></text>
+</svg>

@@ -103,6 +103,8 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 
 `code-ratchet` complements compiler-grade tools rather than replacing them—use **Oxlint / Biome / Ruff / Clippy** for single-file lint, **`code-ratchet`** for 20ms cross-harness `Stop`-hook ratchets, and **Knip / CI** for deep full-graph dead-file & dependency audits:
 
+![Passive vs. Active Boundary & Toolchain](./assets/workflow-layers.svg)
+
 | Capability | **code-ratchet** | **slopguard** | **aislop** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Zero dependencies (0 npm / no external binary) | **✔** | ✔ | ✖ | ✖ | ✖ | ✖ |
