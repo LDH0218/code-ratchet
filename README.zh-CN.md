@@ -82,20 +82,20 @@ codex plugin add ratchet@code-ratchet
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |
 | **`duplicateCode`** | 跨文件复制粘贴且改了函数名/局部变量的重复函数（Baker Type-2 归一化哈希） | 自动冻结 | 多语言通用（默认 `>= 10` 行、`>= 40` tokens）；借助 `.git/code-ratchet.cache.json` + 锚点词预筛，745 文件增量检查仅 **~5–22ms** |
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
-| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **450 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py/.java/.kt/.cs/.cpp` **900 行**）、函数 **160 行**、认知复杂度 **20** | 自动冻结 | 超标时自动算局部调用图闭包给出 **`surgical split hint`** 拆分建议；自动豁免测试、DTO、Schema、迁移与生成代码 |
+| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **450 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py` **900 行**）、函数 **160 行**、认知复杂度 **20** | 自动冻结 | 超标时自动算局部调用图闭包给出 **`surgical split hint`** 拆分建议；自动豁免测试、DTO、Schema、迁移与生成代码 |
 | **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
 
-### 开箱自动识别的多语言反模式
+### 聚焦 4 大高频高确定性语言
 
-| 技术栈 | 自动开启的规则 |
+不做浮于表面的“几十门语言凑数正则”，只把 AI 编程最常用、确定性最高的 4 大技术栈做透：
+
+| 技术栈 | 开箱深度支持的规则 |
 | :--- | :--- |
-| **TS / JS / React / Tailwind / Tauri** | `ts-explicit-any`（`: any` / `as any`）、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
-| **Rust** | 生产代码禁止新增 `.unwrap()` 与 `let _ = ...`（遇到 `#[cfg(test)]` / `#[cfg(all(test, ...))]` 自动停手） |
-| **Go** | 业务包禁止新增 `panic(`（豁免 `cmd/` 与 `_test.go`） |
-| **Python** | 禁止裸 `except:` 与无错误码的裸 `# type: ignore` |
-| **Java / Kotlin** | 禁止 `.printStackTrace()` 与 Kotlin `!!` 强行非空断言 |
-| **C# / C / C++ / PHP / Ruby** | 空 `catch {}`、`gets/strcpy/strcat/sprintf`、`var_dump/dd`、`binding.pry/debugger` |
-| **全语言通用** | `long-line` — 禁止新增 `> 160` 字符的单行逻辑压缩堆砌 |
+| **TypeScript / JavaScript / React / Tailwind / Tauri** | `deadExports`、`thinShim`、`ts-explicit-any`、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
+| **Python** | 裸 `except:`、无错误码的裸 `# type: ignore`、`placeholder`、`duplicateCode` |
+| **Rust** | 生产代码 `.unwrap()`、`let _ = ...`、`todo!()`/`unimplemented!()`（遇到 `#[cfg(test)]` / `#[cfg(all(test, ...))]` 自动停手） |
+| **Go** | 业务包 `panic(`（豁免 `cmd/` 与 `_test.go`）、`placeholder`、`duplicateCode` |
+| **全 4 栈通用** | 分级文件/函数上限、认知复杂度、`placeholder`、`duplicateCode`、`long-line`（`> 160` 字符）；其他语言也随时可通过 `.ratchet.json` 自定义 `patterns` / `extraChecks` 扩展 |
 
 ---
 

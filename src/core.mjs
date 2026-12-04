@@ -31,15 +31,13 @@ export const DEFAULT_MAX_LINE_CHARS = 160;
 export const DEFAULT_TIER_MAX_LINES = {
   '.tsx': 450, '.jsx': 450, '.vue': 450, '.svelte': 450,
   '.ts': 600, '.js': 600, '.mjs': 600, '.cjs': 600, '.css': 600, '.scss': 600,
-  '.rs': 900, '.go': 900, '.py': 900, '.java': 900, '.kt': 900, '.kts': 900, '.scala': 900, '.cs': 900,
-  '.c': 900, '.cc': 900, '.cpp': 900, '.cxx': 900, '.h': 900, '.hpp': 900,
-  '.rb': 900, '.php': 900, '.swift': 900, '.dart': 900, '.ex': 900, '.exs': 900, '.zig': 900,
+  '.rs': 900, '.go': 900, '.py': 900,
 };
 
 // Tests, pure DTO/contract/schema definitions, migrations, and generated code are exempt from line/function caps
 export const DEFAULT_SIZE_EXCLUDES = [
   '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.',
-  'Test.java', 'Test.kt', '/tests/', '/Tests/', '/__tests__/',
+  '/tests/', '/Tests/', '/__tests__/',
   'dto.rs', 'dto.ts', 'dto.py', 'dto.go', 'contracts.ts', 'schema.ts', 'schema.rs', 'types.ts',
   '.d.ts', '.gen.', '.pb.', '_generated.', '/generated/', '/migrations/',
 ];
@@ -47,26 +45,15 @@ export const DEFAULT_SIZE_EXCLUDES = [
 export const IGNORED_DIRS = new Set([
   '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', 'bin', 'obj',
   '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'venv', '.venv', '__pycache__',
-  '.pytest_cache', '.mypy_cache', '.ruff_cache', 'vendor', '.build', '.gradle', '.mvn',
-  '.dart_tool', 'cmake-build-debug', 'cmake-build-release', 'Pods',
+  '.pytest_cache', '.mypy_cache', '.ruff_cache', 'vendor',
 ]);
 
 export const DEFAULT_SOURCE_EXTS = [
-  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
-  '.vue', '.svelte',
-  '.rs', '.go', '.py',
-  '.java', '.kt', '.kts', '.scala',
-  '.cs',
-  '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
-  '.rb', '.php', '.swift', '.dart', '.ex', '.exs', '.zig',
-  '.css', '.scss',
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.svelte', '.rs', '.go', '.py', '.css', '.scss',
 ];
 
 const MARKUP_EXTS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.html']);
-const BRACE_FN_EXTS = new Set([
-  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
-  '.rs', '.go', '.java', '.kt', '.cs', '.c', '.cc', '.cpp', '.cxx', '.swift', '.dart', '.php',
-]);
+const BRACE_FN_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.rs', '.go']);
 
 export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
   const normalized = `/${rel}`;
@@ -81,17 +68,12 @@ export function defaultCapForFile(rel, fileSizeCfg = {}) {
 }
 
 function detectBraceFnName(trimmed) {
-  let m =
+  const m =
     trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/) ||
     trimmed.match(/^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/) ||
     trimmed.match(/^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/) ||
     trimmed.match(/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/);
-  if (m) return m[1];
-  m = trimmed.match(
-    /^(?:(?:public|private|protected|internal|static|final|override|virtual|async|suspend|inline)\s+)+(?:[\w<>[\]?,.\s]+?\s+)?([A-Za-z_]\w*)\s*\(/
-  );
-  if (m && !['if', 'for', 'while', 'switch', 'catch', 'match'].includes(m[1])) return m[1];
-  return null;
+  return m ? m[1] : null;
 }
 
 export function scanFunctions(content, ext, precomputedDirectives, precomputedStripped) {

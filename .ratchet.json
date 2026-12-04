@@ -92,7 +92,7 @@
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 817
+      "src/core.mjs": 799
     }
   },
   "functionSize": {
@@ -188,7 +188,6 @@
       "src/contracts.mjs::parseRatchetConfig": 29,
       "src/contracts.mjs::parseFileDirectives": 32,
       "src/contracts.mjs::reconcileBudgets": 52,
-      "src/core.mjs::detectBraceFnName": 23,
       "src/core.mjs::scanFunctions": 61,
       "src/core.mjs::measureSizeAndFunctions": 55,
       "src/core.mjs::evaluatePatternBudgets": 32,

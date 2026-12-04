@@ -82,20 +82,20 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 | **`thinShim`** | Newly added 1-line exported pass-through wrappers (`export function old(a) { return importedNew(a); }`) | Auto-frozen | Only tracks internal imports (`./`, `../`, `@/`, `~/`, `#`) with pure argument pass-through—0 false positives on npm wrappers (`cn -> twMerge`) or DI facades |
 | **`duplicateCode`** | Copy-pasted functions across files even after renaming function & local variables (Baker Type-2 alpha-renaming hash) | Auto-frozen | Polyglot (`>= 10` lines, `>= 40` tokens); `.git/code-ratchet.cache.json` + anchor prefilter keeps Stop hooks ~5–22ms |
 | **`anti-gaming`** | Unauthorized `// ratchet-ignore`, `// ratchet-max-lines`, or `// ratchet-max-complexity` added vs Git `HEAD` | Git `HEAD` + `approve` | Prevents agents from silencing guardrails behind your back |
-| **Size & Complexity** | Tiered file caps (`.tsx/.jsx/.vue/.svelte`: **450L**, `.ts/.js/.css`: **600L**, `.rs/.go/.py/.java/.kt/.cs/.cpp`: **900L**), function cap (**160L**), cognitive complexity (**20**) | Auto-frozen | Emits call-graph **`surgical split hint`** showing which cohesive cluster to extract; auto-exempts tests, DTOs, schemas, migrations, generated code |
+| **Size & Complexity** | Tiered file caps (`.tsx/.jsx/.vue/.svelte`: **450L**, `.ts/.js/.css`: **600L**, `.rs/.go/.py`: **900L**), function cap (**160L**), cognitive complexity (**20**) | Auto-frozen | Emits call-graph **`surgical split hint`** showing which cohesive cluster to extract; auto-exempts tests, DTOs, schemas, migrations, generated code |
 | **`extraChecks`** | Custom fast project commands (e.g. `cargo fmt --check`, contract validators) | Pass/fail | Supports `extensions: [".rs"]` and `onHook: false` so frontend edits never spawn backend toolchains |
 
-### Auto-Detected Polyglot Rules
+### Focused Core Language Support (High-Determinism Only)
+
+Instead of shallow regexes across dozens of languages, `code-ratchet` focuses deeply on the 4 core stacks most used in AI coding:
 
 | Stack | Out-of-the-Box Rules |
 | :--- | :--- |
-| **TS / JS / React / Tailwind / Tauri** | `ts-explicit-any` (`: any` / `as any`), `ts-empty-catch`, `tailwind-arbitrary-px` (suggests your CSS theme tokens; falls back to `css-important`), `nestedButton`, bidirectional `tauriIpc` sync |
-| **Rust** | `rust-unwrap` & `rust-silent-discard` (`let _ = ...`) in production code (auto-stops at `#[cfg(test)]` / `#[cfg(all(test, ...))]`) |
-| **Go** | `go-panic` in business packages (excludes `cmd/` and `_test.go`) |
-| **Python** | `python-bare-except` (`except:`) & `python-bare-type-ignore` (uncoded `# type: ignore`) |
-| **Java / Kotlin** | `jvm-print-stacktrace` & `kotlin-not-null-assert` (`!!`) |
-| **C# / C / C++ / PHP / Ruby** | `csharp-empty-catch`, `cpp-unsafe-cstr` (`gets/strcpy/strcat/sprintf`), `php-debug-dump` (`var_dump/dd`), `ruby-binding-pry` |
-| **All Languages** | `long-line` — blocks newly added `> 160`-char single-line logic packing |
+| **TypeScript / JavaScript / React / Tailwind / Tauri** | `deadExports`, `thinShim`, `ts-explicit-any`, `ts-empty-catch`, `tailwind-arbitrary-px` (suggests your CSS theme tokens; falls back to `css-important`), `nestedButton`, bidirectional `tauriIpc` sync |
+| **Python** | `python-bare-except` (`except:`), `python-bare-type-ignore` (uncoded `# type: ignore`), `placeholder`, `duplicateCode` |
+| **Rust** | `rust-unwrap`, `rust-silent-discard` (`let _ = ...`), `todo!()`/`unimplemented!()` (all auto-stop at `#[cfg(test)]` / `#[cfg(all(test, ...))]`) |
+| **Go** | `go-panic` in business packages (excludes `cmd/` and `_test.go`), `placeholder`, `duplicateCode` |
+| **Shared Across All 4** | Tiered file/function caps, cognitive complexity, `placeholder`, `duplicateCode`, `long-line` (`> 160` chars), and custom `.ratchet.json` `patterns` / `extraChecks` for any other language |
 
 ---
 

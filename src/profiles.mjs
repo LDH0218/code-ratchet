@@ -7,14 +7,6 @@ function hasAnyExt(files, exts) {
   return files.some(f => set.has(path.extname(f)));
 }
 
-function hasRootFileWithSuffix(root, suffix) {
-  try {
-    return fs.readdirSync(root).some(name => name.endsWith(suffix));
-  } catch {
-    return false;
-  }
-}
-
 function detectThemeHints(root) {
   const hints = {};
   const candidates = ['src/index.css', 'src/app.css', 'src/globals.css', 'app/globals.css', 'src/styles/globals.css'];
@@ -114,7 +106,7 @@ function buildWebAndRustPatterns(ctx) {
 }
 
 function buildBackendPatterns(ctx, maxLineChars) {
-  const { roots, effectiveSizeRoots, hasGo, hasPython, hasJvm, hasKotlin, hasDotnet, hasCpp, hasPhp, hasRuby } = ctx;
+  const { roots, effectiveSizeRoots, hasGo, hasPython } = ctx;
   const patterns = [];
   if (hasGo) {
     patterns.push({
@@ -149,79 +141,11 @@ function buildBackendPatterns(ctx, maxLineChars) {
       }
     );
   }
-  if (hasJvm) {
-    patterns.push({
-      id: 'jvm-print-stacktrace',
-      description: 'Disallow new .printStackTrace() calls (use structured logger)',
-      roots,
-      extensions: ['.java', '.kt'],
-      exclude: ['src/test/', 'Test.java', 'Test.kt'],
-      pattern: '\\.printStackTrace\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasKotlin) {
-    patterns.push({
-      id: 'kotlin-not-null-assert',
-      description: 'Disallow new !! non-null assertions in Kotlin production code',
-      roots,
-      extensions: ['.kt'],
-      exclude: ['src/test/', 'Test.kt'],
-      pattern: '!!(?!=)',
-      budget: {},
-    });
-  }
-  if (hasDotnet) {
-    patterns.push({
-      id: 'csharp-empty-catch',
-      description: 'Disallow new empty catch blocks',
-      roots,
-      extensions: ['.cs'],
-      exclude: ['Tests/', '.Tests/'],
-      pattern: '\\bcatch\\b[^\\{]*\\{\\s*\\}',
-      budget: {},
-    });
-  }
-  if (hasCpp) {
-    patterns.push({
-      id: 'cpp-unsafe-cstr',
-      description: 'Disallow unsafe C buffer functions (gets/strcpy/strcat/sprintf)',
-      roots,
-      extensions: ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp'],
-      pattern: '\\b(gets|strcpy|strcat|sprintf)\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasPhp) {
-    patterns.push({
-      id: 'php-debug-dump',
-      description: 'Disallow leftover var_dump/dd debug calls',
-      roots,
-      extensions: ['.php'],
-      exclude: ['tests/'],
-      pattern: '\\b(var_dump|dd)\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasRuby) {
-    patterns.push({
-      id: 'ruby-binding-pry',
-      description: 'Disallow leftover binding.pry / debugger breakpoints',
-      roots,
-      extensions: ['.rb'],
-      exclude: ['spec/', 'test/'],
-      pattern: '\\b(binding\\.pry|byebug|debugger)\\b',
-      budget: {},
-    });
-  }
   patterns.push({
     id: 'long-line',
     description: `Disallow overly long lines (> ${maxLineChars} chars) that pack logic onto a single line`,
     roots: effectiveSizeRoots,
-    extensions: [
-      '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
-      '.rs', '.go', '.py', '.java', '.kt', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp',
-    ],
+    extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.rs', '.go', '.py'],
     exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '.test.', '.spec.', '.d.ts', '.gen.'],
     stopAtPattern: '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)',
     skipCommentLines: true,
@@ -250,7 +174,7 @@ export function detectProjectProfileWithDeps(root, deps) {
 
   const candidateDirs = [
     'src', 'src-tauri/src', 'crates', 'internal', 'cmd', 'pkg', 'app',
-    'backend', 'server', 'services', 'lib', 'Sources', 'packages',
+    'backend', 'server', 'services', 'lib', 'packages',
   ];
   const discoveredRoots = candidateDirs.filter(d => fs.existsSync(path.join(root, d)));
   const roots = discoveredRoots.length > 0 ? discoveredRoots : ['.'];
@@ -269,18 +193,6 @@ export function detectProjectProfileWithDeps(root, deps) {
     fs.existsSync(path.join(root, 'pyproject.toml')) ||
     fs.existsSync(path.join(root, 'requirements.txt')) ||
     hasAnyExt(allFiles, ['.py']);
-  const hasJvm =
-    fs.existsSync(path.join(root, 'pom.xml')) ||
-    fs.existsSync(path.join(root, 'build.gradle')) ||
-    fs.existsSync(path.join(root, 'build.gradle.kts')) ||
-    hasAnyExt(allFiles, ['.java', '.kt']);
-  const hasKotlin = hasAnyExt(allFiles, ['.kt']);
-  const hasDotnet =
-    hasRootFileWithSuffix(root, '.sln') || hasRootFileWithSuffix(root, '.csproj') || hasAnyExt(allFiles, ['.cs']);
-  const hasCpp =
-    fs.existsSync(path.join(root, 'CMakeLists.txt')) || hasAnyExt(allFiles, ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
-  const hasPhp = fs.existsSync(path.join(root, 'composer.json')) || hasAnyExt(allFiles, ['.php']);
-  const hasRuby = fs.existsSync(path.join(root, 'Gemfile')) || hasAnyExt(allFiles, ['.rb']);
   const hasMarkup = hasAnyExt(allFiles, [...MARKUP_EXTS]);
   const hasCss = hasAnyExt(allFiles, ['.css', '.scss']);
 
@@ -293,8 +205,7 @@ export function detectProjectProfileWithDeps(root, deps) {
   const effectiveSizeRoots = fileSizeRoots.length > 0 ? fileSizeRoots : roots;
   const ctx = {
     root, roots, frontendSizeRoots, effectiveSizeRoots,
-    hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs, hasRust,
-    hasGo, hasPython, hasJvm, hasKotlin, hasDotnet, hasCpp, hasPhp, hasRuby,
+    hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs, hasRust, hasGo, hasPython,
   };
   const patterns = [...buildWebAndRustPatterns(ctx), ...buildBackendPatterns(ctx, DEFAULT_MAX_LINE_CHARS)];
 
@@ -306,12 +217,6 @@ export function detectProjectProfileWithDeps(root, deps) {
     hasRust && 'rust',
     hasGo && 'go',
     hasPython && 'python',
-    hasJvm && 'jvm',
-    hasKotlin && 'kotlin',
-    hasDotnet && 'dotnet',
-    hasCpp && 'c/c++',
-    hasPhp && 'php',
-    hasRuby && 'ruby',
   ].filter(Boolean);
 
   return {
@@ -326,8 +231,8 @@ export function detectProjectProfileWithDeps(root, deps) {
         defaultMaxLines: DEFAULT_MAX_LINES,
         tierMaxLines: {
           '.tsx': 450, '.jsx': 450, '.vue': 450, '.svelte': 450,
-          '.ts': 600, '.js': 600, '.mjs': 600,
-          '.rs': 900, '.go': 900, '.py': 900, '.java': 900, '.kt': 900, '.cs': 900, '.cpp': 900,
+          '.ts': 600, '.js': 600, '.mjs': 600, '.cjs': 600, '.css': 600, '.scss': 600,
+          '.rs': 900, '.go': 900, '.py': 900,
         },
         roots: effectiveSizeRoots,
         exclude: DEFAULT_SIZE_EXCLUDES,
