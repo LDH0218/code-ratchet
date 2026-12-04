@@ -17,6 +17,7 @@ import {
   runHookCliFast,
   shouldBypassHook,
 } from './hook-proto.mjs';
+import { recordRunStats } from './stats.mjs';
 
 export {
   HARNESS_NAMES,
@@ -27,6 +28,33 @@ export {
   formatBlockResult,
   shouldBypassHook,
 };
+
+function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget) {
+  const evolve = disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
+  let res;
+  try {
+    res = runCheck(dir, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
+  } catch (err) {
+    if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
+      return {
+        errors: [],
+        diag: `[code-ratchet] skipped: invalid .ratchet.json in ${path.basename(dir)} (${err.message})`,
+      };
+    }
+    throw err;
+  }
+  const autoUpgraded = Boolean(evolve?.autoUpgraded);
+  if (!res.ok && !res.skipped) {
+    recordRunStats(dir, { source: 'hook', blocked: true, errors: res.errors, autoUpgraded });
+    const prefix = multiTarget ? `[${path.basename(dir)}] ` : '';
+    return { errors: res.errors.map(e => `${prefix}${e}`), diag: null };
+  }
+  if (!res.skipped) {
+    const baselinesTightened = evolve ? maybeAutoTightenAfterPass(dir, res, evolve) : 0;
+    recordRunStats(dir, { source: 'hook', blocked: false, autoUpgraded, baselinesTightened });
+  }
+  return { errors: [], diag: null };
+}
 
 export function evaluateHookResult(rawStdin, options = {}) {
   if (options.harness !== undefined) {
@@ -63,26 +91,11 @@ export function evaluateHookResult(rawStdin, options = {}) {
 
   const allErrors = [];
   const diagNotes = [];
+  const multiTarget = activeTargets.length > 1;
   for (const { dir, changed } of activeTargets) {
-    const evolve = options.disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
-    let res;
-    try {
-      res = runCheck(dir, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
-    } catch (err) {
-      if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
-        diagNotes.push(
-          `[code-ratchet] skipped: invalid .ratchet.json in ${path.basename(dir)} (${err.message})`
-        );
-        continue;
-      }
-      throw err;
-    }
-    if (!res.ok && !res.skipped) {
-      const prefix = activeTargets.length > 1 ? `[${path.basename(dir)}] ` : '';
-      allErrors.push(...res.errors.map(e => `${prefix}${e}`));
-    } else if (evolve) {
-      maybeAutoTightenAfterPass(dir, res, evolve);
-    }
+    const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget);
+    if (out.diag) diagNotes.push(out.diag);
+    allErrors.push(...out.errors);
   }
 
   if (allErrors.length === 0) {

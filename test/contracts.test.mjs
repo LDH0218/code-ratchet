@@ -29,6 +29,7 @@ import {
   shouldBypassHook,
 } from '../src/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
+import { readRepoStats } from '../src/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
 
@@ -1105,5 +1106,88 @@ test('Contract 8: placeholder stub blocking & Type-2 duplicateCode clone detecti
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
     fs.writeFileSync(path.join(repo, 'src', 'b.ts'), `// ratchet-ignore:duplicate-code\n${fnB}\n`);
     assert.equal(runCheck(repo, { skipExtraChecks: true, antiGaming: false }).ok, true);
+  });
+});
+
+test('Contract 9: Rust raw strings do not pollute function/complexity scans & Stop hook records local stats', () => {
+  // 1. Embedded JS inside Rust r#"..."#, r##"..."##, and br#"..."# must be stripped cleanly
+  const rustWithEmbeddedJs = [
+    'pub const DOM_JS: &str = r#"',
+    '  function __embeddedCollector(items) {',
+    '    for (const item of items) {',
+    '      if (item && item.ok && item.ready) {',
+    '        if (item.nested) { return item.nested; }',
+    '      }',
+    '    }',
+    '    return null;',
+    '  }',
+    '"#;',
+    'pub const BYTES: &[u8] = br##"function __fakeBytes() { if (a) { if (b) {} } }"##;',
+    'pub fn real_rust_handler(flag: bool) -> i32 {',
+    '  if flag { 1 } else { 0 }',
+    '}',
+  ].join('\n');
+
+  const fns = scanFunctions(rustWithEmbeddedJs, '.rs');
+  assert.deepEqual(fns.map(f => f.name), ['real_rust_handler']);
+  const comp = measureFunctionComplexity(rustWithEmbeddedJs, fns[0], '.rs');
+  assert.ok(comp.score <= 2, `Expected real_rust_handler complexity <= 2, got ${comp.score}`);
+
+  // Python comment after r# must NOT trigger Rust raw string stripping
+  const pySrc = 'x = r# "comment\ndef real_py_fn(a):\n    return a + 1\n';
+  assert.deepEqual(scanFunctions(pySrc, '.py').map(f => f.name), ['real_py_fn']);
+
+  // 2. Stop hook records blocked runs, auto-tightens, and surfaces telemetry in status
+  withTempDir(repo => {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function oldUnused() { return 1; }\n');
+    initConfig(repo);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    // Trigger a Stop-hook block via newly added dead export
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function oldUnused() { return 1; }\nexport function newlyDead() { return 2; }\n');
+    const blocked = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(JSON.parse(blocked.stdout).decision, 'block');
+
+    const afterBlock = readRepoStats(repo);
+    assert.equal(afterBlock.runs.hook, 1);
+    assert.equal(afterBlock.hookBlocked, 1);
+    assert.equal(afterBlock.totalViolationsCaught, 1);
+    assert.equal(afterBlock.byRule['dead-exports'], 1);
+    assert.equal(afterBlock.recent[0].kind, 'blocked');
+
+    // Clean both new + legacy dead exports -> Stop hook passes and auto-tightens baseline
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'const cleaned = 1;\nexport default cleaned;\n');
+    const passed = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(passed.stdout, '');
+
+    const afterTighten = readRepoStats(repo);
+    assert.equal(afterTighten.runs.hook, 2);
+    assert.equal(afterTighten.hookPass, 1);
+    assert.equal(afterTighten.autoTightens, 1);
+    assert.ok(afterTighten.baselinesTightened >= 1);
+    assert.equal(afterTighten.recent[0].kind, 'tightened');
+
+    // status --repo-only --json and text output both surface local activity & auto-guardrails
+    const statusJson = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(statusJson.stats.hookBlocked, 1);
+    assert.equal(statusJson.stats.autoTightens, 1);
+
+    const statusText = execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only'], { encoding: 'utf8' });
+    assert.match(statusText, /Auto-guardrails : autoUpgrade=on .* autoTighten=on/);
+    assert.match(statusText, /Local activity/);
+    assert.match(statusText, /1 blocked/);
+    assert.match(statusText, /1 auto-tighten/);
   });
 });

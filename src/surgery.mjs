@@ -173,7 +173,7 @@ function suggestModuleName(fnNames, ext) {
 export function suggestFileSplit(relFile, content, ext, fns, cap) {
   if (!fns || fns.length < 2) return null;
   const allLines = content.split('\n');
-  const strippedLines = stripCodeByLine(content);
+  const strippedLines = stripCodeByLine(content, ext);
   const nodes = fns.map(fn => {
     const endLine = fn.startLine + fn.lines - 1;
     const body = strippedLines.slice(fn.startLine - 1, endLine).join('\n');

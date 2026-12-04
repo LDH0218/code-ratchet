@@ -13,6 +13,7 @@ import {
 } from '../src/core.mjs';
 import { makeContractError } from '../src/contracts.mjs';
 import { HARNESS_NAMES } from '../src/hook-proto.mjs';
+import { formatRepoStatsLines, readRepoStats, recordRunStats } from '../src/stats.mjs';
 
 const VALUE_FLAGS = new Set(['harness', 'out']);
 const DEFAULT_CLI_LIMIT = 15;
@@ -231,6 +232,15 @@ function handleCheck(root, flags) {
     const tightened = tightenConfig(root);
     autoTightened = tightened.changes.length;
   }
+  if (!isReadOnly && !res.skipped) {
+    recordRunStats(root, {
+      source: 'cli',
+      blocked: !res.ok,
+      errors: res.errors,
+      autoUpgraded: Boolean(evolve?.autoUpgraded),
+      baselinesTightened: autoTightened,
+    });
+  }
 
   const payload = {
     ...res,
@@ -279,23 +289,47 @@ function handleApprove(root, flags) {
   console.log(`[code-ratchet] Approved baseline ${relPath(root, cfgPath)} (${changes.length} change(s))`);
 }
 
+function formatAutoFeaturesLine(root) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(root, CONFIG_NAME), 'utf8'));
+    const autoUp = cfg.autoUpgrade === false ? 'off' : 'on';
+    const autoTi = cfg.autoTighten === false ? 'off' : 'on';
+    const gen = cfg.engineGen ?? 1;
+    const antiSlop = ['deadExports', 'thinShim', 'placeholder', 'duplicateCode'].filter(k => {
+      const v = cfg[k];
+      return v && v !== 'off' && v.enabled !== false && v.mode !== 'off';
+    });
+    return `  Auto-guardrails : autoUpgrade=${autoUp} (gen=${gen}) · autoTighten=${autoTi} · anti-slop=[${antiSlop.join(', ') || 'none'}]`;
+  } catch {
+    return null;
+  }
+}
+
+function printRepoStatus(root, repo, stats) {
+  if (!repo.enabled) {
+    console.log(`[code-ratchet] Repo status: disabled (no ${CONFIG_NAME})`);
+    return;
+  }
+  console.log(`[code-ratchet] Repo status: ${repo.ok ? 'PASS' : `FAIL (${repo.errors.length})`} (${repo.summary})`);
+  const autoLine = formatAutoFeaturesLine(root);
+  if (autoLine) console.log(autoLine);
+  for (const line of formatRepoStatsLines(stats)) console.log(line);
+}
+
 async function handleStatus(positional, flags) {
   const root = path.resolve(positional[1] ?? process.cwd());
   const skipExtraChecks = Boolean(flags['skip-extra']);
+  const hasConfig = fs.existsSync(path.join(root, CONFIG_NAME));
+  const stats = hasConfig ? readRepoStats(root) : null;
   if (flags.json || flags.out) {
     const repo = runCheck(root, { skipExtraChecks });
     const payload = flags['repo-only']
-      ? repo
-      : { ...repo, harnesses: (await import('../src/installer.mjs')).detectInstalledHarnesses() };
+      ? { ...repo, stats }
+      : { ...repo, stats, harnesses: (await import('../src/installer.mjs')).detectInstalledHarnesses() };
     if (emitJsonOrOut(flags, payload, { enabled: repo.enabled, summary: repo.summary })) return;
   }
-  if (positional[1] || flags['repo-only']) {
-    const repo = runCheck(root, { skipExtraChecks });
-    if (!repo.enabled) {
-      console.log(`[code-ratchet] Repo status: disabled (no ${CONFIG_NAME})`);
-    } else {
-      console.log(`[code-ratchet] Repo status: ${repo.ok ? 'PASS' : `FAIL (${repo.errors.length})`} (${repo.summary})`);
-    }
+  if (positional[1] || flags['repo-only'] || hasConfig) {
+    printRepoStatus(root, runCheck(root, { skipExtraChecks }), stats);
     if (flags['repo-only']) return;
   }
   const { detectInstalledHarnesses } = await import('../src/installer.mjs');

@@ -67,15 +67,14 @@ export function defaultCapForFile(rel, fileSizeCfg = {}) {
   return fileSizeCfg.defaultMaxLines ?? DEFAULT_MAX_LINES;
 }
 
-function detectBraceFnName(trimmed) {
-  const m =
-    trimmed.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/) ||
-    trimmed.match(/^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/) ||
-    trimmed.match(/^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/) ||
-    trimmed.match(/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/);
+const RUST_FN_RE = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/;
+const GO_FN_RE = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
+const JS_FN_RE = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/;
+const JS_ARROW_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/;
+function detectBraceFnName(trimmed, ext) {
+  const m = ext === '.rs' ? trimmed.match(RUST_FN_RE) : ext === '.go' ? trimmed.match(GO_FN_RE) : trimmed.match(JS_FN_RE) || trimmed.match(JS_ARROW_RE);
   return m ? m[1] : null;
 }
-
 export function scanFunctions(content, ext, precomputedDirectives, precomputedStripped) {
   const directives = precomputedDirectives ?? parseFileDirectives(content);
   if (directives.ignoreFile) return [];
@@ -114,7 +113,7 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
 
   if (!BRACE_FN_EXTS.has(ext)) return [];
 
-  const stripped = precomputedStripped ?? stripCodeByLine(content);
+  const stripped = precomputedStripped ?? stripCodeByLine(content, ext);
   const fns = [];
   let braceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -125,7 +124,7 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
     if (!trimmed) continue;
 
     const lineNum = i + 1;
-    const candidateName = braceDepth <= 1 ? detectBraceFnName(trimmed) : null;
+    const candidateName = braceDepth <= 1 ? detectBraceFnName(trimmed, ext) : null;
 
     if (
       candidateName &&
@@ -378,7 +377,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
 
     if (fnEnabled || complexityEnabled) {
       const ext = path.extname(key);
-      const strippedLines = stripCodeByLine(content);
+      const strippedLines = stripCodeByLine(content, ext);
       const fns = scanFunctions(content, ext, directives, strippedLines);
       lexCache?.set(key, { content, directives, strippedLines, strippedText: strippedLines.join('\n'), fns });
       fnsByFile[key] = fns;

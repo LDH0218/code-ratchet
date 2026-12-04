@@ -181,7 +181,7 @@ export function measureFunctionComplexity(contentOrLines, fn, ext) {
   if (!fn || !fn.startLine || !fn.lines) {
     return { score: 0, maxNesting: 0, deepestLine: fn?.startLine ?? 1 };
   }
-  const codeLines = Array.isArray(contentOrLines) ? contentOrLines : stripCodeByLine(contentOrLines);
+  const codeLines = Array.isArray(contentOrLines) ? contentOrLines : stripCodeByLine(contentOrLines, ext);
   const startIdx = Math.max(0, fn.startLine - 1);
   const slice = codeLines.slice(startIdx, startIdx + fn.lines);
   if (slice.length === 0) return { score: 0, maxNesting: 0, deepestLine: fn.startLine };

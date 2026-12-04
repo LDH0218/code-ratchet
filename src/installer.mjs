@@ -114,6 +114,7 @@ function linkDirectoryAtomic(srcDir, destDir) {
 
 function buildOpenCodePluginSource(corePath) {
   const coreUrl = pathToFileURL(corePath).href;
+  const statsUrl = pathToFileURL(path.join(path.dirname(corePath), 'stats.mjs')).href;
   return `// Managed by code-ratchet — zero-dependency OpenCode Stop/Idle guardrail plugin
 import fs from 'node:fs';
 import path from 'node:path';
@@ -124,6 +125,7 @@ import {
   maybeAutoTightenAfterPass,
   runCheck,
 } from ${JSON.stringify(coreUrl)};
+import { recordRunStats } from ${JSON.stringify(statsUrl)};
 
 export const CodeRatchetPlugin = async ({ client, directory }) => {
   const retries = new Map();
@@ -144,7 +146,7 @@ export const CodeRatchetPlugin = async ({ client, directory }) => {
       const evolve = maybeAutoEvolveRepo(root);
       let res;
       try {
-        res = runCheck(root, { changedRelSet: changed });
+        res = runCheck(root, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
       } catch (err) {
         if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
           console.error('[code-ratchet] skipped: invalid .ratchet.json (' + err.message + ')');
@@ -153,10 +155,14 @@ export const CodeRatchetPlugin = async ({ client, directory }) => {
         throw err;
       }
       if (res.ok || res.skipped) {
-        maybeAutoTightenAfterPass(root, res, evolve);
+        if (!res.skipped) {
+          const tightenedCount = maybeAutoTightenAfterPass(root, res, evolve);
+          recordRunStats(root, { source: 'hook', blocked: false, autoUpgraded: Boolean(evolve?.autoUpgraded), baselinesTightened: tightenedCount });
+        }
         retries.delete(sessionID);
         return;
       }
+      recordRunStats(root, { source: 'hook', blocked: true, errors: res.errors, autoUpgraded: Boolean(evolve?.autoUpgraded) });
 
       const count = retries.get(sessionID) ?? 0;
       if (count >= 2) {

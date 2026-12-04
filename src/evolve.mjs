@@ -179,12 +179,12 @@ export function maybeAutoEvolveRepoWithDeps(dir, deps) {
 
 export function maybeAutoTightenAfterPassWithDeps(dir, res, evolveState, tightenFn) {
   if (!evolveState?.autoTighten || !res?.ok || (res.tightenHints?.length ?? 0) === 0) {
-    return false;
+    return 0;
   }
   try {
-    tightenFn(dir);
-    return true;
+    const out = tightenFn(dir);
+    return Number(out?.changes?.length ?? 1);
   } catch {
-    return false;
+    return 0;
   }
 }

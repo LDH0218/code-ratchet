@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { scanLinesLex } from './lexer.mjs';
+import { resolveGitDir } from './stats.mjs';
 
 const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx']);
 const DEFAULT_DUP_MIN_LINES = 10;
@@ -196,13 +197,8 @@ export function formatDuplicatePairKey(a, b) {
 }
 
 function resolveGitCachePath(root) {
-  const gitDir = path.join(root, '.git');
-  try {
-    if (fs.statSync(gitDir).isDirectory()) return path.join(gitDir, CACHE_FILENAME);
-  } catch {
-    return null;
-  }
-  return null;
+  const gitDir = resolveGitDir(root);
+  return gitDir ? path.join(gitDir, CACHE_FILENAME) : null;
 }
 
 function readDiskDupCache(cachePath, dupCfg) {
@@ -243,12 +239,12 @@ function getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn) {
   if (!entry) {
     const content = fs.readFileSync(file, 'utf8');
     const directives = parseFileDirectives(content);
-    const lex = scanLinesLex(content, { includeHtml: true });
+    const lex = scanLinesLex(content, { includeHtml: true, ext });
     entry = { content, directives, strippedLines: lex.codeLines, strippedText: lex.codeLines.join('\n'), lex };
     cache.set(rel, entry);
   }
   if (!entry.directives) entry.directives = parseFileDirectives(entry.content);
-  if (!entry.lex) entry.lex = scanLinesLex(entry.content, { includeHtml: true });
+  if (!entry.lex) entry.lex = scanLinesLex(entry.content, { includeHtml: true, ext });
   if (!entry.strippedLines) {
     entry.strippedLines = entry.lex.codeLines;
     entry.strippedText = entry.strippedLines.join('\n');

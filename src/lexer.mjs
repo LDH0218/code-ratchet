@@ -28,6 +28,13 @@ function consumeOpenState(line, i, state) {
     state.tripleQuote = null;
     return { nextI: end + 3, code: ' ', comment: '' };
   }
+  if (state.rustRawClose) {
+    const end = line.indexOf(state.rustRawClose, i);
+    if (end === -1) return { nextI: line.length, code: '', comment: '' };
+    const closeLen = state.rustRawClose.length;
+    state.rustRawClose = null;
+    return { nextI: end + closeLen, code: ' ', comment: '' };
+  }
   if (state.inTick) {
     if (line[i] === '\\') return { nextI: i + 2, code: ' ', comment: '' };
     if (line[i] === '`') state.inTick = false;
@@ -54,9 +61,34 @@ function isLineCommentStart(line, i, includeSql) {
   return Boolean(includeSql && ch === '-' && next === '-' && /\s/.test(line[i + 2] ?? ' '));
 }
 
+function matchRustRawStringStart(line, i, allowZeroHash, fullText) {
+  if (i > 0 && /[A-Za-z0-9_$]/.test(line[i - 1])) return null;
+  let pos = -1;
+  if (line[i] === 'r') pos = i + 1;
+  else if ((line[i] === 'b' || line[i] === 'c') && line[i + 1] === 'r') pos = i + 2;
+  if (pos === -1) return null;
+
+  let hashes = 0;
+  while (line[pos + hashes] === '#') hashes++;
+  if (line[pos + hashes] !== '"') return null;
+  if (hashes === 0 && !allowZeroHash) return null;
+
+  const closeSeq = `"${'#'.repeat(hashes)}`;
+  if (!allowZeroHash && fullText && !fullText.includes(closeSeq)) return null;
+  return { nextI: pos + hashes + 1, closeSeq };
+}
+
 function consumeCodeChar(line, i, state, opts) {
   const ch = line[i];
   const next = line[i + 1];
+
+  if (opts.rustRawStrings) {
+    const rawStart = matchRustRawStringStart(line, i, opts.allowZeroHashRaw, opts.fullText);
+    if (rawStart) {
+      state.rustRawClose = rawStart.closeSeq;
+      return { nextI: rawStart.nextI, code: ' ', comment: '' };
+    }
+  }
 
   if ((ch === '"' || ch === "'") && line.slice(i, i + 3) === ch.repeat(3)) {
     state.tripleQuote = ch.repeat(3);
@@ -97,11 +129,18 @@ function lexLine(line, state, opts) {
 
 export function scanLinesLex(linesOrContent, options = {}) {
   const lines = Array.isArray(linesOrContent) ? linesOrContent : linesOrContent.split('\n');
+  const ext = options.ext ?? '';
+  const isRust = ext === '.rs' || Boolean(options.rustRawStrings);
+  const rustRawStrings = isRust || !ext;
+  const allowZeroHashRaw = isRust;
   const opts = {
     includeHtml: Boolean(options.includeHtml),
     includeSql: Boolean(options.includeSql),
+    rustRawStrings,
+    allowZeroHashRaw,
+    fullText: rustRawStrings && !allowZeroHashRaw ? lines.join('\n') : '',
   };
-  const state = { inBlock: false, inHtml: false, inTick: false, tripleQuote: null };
+  const state = { inBlock: false, inHtml: false, inTick: false, tripleQuote: null, rustRawClose: null };
   const codeLines = new Array(lines.length);
   const commentLines = new Array(lines.length);
   for (let idx = 0; idx < lines.length; idx++) {
@@ -116,6 +155,6 @@ export function scanCommentSlicesByLine(lines) {
   return scanLinesLex(lines, { includeHtml: true, includeSql: true }).commentLines;
 }
 
-export function stripCodeByLine(content) {
-  return scanLinesLex(content).codeLines;
+export function stripCodeByLine(content, ext) {
+  return scanLinesLex(content, ext ? { ext } : undefined).codeLines;
 }
