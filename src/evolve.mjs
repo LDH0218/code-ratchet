@@ -1,0 +1,157 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { CONFIG_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
+import { makeContractError, reconcileBudgets } from './contracts.mjs';
+import { measureDirectiveBudget } from './surgery.mjs';
+
+function upgradeStructuralSections(config, detected, deps, upgradedFields) {
+  const prevEngineGen = config.engineGen ?? 1;
+  if (prevEngineGen < deps.CURRENT_ENGINE_GEN) {
+    config.engineGen = deps.CURRENT_ENGINE_GEN;
+    upgradedFields.push('engineGen');
+  }
+
+  const prevFileSize = config.fileSize ?? {};
+  const addedTierMaxLines = !prevFileSize.tierMaxLines;
+  const oldDefaultCap = prevFileSize.defaultMaxLines ?? deps.DEFAULT_MAX_LINES;
+  if (!config.fileSize) {
+    config.fileSize = structuredClone(detected.fileSize);
+    upgradedFields.push('fileSize');
+  } else if (addedTierMaxLines) {
+    config.fileSize = {
+      defaultMaxLines: oldDefaultCap,
+      tierMaxLines: structuredClone(detected.fileSize.tierMaxLines),
+      ...prevFileSize,
+    };
+    upgradedFields.push('fileSize.tierMaxLines');
+  }
+
+  const addedFnSize = !config.functionSize;
+  if (addedFnSize) {
+    config.functionSize = { enabled: true, defaultMaxLines: deps.DEFAULT_MAX_FN_LINES, maxLines: {} };
+    upgradedFields.push('functionSize');
+  }
+
+  const addedComplexity = !config.complexity;
+  if (addedComplexity) {
+    config.complexity = { enabled: true, defaultMaxScore: deps.DEFAULT_MAX_COMPLEXITY, maxScores: {} };
+    upgradedFields.push('complexity');
+  }
+
+  return { prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize, addedComplexity };
+}
+
+function mergeDetectedPatterns(config, detected, addedRules) {
+  config.patterns = Array.isArray(config.patterns) ? config.patterns : [];
+  const existingIds = new Set(config.patterns.map(r => r.id));
+  const newlyAddedRuleIds = new Set();
+  const hasCustomRoots = Array.isArray(config.roots) && config.roots.length > 0;
+
+  for (const detectedRule of detected.patterns) {
+    if (existingIds.has(detectedRule.id)) continue;
+    const cloned = structuredClone(detectedRule);
+    if (hasCustomRoots) {
+      if (cloned.id === 'long-line') cloned.roots = config.fileSize?.roots ?? config.roots;
+      else if (cloned.id !== 'tailwind-arbitrary-px') cloned.roots = config.roots;
+    }
+    config.patterns.push(cloned);
+    newlyAddedRuleIds.add(cloned.id);
+    addedRules.push(cloned.id);
+  }
+  return newlyAddedRuleIds;
+}
+
+function computeUpgradedConfig(root, config, options, deps) {
+  const { stackTags, config: detected } = deps.detectProjectProfile(root);
+  const allowSizeRaise = Boolean(options.allowSizeRaise);
+  const addedRules = [];
+  const upgradedFields = [];
+
+  const flags = upgradeStructuralSections(config, detected, deps, upgradedFields);
+
+  if (detected.nestedButton && config.nestedButton === undefined) {
+    const probe = deps.measureConfig(root, { ...config, nestedButton: true });
+    if (probe.nestedIssues.length === 0) {
+      config.nestedButton = true;
+      upgradedFields.push('nestedButton');
+    }
+  }
+
+  if (detected.tauriIpc && !config.tauriIpc) {
+    const ipc = deps.checkTauriIpc(root, detected.tauriIpc);
+    if (ipc.count > 0 && ipc.errors.length === 0) {
+      config.tauriIpc = detected.tauriIpc;
+      upgradedFields.push('tauriIpc');
+    }
+  }
+
+  const newlyAddedRuleIds = mergeDetectedPatterns(config, detected, addedRules);
+  const m = deps.measureConfig(root, config);
+  const refreshDirectiveBudget = flags.prevEngineGen < deps.CURRENT_ENGINE_GEN && !config.directiveBudget;
+  const dirBudget = refreshDirectiveBudget ? measureDirectiveBudget(root, m.allScannedFiles, deps.relPath) : undefined;
+  const { config: nextConfig, changes } = reconcileBudgets(
+    config,
+    m,
+    {
+      mode: 'upgrade',
+      allowSizeRaise,
+      addedTierMaxLines: flags.addedTierMaxLines,
+      oldDefaultCap: flags.oldDefaultCap,
+      addedFnSize: flags.addedFnSize,
+      addedComplexity: flags.addedComplexity,
+      newlyAddedRuleIds,
+      refreshDirectiveBudget,
+    },
+    dirBudget
+  );
+
+  return { config: nextConfig, stackTags, addedRules, upgradedFields, changes };
+}
+
+export function upgradeConfigWithDeps(root, options, deps) {
+  const cfgPath = path.join(root, CONFIG_NAME);
+  if (!fs.existsSync(cfgPath)) {
+    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found in ${root}; run 'code-ratchet' first`);
+  }
+  const dryRun = Boolean(options?.dryRun);
+  const opts = { allowSizeRaise: Boolean(options?.allowSizeRaise) };
+  if (dryRun) {
+    const config = readValidatedConfig(cfgPath);
+    const res = computeUpgradedConfig(root, config, opts, deps);
+    return { root: path.resolve(root), cfgPath, dryRun: true, ...res };
+  }
+  return withConfigLock(root, () => {
+    const config = readValidatedConfig(cfgPath);
+    const res = computeUpgradedConfig(root, config, opts, deps);
+    writeConfigAtomic(cfgPath, res.config);
+    return { root: path.resolve(root), cfgPath, dryRun: false, ...res };
+  });
+}
+
+export function maybeAutoEvolveRepoWithDeps(dir, deps) {
+  const cfgPath = path.join(dir, CONFIG_NAME);
+  if (!fs.existsSync(cfgPath)) return { autoUpgraded: false, autoTighten: false };
+  try {
+    const cfg = readValidatedConfig(cfgPath);
+    let autoUpgraded = false;
+    if (cfg.autoUpgrade !== false && (cfg.engineGen ?? 1) < deps.CURRENT_ENGINE_GEN) {
+      upgradeConfigWithDeps(dir, {}, deps);
+      autoUpgraded = true;
+    }
+    return { autoUpgraded, autoTighten: cfg.autoTighten !== false };
+  } catch {
+    return { autoUpgraded: false, autoTighten: false };
+  }
+}
+
+export function maybeAutoTightenAfterPassWithDeps(dir, res, evolveState, tightenFn) {
+  if (!evolveState?.autoTighten || !res?.ok || (res.tightenHints?.length ?? 0) === 0) {
+    return false;
+  }
+  try {
+    tightenFn(dir);
+    return true;
+  } catch {
+    return false;
+  }
+}

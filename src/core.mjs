@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import process from 'node:process';
 import { execSync } from 'node:child_process';
+import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './complexity.mjs';
 import {
-  DEFAULT_MAX_COMPLEXITY,
-  measureFunctionComplexity,
-  stripCodeByLine,
-} from './complexity.mjs';
+  CONFIG_NAME,
+  LOCK_NAME,
+  readValidatedConfig,
+  withConfigLock,
+  writeConfigAtomic,
+} from './config-io.mjs';
 import {
   getFnComplexityCap,
   getFnDirectiveCap,
@@ -16,6 +18,12 @@ import {
   parseRatchetConfig,
   reconcileBudgets,
 } from './contracts.mjs';
+import {
+  maybeAutoEvolveRepoWithDeps,
+  maybeAutoTightenAfterPassWithDeps,
+  upgradeConfigWithDeps,
+} from './evolve.mjs';
+import { stripCodeByLine } from './lexer.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import {
@@ -26,102 +34,23 @@ import {
   suggestFunctionSplit,
 } from './surgery.mjs';
 
-export { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity, parseFileDirectives, parseRatchetConfig, reconcileBudgets };
+export {
+  CONFIG_NAME,
+  DEFAULT_MAX_COMPLEXITY,
+  LOCK_NAME,
+  measureFunctionComplexity,
+  parseFileDirectives,
+  parseRatchetConfig,
+  reconcileBudgets,
+  withConfigLock,
+  writeConfigAtomic,
+};
 
-export const CONFIG_NAME = '.ratchet.json';
-export const LOCK_NAME = '.ratchet.json.lock';
 export const CURRENT_ENGINE_GEN = 3;
 export const DEFAULT_MAX_LINES = 800;
 export const DEFAULT_MAX_FN_LINES = 160;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-export function withConfigLock(root, fn, options = {}) {
-  const lockPath = path.join(root, LOCK_NAME);
-  const timeoutMs = options.timeoutMs ?? 5000;
-  const staleMs = options.staleMs ?? 30000;
-  const deadline = Date.now() + timeoutMs;
-  let acquired = false;
-
-  while (!acquired) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      let stale = false;
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          stale = true;
-        } else {
-          const raw = fs.readFileSync(lockPath, 'utf8').trim();
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed?.pid && !isPidAlive(parsed.pid)) stale = true;
-            if (parsed?.createdAt && Date.now() - parsed.createdAt > staleMs) stale = true;
-          }
-        }
-      } catch {
-        stale = true;
-      }
-      if (stale) {
-        try {
-          fs.rmSync(lockPath, { force: true });
-        } catch {
-          /* ignore concurrent cleanup */
-        }
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        const lockErr = new Error(`Timed out acquiring ${LOCK_NAME} in ${root}`);
-        lockErr.code = 'LOCK_TIMEOUT';
-        throw lockErr;
-      }
-      sleepSync(25);
-    }
-  }
-
-  try {
-    return fn();
-  } finally {
-    try {
-      fs.rmSync(lockPath, { force: true });
-    } catch {
-      /* ignore cleanup error */
-    }
-  }
-}
-
-export function writeConfigAtomic(cfgPath, config) {
-  const tmpPath = `${cfgPath}.${process.pid}.${Date.now()}.tmp`;
-  const payload = `${JSON.stringify(config, null, 2)}\n`;
-  fs.writeFileSync(tmpPath, payload, 'utf8');
-  try {
-    fs.renameSync(tmpPath, cfgPath);
-  } catch {
-    fs.writeFileSync(cfgPath, payload, 'utf8');
-    fs.rmSync(tmpPath, { force: true });
-  }
-}
 
 // Tiered file-size caps by responsibility: tight on UI, moderate on scripts, generous on backend engines
 export const DEFAULT_TIER_MAX_LINES = {
@@ -213,17 +142,6 @@ const BRACE_FN_EXTS = new Set([
   '.rs', '.go', '.java', '.kt', '.cs', '.c', '.cc', '.cpp', '.cxx', '.swift', '.dart', '.php',
 ]);
 
-function readValidatedConfig(cfgPath) {
-  let raw;
-  try {
-    raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  } catch (err) {
-    throw makeContractError('VALIDATION_ERROR', `Invalid JSON in ${CONFIG_NAME}: ${err.message}`);
-  }
-  return parseRatchetConfig(raw, CONFIG_NAME);
-}
-
-
 export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
   const normalized = `/${rel}`;
   return excludeList.some(ex => (ex.startsWith('/') ? normalized.includes(ex) : rel.includes(ex)));
@@ -234,27 +152,6 @@ export function defaultCapForFile(rel, fileSizeCfg = {}) {
   const tiers = fileSizeCfg.tierMaxLines ?? DEFAULT_TIER_MAX_LINES;
   if (tiers && typeof tiers[ext] === 'number') return tiers[ext];
   return fileSizeCfg.defaultMaxLines ?? DEFAULT_MAX_LINES;
-}
-
-function stripStringsAndLineComment(line) {
-  let out = '';
-  let inSingle = false;
-  let inDouble = false;
-  let inTick = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    const next = line[i + 1];
-    if (!inSingle && !inDouble && !inTick && ch === '/' && next === '/') break;
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (!inDouble && !inTick && ch === "'") inSingle = !inSingle;
-    else if (!inSingle && !inTick && ch === '"') inDouble = !inDouble;
-    else if (!inSingle && !inDouble && ch === '`') inTick = !inTick;
-    else if (!inSingle && !inDouble && !inTick) out += ch;
-  }
-  return out;
 }
 
 function detectBraceFnName(trimmed) {
@@ -271,7 +168,7 @@ function detectBraceFnName(trimmed) {
   return null;
 }
 
-export function scanFunctions(content, ext, precomputedDirectives) {
+export function scanFunctions(content, ext, precomputedDirectives, precomputedStripped) {
   const directives = precomputedDirectives ?? parseFileDirectives(content);
   if (directives.ignoreFile) return [];
   const lines = content.split('\n');
@@ -309,42 +206,40 @@ export function scanFunctions(content, ext, precomputedDirectives) {
 
   if (!BRACE_FN_EXTS.has(ext)) return [];
 
+  const stripped = precomputedStripped ?? stripCodeByLine(content);
   const fns = [];
   let braceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     if (rustTestStop && rustTestStop.test(raw)) break;
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
-      continue;
-    }
+    const cleaned = stripped[i] ?? '';
+    const trimmed = cleaned.trim();
+    if (!trimmed) continue;
 
     const lineNum = i + 1;
     const candidateName = braceDepth <= 1 ? detectBraceFnName(trimmed) : null;
-    const cleaned = stripStringsAndLineComment(raw);
 
     if (
       candidateName &&
       !isLineIgnoredByDirective(directives, lineNum, 'function-size') &&
       !isLineIgnoredByDirective(directives, lineNum - 1, 'function-size')
     ) {
-      // Find opening brace on this line or within next 6 signature lines
       let openLine = -1;
       let sigDepth = braceDepth;
       for (let k = i; k < Math.min(lines.length, i + 7); k++) {
-        const seg = stripStringsAndLineComment(lines[k]);
+        const seg = stripped[k] ?? '';
         if (seg.includes('{')) {
           openLine = k;
           break;
         }
-        if (seg.endsWith(';')) break;
+        if (seg.trimEnd().endsWith(';')) break;
       }
       if (openLine !== -1) {
         let depth = sigDepth;
         let endLine = openLine;
         for (let k = openLine; k < lines.length; k++) {
           if (rustTestStop && k > openLine && rustTestStop.test(lines[k])) break;
-          const seg = stripStringsAndLineComment(lines[k]);
+          const seg = stripped[k] ?? '';
           for (const ch of seg) {
             if (ch === '{') depth++;
             else if (ch === '}') depth--;
@@ -566,9 +461,9 @@ function measureSizeAndFunctions(root, config, rawSizeFiles) {
 
     if (fnEnabled || complexityEnabled) {
       const ext = path.extname(key);
-      const fns = scanFunctions(content, ext, directives);
+      const strippedLines = stripCodeByLine(content);
+      const fns = scanFunctions(content, ext, directives, strippedLines);
       fnsByFile[key] = fns;
-      const strippedLines = complexityEnabled && fns.length > 0 ? stripCodeByLine(content) : null;
       for (const fn of fns) {
         const fnKey = `${key}::${fn.name}`;
         if (fnEnabled) {
@@ -931,152 +826,27 @@ export function runCheck(root, options = {}) {
 }
 
 
-function computeUpgradedConfig(root, config, options = {}) {
-  const { stackTags, config: detected } = detectProjectProfile(root);
-  const allowSizeRaise = Boolean(options.allowSizeRaise);
-  const addedRules = [];
-  const upgradedFields = [];
-
-  const prevEngineGen = config.engineGen ?? 1;
-  if (prevEngineGen < CURRENT_ENGINE_GEN) {
-    config.engineGen = CURRENT_ENGINE_GEN;
-    upgradedFields.push('engineGen');
-  }
-
-  const prevFileSize = config.fileSize ?? {};
-  const addedTierMaxLines = !prevFileSize.tierMaxLines;
-  const oldDefaultCap = prevFileSize.defaultMaxLines ?? DEFAULT_MAX_LINES;
-  if (!config.fileSize) {
-    config.fileSize = structuredClone(detected.fileSize);
-    upgradedFields.push('fileSize');
-  } else if (addedTierMaxLines) {
-    config.fileSize = {
-      defaultMaxLines: oldDefaultCap,
-      tierMaxLines: structuredClone(detected.fileSize.tierMaxLines),
-      ...prevFileSize,
-    };
-    upgradedFields.push('fileSize.tierMaxLines');
-  }
-
-  const addedFnSize = !config.functionSize;
-  if (addedFnSize) {
-    config.functionSize = {
-      enabled: true,
-      defaultMaxLines: DEFAULT_MAX_FN_LINES,
-      maxLines: {},
-    };
-    upgradedFields.push('functionSize');
-  }
-
-  const addedComplexity = !config.complexity;
-  if (addedComplexity) {
-    config.complexity = {
-      enabled: true,
-      defaultMaxScore: DEFAULT_MAX_COMPLEXITY,
-      maxScores: {},
-    };
-    upgradedFields.push('complexity');
-  }
-
-  if (detected.nestedButton && config.nestedButton === undefined) {
-    const probe = measureConfig(root, { ...config, nestedButton: true });
-    if (probe.nestedIssues.length === 0) {
-      config.nestedButton = true;
-      upgradedFields.push('nestedButton');
-    }
-  }
-
-  if (detected.tauriIpc && !config.tauriIpc) {
-    const ipc = checkTauriIpc(root, detected.tauriIpc);
-    if (ipc.count > 0 && ipc.errors.length === 0) {
-      config.tauriIpc = detected.tauriIpc;
-      upgradedFields.push('tauriIpc');
-    }
-  }
-
-  config.patterns = Array.isArray(config.patterns) ? config.patterns : [];
-  const existingRuleIds = new Set(config.patterns.map(r => r.id));
-  const newlyAddedRuleIds = new Set();
-  for (const detectedRule of detected.patterns) {
-    if (existingRuleIds.has(detectedRule.id)) continue;
-    const cloned = structuredClone(detectedRule);
-    if (Array.isArray(config.roots) && config.roots.length > 0) {
-      if (cloned.id === 'long-line') {
-        cloned.roots = config.fileSize?.roots ?? config.roots;
-      } else if (cloned.id !== 'tailwind-arbitrary-px') {
-        cloned.roots = config.roots;
-      }
-    }
-    config.patterns.push(cloned);
-    newlyAddedRuleIds.add(cloned.id);
-    addedRules.push(cloned.id);
-  }
-
-  const m = measureConfig(root, config);
-  const refreshDirectiveBudget = prevEngineGen < CURRENT_ENGINE_GEN && !config.directiveBudget;
-  const dirBudget = refreshDirectiveBudget ? measureDirectiveBudget(root, m.allScannedFiles, relPath) : undefined;
-  const { config: nextConfig, changes } = reconcileBudgets(
-    config,
-    m,
-    {
-      mode: 'upgrade',
-      allowSizeRaise,
-      addedTierMaxLines,
-      oldDefaultCap,
-      addedFnSize,
-      addedComplexity,
-      newlyAddedRuleIds,
-      refreshDirectiveBudget,
-    },
-    dirBudget
-  );
-
-  return { config: nextConfig, stackTags, addedRules, upgradedFields, changes };
+function evolveDeps() {
+  return {
+    CURRENT_ENGINE_GEN,
+    DEFAULT_MAX_LINES,
+    DEFAULT_MAX_FN_LINES,
+    DEFAULT_MAX_COMPLEXITY,
+    detectProjectProfile,
+    measureConfig,
+    checkTauriIpc,
+    relPath,
+  };
 }
 
 export function upgradeConfig(root, options = {}) {
-  const cfgPath = path.join(root, CONFIG_NAME);
-  if (!fs.existsSync(cfgPath)) {
-    throw makeContractError('NOT_FOUND', `${CONFIG_NAME} not found in ${root}; run 'code-ratchet' first`);
-  }
-  const dryRun = Boolean(options.dryRun);
-  if (dryRun) {
-    const config = readValidatedConfig(cfgPath);
-    const res = computeUpgradedConfig(root, config, { allowSizeRaise: Boolean(options.allowSizeRaise) });
-    return { root: path.resolve(root), cfgPath, dryRun: true, ...res };
-  }
-  return withConfigLock(root, () => {
-    const config = readValidatedConfig(cfgPath);
-    const res = computeUpgradedConfig(root, config, { allowSizeRaise: Boolean(options.allowSizeRaise) });
-    writeConfigAtomic(cfgPath, res.config);
-    return { root: path.resolve(root), cfgPath, dryRun: false, ...res };
-  });
+  return upgradeConfigWithDeps(root, options, evolveDeps());
 }
 
 export function maybeAutoEvolveRepo(dir) {
-  const cfgPath = path.join(dir, CONFIG_NAME);
-  if (!fs.existsSync(cfgPath)) return { autoUpgraded: false, autoTighten: false };
-  try {
-    const cfg = readValidatedConfig(cfgPath);
-    let autoUpgraded = false;
-    if (cfg.autoUpgrade !== false && (cfg.engineGen ?? 1) < CURRENT_ENGINE_GEN) {
-      upgradeConfig(dir);
-      autoUpgraded = true;
-    }
-    return { autoUpgraded, autoTighten: cfg.autoTighten !== false };
-  } catch {
-    return { autoUpgraded: false, autoTighten: false };
-  }
+  return maybeAutoEvolveRepoWithDeps(dir, evolveDeps());
 }
 
 export function maybeAutoTightenAfterPass(dir, res, evolveState) {
-  if (!evolveState?.autoTighten || !res?.ok || (res.tightenHints?.length ?? 0) === 0) {
-    return false;
-  }
-  try {
-    tightenConfig(dir);
-    return true;
-  } catch {
-    return false;
-  }
+  return maybeAutoTightenAfterPassWithDeps(dir, res, evolveState, tightenConfig);
 }

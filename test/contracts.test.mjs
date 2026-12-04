@@ -13,6 +13,7 @@ import {
   parseRatchetConfig,
   reconcileBudgets,
   runCheck,
+  scanFunctions,
   tightenConfig,
   updateConfig,
 } from '../src/core.mjs';
@@ -195,6 +196,18 @@ test('Contract 2: single-source directive parser blocks string/template spoofing
     assert.equal(d.inlineIgnores, tc.expect.inlineIgnores, `${tc.name}: inlineIgnores`);
     assert.equal(d.total, tc.expect.total, `${tc.name}: total`);
   }
+
+  // Unified lexer: unbalanced braces inside multiline block comments & template literals must not break scanFunctions
+  const trickySrc = [
+    '/* unbalanced {', '   still comment { */',
+    'export function alpha() {',
+    '  const tpl = `', '    fake } closing brace', '  `;',
+    '  return tpl;',
+    '}',
+    'export function beta() { return 2; }',
+  ].join('\n');
+  const scanned = scanFunctions(trickySrc, '.ts');
+  assert.deepEqual(scanned.map(f => [f.name, f.lines]), [['alpha', 6], ['beta', 1]]);
 
   // End-to-end bypass defense: string & multiline template spoofing must NOT exempt real violations in runCheck
   withTempDir(root => {
