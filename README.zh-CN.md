@@ -78,7 +78,10 @@ codex plugin add ratchet@code-ratchet
 - **反 AI 作弊守卫（`[anti-gaming]`）与受控特批口子**：对比 Git `HEAD` 自动拦截 AI 偷偷塞入 `// ratchet-max-lines: 9999`、`// ratchet-max-complexity: 999` 或 `ratchet-ignore` 逃避检查的行为；若确属人类认可的高内聚特例，执行 `code-ratchet approve` 即可登记放行。
 - **重构防留垃圾双棘轮（`deadExports`, `thinShim`）**：
   - `deadExports`：Stop Hook 毫秒级增量拦截新增的全仓 0 引用 JS/TS 具名导出（引用扫描覆盖全仓含 `tests/` 与 `bin/`），自动豁免 Next.js 等框架入口（`page.*`、`layout.*`、`route.*`、`middleware.*` 等）、`index.*` 桶文件、`*.config.*`、`bin/*`、`*.d.ts` 与测试文件；老仓存量自动冻结进 `.ratchet.json` 水位线，清理后自动收紧；仅本文件内部使用的多余 `export` 默认走 `[yellow-zone]` 提醒（配 `"mode": "strict"` 可切全量硬拦）。
-  - `thinShim`：精准识别跨仓内模块的 1 行纯形参透传转发壳（`export function oldFn(a) { return importedNewFn(a); }`，自动排除第三方库/`node:` 包装与 DI 注入），默认以 `[yellow-zone]` 醒目提醒 Hard Cutover，支持配置 `"thinShim": "error"` 切硬拦截或行内 `// ratchet-ignore:thin-shim` 豁免。
+  - `thinShim`：精准识别并硬拦截新增的跨仓内模块 1 行纯形参透传转发壳（`export function oldFn(a) { return importedNewFn(a); }`，自动冻结老仓存量、清理自动收紧，排除第三方库/`node:` 包装与 DI 注入；支持设为 `"warn"`/`"off"` 或行内 `// ratchet-ignore:thin-shim` 豁免）。
+- **反偷懒占位符 & 重复逻辑检测（`placeholder`, `duplicateCode`）**：
+  - `placeholder`：硬拦截 AI 偷懒留下的省略注释（`// ... existing code ...`、`/* ... rest of ... */`）、`throw new Error("TODO / not implemented")`、Rust `todo!()` / `unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")` 及空导出桩函数（老仓基线自动冻结、清理即收紧）。
+  - `duplicateCode`：跨语言 Type-2 重复函数检测（参数化局部变量归一化哈希 + `.git/code-ratchet.cache.json` 增量索引与锚点词预筛），即使 AI 复制粘贴后改了函数名和局部变量名也能在 Stop Hook 毫秒级拦截（老仓存量重复对自动冻结，去重即自动收紧；支持设为 `"warn"`/`"off"`）。
 - **前端 / TS / CSS / Tailwind / Tauri**：禁止新增 `: any` / `as any`、禁止空 `catch {}` 或静默 `.catch(() => {})`、禁止新增 Tailwind 任意像素魔法值（自动提示项目 CSS Token；非 Tailwind 项目自动拦截新增 `!important`）、禁止 `<button>` 非法嵌套、Tauri 前后端 IPC 命令双向对账。
 - **Rust**：禁止在生产代码新增 `.unwrap()` 与静默丢弃结果的 `let _ = ...`（遇到 `#[cfg(test)]` 或 `#[cfg(all(test, ...))]` 自动停手，绝不误伤单测）。
 - **Go**：禁止在非 `cmd/` 业务包新增 `panic(`。
@@ -88,6 +91,8 @@ codex plugin add ratchet@code-ratchet
 - **C / C++**：禁止新增 `gets / strcpy / strcat / sprintf` 高危调用。
 - **PHP / Ruby**：禁止遗留 `var_dump / dd`、`binding.pry / debugger` 调试代码。
 - **跨语言超长单行拦截（`long-line`）**：禁止新增超过 160 字符的单行逻辑堆砌（注释、测试与生成代码自动豁免）。
+
+- **按后缀过滤的自定义门禁（`extraChecks`）**：支持为项目自定义命令（如 `cargo fmt --check`）配置 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时不白启后端工具链。
 
 ---
 
@@ -103,6 +108,14 @@ npx code-ratchet uninstall --all             # 一键干净卸载所有已挂载
 ```
 
 单行豁免：若某一行确实需要特殊写法，在该行注释里加上 `ratchet-ignore`（或 `ratchet-ignore:<规则ID>`）即可精准放行。
+
+## 性能实测
+
+纯 Node.js ESM 零依赖实现，被动 `Stop` Hook 默认走增量 `changedOnly` + 共享 `lexCache` + 锚点词预筛 + `.git/code-ratchet.cache.json`（`mtime + size`）本地索引：
+- 未开启 `.ratchet.json` 的项目跳过：净开销 **< 5ms**（进程内 `0.01ms`）
+- 40 文件增量 SLA 基准：纯引擎 **~2.6ms**（红线 `< 10ms`）
+- 228 文件 Rust + React 仓库 Stop Hook 全护栏增量检查：纯引擎 **~16ms**
+- 745 文件 Next.js/TS 仓库 Stop Hook 全护栏增量检查：热缓存 **~22ms**（冷启锚点预筛 **~31ms**）
 
 ## 开源协议
 

@@ -92,7 +92,7 @@
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 837
+      "src/core.mjs": 817
     }
   },
   "functionSize": {
@@ -177,7 +177,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 4,
+  "engineGen": 5,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 20,
@@ -185,14 +185,12 @@
       "bin/code-ratchet.mjs::parseArgs": 23,
       "bin/code-ratchet.mjs::handleInstallUninstall": 30,
       "src/complexity.mjs::handleBraceToken": 27,
-      "src/contracts.mjs::parseRatchetConfig": 38,
+      "src/contracts.mjs::parseRatchetConfig": 29,
       "src/contracts.mjs::parseFileDirectives": 32,
       "src/contracts.mjs::reconcileBudgets": 52,
       "src/core.mjs::detectBraceFnName": 23,
       "src/core.mjs::scanFunctions": 61,
-      "src/core.mjs::walkSourceFiles": 21,
       "src/core.mjs::measureSizeAndFunctions": 55,
-      "src/core.mjs::measureConfig": 27,
       "src/core.mjs::evaluatePatternBudgets": 32,
       "src/core.mjs::evaluateSizeBudgets": 28,
       "src/hook.mjs::evaluateHookResult": 27,
@@ -210,5 +208,11 @@
     "ignore": [],
     "baseline": {}
   },
-  "thinShim": "warn"
+  "thinShim": "warn",
+  "placeholder": {
+    "enabled": true,
+    "exclude": [],
+    "baseline": {}
+  },
+  "duplicateCode": "warn"
 }

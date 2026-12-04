@@ -344,8 +344,13 @@ export function detectProjectProfileWithDeps(root, deps) {
         maxScores: {},
       },
       ...(hasJsOrTs
-        ? { deadExports: { enabled: true, mode: 'dead-only', ignore: [], baseline: {} }, thinShim: 'warn' }
+        ? {
+            deadExports: { enabled: true, mode: 'dead-only', ignore: [], baseline: {} },
+            thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+          }
         : {}),
+      placeholder: { enabled: true, exclude: [], baseline: {} },
+      duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
       nestedButton: hasMarkup,
       ...(hasTauri
         ? { tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', srcRoot: 'src', contractsFile: 'src/lib/contracts.ts' } }

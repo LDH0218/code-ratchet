@@ -387,11 +387,9 @@ function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache) {
 
 function scanDeadExportTargets(root, deadCfg, options, cache) {
   const { walkSourceFiles, relPath, isSizeExemptPath, deadExportFilterSet, allRoots, ignore, sizeExclude } = options;
-  const targetFiles = walkSourceFiles(root, deadCfg.roots ?? allRoots, [...JS_TS_EXTS], ignore).filter(file => {
-    const rel = relPath(root, file);
-    if (deadExportFilterSet && !deadExportFilterSet.has(rel)) return false;
-    return !isDeadExportExemptPath(rel, sizeExclude, isSizeExemptPath, deadCfg.exclude);
-  });
+  const targetFiles = walkSourceFiles(root, deadCfg.roots ?? allRoots, [...JS_TS_EXTS], ignore, deadExportFilterSet).filter(
+    file => !isDeadExportExemptPath(relPath(root, file), sizeExclude, isSizeExemptPath, deadCfg.exclude)
+  );
 
   const { exportsByFile, candidateByName } = collectExportCandidates(targetFiles, root, deadCfg, relPath, cache);
   if (candidateByName.size === 0) {
@@ -419,24 +417,27 @@ export function measureDeadExportsAndShims(root, config, options) {
     : { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [] };
 
   const thinShims = [];
-  if (shimCfg.mode !== 'off') {
+  const currentThinShims = {};
+  const skipShim = shimCfg.mode === 'off' || (options.skipWarnings && shimCfg.mode === 'warn');
+  if (!skipShim) {
     const shimFilter = options.filterRelSet ?? options.deadExportFilterSet;
-    const shimFiles = options.walkSourceFiles(root, allRoots, [...JS_TS_EXTS], ignore).filter(file => {
-      const rel = options.relPath(root, file);
-      if (shimFilter && !shimFilter.has(rel)) return false;
-      return !isThinShimExemptPath(rel, sizeExclude, options.isSizeExemptPath, shimCfg.exclude);
-    });
+    const shimFiles = options.walkSourceFiles(root, allRoots, [...JS_TS_EXTS], ignore, shimFilter).filter(
+      file => !isThinShimExemptPath(options.relPath(root, file), sizeExclude, options.isSizeExemptPath, shimCfg.exclude)
+    );
     for (const file of shimFiles) {
       const rel = options.relPath(root, file);
       const entry = getFileLexEntry(file, rel, cache);
       const found = scanThinShims(entry.content, entry.directives, entry.strippedLines).filter(
         s => !isIgnoredByList(rel, s.name, shimCfg.ignore)
       );
-      for (const s of found) thinShims.push({ file: rel, ...s });
+      if (found.length > 0) {
+        currentThinShims[rel] = [...new Set(found.map(s => s.name))].sort();
+        for (const s of found) thinShims.push({ file: rel, ...s });
+      }
     }
   }
 
-  return { ...deadRes, thinShims };
+  return { ...deadRes, thinShims, currentThinShims };
 }
 
 function evaluateDeadExportBudget(m, deadCfg, deadExportFilterSet, errors, tightenHints) {
@@ -466,11 +467,21 @@ export function evaluateDeadExportsAndShims(m, config, deadExportFilterSet, erro
 
   const shimCfg = resolveThinShimConfig(config.thinShim);
   if (shimCfg.mode !== 'error') return;
+  const baseline = shimCfg.baseline;
   for (const s of m.thinShims ?? []) {
+    const allowed = baseline[s.file];
+    if (allowed && allowed.includes(s.name)) continue;
     errors.push(
       `[thin-shim] ${s.file}:${s.line} '${s.name}' forwards directly to imported '${s.target}' — ` +
         `FIX: Hard Cutover by migrating callers to '${s.target}' and deleting this forwarding shim`
     );
+  }
+  for (const [file, prevList] of Object.entries(baseline)) {
+    if (deadExportFilterSet && !deadExportFilterSet.has(file)) continue;
+    const curSet = new Set(m.currentThinShims?.[file] ?? []);
+    for (const sym of prevList) {
+      if (!curSet.has(sym)) tightenHints.push(`thin-shim ${file}::${sym} cleaned`);
+    }
   }
 }
 
@@ -484,7 +495,9 @@ export function formatDeadExportAndShimWarnings(m, config) {
   }
   const shimCfg = resolveThinShimConfig(config.thinShim);
   if (shimCfg.mode === 'warn') {
+    const baseline = shimCfg.baseline;
     for (const s of m.thinShims ?? []) {
+      if (baseline[s.file]?.includes(s.name)) continue;
       warnings.push(
         `[yellow-zone] [thin-shim] ${s.file}:${s.line} '${s.name}' forwards directly to imported '${s.target}' — ` +
           `FIX: confirm whether to Hard Cutover (migrate callers to '${s.target}' and delete this shim)`

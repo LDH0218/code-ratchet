@@ -792,7 +792,7 @@ test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline
     const up = upgradeConfig(repo);
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['ancientDeadFn']);
-    assert.equal(up.config.thinShim, 'warn');
+    assert.equal(up.config.thinShim.mode, 'error');
     assert.equal(runCheck(repo).ok, true, 'Frozen legacy dead export must pass');
 
     // Adding a brand-new dead export fails even in a file with a frozen legacy entry
@@ -856,10 +856,28 @@ test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline
       fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
       fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
       fs.writeFileSync(path.join(repo, 'src', 'pipeline.ts'), 'export function resolvePipelineOutputDir(a: string, b: number) { return `${a}:${b}`; }\n');
-      fs.writeFileSync(path.join(repo, 'src', 'shim.ts'), sc.shimSrc);
-      fs.writeFileSync(path.join(repo, 'src', 'consumer.ts'), sc.consumer);
+      fs.writeFileSync(path.join(repo, 'src', 'shim.ts'), 'export const seed = 1;\n');
+      fs.writeFileSync(path.join(repo, 'src', 'consumer.ts'), "import { seed } from './shim';\nconsole.log(seed);\n");
       initConfig(repo);
 
+      // Write candidate shim AFTER initConfig so it's not frozen in baseline
+      fs.writeFileSync(path.join(repo, 'src', 'shim.ts'), sc.shimSrc);
+      fs.writeFileSync(path.join(repo, 'src', 'consumer.ts'), sc.consumer);
+
+      // Default mode ("error" with baseline) hard-blocks newly introduced shims
+      const errRes = runCheck(repo);
+      if (sc.expectHit) {
+        assert.equal(errRes.ok, false, `${sc.name}: default error mode must block new shim`);
+        assert.ok(errRes.errors.some(e => sc.expectHit.test(e)), `${sc.name}: expected error`);
+      } else {
+        assert.equal(errRes.ok, true, `${sc.name}: non-shim must pass in error mode`);
+      }
+
+      // Warn mode emits yellow-zone warning without failing check
+      const cfgPath = path.join(repo, '.ratchet.json');
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfg.thinShim = 'warn';
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
       const warnRes = runCheck(repo);
       assert.equal(warnRes.ok, true, `${sc.name}: warn mode must not fail check`);
       if (sc.expectHit) {
@@ -867,19 +885,225 @@ test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline
       } else {
         assert.ok(!warnRes.warnings.some(w => w.includes('[thin-shim]')), `${sc.name}: unexpected thin-shim warning: ${warnRes.warnings.join('; ')}`);
       }
+    });
+  }
+});
 
-      // Switch thinShim to "error" mode
-      const cfgPath = path.join(repo, '.ratchet.json');
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      cfg.thinShim = 'error';
-      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-      const errRes = runCheck(repo);
-      if (sc.expectHit) {
-        assert.equal(errRes.ok, false, `${sc.name}: error mode must block`);
-        assert.ok(errRes.errors.some(e => sc.expectHit.test(e)), `${sc.name}: expected error`);
+test('Contract 8: placeholder stub blocking & Type-2 duplicateCode clone detection', () => {
+  // 1. Crash Early validation on invalid placeholder / duplicateCode configs
+  for (const bad of [
+    { version: 1, placeholder: 'on' },
+    { version: 1, placeholder: { enabled: 1 } },
+    { version: 1, placeholder: { baseline: { 'src/a.ts': -1 } } },
+    { version: 1, duplicateCode: 'strict' },
+    { version: 1, duplicateCode: { mode: 'fatal' } },
+    { version: 1, duplicateCode: { minLines: 0 } },
+    { version: 1, duplicateCode: { minTokens: -5 } },
+  ]) {
+    assert.throws(() => parseRatchetConfig(bad), { code: 'VALIDATION_ERROR' });
+  }
+  assert.ok(parseRatchetConfig({
+    version: 1,
+    placeholder: { enabled: true, exclude: ['mocks/'], baseline: { 'src/a.ts': 1 } },
+    duplicateCode: { mode: 'error', minLines: 12, minTokens: 45 },
+  }));
+
+  // 2. Table-driven placeholder detection across JS/TS, Rust, Go, Python & false-positive defenses
+  const placeholderCases = [
+    {
+      name: 'lazy AI omission comment blocked by Stop hook',
+      file: 'src/svc.ts',
+      content: 'export function run(x: number) {\n  // ... existing code ...\n  return x + 1;\n}\n',
+      consumer: "import { run } from './svc';\nrun(1);\n",
+      expectBlock: true,
+      expectMatch: /\[placeholder\] src\/svc\.ts.*lazy-omission-comment/,
+    },
+    {
+      name: 'JS throw new Error("TODO: implement") blocked',
+      file: 'src/svc.ts',
+      content: 'export function run() {\n  throw new Error("TODO: implement billing");\n}\n',
+      consumer: "import { run } from './svc';\nrun();\n",
+      expectBlock: true,
+      expectMatch: /\[placeholder\] src\/svc\.ts.*js-todo-throw/,
+    },
+    {
+      name: 'multi-line comment-only empty exported function blocked',
+      file: 'src/svc.ts',
+      content: 'export function syncBilling(id: string) {\n  // implement later\n}\n',
+      consumer: "import { syncBilling } from './svc';\nsyncBilling('a');\n",
+      expectBlock: true,
+      expectMatch: /\[placeholder\] src\/svc\.ts.*empty-exported-fn/,
+    },
+    {
+      name: 'Rust todo!() in prod blocked while #[cfg(test)] todo!() allowed',
+      file: 'src/lib.rs',
+      content: 'pub fn prod() -> i32 { todo!() }\n',
+      manifest: ['Cargo.toml', '[package]\nname = "demo"\n'],
+      expectBlock: true,
+      expectMatch: /\[placeholder\] src\/lib\.rs.*rust-todo-macro/,
+    },
+    {
+      name: 'Rust todo!() only inside #[cfg(test)] passes',
+      file: 'src/lib.rs',
+      content: 'pub fn prod() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n  fn helper() { todo!() }\n}\n',
+      manifest: ['Cargo.toml', '[package]\nname = "demo"\n'],
+      expectBlock: false,
+    },
+    {
+      name: 'Python raise NotImplementedError("TODO") blocked; bare abstract raise allowed',
+      file: 'src/worker.py',
+      content: 'def run():\n    raise NotImplementedError("TODO wire provider")\n',
+      manifest: ['pyproject.toml', '[project]\nname = "demo"\n'],
+      expectBlock: true,
+      expectMatch: /\[placeholder\] src\/worker\.py.*py-todo-raise/,
+    },
+    {
+      name: 'destructured object-typed param, noop helper, and string literals do NOT false-positive',
+      file: 'src/svc.ts',
+      content: [
+        'export function parse({ a }: { a: number }) { return a + 1; }',
+        'export function withMultiLineDefault(\n  x: string,\n  opts: Record<string, unknown> = {},\n): string {\n  return x;\n}',
+        'export function noop() {}',
+        'export const doc = "// ... existing code ... throw new Error(\\"TODO\\")";',
+      ].join('\n'),
+      consumer: "import { parse, withMultiLineDefault, noop, doc } from './svc';\nparse({ a: 1 }); withMultiLineDefault('a'); noop(); console.log(doc);\n",
+      expectBlock: false,
+    },
+  ];
+
+  for (const tc of placeholderCases) {
+    withTempDir(repo => {
+      execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+      if (tc.manifest) fs.writeFileSync(path.join(repo, tc.manifest[0]), tc.manifest[1]);
+      else fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'src', 'seed.ts'), 'const seed = 1;\n');
+      initConfig(repo);
+      execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+      fs.writeFileSync(path.join(repo, tc.file), tc.content);
+      if (tc.consumer) fs.writeFileSync(path.join(repo, 'src', 'use.ts'), tc.consumer);
+
+      const hookRes = evaluateHookResult(
+        JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+        { harness: 'claude' }
+      );
+      if (tc.expectBlock) {
+        assert.ok(hookRes.stdout.trim().length > 0, `${tc.name}: expected Stop hook block`);
+        const parsed = JSON.parse(hookRes.stdout);
+        assert.equal(parsed.decision, 'block', tc.name);
+        assert.match(parsed.reason, tc.expectMatch, tc.name);
       } else {
-        assert.equal(errRes.ok, true, `${sc.name}: non-shim must pass even in error mode`);
+        assert.equal(hookRes.stdout, '', `${tc.name}: expected allow, got ${hookRes.stdout}`);
       }
     });
   }
+
+  // 3. Legacy v4 upgrade freezes placeholder baseline, blocks new placeholder, tightens when cleaned
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function oldStub() { throw new Error("TODO"); }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'use.ts'), "import { oldStub } from './legacy';\noldStub();\n");
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({ version: 1, engineGen: 4, roots: ['src'], fileSize: { defaultMaxLines: 600, maxLines: {} }, patterns: [] }, null, 2)
+    );
+    const up = upgradeConfig(repo);
+    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up.config.placeholder.baseline['src/legacy.ts'], 1);
+    assert.equal(runCheck(repo).ok, true);
+
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      'export function oldStub() { throw new Error("TODO"); }\nexport function newStub() { throw new Error("not implemented"); }\n'
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'use.ts'), "import { oldStub, newStub } from './legacy';\noldStub(); newStub();\n");
+    assert.equal(runCheck(repo).ok, false);
+
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function oldStub() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'use.ts'), "import { oldStub } from './legacy';\noldStub();\n");
+    const clean = runCheck(repo);
+    assert.equal(clean.ok, true);
+    assert.ok(clean.tightenHints.some(h => h.includes('placeholder · src/legacy.ts')));
+    assert.equal(tightenConfig(repo).config.placeholder.baseline['src/legacy.ts'], undefined);
+  });
+
+  // 4. Type-2 duplicateCode baseline freeze, Stop-hook block with .git cache, warn mode, inline ignore & extraChecks filter
+  withTempDir(repo => {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const fnA = [
+      'export function computeOrderDigest(items: Array<{ id: string; price: number; qty: number }>) {',
+      '  const buckets: Record<string, number> = {};',
+      '  let grandTotal = 0;',
+      '  for (const item of items) {',
+      '    const lineCost = Math.max(0, item.price) * Math.max(1, item.qty);',
+      '    buckets[item.id] = (buckets[item.id] ?? 0) + lineCost;',
+      '    grandTotal += lineCost;',
+      '  }',
+      '  const keys = Object.keys(buckets).sort();',
+      '  const summary = keys.map(k => `${k}:${buckets[k]}`).join("|");',
+      '  return { total: grandTotal, count: keys.length, summary: summary };',
+      '}',
+    ].join('\n');
+    const fnB = [
+      'export function summarizeCartLedger(entries: Array<{ id: string; price: number; qty: number }>) {',
+      '  const ledger: Record<string, number> = {};',
+      '  let sumAmount = 0;',
+      '  for (const row of entries) {',
+      '    const rowTotal = Math.max(0, row.price) * Math.max(1, row.qty);',
+      '    ledger[row.id] = (ledger[row.id] ?? 0) + rowTotal;',
+      '    sumAmount += rowTotal;',
+      '  }',
+      '  const sortedIds = Object.keys(ledger).sort();',
+      '  const digest = sortedIds.map(id => `${id}:${ledger[id]}`).join("|");',
+      '  return { total: sumAmount, count: sortedIds.length, summary: digest };',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), `${fnA}\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'use.ts'), "import { computeOrderDigest } from './a';\ncomputeOrderDigest([]);\n");
+    initConfig(repo);
+    // Add an extraCheck scoped only to .rs files (must be skipped when only .ts changes)
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.extraChecks = [{ name: 'rust-only-gate', command: 'exit 1', extensions: ['.rs'] }];
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    // Copying & renaming fnA -> fnB is hard-blocked passively in Stop hook & creates .git/code-ratchet.cache.json
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), `${fnB}\n`);
+    fs.writeFileSync(
+      path.join(repo, 'src', 'use.ts'),
+      "import { computeOrderDigest } from './a';\nimport { summarizeCartLedger } from './b';\ncomputeOrderDigest([]); summarizeCartLedger([]);\n"
+    );
+    const hookBlock = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    const parsedHook = JSON.parse(hookBlock.stdout);
+    assert.equal(parsedHook.decision, 'block');
+    assert.match(parsedHook.reason, /\[duplicate-code\].*computeOrderDigest.*summarizeCartLedger/);
+    assert.ok(!parsedHook.reason.includes('rust-only-gate'), 'extensions:[".rs"] extraCheck must be skipped on .ts edits');
+    assert.ok(fs.existsSync(path.join(repo, '.git', 'code-ratchet.cache.json')), 'Expected warm .git cache file');
+
+    // Warn mode emits yellow-zone warning without failing check
+    cfg.duplicateCode = 'warn';
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    const warnRes = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(warnRes.ok, true);
+    assert.ok(
+      warnRes.warnings.some(w => w.includes('[yellow-zone] [duplicate-code]') && w.includes('summarizeCartLedger')),
+      `Expected duplicate-code warning, got: ${warnRes.warnings.join('; ')}`
+    );
+
+    // Restoring error mode + inline ratchet-ignore:duplicate-code passes
+    cfg.duplicateCode = { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), `// ratchet-ignore:duplicate-code\n${fnB}\n`);
+    assert.equal(runCheck(repo, { skipExtraChecks: true, antiGaming: false }).ok, true);
+  });
 });

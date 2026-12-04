@@ -67,7 +67,7 @@ export function evaluateHookResult(rawStdin, options = {}) {
     const evolve = options.disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
     let res;
     try {
-      res = runCheck(dir, { changedRelSet: changed });
+      res = runCheck(dir, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
     } catch (err) {
       if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
         diagNotes.push(

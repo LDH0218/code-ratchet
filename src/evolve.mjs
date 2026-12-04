@@ -4,6 +4,34 @@ import { CONFIG_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } f
 import { makeContractError, reconcileBudgets } from './contracts.mjs';
 import { measureDirectiveBudget } from './surgery.mjs';
 
+function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields) {
+  const addedDeadExports = Boolean(detected.deadExports && !config.deadExports);
+  if (addedDeadExports) {
+    config.deadExports = structuredClone(detected.deadExports);
+    upgradedFields.push('deadExports');
+  }
+  const addedThinShim = Boolean(
+    detected.thinShim && (config.thinShim === undefined || (prevEngineGen < 5 && config.thinShim === 'warn'))
+  );
+  if (addedThinShim) {
+    config.thinShim = structuredClone(detected.thinShim);
+    upgradedFields.push('thinShim');
+  }
+  const addedPlaceholder = Boolean(detected.placeholder && !config.placeholder);
+  if (addedPlaceholder) {
+    config.placeholder = structuredClone(detected.placeholder);
+    upgradedFields.push('placeholder');
+  }
+  const addedDuplicateCode = Boolean(
+    detected.duplicateCode && (config.duplicateCode === undefined || (prevEngineGen < 5 && config.duplicateCode === 'warn'))
+  );
+  if (addedDuplicateCode) {
+    config.duplicateCode = structuredClone(detected.duplicateCode);
+    upgradedFields.push('duplicateCode');
+  }
+  return { addedDeadExports, addedThinShim, addedPlaceholder, addedDuplicateCode };
+}
+
 function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   const prevEngineGen = config.engineGen ?? 1;
   if (prevEngineGen < deps.CURRENT_ENGINE_GEN) {
@@ -38,17 +66,8 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
     upgradedFields.push('complexity');
   }
 
-  const addedDeadExports = Boolean(detected.deadExports && !config.deadExports);
-  if (addedDeadExports) {
-    config.deadExports = structuredClone(detected.deadExports);
-    upgradedFields.push('deadExports');
-  }
-  if (detected.thinShim && config.thinShim === undefined) {
-    config.thinShim = detected.thinShim;
-    upgradedFields.push('thinShim');
-  }
-
-  return { prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize, addedComplexity, addedDeadExports };
+  const slopFlags = upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields);
+  return { prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize, addedComplexity, ...slopFlags };
 }
 
 function mergeDetectedPatterns(config, detected, addedRules) {
@@ -110,6 +129,9 @@ function computeUpgradedConfig(root, config, options, deps) {
       addedFnSize: flags.addedFnSize,
       addedComplexity: flags.addedComplexity,
       addedDeadExports: flags.addedDeadExports,
+      addedThinShim: flags.addedThinShim,
+      addedPlaceholder: flags.addedPlaceholder,
+      addedDuplicateCode: flags.addedDuplicateCode,
       newlyAddedRuleIds,
       refreshDirectiveBudget,
     },

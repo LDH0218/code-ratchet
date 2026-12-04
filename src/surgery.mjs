@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { parseFileDirectives } from './contracts.mjs';
 import { formatDeadExportAndShimWarnings } from './dead-exports.mjs';
 import { stripCodeByLine } from './lexer.mjs';
+import { formatDuplicateWarnings } from './slop.mjs';
 
 const JS_STOPWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'return',
@@ -298,6 +299,6 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
       }
     }
   }
-  warnings.push(...formatDeadExportAndShimWarnings(m, config));
+  warnings.push(...formatDeadExportAndShimWarnings(m, config), ...formatDuplicateWarnings(m, config));
   return warnings;
 }

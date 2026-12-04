@@ -49,6 +49,23 @@ function assertStringArray(val, label, { nonEmpty = false } = {}) {
   }
 }
 
+function assertOptionalBool(val, label) {
+  if (val !== undefined && typeof val !== 'boolean') {
+    throw makeContractError('VALIDATION_ERROR', `${label} must be a boolean`);
+  }
+}
+
+function assertModeEnum(val, label, validModes) {
+  if (!validModes.includes(val)) {
+    throw makeContractError('VALIDATION_ERROR', `${label} must be ${validModes.map(m => `'${m}'`).join(', ')}`);
+  }
+}
+
+function assertStringListMap(val, label) {
+  assertPlainObject(val, label);
+  for (const [k, list] of Object.entries(val)) assertStringArray(list, `${label}["${k}"]`);
+}
+
 function assertIntMap(val, label, allowZero) {
   assertPlainObject(val, label);
   for (const [k, v] of Object.entries(val)) {
@@ -111,26 +128,19 @@ function validateExtraChecks(extraChecks, prefix) {
     assertNonEmptyString(item.command, `${label}.command`);
     if (item.name !== undefined) assertNonEmptyString(item.name, `${label}.name`);
     if (item.timeoutSec !== undefined) assertPositiveInt(item.timeoutSec, `${label}.timeoutSec`);
+    if (item.extensions !== undefined) assertStringArray(item.extensions, `${label}.extensions`);
+    assertOptionalBool(item.onHook, `${label}.onHook`);
   }
 }
 
-const DIRECTIVE_INT_KEYS = [
-  'maxLines',
-  'maxFnCap',
-  'fnCount',
-  'maxComplexityCap',
-  'complexityCount',
-  'inlineIgnores',
-];
+const DIRECTIVE_INT_KEYS = ['maxLines', 'maxFnCap', 'fnCount', 'maxComplexityCap', 'complexityCount', 'inlineIgnores'];
 
 function validateDirectiveBudget(directiveBudget, prefix) {
   assertPlainObject(directiveBudget, `${prefix}.directiveBudget`);
   for (const [file, entry] of Object.entries(directiveBudget)) {
     const label = `${prefix}.directiveBudget["${file}"]`;
     assertPlainObject(entry, label);
-    if (entry.ignoreFile !== undefined && typeof entry.ignoreFile !== 'boolean') {
-      throw makeContractError('VALIDATION_ERROR', `${label}.ignoreFile must be a boolean`);
-    }
+    assertOptionalBool(entry.ignoreFile, `${label}.ignoreFile`);
     for (const k of DIRECTIVE_INT_KEYS) {
       if (entry[k] !== undefined) assertPositiveInt(entry[k], `${label}.${k}`);
     }
@@ -140,21 +150,12 @@ function validateDirectiveBudget(directiveBudget, prefix) {
 function validateDeadExportsSection(deadExports, prefix) {
   const label = `${prefix}.deadExports`;
   assertPlainObject(deadExports, label);
-  if (deadExports.enabled !== undefined && typeof deadExports.enabled !== 'boolean') {
-    throw makeContractError('VALIDATION_ERROR', `${label}.enabled must be a boolean`);
-  }
-  if (deadExports.mode !== undefined && !['dead-only', 'strict'].includes(deadExports.mode)) {
-    throw makeContractError('VALIDATION_ERROR', `${label}.mode must be 'dead-only' or 'strict'`);
-  }
+  assertOptionalBool(deadExports.enabled, `${label}.enabled`);
+  if (deadExports.mode !== undefined) assertModeEnum(deadExports.mode, `${label}.mode`, ['dead-only', 'strict']);
   if (deadExports.roots !== undefined) assertStringArray(deadExports.roots, `${label}.roots`, { nonEmpty: true });
   if (deadExports.exclude !== undefined) assertStringArray(deadExports.exclude, `${label}.exclude`);
   if (deadExports.ignore !== undefined) assertStringArray(deadExports.ignore, `${label}.ignore`);
-  if (deadExports.baseline !== undefined) {
-    assertPlainObject(deadExports.baseline, `${label}.baseline`);
-    for (const [file, syms] of Object.entries(deadExports.baseline)) {
-      assertStringArray(syms, `${label}.baseline["${file}"]`);
-    }
-  }
+  if (deadExports.baseline !== undefined) assertStringListMap(deadExports.baseline, `${label}.baseline`);
 }
 
 function validateTauriIpcSection(tauriIpc, prefix) {
@@ -168,18 +169,32 @@ function validateTauriIpcSection(tauriIpc, prefix) {
 function validateThinShimSection(thinShim, prefix) {
   const label = `${prefix}.thinShim`;
   const validModes = ['off', 'warn', 'error'];
-  if (typeof thinShim === 'string') {
-    if (!validModes.includes(thinShim)) {
-      throw makeContractError('VALIDATION_ERROR', `${label} must be 'off', 'warn', or 'error'`);
-    }
-    return;
-  }
+  if (typeof thinShim === 'string') return assertModeEnum(thinShim, label, validModes);
   assertPlainObject(thinShim, label);
-  if (thinShim.mode !== undefined && !validModes.includes(thinShim.mode)) {
-    throw makeContractError('VALIDATION_ERROR', `${label}.mode must be 'off', 'warn', or 'error'`);
-  }
+  if (thinShim.mode !== undefined) assertModeEnum(thinShim.mode, `${label}.mode`, validModes);
   if (thinShim.exclude !== undefined) assertStringArray(thinShim.exclude, `${label}.exclude`);
   if (thinShim.ignore !== undefined) assertStringArray(thinShim.ignore, `${label}.ignore`);
+  if (thinShim.baseline !== undefined) assertStringListMap(thinShim.baseline, `${label}.baseline`);
+}
+
+function validatePlaceholderSection(placeholder, prefix) {
+  const label = `${prefix}.placeholder`;
+  assertPlainObject(placeholder, label);
+  assertOptionalBool(placeholder.enabled, `${label}.enabled`);
+  if (placeholder.exclude !== undefined) assertStringArray(placeholder.exclude, `${label}.exclude`);
+  if (placeholder.baseline !== undefined) assertIntMap(placeholder.baseline, `${label}.baseline`, true);
+}
+
+function validateDuplicateCodeSection(dup, prefix) {
+  const label = `${prefix}.duplicateCode`;
+  const validModes = ['off', 'warn', 'error'];
+  if (typeof dup === 'string') return assertModeEnum(dup, label, validModes);
+  assertPlainObject(dup, label);
+  if (dup.mode !== undefined) assertModeEnum(dup.mode, `${label}.mode`, validModes);
+  if (dup.minLines !== undefined) assertPositiveInt(dup.minLines, `${label}.minLines`);
+  if (dup.minTokens !== undefined) assertPositiveInt(dup.minTokens, `${label}.minTokens`);
+  if (dup.exclude !== undefined) assertStringArray(dup.exclude, `${label}.exclude`);
+  if (dup.baseline !== undefined) assertStringArray(dup.baseline, `${label}.baseline`);
 }
 
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
@@ -198,9 +213,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
 
   if (raw.functionSize !== undefined) {
     assertPlainObject(raw.functionSize, `${sourceLabel}.functionSize`);
-    if (raw.functionSize.enabled !== undefined && typeof raw.functionSize.enabled !== 'boolean') {
-      throw makeContractError('VALIDATION_ERROR', `${sourceLabel}.functionSize.enabled must be a boolean`);
-    }
+    assertOptionalBool(raw.functionSize.enabled, `${sourceLabel}.functionSize.enabled`);
     if (raw.functionSize.defaultMaxLines !== undefined) {
       assertPositiveInt(raw.functionSize.defaultMaxLines, `${sourceLabel}.functionSize.defaultMaxLines`);
     }
@@ -211,9 +224,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
 
   if (raw.complexity !== undefined) {
     assertPlainObject(raw.complexity, `${sourceLabel}.complexity`);
-    if (raw.complexity.enabled !== undefined && typeof raw.complexity.enabled !== 'boolean') {
-      throw makeContractError('VALIDATION_ERROR', `${sourceLabel}.complexity.enabled must be a boolean`);
-    }
+    assertOptionalBool(raw.complexity.enabled, `${sourceLabel}.complexity.enabled`);
     if (raw.complexity.defaultMaxScore !== undefined) {
       assertPositiveInt(raw.complexity.defaultMaxScore, `${sourceLabel}.complexity.defaultMaxScore`);
     }
@@ -224,9 +235,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
 
   if (raw.antiGaming !== undefined) {
     assertPlainObject(raw.antiGaming, `${sourceLabel}.antiGaming`);
-    if (raw.antiGaming.enabled !== undefined && typeof raw.antiGaming.enabled !== 'boolean') {
-      throw makeContractError('VALIDATION_ERROR', `${sourceLabel}.antiGaming.enabled must be a boolean`);
-    }
+    assertOptionalBool(raw.antiGaming.enabled, `${sourceLabel}.antiGaming.enabled`);
   }
 
   if (raw.patterns !== undefined) {
@@ -243,6 +252,8 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['tauriIpc', validateTauriIpcSection],
     ['deadExports', validateDeadExportsSection],
     ['thinShim', validateThinShimSection],
+    ['placeholder', validatePlaceholderSection],
+    ['duplicateCode', validateDuplicateCodeSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {
     if (raw[key] !== undefined) validator(raw[key], sourceLabel);
@@ -385,14 +396,27 @@ function reconcileKeyedWatermarks(prevMap, curMap, kind, opts, changes) {
   return nextMap;
 }
 
-function collectAcceptedDeadExports(prevBase, curMap, changes) {
+function reconcileSymbolBaselineMap(prevBase, curMap, kind, acceptAll, changes) {
+  const nextBase = acceptAll
+    ? collectAcceptedDeadExports(prevBase, curMap, changes, kind)
+    : tightenDeadExportsMap(prevBase, curMap);
+  for (const [file, prevSyms] of Object.entries(prevBase)) {
+    const keptSet = new Set(nextBase[file] ?? []);
+    for (const s of prevSyms) {
+      if (!keptSet.has(s)) changes.push({ kind, key: `${file}::${s}`, from: 'baseline', to: null });
+    }
+  }
+  return nextBase;
+}
+
+function collectAcceptedDeadExports(prevBase, curMap, changes, kind = 'deadExports') {
   const nextBase = {};
   for (const [file, syms] of Object.entries(curMap)) {
     const sorted = [...new Set(syms)].sort();
     if (sorted.length > 0) nextBase[file] = sorted;
     const prevSet = new Set(prevBase[file] ?? []);
     for (const s of sorted) {
-      if (!prevSet.has(s)) changes.push({ kind: 'deadExports', key: `${file}::${s}`, from: null, to: 'baseline' });
+      if (!prevSet.has(s)) changes.push({ kind, key: `${file}::${s}`, from: null, to: 'baseline' });
     }
   }
   return nextBase;
@@ -410,20 +434,47 @@ function tightenDeadExportsMap(prevBase, curMap) {
 
 function reconcileDeadExportsBaseline(next, measurement, policy, changes) {
   if (!next.deadExports || next.deadExports.enabled === false) return;
-  const prevBase = next.deadExports.baseline ?? {};
-  const curMap = measurement.currentDeadExports ?? {};
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDeadExports));
-  const nextBase = acceptAll
-    ? collectAcceptedDeadExports(prevBase, curMap, changes)
-    : tightenDeadExportsMap(prevBase, curMap);
-
-  for (const [file, prevSyms] of Object.entries(prevBase)) {
-    const keptSet = new Set(nextBase[file] ?? []);
-    for (const s of prevSyms) {
-      if (!keptSet.has(s)) changes.push({ kind: 'deadExports', key: `${file}::${s}`, from: 'baseline', to: null });
-    }
-  }
+  const nextBase = reconcileSymbolBaselineMap(
+    next.deadExports.baseline ?? {}, measurement.currentDeadExports ?? {}, 'deadExports', acceptAll, changes
+  );
   next.deadExports = { ...next.deadExports, baseline: nextBase };
+}
+
+function reconcileThinShimBaseline(next, measurement, policy, changes) {
+  if (!next.thinShim || typeof next.thinShim !== 'object' || next.thinShim.mode === 'off') return;
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedThinShim));
+  const nextBase = reconcileSymbolBaselineMap(
+    next.thinShim.baseline ?? {}, measurement.currentThinShims ?? {}, 'thinShim', acceptAll, changes
+  );
+  next.thinShim = { ...next.thinShim, baseline: nextBase };
+}
+
+function reconcileDuplicateBaseline(next, measurement, policy, changes) {
+  if (!next.duplicateCode || typeof next.duplicateCode !== 'object' || next.duplicateCode.mode === 'off') return;
+  const prevList = next.duplicateCode.baseline ?? [];
+  const curList = measurement.currentDuplicatePairs ?? [];
+  const curSet = new Set(curList);
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDuplicateCode));
+  const nextList = acceptAll ? [...new Set(curList)].sort() : prevList.filter(k => curSet.has(k)).sort();
+  const prevSet = new Set(prevList);
+  const nextSet = new Set(nextList);
+  for (const k of nextList) {
+    if (!prevSet.has(k)) changes.push({ kind: 'duplicateCode', key: k, from: null, to: 'baseline' });
+  }
+  for (const k of prevList) {
+    if (!nextSet.has(k)) changes.push({ kind: 'duplicateCode', key: k, from: 'baseline', to: null });
+  }
+  next.duplicateCode = { ...next.duplicateCode, baseline: nextList };
+}
+
+function reconcilePlaceholderBaseline(next, measurement, policy, changes) {
+  if (!next.placeholder || next.placeholder.enabled === false) return;
+  const prevBase = next.placeholder.baseline ?? {};
+  const curMap = measurement.currentPlaceholders ?? {};
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedPlaceholder));
+  const nextBase = reconcileKeyedWatermarks(prevBase, curMap, 'placeholder', { acceptAll }, changes);
+  next.placeholder = { ...next.placeholder, baseline: nextBase };
 }
 
 export function reconcileBudgets(config, measurement, policy, directiveBudget) {
@@ -524,6 +575,9 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   }
 
   reconcileDeadExportsBaseline(next, measurement, policy, changes);
+  reconcileThinShimBaseline(next, measurement, policy, changes);
+  reconcilePlaceholderBaseline(next, measurement, policy, changes);
+  reconcileDuplicateBaseline(next, measurement, policy, changes);
 
   if (isUpdate) {
     if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;

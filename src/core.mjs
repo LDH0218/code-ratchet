@@ -11,6 +11,7 @@ import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
+import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './slop.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import {
   checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget, suggestFileSplit, suggestFunctionSplit,
@@ -21,75 +22,26 @@ export {
   parseFileDirectives, parseRatchetConfig, reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 4;
+export const CURRENT_ENGINE_GEN = 5;
 export const DEFAULT_MAX_LINES = 800;
 export const DEFAULT_MAX_FN_LINES = 160;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 // Tiered file-size caps by responsibility: tight on UI, moderate on scripts, generous on backend engines
 export const DEFAULT_TIER_MAX_LINES = {
-  '.tsx': 450,
-  '.jsx': 450,
-  '.vue': 450,
-  '.svelte': 450,
-  '.ts': 600,
-  '.js': 600,
-  '.mjs': 600,
-  '.cjs': 600,
-  '.css': 600,
-  '.scss': 600,
-  '.rs': 900,
-  '.go': 900,
-  '.py': 900,
-  '.java': 900,
-  '.kt': 900,
-  '.kts': 900,
-  '.scala': 900,
-  '.cs': 900,
-  '.c': 900,
-  '.cc': 900,
-  '.cpp': 900,
-  '.cxx': 900,
-  '.h': 900,
-  '.hpp': 900,
-  '.rb': 900,
-  '.php': 900,
-  '.swift': 900,
-  '.dart': 900,
-  '.ex': 900,
-  '.exs': 900,
-  '.zig': 900,
+  '.tsx': 450, '.jsx': 450, '.vue': 450, '.svelte': 450,
+  '.ts': 600, '.js': 600, '.mjs': 600, '.cjs': 600, '.css': 600, '.scss': 600,
+  '.rs': 900, '.go': 900, '.py': 900, '.java': 900, '.kt': 900, '.kts': 900, '.scala': 900, '.cs': 900,
+  '.c': 900, '.cc': 900, '.cpp': 900, '.cxx': 900, '.h': 900, '.hpp': 900,
+  '.rb': 900, '.php': 900, '.swift': 900, '.dart': 900, '.ex': 900, '.exs': 900, '.zig': 900,
 };
 
 // Tests, pure DTO/contract/schema definitions, migrations, and generated code are exempt from line/function caps
 export const DEFAULT_SIZE_EXCLUDES = [
-  '_tests.rs',
-  'tests.rs',
-  '_test.rs',
-  '_test.go',
-  '_test.py',
-  '/test_',
-  '.test.',
-  '.spec.',
-  'Test.java',
-  'Test.kt',
-  '/tests/',
-  '/Tests/',
-  '/__tests__/',
-  'dto.rs',
-  'dto.ts',
-  'dto.py',
-  'dto.go',
-  'contracts.ts',
-  'schema.ts',
-  'schema.rs',
-  'types.ts',
-  '.d.ts',
-  '.gen.',
-  '.pb.',
-  '_generated.',
-  '/generated/',
-  '/migrations/',
+  '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.',
+  'Test.java', 'Test.kt', '/tests/', '/Tests/', '/__tests__/',
+  'dto.rs', 'dto.ts', 'dto.py', 'dto.go', 'contracts.ts', 'schema.ts', 'schema.rs', 'types.ts',
+  '.d.ts', '.gen.', '.pb.', '_generated.', '/generated/', '/migrations/',
 ];
 
 export const IGNORED_DIRS = new Set([
@@ -274,16 +226,39 @@ export function listGitChangedRelFiles(root) {
   }
 }
 
-export function walkSourceFiles(root, roots, exts, ignorePaths = []) {
-  const extSet = new Set(exts);
-  const out = [];
+function isIgnoredRelPath(rel, ignorePaths) {
+  return ignorePaths.some(prefix => {
+    const clean = prefix.replace(/\/$/, '');
+    return rel === clean || rel.startsWith(`${clean}/`);
+  });
+}
 
-  function isIgnoredRel(rel) {
-    return ignorePaths.some(prefix => {
-      const clean = prefix.replace(/\/$/, '');
-      return rel === clean || rel.startsWith(`${clean}/`);
-    });
+function isRelInRoots(rel, roots) {
+  return roots.some(r => {
+    const clean = toPosix(r).replace(/\/$/, '');
+    return clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
+  });
+}
+
+function resolveFilteredFiles(root, roots, extSet, ignorePaths, filterRelSet) {
+  const out = [];
+  for (const rel of filterRelSet) {
+    if (!isRelInRoots(rel, roots) || isIgnoredRelPath(rel, ignorePaths)) continue;
+    if (extSet.size > 0 && !extSet.has(path.extname(rel))) continue;
+    const abs = path.resolve(root, rel);
+    try {
+      if (fs.statSync(abs).isFile()) out.push(abs);
+    } catch {
+      /* deleted or unreadable file */
+    }
   }
+  return out.sort();
+}
+
+export function walkSourceFiles(root, roots, exts, ignorePaths = [], filterRelSet = null) {
+  const extSet = new Set(exts);
+  if (filterRelSet) return resolveFilteredFiles(root, roots, extSet, ignorePaths, filterRelSet);
+  const out = [];
 
   function visit(dir) {
     if (!fs.existsSync(dir)) return;
@@ -296,23 +271,16 @@ export function walkSourceFiles(root, roots, exts, ignorePaths = []) {
     for (const entry of entries) {
       if (IGNORED_DIRS.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
-      const rel = relPath(root, full);
-      if (isIgnoredRel(rel)) continue;
-      if (entry.isDirectory()) {
-        visit(full);
-      } else if (entry.isFile()) {
-        if (extSet.size === 0 || extSet.has(path.extname(entry.name))) {
-          out.push(full);
-        }
-      }
+      if (isIgnoredRelPath(relPath(root, full), ignorePaths)) continue;
+      if (entry.isDirectory()) visit(full);
+      else if (entry.isFile() && (extSet.size === 0 || extSet.has(path.extname(entry.name)))) out.push(full);
     }
   }
 
   for (const r of roots) {
     const abs = path.resolve(root, r);
     if (!fs.existsSync(abs)) continue;
-    const stat = fs.statSync(abs);
-    if (stat.isFile()) out.push(abs);
+    if (fs.statSync(abs).isFile()) out.push(abs);
     else visit(abs);
   }
   return [...new Set(out)].sort();
@@ -393,15 +361,8 @@ export function checkTauriIpc(root, cfg) {
 
 export function detectProjectProfile(root) {
   return detectProjectProfileWithDeps(root, {
-    walkSourceFiles,
-    CURRENT_ENGINE_GEN,
-    DEFAULT_SOURCE_EXTS,
-    DEFAULT_SIZE_EXCLUDES,
-    DEFAULT_MAX_LINES,
-    DEFAULT_MAX_FN_LINES,
-    DEFAULT_MAX_COMPLEXITY,
-    DEFAULT_MAX_LINE_CHARS,
-    MARKUP_EXTS,
+    walkSourceFiles, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES,
+    DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_LINE_CHARS, MARKUP_EXTS,
   });
 }
 
@@ -436,8 +397,8 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
     if (fnEnabled || complexityEnabled) {
       const ext = path.extname(key);
       const strippedLines = stripCodeByLine(content);
-      lexCache?.set(key, { content, directives, strippedLines, strippedText: strippedLines.join('\n') });
       const fns = scanFunctions(content, ext, directives, strippedLines);
+      lexCache?.set(key, { content, directives, strippedLines, strippedText: strippedLines.join('\n'), fns });
       fnsByFile[key] = fns;
       for (const fn of fns) {
         const fnKey = `${key}::${fn.name}`;
@@ -484,55 +445,27 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
   };
 }
 
-export function measureConfig(root, config, filterRelSet = null, deadExportFilterSet = filterRelSet) {
-  const ignore = config.ignore ?? [];
-  const fileSizeRoots = config.fileSize?.roots ?? config.roots ?? ['.'];
-  const fileSizeExts = config.fileSize?.extensions ?? config.extensions ?? DEFAULT_SOURCE_EXTS;
-  const fileSizeExclude = config.fileSize?.exclude ?? DEFAULT_SIZE_EXCLUDES;
+function readCachedContent(file, key, lexCache) {
+  const existing = lexCache.get(key);
+  if (existing) return existing.content;
+  const content = fs.readFileSync(file, 'utf8');
+  lexCache.set(key, { content });
+  return content;
+}
 
-  const rawSizeFiles = walkSourceFiles(root, fileSizeRoots, fileSizeExts, ignore).filter(file => {
-    const key = relPath(root, file);
-    if (isSizeExemptPath(key, fileSizeExclude)) return false;
-    return !filterRelSet || filterRelSet.has(key);
-  });
-
-  const lexCache = new Map();
-  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles, lexCache);
-
-  const allRoots = config.roots ?? ['.'];
-  const allFiles = walkSourceFiles(root, allRoots, config.extensions ?? DEFAULT_SOURCE_EXTS, ignore).filter(file => {
-    if (!filterRelSet) return true;
-    return filterRelSet.has(relPath(root, file));
-  });
-
-  const nestedIssues = [];
-  if (config.nestedButton) {
-    for (const file of allFiles) {
-      if (!MARKUP_EXTS.has(path.extname(file))) continue;
-      const key = relPath(root, file);
-      const content = fs.readFileSync(file, 'utf8');
-      const directives = parseFileDirectives(content);
-      if (directives.ignoreFile) continue;
-      for (const issue of scanNestedButton(content, directives)) {
-        nestedIssues.push({ file: key, ...issue });
-      }
-    }
-  }
-
+function measurePatternRules(root, config, allFiles, allRoots, allExts, ignore, filterRelSet, lexCache) {
   const patternResults = [];
   for (const rule of config.patterns ?? []) {
-    const ruleFiles = walkSourceFiles(
-      root,
-      rule.roots ?? allRoots,
-      rule.extensions ?? config.extensions ?? DEFAULT_SOURCE_EXTS,
-      ignore
-    ).filter(file => !filterRelSet || filterRelSet.has(relPath(root, file)));
+    const ruleFiles = !rule.roots && !rule.extensions
+      ? allFiles
+      : walkSourceFiles(root, rule.roots ?? allRoots, rule.extensions ?? allExts, ignore, filterRelSet);
     const counts = {};
     const details = {};
     for (const file of ruleFiles) {
       const key = relPath(root, file);
       if (!fileMatchesRule(key, rule)) continue;
-      const hits = scanPattern(fs.readFileSync(file, 'utf8'), rule);
+      const content = readCachedContent(file, key, lexCache);
+      const hits = scanPattern(content, rule, lexCache.get(key)?.directives);
       if (hits.length > 0) {
         counts[key] = hits.length;
         details[key] = hits;
@@ -540,9 +473,48 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     }
     patternResults.push({ rule, files: ruleFiles, counts, details });
   }
+  return patternResults;
+}
+
+export function measureConfig(root, config, filterRelSet = null, deadExportFilterSet = filterRelSet, measureOpts = {}) {
+  const ignore = config.ignore ?? [];
+  const fileSizeRoots = config.fileSize?.roots ?? config.roots ?? ['.'];
+  const fileSizeExts = config.fileSize?.extensions ?? config.extensions ?? DEFAULT_SOURCE_EXTS;
+  const fileSizeExclude = config.fileSize?.exclude ?? DEFAULT_SIZE_EXCLUDES;
+
+  const rawSizeFiles = walkSourceFiles(root, fileSizeRoots, fileSizeExts, ignore, filterRelSet).filter(
+    file => !isSizeExemptPath(relPath(root, file), fileSizeExclude)
+  );
+
+  const lexCache = new Map();
+  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles, lexCache);
+
+  const allRoots = config.roots ?? ['.'];
+  const allExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
+  const allFiles = walkSourceFiles(root, allRoots, allExts, ignore, filterRelSet);
+
+  const nestedIssues = [];
+  if (config.nestedButton) {
+    for (const file of allFiles) {
+      if (!MARKUP_EXTS.has(path.extname(file))) continue;
+      const key = relPath(root, file);
+      const content = readCachedContent(file, key, lexCache);
+      const directives = lexCache.get(key)?.directives ?? parseFileDirectives(content);
+      if (directives.ignoreFile) continue;
+      for (const issue of scanNestedButton(content, directives)) {
+        nestedIssues.push({ file: key, ...issue });
+      }
+    }
+  }
+
+  const patternResults = measurePatternRules(root, config, allFiles, allRoots, allExts, ignore, filterRelSet, lexCache);
 
   const deadMetrics = measureDeadExportsAndShims(root, config, {
-    walkSourceFiles, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache,
+    walkSourceFiles, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache, ...measureOpts,
+  });
+  const slopMetrics = measureSlopAndDuplicates(root, config, {
+    walkSourceFiles, relPath, isSizeExemptPath, scanFunctions, filterRelSet,
+    changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
 
   return {
@@ -550,6 +522,7 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     allScannedFiles: allFiles,
     ...sizeMetrics,
     ...deadMetrics,
+    ...slopMetrics,
     nestedIssues,
     patternResults,
   };
@@ -563,6 +536,11 @@ export function initConfig(root) {
     config.functionSize.maxLines = m.currentMaxFnLines;
     if (config.complexity) config.complexity.maxScores = m.currentMaxComplexity;
     if (config.deadExports) config.deadExports.baseline = m.currentDeadExports;
+    if (config.thinShim && typeof config.thinShim === 'object') config.thinShim.baseline = m.currentThinShims;
+    if (config.placeholder) config.placeholder.baseline = m.currentPlaceholders;
+    if (config.duplicateCode && typeof config.duplicateCode === 'object') {
+      config.duplicateCode.baseline = m.currentDuplicatePairs;
+    }
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
     }
@@ -665,16 +643,29 @@ function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHints) {
   }
 }
 
-function runProjectExtraChecks(root, config, skipExtraChecks, errors) {
-  if (skipExtraChecks) return;
+function shouldRunExtraCheck(extra, options, changedRelSet) {
+  if (!extra?.command) return false;
+  if (options.isHook && extra.onHook === false) return false;
+  if (changedRelSet && extra.extensions?.length) {
+    const extSet = new Set(extra.extensions);
+    let matched = false;
+    for (const rel of changedRelSet) {
+      if (extSet.has(path.extname(rel))) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+function runProjectExtraChecks(root, config, options, changedRelSet, errors) {
+  if (options.skipExtraChecks) return;
   for (const extra of config.extraChecks ?? []) {
-    if (!extra?.command) continue;
+    if (!shouldRunExtraCheck(extra, options, changedRelSet)) continue;
     try {
-      execSync(extra.command, {
-        cwd: root,
-        stdio: 'pipe',
-        timeout: (extra.timeoutSec ?? 10) * 1000,
-      });
+      execSync(extra.command, { cwd: root, stdio: 'pipe', timeout: (extra.timeoutSec ?? 10) * 1000 });
     } catch (err) {
       const out = `${err.stdout?.toString?.() ?? ''}\n${err.stderr?.toString?.() ?? ''}`.trim().slice(0, 600);
       errors.push(`[extra:${extra.name ?? extra.command}] failed\n    ${out || err.message}`);
@@ -752,7 +743,10 @@ export function runCheck(root, options = {}) {
     ? (precomputedChanged !== undefined ? precomputedChanged : listGitChangedRelFiles(root))
     : null;
   const deadExportFilterSet = filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : null);
-  const m = measureConfig(root, config, filterRelSet, deadExportFilterSet);
+  const m = measureConfig(root, config, filterRelSet, deadExportFilterSet, {
+    skipWarnings: Boolean(options.skipWarnings),
+    readOnly: Boolean(options.readOnly),
+  });
   const errors = [];
   const tightenHints = [];
 
@@ -776,8 +770,9 @@ export function runCheck(root, options = {}) {
   if (options.antiGaming !== false) {
     errors.push(...checkAntiGaming(root, m.allScannedFiles, config, changedRelSet, relPath));
   }
-  // 5b. Dead exports & thin forwarding shim guardrails
+  // 5b. Dead exports, thin forwarding shims, placeholders & duplicate code
   evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
+  evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, DEFAULT_MAX_FN_LINES, changedRelSet);
 
   // 6. Optional Tauri bidirectional IPC sync
@@ -789,37 +784,22 @@ export function runCheck(root, options = {}) {
   }
 
   // 7. Optional custom fast project checks
-  runProjectExtraChecks(root, config, options.skipExtraChecks, errors);
+  runProjectExtraChecks(root, config, options, changedRelSet, errors);
 
   const defaultMaxLines = config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES;
   const summary = `files=${m.sizeFiles.length}, rules=${(config.patterns ?? []).length}${ipcCount ? `, ipc=${ipcCount}` : ''}`;
   return {
-    enabled: true,
-    skipped: false,
-    ok: errors.length === 0,
-    defaultMaxLines,
-    scannedFiles: m.sizeFiles.length,
-    ruleCount: (config.patterns ?? []).length,
-    ipcCount,
+    enabled: true, skipped: false, ok: errors.length === 0, defaultMaxLines,
+    scannedFiles: m.sizeFiles.length, ruleCount: (config.patterns ?? []).length, ipcCount,
     oversizedFiles: Object.keys(config.fileSize?.maxLines ?? {}).length,
-    errors,
-    warnings,
-    tightenHints,
-    activeRules: (config.patterns ?? []).map(r => r.id),
-    summary,
+    errors, warnings, tightenHints, activeRules: (config.patterns ?? []).map(r => r.id), summary,
   };
 }
 
 function evolveDeps() {
   return {
-    CURRENT_ENGINE_GEN,
-    DEFAULT_MAX_LINES,
-    DEFAULT_MAX_FN_LINES,
-    DEFAULT_MAX_COMPLEXITY,
-    detectProjectProfile,
-    measureConfig,
-    checkTauriIpc,
-    relPath,
+    CURRENT_ENGINE_GEN, DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY,
+    detectProjectProfile, measureConfig, checkTauriIpc, relPath,
   };
 }
 

@@ -232,12 +232,13 @@ export function scanThinShims(content, precomputedDirectives, precomputedStrippe
 }
 
 export function resolveThinShimConfig(rawThinShim) {
-  if (rawThinShim === undefined) return { mode: 'warn', exclude: [], ignore: [] };
-  if (typeof rawThinShim === 'string') return { mode: rawThinShim, exclude: [], ignore: [] };
+  if (rawThinShim === undefined) return { mode: 'warn', exclude: [], ignore: [], baseline: {} };
+  if (typeof rawThinShim === 'string') return { mode: rawThinShim, exclude: [], ignore: [], baseline: {} };
   return {
-    mode: rawThinShim.mode ?? 'warn',
+    mode: rawThinShim.mode ?? 'error',
     exclude: rawThinShim.exclude ?? [],
     ignore: rawThinShim.ignore ?? [],
+    baseline: rawThinShim.baseline ?? {},
   };
 }
 

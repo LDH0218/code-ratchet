@@ -77,7 +77,10 @@ Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` a
 - **Anti-Gaming Directive Guard & Pragmatic Escape Hatches**: Stop hooks block AI agents from sneaking unauthorized `// ratchet-ignore`, `// ratchet-max-lines`, or `// ratchet-max-complexity` comments onto uncommitted changes relative to Git `HEAD` (`[anti-gaming]`). When a human approves an exemption for a genuinely cohesive module, run `code-ratchet approve` to bless it in `.ratchet.json`.
 - **Dead Exports & Thin Forwarding Shim Guardrails (`deadExports`, `thinShim`)**:
   - `deadExports`: Blocks newly introduced 0-reference JS/TS named exports at Stop-hook time (incremental millisecond scan across the whole repo including `tests/` and `bin/`), auto-exempts framework route entries (`page.*`, `layout.*`, `route.*`, `middleware.*`, etc.), `index.*` barrels, `*.config.*`, `bin/*`, `*.d.ts`, and tests, freezes legacy baselines in `.ratchet.json`, and surfaces local-only over-exports as `[yellow-zone]` hints (set `"mode": "strict"` to hard-block local-only exports too).
-  - `thinShim`: Flags 1-line exported pass-through wrappers (`export function oldFn(a) { return importedNewFn(a); }`) targeting internal modules as `[yellow-zone]` Hard Cutover reminders (set `"thinShim": "error"` to hard-block, or `"off"` to disable; ignores external npm/`node:` wrappers and DI adapters).
+  - `thinShim`: Blocks newly introduced 1-line exported pass-through wrappers (`export function oldFn(a) { return importedNewFn(a); }`) targeting internal modules at Stop-hook time (freezes legacy shims in `.ratchet.json` baseline and auto-tightens on cleanup; ignores external npm/`node:` wrappers and DI adapters; set `"warn"` or `"off"` to relax).
+- **Placeholder & Duplicate-Logic Anti-Slop Guardrails (`placeholder`, `duplicateCode`)**:
+  - `placeholder`: Blocks lazy AI omissions (`// ... existing code ...`, `/* ... rest of implementation */`), `throw new Error("TODO / not implemented")`, Rust `todo!()` / `unimplemented!()`, Go `panic("TODO")`, Python `raise NotImplementedError("TODO")`, and empty exported stub functions (with legacy baseline freezing and auto-tightening).
+  - `duplicateCode`: Polyglot Type-2 clone detection (canonical alpha-renaming hash with `.git/code-ratchet.cache.json` incremental `mtime+size` index + anchor-word prefilter) catching newly copy-pasted helpers even after variable renaming directly at Stop-hook time (freezes legacy duplicate pairs in baseline and auto-tightens when deduplicated).
 - **TypeScript / JavaScript / CSS / Tailwind / UI**:
   - `ts-explicit-any`: Blocks new `: any` / `as any`.
   - `ts-empty-catch`: Blocks empty `catch {}` blocks and silent `.catch(() => {})` handlers.
@@ -92,6 +95,8 @@ Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` a
 - **C / C++**: `cpp-unsafe-cstr` — Blocks `gets`, `strcpy`, `strcat`, `sprintf`.
 - **PHP / Ruby**: Blocks leftover `var_dump`/`dd` and `binding.pry`/`debugger`.
 - **Cross-Language Line Packing**: `long-line` — Blocks newly added >160-character single-line logic packing (excluding comments, tests, and generated definitions).
+
+- **Scoped Project Checks (`extraChecks`)**: Run fast custom repo checks (e.g. `cargo fmt --check`, contract validators) with optional `extensions: [".rs"]` and `onHook: false` filters so Stop hooks never spawn irrelevant toolchains.
 
 ---
 
@@ -110,10 +115,11 @@ Inline exemption for a single intentional line: add `ratchet-ignore` (or `ratche
 
 ## Performance
 
-Written in pure zero-dependency Node.js ESM:
-- Unconfigured repo skip: **~25ms** (cold start included)
-- 70-file full-stack Tauri/Rust/React repo check: **~29ms**
-- 1,000-file (250k LOC) repo full scan: **~82ms** (`<15ms` with `--changed`)
+Written in pure zero-dependency Node.js ESM with incremental `changedOnly` Stop hooks, shared `lexCache`, anchor-word prefiltering, and a local `.git/code-ratchet.cache.json` (`mtime + size`) index:
+- Unconfigured repo skip: **< 5ms** net overhead above Node cold spawn (`0.01ms` in-process)
+- 40-file incremental SLA benchmark: **~2.6ms** pure engine (`< 10ms` gate)
+- 228-file Rust + React repo Stop-hook check (with `deadExports` + `thinShim` + `placeholder` + `duplicateCode`): **~16ms** engine
+- 745-file Next.js/TS repo Stop-hook check (all anti-slop guardrails active): **~22ms** warm cache (**~31ms** cold anchor prefilter)
 
 ## License
 

@@ -224,7 +224,7 @@ function handleCheck(root, flags) {
   }
 
   const evolve = !isReadOnly && !changedOnly ? maybeAutoEvolveRepo(root) : null;
-  const res = runCheck(root, { changedOnly, skipExtraChecks });
+  const res = runCheck(root, { changedOnly, skipExtraChecks, readOnly: isReadOnly });
 
   let autoTightened = 0;
   if (res.ok && !isReadOnly && !changedOnly && evolve?.autoTighten && res.tightenHints.length > 0) {
