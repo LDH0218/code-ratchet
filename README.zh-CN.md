@@ -99,13 +99,20 @@ codex plugin add ratchet@code-ratchet
 
 ---
 
-## 和 ESLint / Oxlint / Knip 怎么配合？
+## 同类工具对比 & 工具链分工
 
-定位互补，各管一段：
+`code-ratchet` 与编译级工具定位互补：**Oxlint / Biome / Ruff / Clippy** 管语法与单文件正确性，**`code-ratchet`** 当 20ms 跨 Harness 的 `Stop` Hook 贴身门禁，**Knip / CI** 做定期全图死文件与依赖审计：
 
-- **Oxlint / Biome / ESLint / Clippy / Ruff** → 管语法风格与单文件正确性。
-- **`code-ratchet`** → **20ms 级跨 Harness `Stop` Hook 贴身门禁**（棘轮冻结老债 + 占位符 / 死导出 / 1 行兼容壳 / 改名重复函数 / 反 AI 作弊）。
-- **Knip / 编译器全量审计** → 跑在 CI 或定期大扫除，深挖孤立死文件链与无用 npm 依赖。
+| 能力 | **code-ratchet** | **slopguard** | **aislop** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 零依赖（0 npm / 无外部二进制） | **✔** | ✔ | ✖ | ✖ | ✖ | ✖ |
+| 老仓棘轮冻结 + 清理自动收紧 | **✔** | ✖ | ✖ | ✖ *(需自写 CI)* | ✖ | ✔ |
+| 反 AI 偷加 `ignore` 作弊（vs `HEAD`） | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
+| 跨 10+ AI Harness 原生 Stop Hook | **✔** | ◐ *(Claude/Codex)* | ◐ | ✖ | ✖ | ✖ |
+| 重构 1 行兼容透传壳（`thinShim`） | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
+| 假实现占位符 + 改名重复函数检测 | **✔** | ✔ *(占位符)* | ✔ | ✖ | ✖ | ✖ |
+| 局部调用图拆分导航（`surgical split`） | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
+| 完整 TS/AST 模块可达性图 & 依赖审计 | ◐ *(词法增量)* | ✖ | ◐ | **✔** | ✖ | ✖ |
 
 ---
 
@@ -132,10 +139,12 @@ codex plugin add ratchet@code-ratchet
 
 纯 Node.js ESM 零依赖实现，被动 `Stop` Hook 默认走 `changedOnly` 增量检查 + 共享 `lexCache` + 锚点词预筛 + `.git/code-ratchet.cache.json`（`mtime + size`）本地索引：
 
+![Real-World Stop-Hook Performance](./assets/benchmark-perf.svg)
+
 | 实测场景（Apple Silicon） | 纯引擎耗时 | 备注 |
 | :--- | :---: | :--- |
 | 未开启 `.ratchet.json` 的仓库跳过 | **0.01 ms** | 相对裸 Node 启动净开销 `< 5 ms` |
-| 40 文件增量 SLA 基准（`npm run check:sla`） | **~2.6 ms** | CI 强门禁红线 `< 10 ms` |
+| 40 文件增量 SLA 基准（`npm run check:sla`） | **~2.4 ms** | CI 强门禁红线 `< 10 ms` |
 | 228 文件 Rust + React 仓库（Stop Hook 改 1 文件） | **~16 ms** | 全部 Anti-Slop 硬门禁全开 |
 | 745 文件 Next.js/TS 仓库（Stop Hook 改 1 文件） | **~22 ms** | `.git/` 热缓存（无缓存冷跑锚点预筛 **~31 ms**） |
 

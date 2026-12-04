@@ -99,13 +99,20 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 
 ---
 
-## How It Fits with Your Existing Toolchain
+## How It Compares & Fits with Your Toolchain
 
-`code-ratchet` complements rather than replaces compiler-grade tools:
+`code-ratchet` complements compiler-grade tools rather than replacing them—use **Oxlint / Biome / Ruff / Clippy** for single-file lint, **`code-ratchet`** for 20ms cross-harness `Stop`-hook ratchets, and **Knip / CI** for deep full-graph dead-file & dependency audits:
 
-- **Oxlint / Biome / ESLint / Clippy / Ruff** → syntax, formatting, and single-file correctness.
-- **`code-ratchet`** → **20ms cross-harness `Stop` hook gatekeeper** (ratchet baselines + AI anti-slop: placeholders, dead exports, 1-line forwarding shims, renamed clones, and anti-gaming).
-- **Knip / CI** → deep full-graph dead-file & unused-npm-dependency audits during CI or periodic cleanup.
+| Capability | **code-ratchet** | **slopguard** | **aislop** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Zero dependencies (0 npm / no external binary) | **✔** | ✔ | ✖ | ✖ | ✖ | ✖ |
+| Legacy baseline freeze + auto-tighten ratchet | **✔** | ✖ | ✖ | ✖ *(DIY CI)* | ✖ | ✔ |
+| Anti-gaming guard (blocks sneaky `ignore` vs `HEAD`) | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
+| Native `Stop` hooks across 10+ AI harnesses | **✔** | ◐ *(Claude/Codex)* | ◐ | ✖ | ✖ | ✖ |
+| 1-line forwarding shim detection (`thinShim`) | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
+| Placeholder stubs + variable-renamed clone detection | **✔** | ✔ *(stubs)* | ✔ | ✖ | ✖ | ✖ |
+| Call-graph `surgical split hint` guidance | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
+| Full AST module reachability & npm dep audit | ◐ *(lexical)* | ✖ | ◐ | **✔** | ✖ | ✖ |
 
 ---
 
@@ -132,10 +139,12 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 
 Pure zero-dependency Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor-word prefiltering, and a `.git/code-ratchet.cache.json` (`mtime + size`) local index:
 
+![Real-World Stop-Hook Performance](./assets/benchmark-perf.svg)
+
 | Benchmark (measured on Apple Silicon) | Pure Engine | Notes |
 | :--- | :---: | :--- |
 | Unconfigured repo skip | **0.01 ms** | `< 5 ms` net overhead above bare Node spawn |
-| 40-file incremental SLA (`npm run check:sla`) | **~2.6 ms** | Enforced `< 10 ms` CI gate |
+| 40-file incremental SLA (`npm run check:sla`) | **~2.4 ms** | Enforced `< 10 ms` CI gate |
 | 228-file Rust + React repo (`Stop` hook, 1 file changed) | **~16 ms** | All anti-slop guardrails active |
 | 745-file Next.js/TS repo (`Stop` hook, 1 file changed) | **~22 ms** | Warm `.git/` cache (**~31 ms** cold anchor prefilter) |
 
