@@ -76,6 +76,9 @@ codex plugin add ratchet@code-ratchet
 - **测试、DTO、生成代码自动免检**：全语言单测文件、纯数据结构定义（`dto.rs`、`contracts.ts`、`schema.ts`）、数据库迁移与自动生成代码（`*.gen.*`、`*.pb.*`）默认豁免体积限制。
 - **手术刀级拆分导航 & 90% 黄灯早鸟预警**：文件或函数超标时自动分析局部调用图闭包，直接指出耦合度最低、最适合独立抽离的函数簇与行号区间（`surgical split hint`）；接近上限 90% 时提前亮黄灯提醒。
 - **反 AI 作弊守卫（`[anti-gaming]`）与受控特批口子**：对比 Git `HEAD` 自动拦截 AI 偷偷塞入 `// ratchet-max-lines: 9999`、`// ratchet-max-complexity: 999` 或 `ratchet-ignore` 逃避检查的行为；若确属人类认可的高内聚特例，执行 `code-ratchet approve` 即可登记放行。
+- **重构防留垃圾双棘轮（`deadExports`, `thinShim`）**：
+  - `deadExports`：Stop Hook 毫秒级增量拦截新增的全仓 0 引用 JS/TS 具名导出（引用扫描覆盖全仓含 `tests/` 与 `bin/`），自动豁免 Next.js 等框架入口（`page.*`、`layout.*`、`route.*`、`middleware.*` 等）、`index.*` 桶文件、`*.config.*`、`bin/*`、`*.d.ts` 与测试文件；老仓存量自动冻结进 `.ratchet.json` 水位线，清理后自动收紧；仅本文件内部使用的多余 `export` 默认走 `[yellow-zone]` 提醒（配 `"mode": "strict"` 可切全量硬拦）。
+  - `thinShim`：精准识别跨仓内模块的 1 行纯形参透传转发壳（`export function oldFn(a) { return importedNewFn(a); }`，自动排除第三方库/`node:` 包装与 DI 注入），默认以 `[yellow-zone]` 醒目提醒 Hard Cutover，支持配置 `"thinShim": "error"` 切硬拦截或行内 `// ratchet-ignore:thin-shim` 豁免。
 - **前端 / TS / CSS / Tailwind / Tauri**：禁止新增 `: any` / `as any`、禁止空 `catch {}` 或静默 `.catch(() => {})`、禁止新增 Tailwind 任意像素魔法值（自动提示项目 CSS Token；非 Tailwind 项目自动拦截新增 `!important`）、禁止 `<button>` 非法嵌套、Tauri 前后端 IPC 命令双向对账。
 - **Rust**：禁止在生产代码新增 `.unwrap()` 与静默丢弃结果的 `let _ = ...`（遇到 `#[cfg(test)]` 或 `#[cfg(all(test, ...))]` 自动停手，绝不误伤单测）。
 - **Go**：禁止在非 `cmd/` 业务包新增 `panic(`。

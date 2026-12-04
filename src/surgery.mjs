@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseFileDirectives } from './contracts.mjs';
+import { formatDeadExportAndShimWarnings } from './dead-exports.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 
 const JS_STOPWORDS = new Set([
@@ -297,5 +298,6 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
       }
     }
   }
+  warnings.push(...formatDeadExportAndShimWarnings(m, config));
   return warnings;
 }

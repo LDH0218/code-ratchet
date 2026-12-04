@@ -92,7 +92,7 @@
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 853
+      "src/core.mjs": 837
     }
   },
   "functionSize": {
@@ -177,7 +177,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 3,
+  "engineGen": 4,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 20,
@@ -185,7 +185,7 @@
       "bin/code-ratchet.mjs::parseArgs": 23,
       "bin/code-ratchet.mjs::handleInstallUninstall": 30,
       "src/complexity.mjs::handleBraceToken": 27,
-      "src/contracts.mjs::parseRatchetConfig": 44,
+      "src/contracts.mjs::parseRatchetConfig": 38,
       "src/contracts.mjs::parseFileDirectives": 32,
       "src/contracts.mjs::reconcileBudgets": 52,
       "src/core.mjs::detectBraceFnName": 23,
@@ -203,5 +203,12 @@
       "src/surgery.mjs::computeYellowZoneWarnings": 26,
       "src/tauri-ipc.mjs::parseContractCommands": 22
     }
-  }
+  },
+  "deadExports": {
+    "enabled": true,
+    "mode": "dead-only",
+    "ignore": [],
+    "baseline": {}
+  },
+  "thinShim": "warn"
 }

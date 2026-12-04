@@ -280,7 +280,7 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     assert.equal(runCheck(root).ok, true);
 
     const megaBody = Array.from({ length: 170 }, (_, i) => `  const v${i} = ${i};`).join('\n');
-    fs.writeFileSync(path.join(root, 'src', 'svc.ts'), `export function megaFn() {\n${megaBody}\n  return v0;\n}\n`);
+    fs.writeFileSync(path.join(root, 'src', 'svc.ts'), `function megaFn() {\n${megaBody}\n  return v0;\n}\n`);
     const res = runCheck(root);
     assert.equal(res.ok, false);
     assert.ok(res.errors.some(e => e.includes('[function-size] src/svc.ts::megaFn')));
@@ -288,7 +288,7 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     // Function-level escape hatch allows intentional cohesive function
     fs.writeFileSync(
       path.join(root, 'src', 'svc.ts'),
-      `// ratchet-max-fn-lines: 200\nexport function megaFn() {\n${megaBody}\n  return v0;\n}\n`
+      `// ratchet-max-fn-lines: 200\nfunction megaFn() {\n${megaBody}\n  return v0;\n}\n`
     );
     assert.equal(runCheck(root).ok, true);
     assert.equal(scanFunctions('def py_fn():\n  a = 1\n  return a\n', '.py')[0].lines, 3);
@@ -688,8 +688,8 @@ test('Gate A: installHarness (--link vs copy) + Stop-hook default auto-upgrade &
   });
 });
 
-test('Gate B: surgical split call-graph cluster hints, mega-function phase hints, yellow-zone warnings, and anti-gaming defense', () => {
-  withTempDir(repo => {
+test('Gate B: surgical split call-graph cluster hints, mega-function phase hints, yellow-zone warnings, and anti-gaming defense', async () => {
+  await withTempDir(repo => {
     execSync('git init', { cwd: repo, stdio: 'ignore' });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -700,7 +700,7 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     execSync('git -c user.name="t" -c user.email="t@t" commit -m "baseline"', { cwd: repo, stdio: 'ignore' });
 
     // 1. Yellow-zone warning at >=90% of 600-line .ts cap (552 lines)
-    const yellowBody = Array.from({ length: 551 }, (_, i) => `export const c${i} = ${i};`).join('\n');
+    const yellowBody = Array.from({ length: 551 }, (_, i) => `const c${i} = ${i};`).join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'warn.ts'), `${yellowBody}\n`);
     const yellowCheck = runCheck(repo);
     assert.equal(yellowCheck.ok, true);
@@ -774,7 +774,10 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     assert.match(JSON.parse(cheatInline.stdout).reason, /\[anti-gaming\].*ratchet-ignore/);
 
     // String literal mentioning ratchet-ignore must NOT false-positive
-    fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export const note = "do not add ratchet-ignore comments";\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'billing.ts'),
+      'const note = "do not add ratchet-ignore comments";\nexport function ok() { return note.length; }\n'
+    );
     assert.equal(runCheck(repo).ok, true);
 
     // Explicit human blessing via updateConfig authorizes directive

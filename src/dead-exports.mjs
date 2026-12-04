@@ -1,0 +1,495 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
+import { stripCodeByLine } from './lexer.mjs';
+import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
+
+const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx']);
+const REF_CORPUS_EXTS = new Set([
+  '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.vue', '.svelte', '.astro', '.mdx',
+]);
+
+const DEFAULT_FRAMEWORK_ENTRY_STEMS = new Set([
+  'index', 'page', 'layout', 'route', 'loading', 'error', 'not-found',
+  'template', 'middleware', 'instrumentation', 'global-error',
+]);
+
+const BUILTIN_DEAD_EXCLUDES = [
+  '.test.', '.spec.', '/tests/', '/Tests/', '/test/', '/__tests__/', '/e2e/',
+  '.stories.', '.story.', '.d.ts', '.d.mts', '.d.cts', '.gen.', '.pb.',
+  '_generated.', '/generated/', '/migrations/',
+];
+
+const CORPUS_IGNORED_DIRS = new Set([
+  '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', 'obj',
+  '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'venv', '.venv', '__pycache__',
+  '.pytest_cache', '.mypy_cache', '.ruff_cache', 'vendor', '.build', '.gradle', '.mvn',
+  '.dart_tool', 'cmake-build-debug', 'cmake-build-release', 'Pods',
+]);
+
+const DIRECT_EXPORT_RE =
+  /^export\s+(?:declare\s+)?(?:(?:async|abstract|const)\s+)*(?:function\s*\*?|const|let|var|class|type|interface|enum|namespace)\s+([A-Za-z_$][\w$]*)\b/;
+const DESTRUCTURED_EXPORT_RE = /^export\s+(?:declare\s+)?(?:const|let|var)\s*(\{[^}]*\}|\[[^\]]*\])\s*=/;
+const NAMESPACE_REEXPORT_RE = /^export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\b/;
+const EXPORT_LIST_START_RE = /^export\s+(?:type\s+)?\{/;
+const IDENT_RE = /^[A-Za-z_$][\w$]*$/;
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesPathRule(rel, pattern) {
+  const normalized = `/${rel}`;
+  return pattern.startsWith('/') ? normalized.includes(pattern) : rel.includes(pattern);
+}
+
+function hasPathStem(rel, stems) {
+  const base = path.basename(rel);
+  const stem = base.slice(0, base.length - path.extname(base).length).toLowerCase();
+  return stems.has(stem);
+}
+
+function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
+  if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
+  if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathRule(rel, ex))) return true;
+  if (extraExclude.some(ex => matchesPathRule(rel, ex))) return true;
+  if (rel.startsWith('bin/') || rel.includes('/bin/')) return true;
+  if (/\.config\.[^.]+$/i.test(path.basename(rel))) return true;
+  return hasPathStem(rel, DEFAULT_FRAMEWORK_ENTRY_STEMS);
+}
+
+function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
+  if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
+  if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathRule(rel, ex))) return true;
+  if (extraExclude.some(ex => matchesPathRule(rel, ex))) return true;
+  return isThinShimIndexOrConfig(rel);
+}
+
+function isIgnoredByList(rel, name, ignoreList = []) {
+  if (!ignoreList?.length) return false;
+  const scoped = `${rel}::${name}`;
+  for (const entry of ignoreList) {
+    if (entry === name || entry === scoped) return true;
+    if ((entry.includes('/') || entry.includes('.')) && matchesPathRule(rel, entry)) return true;
+  }
+  return false;
+}
+
+function updateBraceDepth(line, depth) {
+  let d = depth;
+  for (const ch of line) {
+    if (ch === '{') d++;
+    else if (ch === '}') d = Math.max(0, d - 1);
+  }
+  return d;
+}
+
+function parseDestructuredBindings(pattern) {
+  const names = [];
+  for (const part of pattern.slice(1, -1).split(',')) {
+    const seg = part.trim().replace(/^\.\.\./, '').split('=')[0].trim();
+    if (!seg) continue;
+    const colonIdx = seg.indexOf(':');
+    const target = colonIdx !== -1 ? seg.slice(colonIdx + 1).trim() : seg;
+    if (IDENT_RE.test(target)) names.push(target);
+  }
+  return names;
+}
+
+function collectExportListChunk(strippedLines, startIdx) {
+  let endIdx = startIdx;
+  let inside = '';
+  const lineOffsets = [];
+  let isReexport = false;
+  for (let k = startIdx; k < strippedLines.length; k++) {
+    const seg = strippedLines[k] ?? '';
+    const sliceStart = k === startIdx ? seg.indexOf('{') + 1 : 0;
+    const closePos = seg.indexOf('}', sliceStart);
+    const chunk = closePos !== -1 ? seg.slice(sliceStart, closePos) : seg.slice(sliceStart);
+    lineOffsets.push({ start: inside.length, line: k + 1 });
+    inside += `${chunk}\n`;
+    endIdx = k;
+    if (closePos !== -1) {
+      isReexport = /\bfrom\b/.test(seg.slice(closePos + 1));
+      break;
+    }
+  }
+  return { inside, lineOffsets, endIdx, isReexport };
+}
+
+function findOffsetLine(lineOffsets, symOffset, fallbackLine) {
+  let lineNum = fallbackLine;
+  for (const lo of lineOffsets) {
+    if (lo.start <= symOffset) lineNum = lo.line;
+    else break;
+  }
+  return lineNum;
+}
+
+function parseExportListEntries(strippedLines, startIdx, directives) {
+  const entries = [];
+  const startLineNum = startIdx + 1;
+  const headerIgnored =
+    isLineIgnoredByDirective(directives, startLineNum, 'dead-exports') ||
+    isLineIgnoredByDirective(directives, startLineNum - 1, 'dead-exports');
+
+  const { inside, lineOffsets, endIdx, isReexport } = collectExportListChunk(strippedLines, startIdx);
+  let offset = 0;
+  for (const rawPart of inside.split(',')) {
+    const partStart = inside.indexOf(rawPart, offset);
+    offset = partStart + rawPart.length + 1;
+    const cleaned = rawPart.trim();
+    const m = cleaned.match(/^(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+    if (!m) continue;
+    const exportedName = m[2] ?? m[1];
+    if (exportedName === 'default') continue;
+    const lineNum = findOffsetLine(lineOffsets, partStart + rawPart.indexOf(cleaned), startLineNum);
+    const ignored =
+      headerIgnored ||
+      isLineIgnoredByDirective(directives, lineNum, 'dead-exports') ||
+      isLineIgnoredByDirective(directives, lineNum - 1, 'dead-exports');
+    if (!ignored) {
+      entries.push({ name: exportedName, localName: m[1], line: lineNum, fromList: true, isReexport });
+    }
+  }
+  return { entries, endIdx };
+}
+
+function recordExportEntry(map, entry) {
+  if (!entry.name || entry.name === 'default') return;
+  const prev = map.get(entry.name);
+  if (prev) {
+    prev.declCount += 1;
+    return;
+  }
+  map.set(entry.name, {
+    name: entry.name,
+    localName: entry.localName ?? entry.name,
+    line: entry.line,
+    declCount: 1,
+    fromList: Boolean(entry.fromList),
+    isReexport: Boolean(entry.isReexport),
+  });
+}
+
+function extractDirectExportOnLine(trimmed, lineNum, ignored, byName) {
+  if (ignored) return;
+  const mDirect = trimmed.match(DIRECT_EXPORT_RE) || trimmed.match(NAMESPACE_REEXPORT_RE);
+  if (mDirect) {
+    recordExportEntry(byName, { name: mDirect[1], line: lineNum });
+    return;
+  }
+  const mDestruct = trimmed.match(DESTRUCTURED_EXPORT_RE);
+  if (!mDestruct) return;
+  for (const name of parseDestructuredBindings(mDestruct[1])) {
+    recordExportEntry(byName, { name, line: lineNum });
+  }
+}
+
+export function extractNamedExports(content, precomputedDirectives, precomputedStripped) {
+  const directives = precomputedDirectives ?? parseFileDirectives(content);
+  if (directives.ignoreFile) return [];
+  const strippedLines = precomputedStripped ?? stripCodeByLine(content);
+  const byName = new Map();
+  let braceDepth = 0;
+
+  for (let i = 0; i < strippedLines.length; i++) {
+    const cleaned = strippedLines[i] ?? '';
+    const trimmed = cleaned.trim();
+    if (!trimmed) continue;
+
+    const isTopLevel = braceDepth === 0 || cleaned.startsWith('export');
+    if (isTopLevel && trimmed.startsWith('export') && !/^export\s+default\b/.test(trimmed)) {
+      if (EXPORT_LIST_START_RE.test(trimmed)) {
+        const { entries, endIdx } = parseExportListEntries(strippedLines, i, directives);
+        for (const entry of entries) recordExportEntry(byName, entry);
+        for (let k = i; k <= endIdx; k++) braceDepth = updateBraceDepth(strippedLines[k] ?? '', braceDepth);
+        i = endIdx;
+        continue;
+      }
+      const lineNum = i + 1;
+      const ignored =
+        isLineIgnoredByDirective(directives, lineNum, 'dead-exports') ||
+        isLineIgnoredByDirective(directives, lineNum - 1, 'dead-exports');
+      extractDirectExportOnLine(trimmed, lineNum, ignored, byName);
+    }
+    braceDepth = updateBraceDepth(cleaned, braceDepth);
+  }
+  return [...byName.values()];
+}
+
+function isUsedLocallyInFile(exp, strippedText) {
+  const target = exp.fromList && !exp.isReexport ? exp.localName : exp.name;
+  const matches = strippedText.match(new RegExp(`\\b${escapeRegExp(target)}\\b`, 'g'));
+  const count = matches ? matches.length : 0;
+  const baselineHits = exp.fromList && !exp.isReexport ? exp.declCount + 1 : exp.declCount;
+  return count > baselineHits;
+}
+
+function resolveDeadExportsConfig(rawDead) {
+  if (!rawDead) return { enabled: false, mode: 'dead-only', exclude: [], ignore: [], baseline: {}, roots: null };
+  return {
+    enabled: rawDead.enabled !== false,
+    mode: rawDead.mode ?? 'dead-only',
+    exclude: rawDead.exclude ?? [],
+    ignore: rawDead.ignore ?? [],
+    baseline: rawDead.baseline ?? {},
+    roots: rawDead.roots ?? null,
+  };
+}
+
+function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn) {
+  const out = [];
+  const corpusIgnore = (ignorePaths ?? []).filter(p => !/^(?:scripts|tests?|__tests__|e2e)\/?$/.test(p));
+  const isIgnored = rel =>
+    corpusIgnore.some(prefix => {
+      const clean = prefix.replace(/\/$/, '');
+      return rel === clean || rel.startsWith(`${clean}/`);
+    });
+
+  function visit(dir) {
+    if (!fs.existsSync(dir)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (CORPUS_IGNORED_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      const rel = relPathFn(root, full);
+      if (isIgnored(rel)) continue;
+      if (entry.isDirectory()) visit(full);
+      else if (entry.isFile() && REF_CORPUS_EXTS.has(path.extname(entry.name))) out.push(full);
+    }
+  }
+
+  visit(root);
+  for (const r of extraRoots ?? []) {
+    const abs = path.resolve(root, r);
+    if (!fs.existsSync(abs)) continue;
+    if (fs.statSync(abs).isFile() && REF_CORPUS_EXTS.has(path.extname(abs))) out.push(abs);
+  }
+  return [...new Set(out)].sort();
+}
+
+function markExternalHit(sym, rel, candidateByName, unresolved) {
+  const owners = candidateByName.get(sym);
+  if (!owners) return false;
+  for (const ownerRel of owners) {
+    if (ownerRel !== rel) owners.delete(ownerRel);
+  }
+  if (owners.size > 0) return false;
+  unresolved.delete(sym);
+  return true;
+}
+
+function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn, lexCache) {
+  const unresolved = new Set(candidateByName.keys());
+  if (unresolved.size === 0) return;
+  let combinedRe = new RegExp(`\\b(?:${[...unresolved].map(escapeRegExp).join('|')})\\b`, 'g');
+
+  for (const file of corpusFiles) {
+    if (unresolved.size === 0) break;
+    const rel = relPathFn(root, file);
+    const cached = lexCache.get(rel);
+    const raw = cached?.content ?? fs.readFileSync(file, 'utf8');
+    combinedRe.lastIndex = 0;
+    if (!combinedRe.test(raw)) continue;
+
+    const strippedText = cached?.strippedText ?? stripCodeByLine(raw).join('\n');
+    combinedRe.lastIndex = 0;
+    let removedAny = false;
+    for (const m of strippedText.matchAll(combinedRe)) {
+      if (markExternalHit(m[0], rel, candidateByName, unresolved)) removedAny = true;
+    }
+    if (removedAny && unresolved.size > 0) {
+      combinedRe = new RegExp(`\\b(?:${[...unresolved].map(escapeRegExp).join('|')})\\b`, 'g');
+    }
+  }
+}
+
+function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn, lexCache) {
+  const unresolved = new Set(candidateByName.keys());
+  for (const file of corpusFiles) {
+    if (unresolved.size === 0) break;
+    const rel = relPathFn(root, file);
+    const cached = lexCache.get(rel);
+    const strippedText = cached?.strippedText ?? stripCodeByLine(fs.readFileSync(file, 'utf8')).join('\n');
+    const seenInFile = new Set();
+    for (const m of strippedText.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
+      const sym = m[0];
+      if (!unresolved.has(sym) || seenInFile.has(sym)) continue;
+      seenInFile.add(sym);
+      markExternalHit(sym, rel, candidateByName, unresolved);
+    }
+  }
+}
+
+function getFileLexEntry(file, rel, lexCache) {
+  let entry = lexCache.get(rel);
+  if (entry) return entry;
+  const content = fs.readFileSync(file, 'utf8');
+  const directives = parseFileDirectives(content);
+  const strippedLines = stripCodeByLine(content);
+  entry = { content, directives, strippedLines, strippedText: strippedLines.join('\n') };
+  lexCache.set(rel, entry);
+  return entry;
+}
+
+function collectExportCandidates(targetFiles, root, deadCfg, relPathFn, cache) {
+  const exportsByFile = new Map();
+  const candidateByName = new Map();
+  for (const file of targetFiles) {
+    const rel = relPathFn(root, file);
+    const entry = getFileLexEntry(file, rel, cache);
+    const found = extractNamedExports(entry.content, entry.directives, entry.strippedLines).filter(
+      exp => !isIgnoredByList(rel, exp.name, deadCfg.ignore)
+    );
+    if (found.length === 0) continue;
+    exportsByFile.set(rel, found);
+    for (const exp of found) {
+      let owners = candidateByName.get(exp.name);
+      if (!owners) {
+        owners = new Set();
+        candidateByName.set(exp.name, owners);
+      }
+      owners.add(rel);
+    }
+  }
+  return { exportsByFile, candidateByName };
+}
+
+function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache) {
+  const currentDeadExports = {};
+  const deadExportDetails = {};
+  const localOnlyExports = [];
+  for (const [rel, found] of exportsByFile) {
+    const strippedText = cache.get(rel).strippedText;
+    const hardDead = [];
+    for (const exp of found) {
+      if (!candidateByName.get(exp.name)?.has(rel)) continue;
+      const localOnly = isUsedLocallyInFile(exp, strippedText);
+      if (localOnly && deadCfg.mode !== 'strict') {
+        localOnlyExports.push({ file: rel, name: exp.name, line: exp.line });
+      } else {
+        hardDead.push({ name: exp.name, line: exp.line, localOnly });
+      }
+    }
+    if (hardDead.length > 0) {
+      currentDeadExports[rel] = hardDead.map(d => d.name).sort();
+      deadExportDetails[rel] = hardDead;
+    }
+  }
+  return { currentDeadExports, deadExportDetails, localOnlyExports };
+}
+
+function scanDeadExportTargets(root, deadCfg, options, cache) {
+  const { walkSourceFiles, relPath, isSizeExemptPath, deadExportFilterSet, allRoots, ignore, sizeExclude } = options;
+  const targetFiles = walkSourceFiles(root, deadCfg.roots ?? allRoots, [...JS_TS_EXTS], ignore).filter(file => {
+    const rel = relPath(root, file);
+    if (deadExportFilterSet && !deadExportFilterSet.has(rel)) return false;
+    return !isDeadExportExemptPath(rel, sizeExclude, isSizeExemptPath, deadCfg.exclude);
+  });
+
+  const { exportsByFile, candidateByName } = collectExportCandidates(targetFiles, root, deadCfg, relPath, cache);
+  if (candidateByName.size === 0) {
+    return { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [] };
+  }
+  const corpusFiles = walkReferenceCorpus(root, allRoots, ignore, relPath);
+  if (candidateByName.size <= 60) {
+    resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPath, cache);
+  } else {
+    resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPath, cache);
+  }
+  return classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache);
+}
+
+export function measureDeadExportsAndShims(root, config, options) {
+  const cache = options.lexCache ?? new Map();
+  const allRoots = config.roots ?? ['.'];
+  const ignore = config.ignore ?? [];
+  const sizeExclude = config.fileSize?.exclude ?? [];
+  const deadCfg = resolveDeadExportsConfig(config.deadExports);
+  const shimCfg = resolveThinShimConfig(config.thinShim);
+
+  const deadRes = deadCfg.enabled
+    ? scanDeadExportTargets(root, deadCfg, { ...options, allRoots, ignore, sizeExclude }, cache)
+    : { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [] };
+
+  const thinShims = [];
+  if (shimCfg.mode !== 'off') {
+    const shimFilter = options.filterRelSet ?? options.deadExportFilterSet;
+    const shimFiles = options.walkSourceFiles(root, allRoots, [...JS_TS_EXTS], ignore).filter(file => {
+      const rel = options.relPath(root, file);
+      if (shimFilter && !shimFilter.has(rel)) return false;
+      return !isThinShimExemptPath(rel, sizeExclude, options.isSizeExemptPath, shimCfg.exclude);
+    });
+    for (const file of shimFiles) {
+      const rel = options.relPath(root, file);
+      const entry = getFileLexEntry(file, rel, cache);
+      const found = scanThinShims(entry.content, entry.directives, entry.strippedLines).filter(
+        s => !isIgnoredByList(rel, s.name, shimCfg.ignore)
+      );
+      for (const s of found) thinShims.push({ file: rel, ...s });
+    }
+  }
+
+  return { ...deadRes, thinShims };
+}
+
+function evaluateDeadExportBudget(m, deadCfg, deadExportFilterSet, errors, tightenHints) {
+  const baseline = deadCfg.baseline;
+  for (const [file, details] of Object.entries(m.deadExportDetails ?? {})) {
+    const allowed = new Set(baseline[file] ?? []);
+    for (const { name, line, localOnly } of details) {
+      if (allowed.has(name)) continue;
+      const fix = localOnly
+        ? "has 0 external references (used only locally) — FIX: drop 'export' to keep it private"
+        : 'has 0 references anywhere — FIX: delete this dead export instead of leaving unused code';
+      errors.push(`[dead-exports] ${file}:${line} '${name}' ${fix}`);
+    }
+  }
+  for (const [file, prevList] of Object.entries(baseline)) {
+    if (deadExportFilterSet && !deadExportFilterSet.has(file)) continue;
+    const curSet = new Set(m.currentDeadExports?.[file] ?? []);
+    for (const sym of prevList) {
+      if (!curSet.has(sym)) tightenHints.push(`dead-exports ${file}::${sym} cleaned`);
+    }
+  }
+}
+
+export function evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints) {
+  const deadCfg = resolveDeadExportsConfig(config.deadExports);
+  if (deadCfg.enabled) evaluateDeadExportBudget(m, deadCfg, deadExportFilterSet, errors, tightenHints);
+
+  const shimCfg = resolveThinShimConfig(config.thinShim);
+  if (shimCfg.mode !== 'error') return;
+  for (const s of m.thinShims ?? []) {
+    errors.push(
+      `[thin-shim] ${s.file}:${s.line} '${s.name}' forwards directly to imported '${s.target}' — ` +
+        `FIX: Hard Cutover by migrating callers to '${s.target}' and deleting this forwarding shim`
+    );
+  }
+}
+
+export function formatDeadExportAndShimWarnings(m, config) {
+  const warnings = [];
+  for (const item of m.localOnlyExports ?? []) {
+    warnings.push(
+      `[yellow-zone] [dead-exports] ${item.file}:${item.line} '${item.name}' has 0 external references ` +
+        "(used only locally) — FIX: drop 'export' to keep it private"
+    );
+  }
+  const shimCfg = resolveThinShimConfig(config.thinShim);
+  if (shimCfg.mode === 'warn') {
+    for (const s of m.thinShims ?? []) {
+      warnings.push(
+        `[yellow-zone] [thin-shim] ${s.file}:${s.line} '${s.name}' forwards directly to imported '${s.target}' — ` +
+          `FIX: confirm whether to Hard Cutover (migrate callers to '${s.target}' and delete this shim)`
+      );
+    }
+  }
+  return warnings;
+}

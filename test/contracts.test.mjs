@@ -16,6 +16,7 @@ import {
   scanFunctions,
   tightenConfig,
   updateConfig,
+  upgradeConfig,
 } from '../src/core.mjs';
 import {
   HARNESS_NAMES,
@@ -625,4 +626,260 @@ test('Contract 6: cognitive complexity scoring, anti-fragmentation, anti-gaming,
     updateConfig(root);
     assert.equal(runCheck(root).ok, true);
   });
+});
+
+test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline freeze, and Stop-hook blocking', () => {
+  // 1. Crash Early validation on invalid deadExports / thinShim configs
+  const badConfigs = [
+    { version: 1, deadExports: 'yes' },
+    { version: 1, deadExports: { enabled: 'true' } },
+    { version: 1, deadExports: { mode: 'bogus' } },
+    { version: 1, deadExports: { baseline: { 'src/a.ts': 123 } } },
+    { version: 1, thinShim: 'invalid-mode' },
+    { version: 1, thinShim: { mode: 'fatal' } },
+    { version: 1, thinShim: { ignore: [42] } },
+  ];
+  for (const cfg of badConfigs) {
+    assert.throws(() => parseRatchetConfig(cfg), { code: 'VALIDATION_ERROR' });
+  }
+  assert.ok(parseRatchetConfig({ version: 1, deadExports: { enabled: true, mode: 'strict', ignore: ['apiFn'], baseline: { 'src/a.ts': ['old'] } }, thinShim: 'error' }));
+
+  // 2. Table-driven deadExports boundary matrix (references, exemptions, local-only vs strict, Stop-hook blocking)
+  const deadCases = [
+    {
+      name: 'new 0-ref dead function blocked by Stop hook with file, line, symbol & FIX',
+      files: { 'src/ledger.ts': 'export function formatRunTelemetryLedger() {\n  return 1;\n}\n' },
+      expectBlock: true,
+      expectError: /\[dead-exports\] src\/ledger\.ts:1 'formatRunTelemetryLedger'.*FIX:/,
+    },
+    {
+      name: 'new 0-ref dead function after unbalanced regex literal /\\{/ is still caught',
+      files: {
+        'src/regex-after.ts': 'const openBraceRe = /\\{/;\nexport function deadAfterRegex() {\n  return openBraceRe.test("{");\n}\n',
+      },
+      expectBlock: true,
+      expectError: /\[dead-exports\] src\/regex-after\.ts:2 'deadAfterRegex'/,
+    },
+    {
+      name: 'new 0-ref export list alias & type blocked',
+      files: { 'src/types-mod.ts': 'const internal = 1;\nexport { internal as legacyAlias };\nexport interface UnusedShape { id: string }\n' },
+      expectBlock: true,
+      expectError: /\[dead-exports\] src\/types-mod\.ts:(2 'legacyAlias'|3 'UnusedShape')/,
+    },
+    {
+      name: 'export referenced by another src file passes',
+      files: {
+        'src/shared.ts': 'export function liveHelper() { return 1; }\n',
+        'src/consumer.ts': "import { liveHelper } from './shared';\nconst v = liveHelper();\n",
+      },
+      expectBlock: false,
+    },
+    {
+      name: 'export referenced only by tests/ (outside config.roots) passes',
+      files: {
+        'src/math.ts': 'export function calcBonus(x: number) { return x * 2; }\n',
+        'tests/math.test.ts': "import { calcBonus } from '../src/math';\nconsole.log(calcBonus(2));\n",
+      },
+      expectBlock: false,
+    },
+    {
+      name: 'export referenced only by bin/ CLI entry passes (not skipped by IGNORED_DIRS)',
+      files: {
+        'src/api.ts': 'export function runCliCommand() { return 0; }\n',
+        'bin/my-tool.mjs': "import { runCliCommand } from '../src/api';\nrunCliCommand();\n",
+      },
+      expectBlock: false,
+    },
+    {
+      name: 'framework entries, index barrel, config, d.ts, bin, and tests are auto-exempt',
+      files: {
+        'app/page.tsx': 'export const dynamic = "force-dynamic";\nexport function generateMetadata() { return {}; }\n',
+        'app/layout.tsx': 'export const metadata = { title: "x" };\n',
+        'app/api/route.ts': 'export function GET() { return new Response("ok"); }\n',
+        'src/middleware.ts': 'export const config = { matcher: ["/"] };\n',
+        'src/index.ts': 'export const barrelOnly = 1;\n',
+        'src/vite.config.ts': 'export const cfg = {};\n',
+        'src/ambient.d.ts': 'export type GlobalThing = string;\n',
+        'bin/entry.mjs': 'export function cliEntry() { return 1; }\n',
+      },
+      roots: ['src', 'app'],
+      expectBlock: false,
+    },
+    {
+      name: 'local-only export warns in default dead-only mode without blocking',
+      files: {
+        'src/local.ts': 'export function localHelper() { return 1; }\nexport function liveEntry() { return localHelper(); }\n',
+        'src/main.ts': "import { liveEntry } from './local';\nliveEntry();\n",
+      },
+      expectBlock: false,
+      expectWarning: /\[yellow-zone\] \[dead-exports\] src\/local\.ts:1 'localHelper'/,
+    },
+    {
+      name: 'local-only export hard-blocked in strict mode',
+      files: {
+        'src/local.ts': 'export function localHelper() { return 1; }\nexport function liveEntry() { return localHelper(); }\n',
+        'src/main.ts': "import { liveEntry } from './local';\nliveEntry();\n",
+      },
+      deadMode: 'strict',
+      expectBlock: true,
+      expectError: /\[dead-exports\] src\/local\.ts:1 'localHelper'/,
+    },
+    {
+      name: 'deadExports.ignore config and inline ratchet-ignore exempt symbol',
+      files: {
+        'src/exempt.ts': 'export const configIgnored = 1;\n// ratchet-ignore:dead-exports\nexport const inlineIgnored = 2;\n',
+      },
+      deadIgnore: ['configIgnored'],
+      blessInline: true,
+      expectBlock: false,
+    },
+  ];
+
+  for (const tc of deadCases) {
+    withTempDir(repo => {
+      execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'src', 'seed.ts'), 'const seed = 1;\n');
+      if (tc.roots?.includes('app')) fs.mkdirSync(path.join(repo, 'app'), { recursive: true });
+      initConfig(repo);
+      const cfgPath = path.join(repo, '.ratchet.json');
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (tc.roots) cfg.roots = tc.roots;
+      if (tc.deadMode) cfg.deadExports.mode = tc.deadMode;
+      if (tc.deadIgnore) cfg.deadExports.ignore = tc.deadIgnore;
+      if (tc.blessInline) cfg.antiGaming = { enabled: false };
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+      for (const [rel, content] of Object.entries(tc.files)) {
+        const abs = path.join(repo, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content);
+      }
+
+      const hookRes = evaluateHookResult(
+        JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+        { harness: 'claude' }
+      );
+      if (tc.expectBlock) {
+        assert.ok(hookRes.stdout.trim().length > 0, `${tc.name}: expected Stop hook to block`);
+        const parsed = JSON.parse(hookRes.stdout);
+        assert.equal(parsed.decision, 'block', tc.name);
+        assert.match(parsed.reason, tc.expectError, tc.name);
+      } else {
+        assert.equal(hookRes.stdout, '', `${tc.name}: expected Stop hook allow, got ${hookRes.stdout}`);
+      }
+      if (tc.expectWarning) {
+        const checkRes = runCheck(repo);
+        assert.equal(checkRes.ok, true, tc.name);
+        assert.ok(checkRes.warnings.some(w => tc.expectWarning.test(w)), `${tc.name}: expected warning`);
+      }
+    });
+  }
+
+  // 3. Legacy v3 repo upgrade freezes deadExports baseline, blocks new dead export, and tightens when cleaned
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function ancientDeadFn() { return 1; }\n');
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({ version: 1, engineGen: 3, roots: ['src'], fileSize: { defaultMaxLines: 600, maxLines: {} }, patterns: [] }, null, 2)
+    );
+
+    const up = upgradeConfig(repo);
+    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
+    assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['ancientDeadFn']);
+    assert.equal(up.config.thinShim, 'warn');
+    assert.equal(runCheck(repo).ok, true, 'Frozen legacy dead export must pass');
+
+    // Adding a brand-new dead export fails even in a file with a frozen legacy entry
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      'export function ancientDeadFn() { return 1; }\nexport function brandNewJunk() { return 2; }\n'
+    );
+    const failed = runCheck(repo);
+    assert.equal(failed.ok, false);
+    assert.ok(failed.errors.some(e => e.includes("'brandNewJunk'")));
+    assert.ok(!failed.errors.some(e => e.includes("'ancientDeadFn'")));
+
+    // Deleting the legacy dead export triggers tightenHints & tightens baseline cleanly
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'const clean = 1;\n');
+    const cleanRes = runCheck(repo);
+    assert.equal(cleanRes.ok, true);
+    assert.ok(cleanRes.tightenHints.some(h => h.includes('src/legacy.ts::ancientDeadFn')));
+    const tightened = tightenConfig(repo);
+    assert.equal(tightened.config.deadExports.baseline['src/legacy.ts'], undefined);
+  });
+
+  // 4. Table-driven thinShim matrix (true shims vs non-shims, warn vs error mode, inline ignore)
+  const shimCases = [
+    {
+      name: '1-line cross-file function forwarding shim triggers yellow-zone warn and error mode block',
+      shimSrc: "import { resolvePipelineOutputDir } from './pipeline';\nexport function resolveMockOutputDir(a: string, b: number) {\n  // keep old name\n  return resolvePipelineOutputDir(a, b);\n}\n",
+      consumer: "import { resolveMockOutputDir } from './shim';\nresolveMockOutputDir('x', 1);\n",
+      expectHit: /\[thin-shim\] src\/shim\.ts:2 'resolveMockOutputDir'.*'resolvePipelineOutputDir'/,
+    },
+    {
+      name: 'exported arrow forwarding shim triggers thinShim',
+      shimSrc: "import { resolvePipelineOutputDir } from './pipeline';\nexport const resolveMockArrow = (...args: [string, number]) => resolvePipelineOutputDir(...args);\n",
+      consumer: "import { resolveMockArrow } from './shim';\nresolveMockArrow('x', 1);\n",
+      expectHit: /\[thin-shim\] src\/shim\.ts:2 'resolveMockArrow'.*'resolvePipelineOutputDir'/,
+    },
+    {
+      name: 'default-object parameter does not break signature parsing on non-shim DI wrapper',
+      shimSrc: "import { resolvePipelineOutputDir } from './pipeline';\nfunction buildDeps() { return 1; }\nexport function withInjectedDeps(a: string, opts = {}) {\n  return resolvePipelineOutputDir(a, buildDeps());\n}\n",
+      consumer: "import { withInjectedDeps } from './shim';\nwithInjectedDeps('x');\n",
+      expectHit: null,
+    },
+    {
+      name: 'external npm library wrapper, local helper, and arg-transform adapter do NOT false-positive',
+      shimSrc: [
+        "import { twMerge } from 'tailwind-merge';",
+        "import { resolvePipelineOutputDir } from './pipeline';",
+        'function localHelper(a: string) { return a; }',
+        'export function cn(x: string) { return twMerge(x); }',
+        'export function callLocal(x: string) { return localHelper(x); }',
+        'export function adaptArg(obj: { k?: string }) { return resolvePipelineOutputDir(obj.k ?? "d", 1); }',
+        '// ratchet-ignore:thin-shim',
+        'export function blessedShim(a: string, b: number) { return resolvePipelineOutputDir(a, b); }',
+      ].join('\n'),
+      consumer: "import { cn, callLocal, adaptArg, blessedShim } from './shim';\ncn('a'); callLocal('a'); adaptArg({}); blessedShim('a', 1);\n",
+      expectHit: null,
+    },
+  ];
+
+  for (const sc of shimCases) {
+    withTempDir(repo => {
+      fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'src', 'pipeline.ts'), 'export function resolvePipelineOutputDir(a: string, b: number) { return `${a}:${b}`; }\n');
+      fs.writeFileSync(path.join(repo, 'src', 'shim.ts'), sc.shimSrc);
+      fs.writeFileSync(path.join(repo, 'src', 'consumer.ts'), sc.consumer);
+      initConfig(repo);
+
+      const warnRes = runCheck(repo);
+      assert.equal(warnRes.ok, true, `${sc.name}: warn mode must not fail check`);
+      if (sc.expectHit) {
+        assert.ok(warnRes.warnings.some(w => w.includes('[yellow-zone]') && sc.expectHit.test(w)), `${sc.name}: expected warn`);
+      } else {
+        assert.ok(!warnRes.warnings.some(w => w.includes('[thin-shim]')), `${sc.name}: unexpected thin-shim warning: ${warnRes.warnings.join('; ')}`);
+      }
+
+      // Switch thinShim to "error" mode
+      const cfgPath = path.join(repo, '.ratchet.json');
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfg.thinShim = 'error';
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      const errRes = runCheck(repo);
+      if (sc.expectHit) {
+        assert.equal(errRes.ok, false, `${sc.name}: error mode must block`);
+        assert.ok(errRes.errors.some(e => sc.expectHit.test(e)), `${sc.name}: expected error`);
+      } else {
+        assert.equal(errRes.ok, true, `${sc.name}: non-shim must pass even in error mode`);
+      }
+    });
+  }
 });

@@ -1,6 +1,6 @@
 {
   "name": "ratchet",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Zero-dependency polyglot quality ratchet & completion-hook guardrails (.ratchet.json) for AI coding.",
   "author": {
     "name": "juzi",

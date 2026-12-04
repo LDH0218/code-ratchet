@@ -2,55 +2,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './complexity.mjs';
+import { CONFIG_NAME, LOCK_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import {
-  CONFIG_NAME,
-  LOCK_NAME,
-  readValidatedConfig,
-  withConfigLock,
-  writeConfigAtomic,
-} from './config-io.mjs';
-import {
-  getFnComplexityCap,
-  getFnDirectiveCap,
-  isLineIgnoredByDirective,
-  makeContractError,
-  parseFileDirectives,
-  parseRatchetConfig,
-  reconcileBudgets,
+  getFnComplexityCap, getFnDirectiveCap, isLineIgnoredByDirective,
+  makeContractError, parseFileDirectives, parseRatchetConfig, reconcileBudgets,
 } from './contracts.mjs';
-import {
-  maybeAutoEvolveRepoWithDeps,
-  maybeAutoTightenAfterPassWithDeps,
-  upgradeConfigWithDeps,
-} from './evolve.mjs';
+import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-exports.mjs';
+import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import {
-  checkAntiGaming,
-  computeYellowZoneWarnings,
-  measureDirectiveBudget,
-  suggestFileSplit,
-  suggestFunctionSplit,
+  checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget, suggestFileSplit, suggestFunctionSplit,
 } from './surgery.mjs';
 
 export {
-  CONFIG_NAME,
-  DEFAULT_MAX_COMPLEXITY,
-  LOCK_NAME,
-  measureFunctionComplexity,
-  parseFileDirectives,
-  parseRatchetConfig,
-  reconcileBudgets,
-  withConfigLock,
-  writeConfigAtomic,
+  CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, LOCK_NAME, measureFunctionComplexity,
+  parseFileDirectives, parseRatchetConfig, reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 3;
+export const CURRENT_ENGINE_GEN = 4;
 export const DEFAULT_MAX_LINES = 800;
 export const DEFAULT_MAX_FN_LINES = 160;
 export const DEFAULT_MAX_LINE_CHARS = 160;
-
 
 // Tiered file-size caps by responsibility: tight on UI, moderate on scripts, generous on backend engines
 export const DEFAULT_TIER_MAX_LINES = {
@@ -431,7 +405,7 @@ export function detectProjectProfile(root) {
   });
 }
 
-function measureSizeAndFunctions(root, config, rawSizeFiles) {
+function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
   const currentMaxLines = {};
   const allLineCounts = {};
   const customLineCaps = {};
@@ -462,6 +436,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles) {
     if (fnEnabled || complexityEnabled) {
       const ext = path.extname(key);
       const strippedLines = stripCodeByLine(content);
+      lexCache?.set(key, { content, directives, strippedLines, strippedText: strippedLines.join('\n') });
       const fns = scanFunctions(content, ext, directives, strippedLines);
       fnsByFile[key] = fns;
       for (const fn of fns) {
@@ -509,7 +484,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles) {
   };
 }
 
-export function measureConfig(root, config, filterRelSet = null) {
+export function measureConfig(root, config, filterRelSet = null, deadExportFilterSet = filterRelSet) {
   const ignore = config.ignore ?? [];
   const fileSizeRoots = config.fileSize?.roots ?? config.roots ?? ['.'];
   const fileSizeExts = config.fileSize?.extensions ?? config.extensions ?? DEFAULT_SOURCE_EXTS;
@@ -521,7 +496,8 @@ export function measureConfig(root, config, filterRelSet = null) {
     return !filterRelSet || filterRelSet.has(key);
   });
 
-  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles);
+  const lexCache = new Map();
+  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles, lexCache);
 
   const allRoots = config.roots ?? ['.'];
   const allFiles = walkSourceFiles(root, allRoots, config.extensions ?? DEFAULT_SOURCE_EXTS, ignore).filter(file => {
@@ -565,10 +541,15 @@ export function measureConfig(root, config, filterRelSet = null) {
     patternResults.push({ rule, files: ruleFiles, counts, details });
   }
 
+  const deadMetrics = measureDeadExportsAndShims(root, config, {
+    walkSourceFiles, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache,
+  });
+
   return {
     sizeFiles: rawSizeFiles,
     allScannedFiles: allFiles,
     ...sizeMetrics,
+    ...deadMetrics,
     nestedIssues,
     patternResults,
   };
@@ -581,6 +562,7 @@ export function initConfig(root) {
     config.fileSize.maxLines = m.currentMaxLines;
     config.functionSize.maxLines = m.currentMaxFnLines;
     if (config.complexity) config.complexity.maxScores = m.currentMaxComplexity;
+    if (config.deadExports) config.deadExports.baseline = m.currentDeadExports;
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
     }
@@ -769,7 +751,8 @@ export function runCheck(root, options = {}) {
   const filterRelSet = options.changedOnly
     ? (precomputedChanged !== undefined ? precomputedChanged : listGitChangedRelFiles(root))
     : null;
-  const m = measureConfig(root, config, filterRelSet);
+  const deadExportFilterSet = filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : null);
+  const m = measureConfig(root, config, filterRelSet, deadExportFilterSet);
   const errors = [];
   const tightenHints = [];
 
@@ -793,6 +776,8 @@ export function runCheck(root, options = {}) {
   if (options.antiGaming !== false) {
     errors.push(...checkAntiGaming(root, m.allScannedFiles, config, changedRelSet, relPath));
   }
+  // 5b. Dead exports & thin forwarding shim guardrails
+  evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, DEFAULT_MAX_FN_LINES, changedRelSet);
 
   // 6. Optional Tauri bidirectional IPC sync
@@ -824,7 +809,6 @@ export function runCheck(root, options = {}) {
     summary,
   };
 }
-
 
 function evolveDeps() {
   return {

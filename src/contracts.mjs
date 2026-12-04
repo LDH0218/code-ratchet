@@ -137,6 +137,51 @@ function validateDirectiveBudget(directiveBudget, prefix) {
   }
 }
 
+function validateDeadExportsSection(deadExports, prefix) {
+  const label = `${prefix}.deadExports`;
+  assertPlainObject(deadExports, label);
+  if (deadExports.enabled !== undefined && typeof deadExports.enabled !== 'boolean') {
+    throw makeContractError('VALIDATION_ERROR', `${label}.enabled must be a boolean`);
+  }
+  if (deadExports.mode !== undefined && !['dead-only', 'strict'].includes(deadExports.mode)) {
+    throw makeContractError('VALIDATION_ERROR', `${label}.mode must be 'dead-only' or 'strict'`);
+  }
+  if (deadExports.roots !== undefined) assertStringArray(deadExports.roots, `${label}.roots`, { nonEmpty: true });
+  if (deadExports.exclude !== undefined) assertStringArray(deadExports.exclude, `${label}.exclude`);
+  if (deadExports.ignore !== undefined) assertStringArray(deadExports.ignore, `${label}.ignore`);
+  if (deadExports.baseline !== undefined) {
+    assertPlainObject(deadExports.baseline, `${label}.baseline`);
+    for (const [file, syms] of Object.entries(deadExports.baseline)) {
+      assertStringArray(syms, `${label}.baseline["${file}"]`);
+    }
+  }
+}
+
+function validateTauriIpcSection(tauriIpc, prefix) {
+  const label = `${prefix}.tauriIpc`;
+  assertPlainObject(tauriIpc, label);
+  for (const k of ['rustEntry', 'contractsFile', 'srcRoot']) {
+    if (tauriIpc[k] !== undefined) assertNonEmptyString(tauriIpc[k], `${label}.${k}`);
+  }
+}
+
+function validateThinShimSection(thinShim, prefix) {
+  const label = `${prefix}.thinShim`;
+  const validModes = ['off', 'warn', 'error'];
+  if (typeof thinShim === 'string') {
+    if (!validModes.includes(thinShim)) {
+      throw makeContractError('VALIDATION_ERROR', `${label} must be 'off', 'warn', or 'error'`);
+    }
+    return;
+  }
+  assertPlainObject(thinShim, label);
+  if (thinShim.mode !== undefined && !validModes.includes(thinShim.mode)) {
+    throw makeContractError('VALIDATION_ERROR', `${label}.mode must be 'off', 'warn', or 'error'`);
+  }
+  if (thinShim.exclude !== undefined) assertStringArray(thinShim.exclude, `${label}.exclude`);
+  if (thinShim.ignore !== undefined) assertStringArray(thinShim.ignore, `${label}.ignore`);
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -193,23 +238,14 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     }
   }
 
-  if (raw.extraChecks !== undefined) validateExtraChecks(raw.extraChecks, sourceLabel);
-
-  if (raw.tauriIpc !== undefined) {
-    assertPlainObject(raw.tauriIpc, `${sourceLabel}.tauriIpc`);
-    if (raw.tauriIpc.rustEntry !== undefined) {
-      assertNonEmptyString(raw.tauriIpc.rustEntry, `${sourceLabel}.tauriIpc.rustEntry`);
-    }
-    if (raw.tauriIpc.contractsFile !== undefined) {
-      assertNonEmptyString(raw.tauriIpc.contractsFile, `${sourceLabel}.tauriIpc.contractsFile`);
-    }
-    if (raw.tauriIpc.srcRoot !== undefined) {
-      assertNonEmptyString(raw.tauriIpc.srcRoot, `${sourceLabel}.tauriIpc.srcRoot`);
-    }
-  }
-
-  if (raw.directiveBudget !== undefined) {
-    validateDirectiveBudget(raw.directiveBudget, sourceLabel);
+  for (const [key, validator] of [
+    ['extraChecks', validateExtraChecks],
+    ['tauriIpc', validateTauriIpcSection],
+    ['deadExports', validateDeadExportsSection],
+    ['thinShim', validateThinShimSection],
+    ['directiveBudget', validateDirectiveBudget],
+  ]) {
+    if (raw[key] !== undefined) validator(raw[key], sourceLabel);
   }
 
   return raw;
@@ -349,6 +385,47 @@ function reconcileKeyedWatermarks(prevMap, curMap, kind, opts, changes) {
   return nextMap;
 }
 
+function collectAcceptedDeadExports(prevBase, curMap, changes) {
+  const nextBase = {};
+  for (const [file, syms] of Object.entries(curMap)) {
+    const sorted = [...new Set(syms)].sort();
+    if (sorted.length > 0) nextBase[file] = sorted;
+    const prevSet = new Set(prevBase[file] ?? []);
+    for (const s of sorted) {
+      if (!prevSet.has(s)) changes.push({ kind: 'deadExports', key: `${file}::${s}`, from: null, to: 'baseline' });
+    }
+  }
+  return nextBase;
+}
+
+function tightenDeadExportsMap(prevBase, curMap) {
+  const nextBase = {};
+  for (const [file, prevSyms] of Object.entries(prevBase)) {
+    const curSet = new Set(curMap[file] ?? []);
+    const kept = prevSyms.filter(s => curSet.has(s)).sort();
+    if (kept.length > 0) nextBase[file] = kept;
+  }
+  return nextBase;
+}
+
+function reconcileDeadExportsBaseline(next, measurement, policy, changes) {
+  if (!next.deadExports || next.deadExports.enabled === false) return;
+  const prevBase = next.deadExports.baseline ?? {};
+  const curMap = measurement.currentDeadExports ?? {};
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDeadExports));
+  const nextBase = acceptAll
+    ? collectAcceptedDeadExports(prevBase, curMap, changes)
+    : tightenDeadExportsMap(prevBase, curMap);
+
+  for (const [file, prevSyms] of Object.entries(prevBase)) {
+    const keptSet = new Set(nextBase[file] ?? []);
+    for (const s of prevSyms) {
+      if (!keptSet.has(s)) changes.push({ kind: 'deadExports', key: `${file}::${s}`, from: 'baseline', to: null });
+    }
+  }
+  next.deadExports = { ...next.deadExports, baseline: nextBase };
+}
+
 export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   if (!policy || !['tighten', 'update', 'upgrade'].includes(policy.mode)) {
     throw makeContractError('INVALID_ARGUMENT', `Unsupported reconcile policy mode: ${policy?.mode}`);
@@ -445,6 +522,8 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
     }
     rule.budget = nextBudget;
   }
+
+  reconcileDeadExportsBaseline(next, measurement, policy, changes);
 
   if (isUpdate) {
     if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;

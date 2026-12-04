@@ -38,7 +38,17 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
     upgradedFields.push('complexity');
   }
 
-  return { prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize, addedComplexity };
+  const addedDeadExports = Boolean(detected.deadExports && !config.deadExports);
+  if (addedDeadExports) {
+    config.deadExports = structuredClone(detected.deadExports);
+    upgradedFields.push('deadExports');
+  }
+  if (detected.thinShim && config.thinShim === undefined) {
+    config.thinShim = detected.thinShim;
+    upgradedFields.push('thinShim');
+  }
+
+  return { prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize, addedComplexity, addedDeadExports };
 }
 
 function mergeDetectedPatterns(config, detected, addedRules) {
@@ -99,6 +109,7 @@ function computeUpgradedConfig(root, config, options, deps) {
       oldDefaultCap: flags.oldDefaultCap,
       addedFnSize: flags.addedFnSize,
       addedComplexity: flags.addedComplexity,
+      addedDeadExports: flags.addedDeadExports,
       newlyAddedRuleIds,
       refreshDirectiveBudget,
     },

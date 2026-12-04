@@ -343,6 +343,9 @@ export function detectProjectProfileWithDeps(root, deps) {
         defaultMaxScore: DEFAULT_MAX_COMPLEXITY,
         maxScores: {},
       },
+      ...(hasJsOrTs
+        ? { deadExports: { enabled: true, mode: 'dead-only', ignore: [], baseline: {} }, thinShim: 'warn' }
+        : {}),
       nestedButton: hasMarkup,
       ...(hasTauri
         ? { tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', srcRoot: 'src', contractsFile: 'src/lib/contracts.ts' } }
