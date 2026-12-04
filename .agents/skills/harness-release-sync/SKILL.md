@@ -29,10 +29,10 @@ Load this skill when modifying hook adapters (`src/hook.mjs`), installer targets
 
 ## 3. Checklist for Adding / Updating a Harness
 
-1. `src/hook.mjs`: Update `HARNESS_NAMES`, `detectHarness()`, `shouldBypassHook()`, `formatAllowResult()`, and `formatBlockResult()`. Never add standalone `gemini` CLI.
+1. `src/hook-proto.mjs` & `src/hook.mjs`: Update `HARNESS_PROTOCOLS` (and `DETECT_ORDER` if payload-detected) in `src/hook-proto.mjs`; verify re-exports and `evaluateHookResult()` in `src/hook.mjs`. Never add standalone `gemini` CLI.
 2. `src/installer.mjs`: Update `GLOBAL_HARNESSES` (if global), `installHarness()`, `uninstallHarness()`, and `detectInstalledHarnesses()`. Reuse `buildSlashCommandMarkdown()` / `buildCodexSkillMarkdown()` instead of inline prompt strings.
-3. `bin/code-ratchet.mjs`: Update `printHelp()` flags if new install flag added.
-4. `test/ratchet.test.mjs`: Add protocol evaluation + isolated `homeDir` install/uninstall assertions.
+3. `bin/code-ratchet.mjs`: Update `GLOBAL_HARNESS_FLAGS`, `COMMAND_FLAGS`, and `printHelp()` if a new install/uninstall flag is added.
+4. `test/contracts.test.mjs` & `test/ratchet.test.mjs`: Add 10-harness protocol matrix assertions in `test/contracts.test.mjs` and isolated `homeDir` install/uninstall assertions in `test/ratchet.test.mjs`.
 
 ## 4. Release & Version Sync Checklist
 

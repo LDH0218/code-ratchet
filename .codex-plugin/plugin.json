@@ -30,9 +30,9 @@
     ],
     "websiteURL": "https://github.com/LDH0218/code-ratchet",
     "defaultPrompt": [
-      "Run /ratchet init to freeze current baselines.",
-      "Run /ratchet check and fix any regressions.",
-      "Run /ratchet tighten after refactoring."
+      "Run /ratchet to initialize baselines and check regressions.",
+      "Run /ratchet status to inspect repo health and installed hooks.",
+      "Run /ratchet approve after adding an intentional exemption."
     ],
     "brandColor": "#10B981",
     "composerIcon": "./assets/logo.svg",

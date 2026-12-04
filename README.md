@@ -68,7 +68,7 @@ Commit the generated `.ratchet.json`. Repositories **without** `.ratchet.json` a
 
 ## Auto-Detected Polyglot Guardrails
 
-`code-ratchet init` inspects manifests and source roots (`src`, `src-tauri/src`, `crates`, `internal`, `cmd`, `pkg`, `backend`, `server`, `services`, `app`, `lib`, `Sources`, `packages`) and configures stack-appropriate rules out of the box:
+`code-ratchet` (via `check` on an empty repo) inspects manifests and source roots (`src`, `src-tauri/src`, `crates`, `internal`, `cmd`, `pkg`, `backend`, `server`, `services`, `app`, `lib`, `Sources`, `packages`) and configures stack-appropriate rules out of the box:
 
 - **Tiered File-Size Caps (`tierMaxLines`)**: Tight on UI components (`.tsx/.jsx/.vue/.svelte`: **450 lines**), moderate on general scripts (`.ts/.js/.css`: **600 lines**), and generous on cohesive backend engines (`.rs/.go/.py/.java/.kt/.cs/.cpp`: **900 lines**).
 - **Cognitive Complexity & Function-Size Ratchets (`complexity`, `functionSize`)**: Scores control-flow nesting depth (`defaultMaxScore: 20`) so clean flat tables/switches pass effortlessly while deeply nested spaghetti is blocked with early-return guidance; default function cap is relaxed to **160 lines** to avoid fragmenting cohesive code.

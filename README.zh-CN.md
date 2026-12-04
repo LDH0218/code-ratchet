@@ -69,7 +69,7 @@ codex plugin add ratchet@code-ratchet
 
 ## 开箱自动识别的前后端语言规则
 
-`init` 会自动扫描 `src`、`src-tauri/src`、`crates`、`internal`、`cmd`、`pkg`、`backend`、`server`、`services` 等前后端目录：
+首次运行 `code-ratchet`（`check`）会自动扫描 `src`、`src-tauri/src`、`crates`、`internal`、`cmd`、`pkg`、`backend`、`server`、`services` 等前后端目录：
 
 - **前紧后松，按职责分级（`tierMaxLines`）**：UI 界面组件（`.tsx/.jsx/.vue/.svelte`）严卡 **450 行**；通用脚本与样式（`.ts/.js/.css`）**600 行**；后端核心引擎与状态机（`.rs/.go/.py/.java/.kt/.cs/.cpp`）放宽到 **900 行**。
 - **认知复杂度 + 函数长度双棘轮（`complexity`, `functionSize`）**：按控制流嵌套深度打分（默认上限 **20**），平铺配置表/大 `switch` 零误伤，深层嵌套屎山当场拦截并提示用早返回（early return）拉平；函数行数上限放宽至 **160 行**并禁止 AI 为了凑行数造 `helpers`/`part2` 假拆分。

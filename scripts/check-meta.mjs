@@ -55,4 +55,12 @@ assert.ok(slashMd.includes('approve'), 'Slash command must reference approve sig
 assert.ok(slashMd.includes('ratchet-max-lines'), 'Slash command must preserve escape hatch guidance');
 assert.ok(skillMd.includes('ratchet-max-lines'), 'Codex skill must preserve escape hatch guidance');
 
+const stalePromptRe = /\/ratchet\s+(?:init|tighten|upgrade|update|sync)\b|\btighten\b/i;
+for (const prompt of parsed[1].data.suggestedPrompts ?? []) {
+  assert.ok(!stalePromptRe.test(prompt), `Stale command in plugin.json suggestedPrompts: ${prompt}`);
+}
+for (const prompt of parsed[3].data.interface?.defaultPrompt ?? []) {
+  assert.ok(!stalePromptRe.test(prompt), `Stale command in .codex-plugin/plugin.json defaultPrompt: ${prompt}`);
+}
+
 console.log(`[check-meta] PASS (version=${expectedVersion} synced across ${manifests.length} manifests, hooks & templates verified)`);
