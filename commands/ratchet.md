@@ -20,7 +20,7 @@ fi
 
 ### Active `/ratchet` Workflow (ROI-Tiered Debt Clearer)
 
-1. **Clear new red regressions first**: Run `check` (or `check --debt`). If any blocking regression fails, fix those violations first until `check` passes. (The passive Stop Hook only blocks new regressions on modified files and never clears untouched legacy debt on pass-by.)
+1. **Clear new red regressions first**: Run `check` (or `check --debt`). If any blocking regression fails, fix those violations first until `check` passes. (During edits, the passive `PreToolUse` gate blocks oversized net additions `> 5L` before write—encouraging delete/extract first—and blocks new `placeholder` stubs; `Stop Hook` catches remaining regressions on modified files without clearing untouched legacy debt on pass-by.)
 2. **Present the P0–P3 ROI Debt Board**: Once `check` passes, run `status --debt --repo-only` (or `check --debt`, add `--json` or `--out <file>` for large repos). If any frozen baselines or live `[yellow-zone]` debt remain, show the user the ROI-ordered P0–P3 table—item count, ROI, complexity/risk, expected reduction, and ready-made `surgical split hint` / `surgical fn hint`—and ask which tier(s) to tackle:
    - **P0 (Highest ROI · low complexity · zero risk)**: dead exports, local-only extra `export`, 1-line forwarding shims, placeholder stubs, duplicate functions.
    - **P1 (High ROI · low–medium complexity · local cleanup)**: pattern debt (`rust-silent-discard`, `ts-explicit-any`, `ts-empty-catch`, `long-line`, etc.).

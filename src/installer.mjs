@@ -13,35 +13,20 @@ const MARKER = 'code-ratchet';
 const BLOCK_START = '# >>> code-ratchet >>>';
 const BLOCK_END = '# <<< code-ratchet <<<';
 const PLUGIN_COPY_SKIP = new Set([
-  '.git',
-  'node_modules',
-  'test',
-  '.agents',
-  'AGENTS.md',
-  'CLAUDE.md',
-  'HANDOFF.md',
-  '.ratchet.json',
-  '.ratchet.json.lock',
+  '.git', 'node_modules', 'test', '.agents', 'AGENTS.md', 'CLAUDE.md', 'HANDOFF.md', '.ratchet.json', '.ratchet.json.lock',
 ]);
 
 export const GLOBAL_HARNESSES = [
-  'claude',
-  'codex',
-  'opencode',
-  'droid',
-  'cursor',
-  'cline',
-  'windsurf',
-  'kiro',
-  'antigravity',
+  'claude', 'codex', 'opencode', 'droid', 'cursor', 'cline', 'windsurf', 'kiro', 'antigravity',
 ];
 
 function quoteCmdPath(p) {
   return `"${p.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
-export function buildHookCommand(harness, binPath = BIN_PATH) {
-  return `node ${quoteCmdPath(binPath)} hook --harness ${harness}`;
+export function buildHookCommand(harness, binPath = BIN_PATH, event = null) {
+  const ev = event ? ` --event ${event}` : '';
+  return `node ${quoteCmdPath(binPath)} hook${ev} --harness ${harness}`;
 }
 
 function readJsonSafe(filePath) {
@@ -271,9 +256,16 @@ function installCodexHarness(home, binPath) {
   }
 
   const cmd = buildHookCommand('codex', binPath).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const preCmd = buildHookCommand('codex', binPath, 'pre-edit').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const block = [
     BLOCK_START,
-    `${featuresSnippet}[[hooks.Stop]]`,
+    `${featuresSnippet}[[hooks.PreToolUse]]`,
+    'matcher = "Edit|Write|MultiEdit"',
+    '[[hooks.PreToolUse.hooks]]',
+    'type = "command"',
+    `command = "${preCmd}"`,
+    'timeout = 10',
+    '[[hooks.Stop]]',
     'matcher = ""',
     '[[hooks.Stop.hooks]]',
     'type = "command"',
@@ -311,6 +303,12 @@ function installClineHarness(home, binPath) {
   return { target: 'cline', path: hookFile, slashCommand: '/ratchet.md', installed: true };
 }
 
+function upsertClaudeHookEntry(data, key, matcher, command, timeout) {
+  const list = Array.isArray(data.hooks[key]) ? data.hooks[key].filter(item => !isOurEntry(item)) : [];
+  list.push({ matcher, hooks: [{ type: 'command', command, timeout }] });
+  data.hooks[key] = list;
+}
+
 export function installHarness(target, options = {}) {
   const home = options.homeDir ?? os.homedir();
   const { binPath, corePath } =
@@ -331,18 +329,8 @@ export function installHarness(target, options = {}) {
     const cfgPath = path.join(home, '.claude', 'settings.json');
     const data = readJsonSafe(cfgPath);
     data.hooks = data.hooks ?? {};
-    const list = Array.isArray(data.hooks.Stop) ? data.hooks.Stop.filter(item => !isOurEntry(item)) : [];
-    list.push({
-      matcher: '',
-      hooks: [
-        {
-          type: 'command',
-          command: buildHookCommand('claude', binPath),
-          timeout: 20,
-        },
-      ],
-    });
-    data.hooks.Stop = list;
+    upsertClaudeHookEntry(data, 'PreToolUse', 'Edit|Write|MultiEdit', buildHookCommand('claude', binPath, 'pre-edit'), 10);
+    upsertClaudeHookEntry(data, 'Stop', '', buildHookCommand('claude', binPath), 20);
     writeJsonAtomic(cfgPath, data);
     writeSlashCommandFile(path.join(home, '.claude', 'commands', 'ratchet.md'), binPath);
     return { target, path: cfgPath, slashCommand: '/ratchet', installed: true };
@@ -411,12 +399,18 @@ export function installHarness(target, options = {}) {
   throw new Error(`Unsupported global harness target: ${target}`);
 }
 
-function removeManagedStopEntries(cfgPath, key = 'Stop') {
+function removeManagedStopEntries(cfgPath, keys = 'Stop') {
   if (!fs.existsSync(cfgPath)) return { path: cfgPath, removed: false };
   const data = readJsonSafe(cfgPath);
-  if (Array.isArray(data.hooks?.[key])) {
+  const keyList = Array.isArray(keys) ? keys : [keys];
+  let touched = false;
+  for (const key of keyList) {
+    if (!Array.isArray(data.hooks?.[key])) continue;
     data.hooks[key] = data.hooks[key].filter(item => !isOurEntry(item));
     if (data.hooks[key].length === 0) delete data.hooks[key];
+    touched = true;
+  }
+  if (touched) {
     if (data.hooks && Object.keys(data.hooks).length === 0) delete data.hooks;
     writeJsonAtomic(cfgPath, data);
   }
@@ -434,7 +428,7 @@ export function uninstallHarness(target, options = {}) {
 
   if (target === 'claude') {
     fs.rmSync(path.join(home, '.claude', 'commands', 'ratchet.md'), { force: true });
-    return { target, ...removeManagedStopEntries(path.join(home, '.claude', 'settings.json'), 'Stop') };
+    return { target, ...removeManagedStopEntries(path.join(home, '.claude', 'settings.json'), ['Stop', 'PreToolUse']) };
   }
 
   if (target === 'codex') {

@@ -18,6 +18,7 @@
     "./debt": "./src/debt.mjs",
     "./hook": "./src/hook.mjs",
     "./installer": "./src/installer.mjs",
+    "./pre-edit": "./src/pre-edit.mjs",
     "./slop": "./src/slop.mjs",
     "./surgery": "./src/surgery.mjs"
   },

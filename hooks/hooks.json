@@ -1,5 +1,19 @@
 {
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/pre-edit-hook.mjs\" --harness claude",
+            "commandWindows": "if (Get-Command node -ErrorAction SilentlyContinue) { node \"$env:CLAUDE_PLUGIN_ROOT\\scripts\\pre-edit-hook.mjs\" --harness claude }",
+            "timeout": 10,
+            "statusMessage": "Checking code-ratchet pre-edit guardrails..."
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "matcher": "",

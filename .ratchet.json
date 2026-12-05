@@ -193,7 +193,7 @@
       "src/core.mjs::measureSizeAndFunctions": 55,
       "src/core.mjs::evaluatePatternBudgets": 32,
       "src/core.mjs::evaluateSizeBudgets": 28,
-      "src/installer.mjs::installHarness": 28,
+      "src/installer.mjs::installHarness": 26,
       "src/installer.mjs::uninstallHarness": 21,
       "src/surgery.mjs::checkAntiGaming": 26,
       "src/surgery.mjs::suggestFileSplit": 47,

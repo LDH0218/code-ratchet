@@ -19,7 +19,7 @@ Locate the zero-dependency runner in this order (fast & offline-ready):
 
 ## Active `/ratchet` Workflow (ROI-Tiered Debt Clearing)
 
-Passive Stop Hooks stay restrained: they block only new regressions on modified files and never ask to clear untouched legacy debt on pass-by. When the user actively invokes `/ratchet`:
+Passive hooks stay restrained: `PreToolUse` blocks oversized net additions (`> 5` lines over cap, prompting delete/extract first with `surgical split hint`) and new `placeholder` stubs before disk write, while `Stop Hook` blocks remaining regressions on modified files and never clears untouched legacy debt on pass-by. When the user actively invokes `/ratchet`:
 
 1. **Fix new red regressions first**: Run `check` (auto-initializes empty repos, auto-upgrades outdated rules, blocks regressions, and auto-tightens improved baselines unless `--readonly` or `CI=true`). Resolve any blocking errors until `check` passes.
 2. **Audit remaining debt by ROI (P0 → P3)**: Run `status --debt --repo-only` (or `check --debt`; use `--json` or `--out <file>` for large repos). If frozen baselines or live `[yellow-zone]` items remain, present the P0–P3 ROI debt board—item counts, ROI, complexity/risk, expected reduction, and `surgical split hint` / `surgical fn hint`—and ask the user which tier(s) to clear:

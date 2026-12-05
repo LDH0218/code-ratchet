@@ -95,7 +95,7 @@ function isEmptyExportedStub(codeLines, fn, ext, directives) {
   return inner !== null && inner.trim() === '';
 }
 
-function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives, precomputedLex) {
+export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives, precomputedLex) {
   const directives = precomputedDirectives ?? parseFileDirectives(content);
   if (directives.ignoreFile) return [];
   const rawLines = content.split('\n');

@@ -34,9 +34,11 @@ import {
 } from '../src/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
 import { DEBT_TIER_META, analyzeDebt, formatDebtReport } from '../src/debt.mjs';
+import { PRE_EDIT_DELTA_BUFFER, evaluatePreEditResult, extractPreEditOperations } from '../src/pre-edit.mjs';
 import { readRepoStats } from '../src/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
+const PRE_EDIT_HOOK_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'pre-edit-hook.mjs');
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-contract-'));
@@ -1564,5 +1566,235 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
     assert.deepEqual(up.config.functionSize.maxLines, {});
     assert.deepEqual(up.config.deadExports.baseline, {});
     assert.equal(runCheck(repo).ok, true);
+  });
+});
+
+test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_patch), delete-first pass, 5-line deadlock buffer, placeholder deny, anti-gaming ask, and fail-open', () => {
+  assert.equal(PRE_EDIT_DELTA_BUFFER, 5);
+  assert.deepEqual(extractPreEditOperations({ toolCall: { name: 'read_file', args: {} } }), []);
+
+  // Malformed JSON always fails open
+  assert.equal(JSON.parse(evaluatePreEditResult('{not-json', { harness: 'antigravity' }).stdout).decision, 'allow');
+  assert.equal(evaluatePreEditResult('{not-json', { harness: 'claude' }).stdout, '');
+
+  const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
+
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+
+    // Create a 598-line file (just under 600L .ts cap) with a cohesive extractable cluster so surgical split hint triggers
+    const cluster = [
+      'function formatInvoiceRow(n: number) {', mkLines('row', 28), '  return String(n);', '}',
+      'function calculateInvoiceTax(n: number) {', mkLines('tax', 28), '  return n * 2;', '}',
+      'export function renderInvoiceBundle(n: number) {',
+      '  return formatInvoiceRow(n) + String(calculateInvoiceTax(n));',
+      '}',
+    ].join('\n');
+    const filler = Array.from({ length: 10 }, (_, idx) =>
+      `export function task${idx}() {\n${mkLines(`t${idx}`, 49)}\n  return ${idx};\n}`
+    ).join('\n');
+    const fullSrc = `${cluster}\n${filler}\n// MARKER_A\nexport const tail = 1;\n`;
+    const bigFile = path.join(repo, 'src', 'big.ts');
+    fs.writeFileSync(bigFile, fullSrc);
+    fs.writeFileSync(path.join(repo, 'src', 'small.ts'), '// ratchet-ignore:ts-empty-catch\ntry {} catch (e) {}\nexport const x = 1;\n');
+    initConfig(repo);
+    const bigLines = fullSrc.split('\n').length;
+    assert.ok(bigLines >= 580 && bigLines <= 600, `expected ~595 lines, got ${bigLines}`);
+
+    // 1. Antigravity edit_file: delete/shrink (delta < 0) -> ALLOW
+    const agShrink = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: bigFile, Target: `  const row_0 = 0;\n  const row_1 = 1;\n  const row_2 = 2;`, Replacement: '  const row_0 = 0;' } },
+    }), { harness: 'antigravity' });
+    assert.equal(JSON.parse(agShrink.stdout).decision, 'allow');
+
+    // 2. Antigravity edit_file: small transition (+3 lines <= 5 buffer) -> ALLOW (no multi-step deadlock)
+    const agSmall = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: bigFile, Target: '// MARKER_A', Replacement: "import { a } from './a';\nimport { b } from './b';\nimport { c } from './c';\n// MARKER_A" } },
+    }), { harness: 'antigravity' });
+    assert.equal(JSON.parse(agSmall.stdout).decision, 'allow');
+
+    // 3. Antigravity edit_file: net +12 lines pushing past 600 cap -> DENY with surgical split hint
+    const bigAddition = Array.from({ length: 15 }, (_, i) => `export const extra_${i} = ${i};`).join('\n');
+    const agDeny = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: bigFile, Target: '// MARKER_A', Replacement: `${bigAddition}\n// MARKER_A` } },
+    }), { harness: 'antigravity' });
+    const agDenyJson = JSON.parse(agDeny.stdout);
+    assert.equal(agDenyJson.decision, 'deny');
+    assert.match(agDenyJson.reason, /\[pre-edit:file-size\] src\/big\.ts/);
+    assert.match(agDenyJson.reason, /surgical split hint:/);
+
+    // 4. Antigravity call_mcp_tool (apply_edits) pushing past cap -> DENY
+    const mcpDeny = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'agy-dart_fast',
+          ToolName: 'apply_edits',
+          Arguments: { cwd: repo, edits: [{ path: 'src/big.ts', hunks: [{ target: '// MARKER_A', replacement: `${bigAddition}\n// MARKER_A` }] }] },
+        },
+      },
+    }), { harness: 'antigravity' });
+    assert.equal(JSON.parse(mcpDeny.stdout).decision, 'deny');
+
+    // 5. Fast-path CLI script scripts/pre-edit-hook.mjs on non-edit MCP call -> ALLOW
+    const nonEditOut = execFileSync(process.execPath, [PRE_EDIT_HOOK_PATH, '--harness', 'antigravity'], {
+      input: JSON.stringify({ cwd: repo, hookEventName: 'PreToolUse', toolCall: { name: 'call_mcp_tool', args: { ServerName: 'agy-dart_fast', ToolName: 'batch_search' } } }),
+      encoding: 'utf8',
+    });
+    assert.equal(JSON.parse(nonEditOut).decision, 'allow');
+
+    // 6. Claude Code Edit/Write/MultiEdit: file-size deny, placeholder deny, unchanged context allow, new directive ask
+    const claudeDenySize = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Write',
+      tool_input: { file_path: path.join(repo, 'src', 'huge-new.ts'), content: Array.from({ length: 615 }, (_, i) => `const v${i} = ${i};`).join('\n') },
+    }), { harness: 'claude' });
+    const claudeDenyObj = JSON.parse(claudeDenySize.stdout);
+    assert.equal(claudeDenyObj.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(claudeDenyObj.hookSpecificOutput.permissionDecisionReason, /\[pre-edit:file-size\]/);
+
+    const claudePlaceholder = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: {
+        file_path: path.join(repo, 'src', 'small.ts'),
+        old_string: 'export const x = 1;',
+        new_string: 'export const x = 1;\n// ... existing code ...\nexport function stub() { throw new Error("TODO implement"); }',
+      },
+    }), { harness: 'claude' });
+    const claudePhObj = JSON.parse(claudePlaceholder.stdout);
+    assert.equal(claudePhObj.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(claudePhObj.hookSpecificOutput.permissionDecisionReason, /\[pre-edit:placeholder\]/);
+
+    // Unchanged context line containing existing ratchet-ignore must NOT false-positive
+    const claudeContextOk = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: {
+        file_path: path.join(repo, 'src', 'small.ts'),
+        old_string: '// ratchet-ignore:ts-empty-catch\ntry {} catch (e) {}\nexport const x = 1;',
+        new_string: '// ratchet-ignore:ts-empty-catch\ntry {} catch (e) {}\nexport const x = 2;',
+      },
+    }), { harness: 'claude' });
+    assert.equal(claudeContextOk.stdout, '');
+
+    // Adding a NEW ratchet-ignore prompts human confirmation ('ask') instead of deadlocking
+    const claudeAsk = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: {
+        file_path: path.join(repo, 'src', 'small.ts'),
+        old_string: 'export const x = 1;',
+        new_string: '// ratchet-ignore:long-line\nexport const x = 1;',
+      },
+    }), { harness: 'claude' });
+    const claudeAskObj = JSON.parse(claudeAsk.stdout);
+    assert.equal(claudeAskObj.hookSpecificOutput.permissionDecision, 'ask');
+    assert.match(claudeAskObj.hookSpecificOutput.permissionDecisionReason, /\[pre-edit:anti-gaming\]/);
+
+    // 7. Codex CLI apply_patch: net +15 lines over cap -> DENY; net delete -> ALLOW
+    const codexAddPatch = [
+      '*** Begin Patch',
+      '*** Update File: src/big.ts',
+      '@@',
+      ' // MARKER_A',
+      ...Array.from({ length: 15 }, (_, i) => `+export const p_${i} = ${i};`),
+      '*** End Patch',
+    ].join('\n');
+    const codexDeny = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'apply_patch',
+      tool_input: { command: codexAddPatch },
+    }), { harness: 'claude' });
+    assert.equal(JSON.parse(codexDeny.stdout).hookSpecificOutput.permissionDecision, 'deny');
+
+    const codexDelPatch = [
+      '*** Begin Patch',
+      '*** Update File: src/big.ts',
+      '@@',
+      '-  const row_0 = 0;',
+      '-  const row_1 = 1;',
+      '-  const row_2 = 2;',
+      '+  const row_0 = 0;',
+      '*** End Patch',
+    ].join('\n');
+    const codexAllow = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'apply_patch',
+      tool_input: { command: codexDelPatch },
+    }), { harness: 'codex' });
+    assert.equal(codexAllow.stdout, '');
+
+    // 8. Opt-in protectedPaths blocks edits & deletes to migrations/** or src/gen/** across harnesses
+    assert.throws(
+      () => parseRatchetConfig({ version: 1, protectedPaths: [123] }),
+      err => err.code === 'VALIDATION_ERROR'
+    );
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfgObj = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgObj.protectedPaths = ['migrations/**', 'src/gen/**'];
+    fs.writeFileSync(cfgPath, JSON.stringify(cfgObj, null, 2));
+
+    const agProtected = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: path.join(repo, 'migrations', '001_init.sql'), Target: 'SELECT 1;', Replacement: 'SELECT 2;' } },
+    }), { harness: 'antigravity' });
+    assert.equal(JSON.parse(agProtected.stdout).decision, 'deny');
+    assert.match(JSON.parse(agProtected.stdout).reason, /\[pre-edit:protected-path\] migrations\/001_init\.sql/);
+
+    const codexDelProtected = evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'apply_patch',
+      tool_input: { command: '*** Begin Patch\n*** Delete File: migrations/001_init.sql\n*** End Patch' },
+    }), { harness: 'codex' });
+    assert.equal(JSON.parse(codexDelProtected.stdout).hookSpecificOutput.permissionDecision, 'deny');
+
+    // 9. Pre-edit telemetry: deny/ask recorded in .git stats, allow does not write noise, approve recorded
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: bigFile, Target: '// MARKER_A', Replacement: `${bigAddition}\n// MARKER_A` } },
+    }), { harness: 'antigravity' });
+    evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(repo, 'src', 'small.ts'), old_string: 'export const x = 1;', new_string: '// ratchet-ignore:long-line\nexport const x = 1;' },
+    }), { harness: 'claude' });
+    // Normal allow edit must not increment preEdit stats
+    evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: path.join(repo, 'src', 'small.ts'), Target: 'export const x = 1;', Replacement: 'export const x = 2;' } },
+    }), { harness: 'antigravity' });
+
+    const preStats = readRepoStats(repo);
+    assert.equal(preStats.preEditBlocked, 1);
+    assert.equal(preStats.preEditAsked, 1);
+    assert.equal(preStats.runs.preEdit, 2);
+    assert.equal(preStats.byRule['pre-edit:file-size'], 1);
+    assert.equal(preStats.byRule['pre-edit:anti-gaming'], 1);
+    assert.ok(preStats.surgicalHints >= 1);
+
+    const statusOut = execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only'], { encoding: 'utf8' });
+    assert.match(statusOut, /2 Pre-edit \(1 blocked, 1 ask\)/);
   });
 });

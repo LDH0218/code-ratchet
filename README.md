@@ -73,10 +73,11 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 
 ## What It Catches
 
-### AI Anti-Slop & Structural Ratchets (Passive Stop-Hook Gates)
+### AI Anti-Slop & Structural Ratchets (PreToolUse + Stop-Hook Gates)
 
 | Guardrail | What It Blocks | Legacy Baseline | Notes |
 | :--- | :--- | :---: | :--- |
+| **`pre-edit` (`PreToolUse`)** | Before writing to disk on Antigravity, Claude Code & Codex: blocks edits to opt-in `protectedPaths` (e.g. `migrations/**`), blocks net additions (`> 5` lines) that push a file past its cap (with `surgical split hint`), blocks `placeholder` stubs in new text, and prompts (`ask`) before adding `ratchet-*` directives | Auto-frozen | Deletions/shrinks (`delta <= 0`) always pass immediately (Delete-First); small transitions (`<= 5L`) pass to avoid multi-step refactor deadlocks |
 | **`placeholder`** | Lazy AI comments (`// ... existing code ...`), `throw new Error("TODO")`, Rust `todo!()`/`unimplemented!()`, Go `panic("TODO")`, Python `raise NotImplementedError("TODO")`, empty exported stub functions | Auto-frozen | Respects `#[cfg(test)]` & `noop` helpers |
 | **`deadExports`** | Newly added 0-reference or local-only extra JS/TS named exports (`"mode": "strict"` by default; searches entire repo including `tests/` and `bin/`) | Auto-frozen | Auto-exempts Next.js routes (`page.*`, `layout.*`, `route.*`, `middleware.*`), `components/ui/` (shadcn primitives), `index.*`, `*.config.*`, `*.d.ts`, `bin/*`, tests; supports glob patterns (`**`/`*`); set `"mode": "dead-only"` to downgrade local-only exports to `[yellow-zone]` |
 | **`thinShim`** | Newly added 1-line exported pass-through wrappers (`export function old(a) { return importedNew(a); }`) | Auto-frozen | Only tracks internal imports (`./`, `../`, `@/`, `~/`, `#`) with pure argument pass-through—0 false positives on npm wrappers (`cn -> twMerge`) or DI facades |

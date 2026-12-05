@@ -1,5 +1,17 @@
 {
   "code-ratchet": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/pre-edit-hook.mjs --harness antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",

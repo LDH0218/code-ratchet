@@ -226,6 +226,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   if (raw.roots !== undefined) assertStringArray(raw.roots, `${sourceLabel}.roots`, { nonEmpty: true });
   if (raw.extensions !== undefined) assertStringArray(raw.extensions, `${sourceLabel}.extensions`);
   if (raw.ignore !== undefined) assertStringArray(raw.ignore, `${sourceLabel}.ignore`);
+  if (raw.protectedPaths !== undefined) assertStringArray(raw.protectedPaths, `${sourceLabel}.protectedPaths`);
 
   if (raw.antiGaming !== undefined) {
     assertPlainObject(raw.antiGaming, `${sourceLabel}.antiGaming`);

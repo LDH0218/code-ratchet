@@ -73,10 +73,11 @@ codex plugin add ratchet@code-ratchet
 
 ## 拦什么垃圾？
 
-### AI Anti-Slop 与结构棘轮（Stop Hook 被动实时拦截）
+### AI Anti-Slop 与结构棘轮（PreToolUse 写前门禁 + Stop Hook 被动兜底）
 
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
+| **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex 落盘**之前**：拦截选配 `protectedPaths`（如 `migrations/**`）禁改目录、拦截净增 `> 5` 行且会突破文件上限的硬塞写入（附 `surgical split hint` 逼其先删/先抽）、直接拦截新写入中的 `placeholder` 占位，新增 `ratchet-*` 豁免时弹人工确认（`ask`） | 自动冻结 | 删代码/缩行数（`delta <= 0`）永远秒放行（鼓励先删后写）；`<= 5` 行过渡改法放行防死锁，最终由 Stop Hook 收口 |
 | **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩函数 | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 工具函数 |
 | **`deadExports`** | 新增的全仓 0 引用或同文件多余 JS/TS 具名导出（默认 `"mode": "strict"`，引用扫描覆盖全仓含 `tests/` 与 `bin/`） | 自动冻结 | 自动豁免 Next.js 路由入口（`page.*`/`layout.*`/`route.*`/`middleware.*` 等）、`components/ui/`（shadcn 原语库）、`index.*`、`*.config.*`、`*.d.ts`、`bin/*` 与测试；支持 `**`/`*` glob；老仓存量自动冻结，可改 `"mode": "dead-only"` 降级为 `[yellow-zone]` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |

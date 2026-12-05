@@ -16,7 +16,7 @@ import { analyzeDebt, formatDebtReport } from '../src/debt.mjs';
 import { HARNESS_NAMES } from '../src/hook-proto.mjs';
 import { formatRepoStatsLines, readRepoStats, recordRunStats } from '../src/stats.mjs';
 
-const VALUE_FLAGS = new Set(['harness', 'out']);
+const VALUE_FLAGS = new Set(['harness', 'out', 'event']);
 const DEFAULT_CLI_LIMIT = 15;
 const GLOBAL_HARNESS_FLAGS = [
   'claude',
@@ -37,7 +37,7 @@ const COMMAND_FLAGS = {
   status: new Set(['help', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
-  hook: new Set(['help', 'harness']),
+  hook: new Set(['help', 'harness', 'event']),
 };
 
 export function parseArgs(argv) {
@@ -288,6 +288,9 @@ function handleCheck(root, flags) {
 function handleApprove(root, flags) {
   const dryRun = Boolean(flags['dry-run']);
   const { cfgPath, changes } = approveConfig(root, { dryRun });
+  if (!dryRun && changes.length > 0) {
+    recordRunStats(root, { source: 'cli', approved: changes.length });
+  }
   if (flags.json || flags.out) {
     const status = runCheck(root, { skipExtraChecks: true });
     const payload = { ...status, cfgPath: relPath(root, cfgPath), dryRun, changes };
@@ -433,6 +436,17 @@ function resolveCommandAndDir(positional, flags) {
   return { cmd: first, dirArg: positional[1] };
 }
 
+async function handleHookCommand(flags) {
+  const harnessArg = typeof flags.harness === 'string' ? flags.harness : undefined;
+  if (flags.event === 'pre-edit') {
+    const { runPreEditCliFast } = await import('../src/pre-edit.mjs');
+    runPreEditCliFast(harnessArg);
+    return;
+  }
+  const { runHookCliFast } = await import('../src/hook-proto.mjs');
+  await runHookCliFast(harnessArg);
+}
+
 export async function main(argv = process.argv.slice(2)) {
   let positional = [];
   let flags = {};
@@ -446,11 +460,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     validateCommandArgs(cmd, flags);
 
-    if (cmd === 'hook') {
-      const { runHookCliFast } = await import('../src/hook-proto.mjs');
-      await runHookCliFast(typeof flags.harness === 'string' ? flags.harness : undefined);
-      return;
-    }
+    if (cmd === 'hook') return await handleHookCommand(flags);
     if (cmd === 'status') return await handleStatus(positional, flags);
     if (cmd === 'install' || cmd === 'uninstall') return await handleInstallUninstall(cmd, positional, flags);
 
