@@ -1,13 +1,13 @@
 ---
 name: ratchet
-description: Check .ratchet.json quality watermarks via /ratchet (check, approve, status, install, uninstall) and inspect AI harness hooks.
-argument-hint: "[check | approve | status]"
+description: Run .ratchet.json quality checks and active ROI-tiered (P0-P3) debt clearing via /ratchet (check, status --debt, approve, install, uninstall).
+argument-hint: "[check [--debt] | status [--debt] | approve]"
 license: MIT
 ---
 
-# /ratchet — Code Ratchet Guardrails
+# /ratchet — Code Ratchet Guardrails & ROI Debt Clearer
 
-Manage `.ratchet.json` baselines to freeze legacy technical debt while blocking new file/function bloat, cognitive complexity spikes, dead refactoring exports, thin forwarding shims, placeholder stubs, duplicate functions, and language-specific anti-patterns.
+Manage `.ratchet.json` baselines to freeze legacy technical debt during daily passive Stop-Hook checks, and actively clear frozen + `[yellow-zone]` technical debt by ROI tier (P0–P3) when invoked via `/ratchet`.
 
 ## Resolve CLI Runner
 
@@ -17,19 +17,33 @@ Locate the zero-dependency runner in this order (fast & offline-ready):
 3. `"$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs"` (Antigravity plugin)
 4. Fallback: `npx code-ratchet`
 
-## Workflow & Commands
+## Active `/ratchet` Workflow (ROI-Tiered Debt Clearing)
 
-Default subcommand when `/ratchet` has no arguments: `check` (auto-initializes empty repos, auto-upgrades outdated rules, blocks regressions, and auto-tightens improved baselines unless `--readonly` or `CI=true`).
+Passive Stop Hooks stay restrained: they block only new regressions on modified files and never ask to clear untouched legacy debt on pass-by. When the user actively invokes `/ratchet`:
 
-- `check [dir] [--changed] [--readonly]` — The single daily command: check regressions and keep `.ratchet.json` up to date automatically.
+1. **Fix new red regressions first**: Run `check` (auto-initializes empty repos, auto-upgrades outdated rules, blocks regressions, and auto-tightens improved baselines unless `--readonly` or `CI=true`). Resolve any blocking errors until `check` passes.
+2. **Audit remaining debt by ROI (P0 → P3)**: Run `status --debt --repo-only` (or `check --debt`; use `--json` or `--out <file>` for large repos). If frozen baselines or live `[yellow-zone]` items remain, present the P0–P3 ROI debt board—item counts, ROI, complexity/risk, expected reduction, and `surgical split hint` / `surgical fn hint`—and ask the user which tier(s) to clear:
+   - **P0 (Highest ROI · low complexity · zero risk)**: dead exports, local-only extra `export`, 1-line forwarding shims, placeholder stubs, duplicate functions.
+   - **P1 (High ROI · low–medium complexity · local cleanup)**: pattern debt (`rust-silent-discard`, `ts-explicit-any`, `ts-empty-catch`, `long-line`, etc.).
+   - **P2 (Medium ROI · medium–high complexity · logic refactoring)**: high-complexity functions (`> 20` logic / `> 40` `.tsx/.jsx`) & oversized functions (`> 120` lines logic / `> 240` `.tsx/.jsx`, with `surgical fn hint`).
+   - **P3 (Low ROI / Review · high complexity · module split or human approve)**: oversized source files (with `surgical split hint`) & large stylesheets (high cohesion—do not fragment; consider `ratchet-max-lines` + `approve`).
+3. **Clear chosen tier(s) end-to-end in verified batches**: Once the user confirms the selected tier(s), execute them completely without stopping halfway:
+   - Refactor in small cohesive batches (following `surgical split hint` / `surgical fn hint` where useful).
+   - Run the repository's test/build checks after **every batch** to verify zero behavior regression.
+   - Run `code-ratchet check` after every batch so improved baselines auto-tighten and lock into `.ratchet.json`.
+   - Keep going until every item in the chosen tier(s) drops below default ceilings (or is explicitly approved by the user).
+
+## CLI Commands
+
+- `check [dir] [--changed] [--readonly] [--debt] [--json]` — Daily gate: check regressions, auto-tighten baselines, and optionally emit the P0–P3 ROI debt report.
+- `status [dir] [--repo-only] [--debt] [--verbose] [--json]` — Inspect repo ratchet health, P0–P3 ROI debt tiers (`--debt`), and local AI harness hook installation.
 - `approve [dir] [--dry-run]` — Human sign-off: bless explicitly added `ratchet-*` directives and re-sample baselines after manual rule edits.
-- `status [dir] [--repo-only]` — Inspect repo ratchet health and local AI harness hook installation.
 - `install [--link] [options]` / `uninstall [options]` — Install, live-link, or cleanly remove local AI harness hooks.
-- **Output hygiene**: CLI caps terminal lists at 15 items by default; pass `--out <file>` to write full JSON reports to disk without flooding context, or `--verbose` when needed.
+- **Output hygiene**: CLI caps terminal lists by default; pass `--out <file>` to write full JSON reports to disk without flooding context, or `--verbose` when needed.
 
 ## Resolution & Escape Hatches
 
-On `[placeholder]` violations, replace lazy omission comments, `todo!()`/`throw new Error("TODO")`, or empty exported stubs with real code. On `[dead-exports]` violations, delete unused legacy exports outright (or drop `export` when only used locally). On `[thin-shim]` or `[duplicate-code]` warnings/errors, prefer Hard Cutover or extracting a single shared helper instead of keeping forwarding shims or copy-pasted functions. On `[complexity]` violations, flatten deep nesting with early returns / guard clauses first. On `[file-size]` / `[function-size]` violations, extract only cohesive modules with narrow interfaces (guided by `surgical split hint`)—**never** create single-use multi-param `helpers`/`part2` fragments just to satisfy a line count. If a module or flat table is genuinely cohesive, ask the user before adding an exemption. Uncommitted directive additions are blocked by `[anti-gaming]` against Git `HEAD`; only when the user explicitly approves, add the directive and run `approve` to bless it:
+On `[placeholder]` violations, replace lazy omission comments, `todo!()`/`throw new Error("TODO")`, or empty exported stubs with real code. On `[dead-exports]` violations, delete unused legacy exports outright (or drop `export` when only used locally). On `[thin-shim]` or `[duplicate-code]` warnings/errors, prefer Hard Cutover or extracting a single shared helper instead of keeping forwarding shims or copy-pasted functions. On `[complexity]` violations, flatten deep nesting with early returns / guard clauses first. On `[file-size]` / `[function-size]` violations, extract only cohesive modules/steps with narrow interfaces (guided by `surgical split hint` / `surgical fn hint`)—**never** create single-use multi-param `helpers`/`part2` fragments just to satisfy a line count. If a module, stylesheet, or flat table is genuinely cohesive, ask the user before adding an exemption. Uncommitted directive additions are blocked by `[anti-gaming]` against Git `HEAD`; only when the user explicitly approves, add the directive and run `approve` to bless it:
 - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`
 - Above function signature: `// ratchet-max-fn-lines: <N>` or `// ratchet-max-complexity: <N>`
 - Single intentional line: `ratchet-ignore:<rule-id>` (e.g., `ratchet-ignore:dead-exports`, `ratchet-ignore:thin-shim`, `ratchet-ignore:placeholder`, `ratchet-ignore:duplicate-code`, or `ratchet-ignore`)

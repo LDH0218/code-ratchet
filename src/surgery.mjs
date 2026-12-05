@@ -272,7 +272,7 @@ export function suggestFunctionSplit(content, fn) {
   return `surgical fn hint: extract largest internal phase block(s) at ${top} into focused helper(s)`;
 }
 
-export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaultMaxFnLines, changedRelSet) {
+export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaultFnCapForFileFn, changedRelSet) {
   const warnings = [];
   for (const [file, lines] of Object.entries(m.allLineCounts)) {
     const isWatermarked = Boolean(config.fileSize?.maxLines?.[file] || m.customLineCaps?.[file]);
@@ -286,12 +286,11 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
   }
 
   if (config.functionSize && config.functionSize.enabled !== false) {
-    const fnDefault = config.functionSize.defaultMaxLines ?? defaultMaxFnLines;
     for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
       const [file] = fnKey.split('::');
       const isWatermarked = Boolean(config.functionSize.maxLines?.[fnKey] || m.customFnCaps?.[fnKey]);
       if (isWatermarked && !changedRelSet?.has(file)) continue;
-      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? fnDefault;
+      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? defaultFnCapForFileFn(file, config.functionSize);
       const threshold = isWatermarked ? Math.max(1, cap - 10) : Math.ceil(cap * 0.9);
       if (lines >= threshold && lines <= cap) {
         const pct = Math.round((lines / cap) * 100);

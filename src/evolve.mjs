@@ -2,13 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import { makeContractError, reconcileBudgets } from './contracts.mjs';
+import { DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES } from './rules.mjs';
 import { measureDirectiveBudget } from './surgery.mjs';
 
 function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields) {
   const addedDeadExports = Boolean(detected.deadExports && !config.deadExports);
+  let upgradedDeadExportsStrict = false;
   if (addedDeadExports) {
     config.deadExports = structuredClone(detected.deadExports);
     upgradedFields.push('deadExports');
+  } else if (prevEngineGen < 6 && config.deadExports?.enabled !== false && config.deadExports?.mode === 'dead-only') {
+    config.deadExports = { ...config.deadExports, mode: 'strict' };
+    upgradedFields.push('deadExports.mode');
+    upgradedDeadExportsStrict = true;
   }
   const addedThinShim = Boolean(
     detected.thinShim && (config.thinShim === undefined || (prevEngineGen < 5 && config.thinShim === 'warn'))
@@ -29,7 +35,28 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
     config.duplicateCode = structuredClone(detected.duplicateCode);
     upgradedFields.push('duplicateCode');
   }
-  return { addedDeadExports, addedThinShim, addedPlaceholder, addedDuplicateCode };
+  return { addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder, addedDuplicateCode };
+}
+
+function upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields) {
+  if (prevEngineGen >= 7) return;
+  if (config.functionSize && !config.functionSize.tierMaxLines) {
+    config.functionSize = { ...config.functionSize, tierMaxLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES) };
+    upgradedFields.push('functionSize.tierMaxLines');
+  }
+  if (config.complexity && !config.complexity.tierMaxScores) {
+    config.complexity = { ...config.complexity, tierMaxScores: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY) };
+    upgradedFields.push('complexity.tierMaxScores');
+  }
+  if (Array.isArray(config.fileSize?.exclude) && config.fileSize.exclude.includes('/generated/') && !config.fileSize.exclude.includes('/generated*/')) {
+    config.fileSize.exclude = config.fileSize.exclude.map(e => (e === '/generated/' ? '/generated*/' : e));
+    upgradedFields.push('fileSize.exclude');
+  }
+  const longRule = Array.isArray(config.patterns) ? config.patterns.find(r => r.id === 'long-line') : null;
+  if (Array.isArray(longRule?.extensions) && longRule.extensions.some(ext => ext === '.tsx' || ext === '.jsx')) {
+    longRule.extensions = longRule.extensions.filter(ext => ext !== '.tsx' && ext !== '.jsx');
+    upgradedFields.push('patterns.long-line.extensions');
+  }
 }
 
 function upgradeStructuralSections(config, detected, deps, upgradedFields) {
@@ -55,19 +82,36 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   }
 
   const addedFnSize = !config.functionSize;
+  let loweredFnDefaultCap = false;
+  let oldFnDefaultCap = null;
   if (addedFnSize) {
-    config.functionSize = { enabled: true, defaultMaxLines: deps.DEFAULT_MAX_FN_LINES, maxLines: {} };
+    config.functionSize = {
+      enabled: true, defaultMaxLines: deps.DEFAULT_MAX_FN_LINES,
+      tierMaxLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES), maxLines: {},
+    };
     upgradedFields.push('functionSize');
+  } else if (prevEngineGen < 6 && config.functionSize.enabled !== false && config.functionSize.defaultMaxLines === 160) {
+    oldFnDefaultCap = 160;
+    config.functionSize = { ...config.functionSize, defaultMaxLines: deps.DEFAULT_MAX_FN_LINES };
+    upgradedFields.push('functionSize.defaultMaxLines');
+    loweredFnDefaultCap = true;
   }
 
   const addedComplexity = !config.complexity;
   if (addedComplexity) {
-    config.complexity = { enabled: true, defaultMaxScore: deps.DEFAULT_MAX_COMPLEXITY, maxScores: {} };
+    config.complexity = {
+      enabled: true, defaultMaxScore: deps.DEFAULT_MAX_COMPLEXITY,
+      tierMaxScores: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY), maxScores: {},
+    };
     upgradedFields.push('complexity');
   }
 
+  upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields);
   const slopFlags = upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields);
-  return { prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize, addedComplexity, ...slopFlags };
+  return {
+    prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize,
+    loweredFnDefaultCap, oldFnDefaultCap, addedComplexity, ...slopFlags,
+  };
 }
 
 function mergeDetectedPatterns(config, detected, addedRules) {
@@ -127,8 +171,11 @@ function computeUpgradedConfig(root, config, options, deps) {
       addedTierMaxLines: flags.addedTierMaxLines,
       oldDefaultCap: flags.oldDefaultCap,
       addedFnSize: flags.addedFnSize,
+      loweredFnDefaultCap: flags.loweredFnDefaultCap,
+      oldFnDefaultCap: flags.oldFnDefaultCap,
       addedComplexity: flags.addedComplexity,
       addedDeadExports: flags.addedDeadExports,
+      upgradedDeadExportsStrict: flags.upgradedDeadExportsStrict,
       addedThinShim: flags.addedThinShim,
       addedPlaceholder: flags.addedPlaceholder,
       addedDuplicateCode: flags.addedDuplicateCode,

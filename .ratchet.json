@@ -88,17 +88,21 @@
       ".gen.",
       ".pb.",
       "_generated.",
-      "/generated/",
+      "/generated*/",
       "/migrations/"
     ],
     "maxLines": {
-      "src/core.mjs": 799
+      "src/core.mjs": 777
     }
   },
   "functionSize": {
     "enabled": true,
     "defaultMaxLines": 120,
-    "maxLines": {}
+    "maxLines": {},
+    "tierMaxLines": {
+      ".tsx": 240,
+      ".jsx": 240
+    }
   },
   "nestedButton": false,
   "patterns": [
@@ -137,9 +141,7 @@
       ],
       "extensions": [
         ".ts",
-        ".tsx",
         ".js",
-        ".jsx",
         ".mjs",
         ".cjs",
         ".rs",
@@ -177,7 +179,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 5,
+  "engineGen": 7,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 20,
@@ -185,27 +187,49 @@
       "bin/code-ratchet.mjs::parseArgs": 23,
       "bin/code-ratchet.mjs::handleInstallUninstall": 30,
       "src/complexity.mjs::handleBraceToken": 27,
-      "src/contracts.mjs::parseRatchetConfig": 29,
       "src/contracts.mjs::parseFileDirectives": 32,
-      "src/contracts.mjs::reconcileBudgets": 52,
+      "src/contracts.mjs::reconcileBudgets": 49,
       "src/core.mjs::scanFunctions": 61,
       "src/core.mjs::measureSizeAndFunctions": 55,
       "src/core.mjs::evaluatePatternBudgets": 32,
       "src/core.mjs::evaluateSizeBudgets": 28,
-      "src/hook.mjs::evaluateHookResult": 27,
       "src/installer.mjs::installHarness": 28,
       "src/installer.mjs::uninstallHarness": 21,
       "src/surgery.mjs::checkAntiGaming": 26,
       "src/surgery.mjs::suggestFileSplit": 47,
       "src/surgery.mjs::computeYellowZoneWarnings": 26,
       "src/tauri-ipc.mjs::parseContractCommands": 22
+    },
+    "tierMaxScores": {
+      ".tsx": 40,
+      ".jsx": 40
     }
   },
   "deadExports": {
     "enabled": true,
-    "mode": "dead-only",
+    "mode": "strict",
     "ignore": [],
-    "baseline": {}
+    "baseline": {
+      "src/core.mjs": [
+        "IGNORED_DIRS",
+        "scanNestedButton",
+        "scanPattern",
+        "toPosix"
+      ],
+      "src/dead-exports.mjs": [
+        "extractNamedExports"
+      ],
+      "src/installer.mjs": [
+        "buildHookCommand",
+        "ensureManagedRuntime"
+      ],
+      "src/stats.mjs": [
+        "STATS_FILENAME"
+      ],
+      "src/surgery.mjs": [
+        "extractDirectives"
+      ]
+    }
   },
   "thinShim": "warn",
   "placeholder": {

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { scanLinesLex } from './lexer.mjs';
+import { matchesPathPattern } from './rules.mjs';
 import { resolveGitDir } from './stats.mjs';
 
 const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx']);
@@ -41,11 +42,6 @@ const KEYWORDS = new Set([
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function matchesPathRule(rel, pattern) {
-  const normalized = `/${rel}`;
-  return pattern.startsWith('/') ? normalized.includes(pattern) : rel.includes(pattern);
 }
 
 function findMatchingDelim(str, openIdx, openCh, closeCh) {
@@ -333,7 +329,7 @@ function collectDuplicatePairs(root, config, dupCfg, options, lexCache) {
     file => {
       const rel = relPath(root, file);
       if (isSizeExemptPath(rel, sizeExclude)) return false;
-      return !dupCfg.exclude.some(ex => matchesPathRule(rel, ex));
+      return !dupCfg.exclude.some(ex => matchesPathPattern(rel, ex));
     }
   );
 
@@ -408,7 +404,7 @@ export function measureSlopAndDuplicates(root, config, options) {
       file => {
         const rel = relPath(root, file);
         if (isSizeExemptPath(rel, sizeExclude)) return false;
-        return !placeholderCfg.exclude.some(ex => matchesPathRule(rel, ex));
+        return !placeholderCfg.exclude.some(ex => matchesPathPattern(rel, ex));
       }
     );
     for (const file of files) {

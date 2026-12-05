@@ -11,6 +11,11 @@ import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
+import {
+  DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
+  defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile,
+  isSizeExemptPath, matchesPathPattern,
+} from './rules.mjs';
 import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './slop.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import {
@@ -18,29 +23,14 @@ import {
 } from './surgery.mjs';
 
 export {
-  CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, LOCK_NAME, measureFunctionComplexity,
-  parseFileDirectives, parseRatchetConfig, reconcileBudgets, withConfigLock, writeConfigAtomic,
+  CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
+  LOCK_NAME, defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, isSizeExemptPath,
+  matchesPathPattern, measureFunctionComplexity, parseFileDirectives, parseRatchetConfig,
+  reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 5;
-export const DEFAULT_MAX_LINES = 800;
-export const DEFAULT_MAX_FN_LINES = 160;
+export const CURRENT_ENGINE_GEN = 7;
 export const DEFAULT_MAX_LINE_CHARS = 160;
-
-// Tiered file-size caps by responsibility: tight on UI, moderate on scripts, generous on backend engines
-export const DEFAULT_TIER_MAX_LINES = {
-  '.tsx': 450, '.jsx': 450, '.vue': 450, '.svelte': 450,
-  '.ts': 600, '.js': 600, '.mjs': 600, '.cjs': 600, '.css': 600, '.scss': 600,
-  '.rs': 900, '.go': 900, '.py': 900,
-};
-
-// Tests, pure DTO/contract/schema definitions, migrations, and generated code are exempt from line/function caps
-export const DEFAULT_SIZE_EXCLUDES = [
-  '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.',
-  '/tests/', '/Tests/', '/__tests__/',
-  'dto.rs', 'dto.ts', 'dto.py', 'dto.go', 'contracts.ts', 'schema.ts', 'schema.rs', 'types.ts',
-  '.d.ts', '.gen.', '.pb.', '_generated.', '/generated/', '/migrations/',
-];
 
 export const IGNORED_DIRS = new Set([
   '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', 'bin', 'obj',
@@ -54,18 +44,6 @@ export const DEFAULT_SOURCE_EXTS = [
 
 const MARKUP_EXTS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.html']);
 const BRACE_FN_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.rs', '.go']);
-
-export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
-  const normalized = `/${rel}`;
-  return excludeList.some(ex => (ex.startsWith('/') ? normalized.includes(ex) : rel.includes(ex)));
-}
-
-export function defaultCapForFile(rel, fileSizeCfg = {}) {
-  const ext = path.extname(rel);
-  const tiers = fileSizeCfg.tierMaxLines ?? DEFAULT_TIER_MAX_LINES;
-  if (tiers && typeof tiers[ext] === 'number') return tiers[ext];
-  return fileSizeCfg.defaultMaxLines ?? DEFAULT_MAX_LINES;
-}
 
 const RUST_FN_RE = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/;
 const GO_FN_RE = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
@@ -209,6 +187,7 @@ export function listGitChangedRelFiles(root) {
 
 function isIgnoredRelPath(rel, ignorePaths) {
   return ignorePaths.some(prefix => {
+    if (prefix.includes('*')) return matchesPathPattern(rel, prefix);
     const clean = prefix.replace(/\/$/, '');
     return rel === clean || rel.startsWith(`${clean}/`);
   });
@@ -279,7 +258,7 @@ function fileMatchesRule(rel, rule) {
     if (!rule.extensions.includes(path.extname(rel))) return false;
   }
   if (rule.exclude?.length) {
-    if (rule.exclude.some(ex => rel.includes(ex))) return false;
+    if (rule.exclude.some(ex => matchesPathPattern(rel, ex))) return false;
   }
   return true;
 }
@@ -352,9 +331,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
   const allLineCounts = {};
   const customLineCaps = {};
   const fnEnabled = config.functionSize?.enabled !== false;
-  const fnDefaultCap = config.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES;
   const complexityEnabled = Boolean(config.complexity && config.complexity.enabled !== false);
-  const compDefaultCap = config.complexity?.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY;
   const allFnLengths = {};
   const currentMaxFnLines = {};
   const customFnCaps = {};
@@ -381,6 +358,8 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
       const fns = scanFunctions(content, ext, directives, strippedLines);
       lexCache?.set(key, { content, directives, strippedLines, strippedText: strippedLines.join('\n'), fns });
       fnsByFile[key] = fns;
+      const fileFnCap = defaultFnCapForFile(key, config.functionSize);
+      const fileCompCap = defaultComplexityCapForFile(key, config.complexity);
       for (const fn of fns) {
         const fnKey = `${key}::${fn.name}`;
         if (fnEnabled) {
@@ -389,7 +368,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
             allFnLengths[fnKey] = fn.lines;
             if (fn.customCap) customFnCaps[fnKey] = fn.customCap;
           }
-          const effFnCap = fn.customCap ?? fnDefaultCap;
+          const effFnCap = fn.customCap ?? fileFnCap;
           if (fn.lines > effFnCap) {
             currentMaxFnLines[fnKey] = Math.max(currentMaxFnLines[fnKey] ?? 0, fn.lines);
           }
@@ -402,7 +381,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
             complexityMeta[fnKey] = comp;
             if (compCapOverride) customComplexityCaps[fnKey] = compCapOverride;
           }
-          const effCompCap = compCapOverride ?? compDefaultCap;
+          const effCompCap = compCapOverride ?? fileCompCap;
           if (comp.score > effCompCap) {
             currentMaxComplexity[fnKey] = Math.max(currentMaxComplexity[fnKey] ?? 0, comp.score);
           }
@@ -568,8 +547,8 @@ export { updateConfig as approveConfig };
 
 function evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints) {
   if (!config.complexity || config.complexity.enabled === false) return;
-  const compDefault = config.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY;
   for (const [fnKey, score] of Object.entries(m.allComplexity ?? {})) {
+    const compDefault = defaultComplexityCapForFile(fnKey.split('::')[0], config.complexity);
     const cap = m.customComplexityCaps?.[fnKey] ?? config.complexity.maxScores?.[fnKey] ?? compDefault;
     if (score > cap) {
       const meta = m.complexityMeta?.[fnKey];
@@ -676,11 +655,11 @@ function evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints
   }
 
   if (config.functionSize && config.functionSize.enabled !== false) {
-    const fnDefault = config.functionSize.defaultMaxLines ?? DEFAULT_MAX_FN_LINES;
     for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
+      const [relFile, fnName] = fnKey.split('::');
+      const fnDefault = defaultFnCapForFile(relFile, config.functionSize);
       const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? fnDefault;
       if (lines > cap) {
-        const [relFile, fnName] = fnKey.split('::');
         const content = fs.readFileSync(path.join(root, relFile), 'utf8');
         const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
         const fnHint = suggestFunctionSplit(content, fnObj);
@@ -754,7 +733,7 @@ export function runCheck(root, options = {}) {
   // 5b. Dead exports, thin forwarding shims, placeholders & duplicate code
   evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints);
-  const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, DEFAULT_MAX_FN_LINES, changedRelSet);
+  const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
 
   // 6. Optional Tauri bidirectional IPC sync
   let ipcCount = 0;

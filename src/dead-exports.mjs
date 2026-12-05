@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { stripCodeByLine } from './lexer.mjs';
+import { matchesPathPattern } from './rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
 
 const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx']);
@@ -17,7 +18,7 @@ const DEFAULT_FRAMEWORK_ENTRY_STEMS = new Set([
 const BUILTIN_DEAD_EXCLUDES = [
   '.test.', '.spec.', '/tests/', '/Tests/', '/test/', '/__tests__/', '/e2e/',
   '.stories.', '.story.', '.d.ts', '.d.mts', '.d.cts', '.gen.', '.pb.',
-  '_generated.', '/generated/', '/migrations/',
+  '_generated.', '/generated*/', '/migrations/', '/components/ui/',
 ];
 
 const CORPUS_IGNORED_DIRS = new Set([
@@ -38,11 +39,6 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function matchesPathRule(rel, pattern) {
-  const normalized = `/${rel}`;
-  return pattern.startsWith('/') ? normalized.includes(pattern) : rel.includes(pattern);
-}
-
 function hasPathStem(rel, stems) {
   const base = path.basename(rel);
   const stem = base.slice(0, base.length - path.extname(base).length).toLowerCase();
@@ -51,8 +47,8 @@ function hasPathStem(rel, stems) {
 
 function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
   if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
-  if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathRule(rel, ex))) return true;
-  if (extraExclude.some(ex => matchesPathRule(rel, ex))) return true;
+  if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
+  if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;
   if (rel.startsWith('bin/') || rel.includes('/bin/')) return true;
   if (/\.config\.[^.]+$/i.test(path.basename(rel))) return true;
   return hasPathStem(rel, DEFAULT_FRAMEWORK_ENTRY_STEMS);
@@ -60,8 +56,8 @@ function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExcl
 
 function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
   if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
-  if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathRule(rel, ex))) return true;
-  if (extraExclude.some(ex => matchesPathRule(rel, ex))) return true;
+  if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
+  if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;
   return isThinShimIndexOrConfig(rel);
 }
 
@@ -70,7 +66,9 @@ function isIgnoredByList(rel, name, ignoreList = []) {
   const scoped = `${rel}::${name}`;
   for (const entry of ignoreList) {
     if (entry === name || entry === scoped) return true;
-    if ((entry.includes('/') || entry.includes('.')) && matchesPathRule(rel, entry)) return true;
+    if ((entry.includes('/') || entry.includes('.') || entry.includes('*')) && matchesPathPattern(rel, entry)) {
+      return true;
+    }
   }
   return false;
 }
@@ -227,10 +225,10 @@ function isUsedLocallyInFile(exp, strippedText) {
 }
 
 function resolveDeadExportsConfig(rawDead) {
-  if (!rawDead) return { enabled: false, mode: 'dead-only', exclude: [], ignore: [], baseline: {}, roots: null };
+  if (!rawDead) return { enabled: false, mode: 'strict', exclude: [], ignore: [], baseline: {}, roots: null };
   return {
     enabled: rawDead.enabled !== false,
-    mode: rawDead.mode ?? 'dead-only',
+    mode: rawDead.mode ?? 'strict',
     exclude: rawDead.exclude ?? [],
     ignore: rawDead.ignore ?? [],
     baseline: rawDead.baseline ?? {},

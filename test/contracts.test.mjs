@@ -7,7 +7,11 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   CURRENT_ENGINE_GEN,
+  DEFAULT_MAX_FN_LINES,
+  defaultComplexityCapForFile,
+  defaultFnCapForFile,
   initConfig,
+  matchesPathPattern,
   measureFunctionComplexity,
   parseFileDirectives,
   parseRatchetConfig,
@@ -29,6 +33,7 @@ import {
   shouldBypassHook,
 } from '../src/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
+import { DEBT_TIER_META, analyzeDebt, formatDebtReport } from '../src/debt.mjs';
 import { readRepoStats } from '../src/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
@@ -707,23 +712,23 @@ test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline
       expectBlock: false,
     },
     {
-      name: 'local-only export warns in default dead-only mode without blocking',
+      name: 'local-only export hard-blocked in default strict mode',
       files: {
         'src/local.ts': 'export function localHelper() { return 1; }\nexport function liveEntry() { return localHelper(); }\n',
         'src/main.ts': "import { liveEntry } from './local';\nliveEntry();\n",
       },
-      expectBlock: false,
-      expectWarning: /\[yellow-zone\] \[dead-exports\] src\/local\.ts:1 'localHelper'/,
-    },
-    {
-      name: 'local-only export hard-blocked in strict mode',
-      files: {
-        'src/local.ts': 'export function localHelper() { return 1; }\nexport function liveEntry() { return localHelper(); }\n',
-        'src/main.ts': "import { liveEntry } from './local';\nliveEntry();\n",
-      },
-      deadMode: 'strict',
       expectBlock: true,
       expectError: /\[dead-exports\] src\/local\.ts:1 'localHelper'/,
+    },
+    {
+      name: 'local-only export warns in explicit dead-only mode without blocking',
+      files: {
+        'src/local.ts': 'export function localHelper() { return 1; }\nexport function liveEntry() { return localHelper(); }\n',
+        'src/main.ts': "import { liveEntry } from './local';\nliveEntry();\n",
+      },
+      deadMode: 'dead-only',
+      expectBlock: false,
+      expectWarning: /\[yellow-zone\] \[dead-exports\] src\/local\.ts:1 'localHelper'/,
     },
     {
       name: 'deadExports.ignore config and inline ratchet-ignore exempt symbol',
@@ -1189,5 +1194,375 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
     assert.match(statusText, /Local activity/);
     assert.match(statusText, /1 blocked/);
     assert.match(statusText, /1 auto-tighten/);
+  });
+});
+
+test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default strictness (120L/strict), gen-6 upgrade, and restrained Stop hook', () => {
+  assert.equal(DEFAULT_MAX_FN_LINES, 120);
+  assert.equal(DEBT_TIER_META.P0.roi, 'highest');
+  assert.equal(DEBT_TIER_META.P3.roi, 'low');
+
+  const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
+
+  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 120 freezes legacy without breaking, blocks new regressions
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const legacy135Fn = `export function legacyMidFn() {\n${mkLines('mid', 132)}\n  return mid_0;\n}\n`;
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      `export function localOnlyLegacy() { return 1; }\nexport function usedEntry() { return localOnlyLegacy(); }\n${legacy135Fn}`
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'main.ts'), "import { usedEntry, legacyMidFn } from './legacy';\nusedEntry();\nlegacyMidFn();\n");
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        engineGen: 5,
+        roots: ['src'],
+        fileSize: { defaultMaxLines: 600, maxLines: {} },
+        functionSize: { enabled: true, defaultMaxLines: 160, maxLines: {} },
+        deadExports: { enabled: true, mode: 'dead-only', ignore: [], baseline: {} },
+        patterns: [],
+      }, null, 2)
+    );
+
+    const up = upgradeConfig(repo);
+    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up.config.deadExports.mode, 'strict');
+    assert.equal(up.config.functionSize.defaultMaxLines, 120);
+    assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['localOnlyLegacy']);
+    assert.ok(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'] >= 134);
+    assert.equal(runCheck(repo).ok, true, 'upgraded legacy repo must pass without breaking');
+
+    // Newly added 125-line function is blocked under new 120L default
+    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 124)}\n  return n_0;\n}\n`);
+    fs.appendFileSync(path.join(repo, 'src', 'main.ts'), "import { tooLongNew } from './fresh';\ntooLongNew();\n");
+    const blocked = runCheck(repo);
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.errors.some(e => e.includes('[function-size] src/fresh.ts::tooLongNew')));
+  });
+
+  // 2. Full P0-P3 ROI debt report (frozen + yellow-zone + surgical split/fn hints + stylesheet review + CLI --debt/--json + restrained Stop hook)
+  withTempDir(repo => {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+
+    // P0: dead export + local-only export + thin shim + placeholder + duplicate pair
+    fs.writeFileSync(path.join(repo, 'src', 'target.ts'), 'export function realTarget(x: number) { return x + 1; }\n');
+    const dupBody = Array.from({ length: 12 }, (_, i) => `  const d${i} = input + ${i};`).join('\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'p0.ts'),
+      [
+        "import { realTarget } from './target';",
+        'export function ghostDeadExport() { return 0; }',
+        'export function localOnlyHelper() { return 7; }',
+        'export function keepAlive() { return localOnlyHelper(); }',
+        'export function oldShim(x: number) { return realTarget(x); }',
+        'export function stubbedAction() { throw new Error("TODO implement"); }',
+        `export function computeAlpha(input: number) {\n${dupBody}\n  return d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;\n}`,
+      ].join('\n')
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'p0dup.ts'),
+      `export function computeBeta(val: number) {\n${dupBody.replace(/\binput\b/g, 'val')}\n  return d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;\n}\n`
+    );
+
+    // P1: ts-explicit-any + ts-empty-catch + long-line
+    fs.writeFileSync(
+      path.join(repo, 'src', 'p1.ts'),
+      [
+        'export function messyP1(x: any) {',
+        '  try { return x; } catch (e) {}',
+        `  const longStr = "${'a'.repeat(170)}";`,
+        '  return longStr;',
+        '}',
+      ].join('\n')
+    );
+
+    // P2: high complexity (>20) + oversized phased function (>120L -> surgical fn hint) + yellow-zone fn (112/120 = 93%)
+    const deeplyNested = [
+      'export function knottyFn(a: number, b: number, c: number) {',
+      '  if (a > 0) {',
+      '    for (let i = 0; i < a; i++) {',
+      '      if (b > 0) {',
+      '        while (c > 0) {',
+      '          if (i % 2 === 0 && b > 1 || c > 2) {',
+      '            if (a > 3) {',
+      '              if (b > 4) {',
+      '                c--;',
+      '              } else {',
+      '                c -= 2;',
+      '              }',
+      '            }',
+      '          }',
+      '        }',
+      '      }',
+      '    }',
+      '  }',
+      '  return a + b + c;',
+      '}',
+    ].join('\n');
+    const oversizedPhasedFn = [
+      'export function oversizedPipeline(step: string) {',
+      '  // 1. Validate request payload',
+      mkLines('val', 45),
+      '  // 2. Persist state ledger',
+      mkLines('per', 45),
+      '  // 3. Emit audit event',
+      mkLines('aud', 45),
+      '  return step;',
+      '}',
+    ].join('\n');
+    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 109)}\n  return yf_0;\n}\n`;
+    fs.writeFileSync(path.join(repo, 'src', 'p2.ts'), `${deeplyNested}\n${oversizedPhasedFn}\n${yellowFn}`);
+
+    // P3: oversized code monolith (>600L with cohesive cluster -> surgical split hint) + large stylesheet (>600L)
+    const invoiceCluster = [
+      'function formatInvoiceRow(n: number) {', mkLines('row', 28), '  return String(n);', '}',
+      'function calculateInvoiceTax(n: number) {', mkLines('tax', 28), '  return n * 2;', '}',
+      'export function renderInvoiceBundle(n: number) {',
+      '  const a = formatInvoiceRow(n);',
+      '  const b = calculateInvoiceTax(n);',
+      mkLines('bundle', 32),
+      '  return a + String(b);',
+      '}',
+    ].join('\n');
+    const fillerFns = Array.from({ length: 11 }, (_, idx) =>
+      `export function miscTask${idx}() {\n${mkLines(`m${idx}`, 48)}\n  return ${idx};\n}`
+    ).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'monolith.ts'), `${invoiceCluster}\n${fillerFns}\n`);
+    fs.writeFileSync(
+      path.join(repo, 'src', 'theme.css'),
+      Array.from({ length: 630 }, (_, i) => `.tok-${i} { color: #111; }`).join('\n')
+    );
+
+    // Entrypoint referencing non-dead symbols so dead-export classification is crisp
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      [
+        "import { keepAlive, oldShim, stubbedAction, computeAlpha } from './p0';",
+        "import { computeBeta } from './p0dup';",
+        "import { messyP1 } from './p1';",
+        "import { knottyFn, oversizedPipeline, nearCapFn } from './p2';",
+        "import { renderInvoiceBundle } from './monolith';",
+        'export const all = [keepAlive, oldShim, stubbedAction, computeAlpha, computeBeta, messyP1, knottyFn, oversizedPipeline, nearCapFn, renderInvoiceBundle];',
+      ].join('\n')
+    );
+
+    const { config } = initConfig(repo);
+    assert.equal(config.deadExports.mode, 'strict');
+    assert.equal(config.functionSize.defaultMaxLines, 120);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'freeze'], { cwd: repo, stdio: 'ignore' });
+
+    const report = analyzeDebt(repo);
+    assert.equal(report.enabled, true);
+    assert.ok(report.tiers.P0.count >= 5, `expected >=5 P0 items, got ${report.tiers.P0.count}`);
+    assert.ok(report.tiers.P0.items.some(i => i.kind === 'dead-export' && i.symbol === 'ghostDeadExport'));
+    assert.ok(report.tiers.P0.items.some(i => i.kind === 'local-only-export' && i.symbol === 'localOnlyHelper'));
+    assert.ok(report.tiers.P0.items.some(i => i.kind === 'thin-shim' && i.symbol === 'oldShim'));
+    assert.ok(report.tiers.P0.items.some(i => i.kind === 'placeholder' && i.file === 'src/p0.ts'));
+    assert.ok(report.tiers.P0.items.some(i => i.kind === 'duplicate-code'));
+
+    assert.ok(report.tiers.P1.count >= 3, `expected >=3 P1 pattern items, got ${report.tiers.P1.count}`);
+    assert.ok(report.tiers.P1.items.some(i => i.ruleId === 'ts-explicit-any'));
+    assert.ok(report.tiers.P1.items.some(i => i.ruleId === 'ts-empty-catch'));
+    assert.ok(report.tiers.P1.items.some(i => i.ruleId === 'long-line'));
+    assert.ok(report.tiers.P1.expectedReduction.totalHits >= 3);
+
+    assert.ok(report.tiers.P2.items.some(i => i.kind === 'complexity' && i.target === 'src/p2.ts::knottyFn'));
+    const oversizedFnItem = report.tiers.P2.items.find(i => i.kind === 'function-size' && i.target === 'src/p2.ts::oversizedPipeline');
+    assert.ok(oversizedFnItem, 'expected oversized function in P2');
+    assert.match(oversizedFnItem.hint ?? '', /surgical fn hint:/);
+    assert.ok(report.tiers.P2.items.some(i => i.kind === 'yellow-zone-function' && i.target === 'src/p2.ts::nearCapFn'));
+
+    const monolithItem = report.tiers.P3.items.find(i => i.kind === 'file-size' && i.file === 'src/monolith.ts');
+    assert.ok(monolithItem, 'expected oversized code file in P3');
+    assert.match(monolithItem.hint ?? '', /surgical split hint:/);
+    const cssItem = report.tiers.P3.items.find(i => i.kind === 'stylesheet-size' && i.file === 'src/theme.css');
+    assert.ok(cssItem && cssItem.isStylesheet, 'expected stylesheet-size item in P3');
+    assert.match(cssItem.hint ?? '', /approve/);
+
+    const formatted = formatDebtReport(report).join('\n');
+    assert.match(formatted, /ROI Debt Report \(P0 highest -> P3 review\)/);
+    assert.match(formatted, /P0 \[Highest ROI/);
+    assert.match(formatted, /surgical fn hint:/);
+    assert.match(formatted, /surgical split hint:/);
+
+    // CLI status --debt --json & check --debt --json & check --debt --out
+    const statusDebtJson = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only', '--debt', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(statusDebtJson.debt.totalItems, report.totalItems);
+    assert.equal(statusDebtJson.debt.tiers.P0.roi, 'highest');
+
+    const checkDebtJson = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'check', repo, '--readonly', '--debt', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(checkDebtJson.ok, true);
+    assert.equal(checkDebtJson.debt.tiers.P3.count, report.tiers.P3.count);
+
+    const outPath = path.join(repo, 'debt-report.json');
+    const outSummary = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'check', repo, '--readonly', '--debt', '--json', '--out', outPath], { encoding: 'utf8' })
+    );
+    assert.equal(outSummary.debtTotal, report.totalItems);
+    assert.equal(JSON.parse(fs.readFileSync(outPath, 'utf8')).debt.totalItems, report.totalItems);
+    fs.rmSync(outPath, { force: true });
+
+    // Restrained Stop Hook: touching an unrelated clean file NEVER triggers pass-by clearing of legacy P0-P3 debt
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export function cleanTouch() { return 42; }\n');
+    fs.appendFileSync(path.join(repo, 'src', 'index.ts'), "\nimport { cleanTouch } from './clean';\nexport const cleanRef = cleanTouch;\n");
+    const hookRes = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(hookRes.stdout, '', 'Stop hook must remain passive and never demand pass-by legacy debt clearing');
+  });
+});
+
+test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, shadcn components/ui & generated* glob excludes, and gen-7 auto-migration', () => {
+  // 1. Glob & substring path matcher boundary matrix
+  const pathCases = [
+    ['src/components/ui/card.tsx', 'components/ui/**', true],
+    ['components/ui/dialog.tsx', 'components/ui/**', true],
+    ['src/components/uikit/card.tsx', 'components/ui/**', false],
+    ['scripts/templates/math1-linear/generated_v2/q01.py', 'scripts/templates/**/generated*/', true],
+    ['scripts/templates/generated/q01.py', 'scripts/templates/**/generated*/', true],
+    ['scripts/templates/math1-linear/generator.py', 'scripts/templates/**/generated*/', false],
+    ['scripts/templates/math1-linear/generated_v2/q01.py', '/generated*/', true],
+    ['generated_out/types.ts', '/generated*/', true],
+    ['src/generator.ts', '/generated*/', false],
+    ['src/Button.stories.tsx', '*.stories.*', true],
+  ];
+  for (const [rel, pattern, expected] of pathCases) {
+    assert.equal(matchesPathPattern(rel, pattern), expected, `matchesPathPattern(${rel}, ${pattern})`);
+  }
+
+  // 2. Tiered fn/complexity caps & Crash Early config validation
+  assert.equal(defaultFnCapForFile('src/App.tsx'), 240);
+  assert.equal(defaultFnCapForFile('src/App.jsx'), 240);
+  assert.equal(defaultFnCapForFile('src/engine.ts'), 120);
+  assert.equal(defaultComplexityCapForFile('src/App.tsx'), 40);
+  assert.equal(defaultComplexityCapForFile('src/engine.ts'), 20);
+  assert.throws(
+    () => parseRatchetConfig({ version: 1, functionSize: { tierMaxLines: { '.tsx': 0 } } }),
+    err => err.code === 'VALIDATION_ERROR'
+  );
+  assert.throws(
+    () => parseRatchetConfig({ version: 1, complexity: { tierMaxScores: { '.tsx': -5 } } }),
+    err => err.code === 'VALIDATION_ERROR'
+  );
+
+  // 3. Real Next.js + Tailwind + shadcn + generated* templates repo: zero false positives, real logic regressions still blocked
+  const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ dependencies: { tailwindcss: '^4.0.0' } }));
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src', 'components', 'ui'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'templates', 'math1-linear', 'generated_v2'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { PracticeApp } from './PracticeApp';\n");
+    fs.writeFileSync(path.join(repo, 'src', 'PracticeApp.tsx'), 'export function PracticeApp() { return <div />; }\n');
+    initConfig(repo);
+
+    // Add realistic 180L TSX component with long Tailwind className (>200 chars) + moderate JSX conditional complexity (~26)
+    const jsxComponent = [
+      'export function PracticeApp({ a, b, c, items }: { a: boolean; b: boolean; c: boolean; items: string[] }) {',
+      mkLines('state', 145),
+      `  const cls = "${'flex items-center justify-between gap-2 rounded-lg border px-4 py-2 text-sm '.repeat(3)}";`,
+      '  return (',
+      '    <div className={cls}>',
+      '      {a && (',
+      '        <div>',
+      '          {items.map(it => {',
+      '            if (b && c) {',
+      '              if (it.length > 2) {',
+      '                return <span key={it}>{c ? it : "x"}</span>;',
+      '              }',
+      '            }',
+      '            return <span key={it}>{b ? it : "y"}</span>;',
+      '          })}',
+      '        </div>',
+      '      )}',
+      '      {b && (c ? <div>yes</div> : <div>no</div>)}',
+      '      {a && b && <div>both</div>}',
+      '    </div>',
+      '  );',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'PracticeApp.tsx'), jsxComponent);
+    // shadcn primitives with unused sibling exports -> auto-exempt
+    fs.writeFileSync(
+      path.join(repo, 'src', 'components', 'ui', 'card.tsx'),
+      'export function Card() { return <div />; }\nexport function CardHeader() { return <div />; }\nexport function CardFooter() { return <div />; }\n'
+    );
+    // generated* directory Python template with 190-line fn -> auto-exempt
+    const pyBody = Array.from({ length: 185 }, (_, i) => `    x_${i} = ${i}`).join('\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'templates', 'math1-linear', 'generated_v2', 'q01.py'),
+      `def gen_question():\n${pyBody}\n    return x_0\n`
+    );
+
+    const okRes = runCheck(repo);
+    assert.equal(okRes.ok, true, `Expected clean pass for realistic TSX/shadcn/generated*, got: ${okRes.errors.join('\n')}`);
+    assert.ok(!okRes.warnings.some(w => w.includes('PracticeApp')), '180L TSX fn must not trigger 120L yellow-zone warning');
+
+    // Oversized >240L TSX component IS still blocked, and logic .ts long-line IS still blocked
+    fs.writeFileSync(
+      path.join(repo, 'src', 'PracticeApp.tsx'),
+      `export function PracticeApp() {\n${mkLines('huge', 245)}\n  return <div />;\n}\n`
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'logic.ts'), `export const packed = "${'x'.repeat(175)}";\n`);
+    fs.appendFileSync(path.join(repo, 'src', 'index.ts'), "export { packed } from './logic';\n");
+    const blocked = runCheck(repo);
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.errors.some(e => e.includes('[function-size] src/PracticeApp.tsx::PracticeApp')));
+    assert.ok(blocked.errors.some(e => e.includes('[long-line] src/logic.ts')));
+  });
+
+  // 4. Legacy engineGen=6 -> engineGen=7 auto-migration cleans fake TSX long-line, TSX fn/complexity, shadcn, and generated* debt
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src', 'components', 'ui'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'templates', 'generated_v2'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'View.tsx'),
+      `export function View() {\n${mkLines('v', 155)}\n  return <div className="${'px-2 py-1 text-sm '.repeat(12)}" />;\n}\n`
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { View } from './View';\n");
+    fs.writeFileSync(path.join(repo, 'src', 'components', 'ui', 'dialog.tsx'), 'export function DialogTrigger() { return null; }\n');
+    const pyBody = Array.from({ length: 150 }, (_, i) => `    v_${i} = ${i}`).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'templates', 'generated_v2', 'q.py'), `def tmpl():\n${pyBody}\n    return v_0\n`);
+
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        engineGen: 6,
+        roots: ['src'],
+        extensions: ['.ts', '.tsx', '.py'],
+        fileSize: { defaultMaxLines: 600, tierMaxLines: { '.tsx': 450, '.ts': 600, '.py': 900 }, exclude: ['/generated/'], maxLines: {} },
+        functionSize: { enabled: true, defaultMaxLines: 120, maxLines: { 'src/View.tsx::View': 159, 'src/templates/generated_v2/q.py::tmpl': 152 } },
+        complexity: { enabled: true, defaultMaxScore: 20, maxScores: {} },
+        deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: { 'src/components/ui/dialog.tsx': ['DialogTrigger'] } },
+        patterns: [
+          { id: 'long-line', extensions: ['.ts', '.tsx', '.py'], pattern: '^.{161,}$', budget: { 'src/View.tsx': 1 } },
+        ],
+      }, null, 2)
+    );
+
+    const up = upgradeConfig(repo);
+    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 240);
+    assert.equal(up.config.complexity.tierMaxScores['.tsx'], 40);
+    assert.ok(up.config.fileSize.exclude.includes('/generated*/'));
+    const longRule = up.config.patterns.find(p => p.id === 'long-line');
+    assert.ok(!longRule.extensions.includes('.tsx'));
+    assert.deepEqual(longRule.budget, {});
+    assert.deepEqual(up.config.functionSize.maxLines, {});
+    assert.deepEqual(up.config.deadExports.baseline, {});
+    assert.equal(runCheck(repo).ok, true);
   });
 });

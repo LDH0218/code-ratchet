@@ -12,6 +12,7 @@ import {
   tightenConfig,
 } from '../src/core.mjs';
 import { makeContractError } from '../src/contracts.mjs';
+import { analyzeDebt, formatDebtReport } from '../src/debt.mjs';
 import { HARNESS_NAMES } from '../src/hook-proto.mjs';
 import { formatRepoStatsLines, readRepoStats, recordRunStats } from '../src/stats.mjs';
 
@@ -30,10 +31,10 @@ const GLOBAL_HARNESS_FLAGS = [
 ];
 const COMMAND_FLAGS = {
   help: new Set(['help']),
-  check: new Set(['help', 'changed', 'readonly', 'skip-extra', 'verbose', 'json', 'out']),
+  check: new Set(['help', 'changed', 'readonly', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   init: new Set(['help', 'json', 'out']),
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
-  status: new Set(['help', 'repo-only', 'skip-extra', 'json', 'out']),
+  status: new Set(['help', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   hook: new Set(['help', 'harness']),
@@ -106,13 +107,13 @@ function printHelp() {
   console.log(`code-ratchet — Zero-dependency polyglot quality ratchet for AI coding harnesses
 
 Usage:
-  code-ratchet [check] [dir] [--changed] [--readonly] [--verbose] [--json] [--out <file>]
+  code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
                              Check for regressions (auto-initializes empty repos, auto-upgrades rules,
                              and auto-tightens improved baselines unless --readonly or CI=true)
   code-ratchet approve [dir] [--dry-run] [--verbose] [--json] [--out <file>]
                              Human sign-off: bless added ratchet-* directives & re-sample baselines
-  code-ratchet status [dir] [--repo-only] [--json] [--out <file>]
-                             Show repo ratchet status & detected AI harnesses
+  code-ratchet status [dir] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
+                             Show repo ratchet status, ROI debt tiers (--debt), & detected AI harnesses
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
@@ -191,12 +192,21 @@ function formatChangeLine(change) {
   return `  - ${label}: ${from} -> ${to}`;
 }
 
+function printDebtLines(debt, flags) {
+  if (!debt) return;
+  for (const line of formatDebtReport(debt, { verbose: Boolean(flags.verbose) })) {
+    console.log(line);
+  }
+}
+
 function handleInit(root, flags) {
   const { outPath, stackTags, config } = initConfig(root);
+  const debt = flags.debt ? analyzeDebt(root) : null;
   if (flags.json || flags.out) {
     const status = runCheck(root, { skipExtraChecks: true });
-    const payload = { ...status, initialized: true, outPath: relPath(root, outPath), stackTags };
-    if (emitJsonOrOut(flags, payload, { initialized: true, outPath: relPath(root, outPath), stackTags })) return;
+    const payload = { ...status, initialized: true, outPath: relPath(root, outPath), stackTags, ...(debt ? { debt } : {}) };
+    const extra = { initialized: true, outPath: relPath(root, outPath), stackTags, ...(debt ? { debtTotal: debt.totalItems } : {}) };
+    if (emitJsonOrOut(flags, payload, extra)) return;
   }
   console.log(`[code-ratchet] Initialized ${relPath(root, outPath)}`);
   console.log(`  Detected stack : ${stackTags.join(', ') || 'generic'}`);
@@ -205,52 +215,10 @@ function handleInit(root, flags) {
   );
   console.log(`  Active rules   : ${config.patterns.map(p => p.id).join(', ') || 'none'}`);
   if (config.tauriIpc) console.log('  Tauri IPC sync : enabled');
+  printDebtLines(debt, flags);
 }
 
-function handleCheck(root, flags) {
-  const isReadOnly = Boolean(flags.readonly || process.env.CI);
-  const changedOnly = Boolean(flags.changed);
-  const skipExtraChecks = Boolean(flags['skip-extra']);
-  const cfgPath = path.join(root, CONFIG_NAME);
-
-  if (!fs.existsSync(cfgPath)) {
-    if (!isReadOnly) {
-      handleInit(root, flags);
-      return;
-    }
-    const skipped = runCheck(root);
-    if (emitJsonOrOut(flags, skipped, { skipped: true })) return;
-    console.log(`[code-ratchet] No ${CONFIG_NAME} found, skipping (read-only).`);
-    return;
-  }
-
-  const evolve = !isReadOnly && !changedOnly ? maybeAutoEvolveRepo(root) : null;
-  const res = runCheck(root, { changedOnly, skipExtraChecks, readOnly: isReadOnly });
-
-  let autoTightened = 0;
-  if (res.ok && !isReadOnly && !changedOnly && evolve?.autoTighten && res.tightenHints.length > 0) {
-    const tightened = tightenConfig(root);
-    autoTightened = tightened.changes.length;
-  }
-  if (!isReadOnly && !res.skipped) {
-    recordRunStats(root, {
-      source: 'cli',
-      blocked: !res.ok,
-      errors: res.errors,
-      autoUpgraded: Boolean(evolve?.autoUpgraded),
-      baselinesTightened: autoTightened,
-    });
-  }
-
-  const payload = {
-    ...res,
-    autoUpgraded: Boolean(evolve?.autoUpgraded),
-    autoTightened,
-  };
-  if (emitJsonOrOut(flags, payload, { errorCount: res.errors.length, summary: res.summary, autoTightened })) {
-    if (!res.ok) process.exit(1);
-    return;
-  }
+function renderCheckOutcome(res, evolve, autoTightened, isReadOnly, debt, flags) {
   if (evolve?.autoUpgraded) {
     console.log('[code-ratchet] Auto-upgraded .ratchet.json to latest engine rules.');
   }
@@ -258,6 +226,7 @@ function handleCheck(root, flags) {
     console.error(`\n[code-ratchet] Check failed with ${res.errors.length} violation(s):\n`);
     printCappedLines(res.errors, e => `  ✗ ${e}`, 'violation(s)', flags, console.error);
     console.error('');
+    printDebtLines(debt, flags);
     process.exit(1);
   }
   console.log(`[code-ratchet] PASS (${res.summary})`);
@@ -269,6 +238,51 @@ function handleCheck(root, flags) {
   if ((res.warnings?.length ?? 0) > 0) {
     printCappedLines(res.warnings, w => `  ⚠ ${w}`, 'warning(s)', flags);
   }
+  printDebtLines(debt, flags);
+}
+
+function handleMissingConfigCheck(root, flags, isReadOnly) {
+  if (!isReadOnly) return handleInit(root, flags);
+  const skipped = runCheck(root);
+  const debt = flags.debt ? analyzeDebt(root) : null;
+  const payload = debt ? { ...skipped, debt } : skipped;
+  const extra = debt ? { skipped: true, debtTotal: 0 } : { skipped: true };
+  if (emitJsonOrOut(flags, payload, extra)) return;
+  console.log(`[code-ratchet] No ${CONFIG_NAME} found, skipping (read-only).`);
+}
+
+function handleCheck(root, flags) {
+  const isReadOnly = Boolean(flags.readonly || process.env.CI);
+  const changedOnly = Boolean(flags.changed);
+  const canMutate = !isReadOnly && !changedOnly;
+  if (!fs.existsSync(path.join(root, CONFIG_NAME))) {
+    return handleMissingConfigCheck(root, flags, isReadOnly);
+  }
+
+  const evolve = canMutate ? maybeAutoEvolveRepo(root) : null;
+  const res = runCheck(root, { changedOnly, skipExtraChecks: Boolean(flags['skip-extra']), readOnly: isReadOnly });
+  const shouldTighten = res.ok && canMutate && Boolean(evolve?.autoTighten) && res.tightenHints.length > 0;
+  const autoTightened = shouldTighten ? tightenConfig(root).changes.length : 0;
+
+  if (!isReadOnly && !res.skipped) {
+    recordRunStats(root, {
+      source: 'cli', blocked: !res.ok, errors: res.errors,
+      autoUpgraded: Boolean(evolve?.autoUpgraded), baselinesTightened: autoTightened,
+    });
+  }
+
+  const debt = flags.debt ? analyzeDebt(root) : null;
+  const payload = { ...res, autoUpgraded: Boolean(evolve?.autoUpgraded), autoTightened };
+  const extra = { errorCount: res.errors.length, summary: res.summary, autoTightened };
+  if (debt) {
+    payload.debt = debt;
+    extra.debtTotal = debt.totalItems;
+  }
+  if (emitJsonOrOut(flags, payload, extra)) {
+    if (!res.ok) process.exit(1);
+    return;
+  }
+  renderCheckOutcome(res, evolve, autoTightened, isReadOnly, debt, flags);
 }
 
 function handleApprove(root, flags) {
@@ -316,21 +330,30 @@ function printRepoStatus(root, repo, stats) {
   for (const line of formatRepoStatsLines(stats)) console.log(line);
 }
 
+async function emitStatusJson(root, flags, stats, debt) {
+  const repo = runCheck(root, { skipExtraChecks: Boolean(flags['skip-extra']) });
+  const base = { ...repo, stats, ...(debt ? { debt } : {}) };
+  const payload = flags['repo-only']
+    ? base
+    : { ...base, harnesses: (await import('../src/installer.mjs')).detectInstalledHarnesses() };
+  const extra = { enabled: repo.enabled, summary: repo.summary, ...(debt ? { debtTotal: debt.totalItems } : {}) };
+  return emitJsonOrOut(flags, payload, extra);
+}
+
 async function handleStatus(positional, flags) {
   const root = path.resolve(positional[1] ?? process.cwd());
   const skipExtraChecks = Boolean(flags['skip-extra']);
   const hasConfig = fs.existsSync(path.join(root, CONFIG_NAME));
   const stats = hasConfig ? readRepoStats(root) : null;
-  if (flags.json || flags.out) {
-    const repo = runCheck(root, { skipExtraChecks });
-    const payload = flags['repo-only']
-      ? { ...repo, stats }
-      : { ...repo, stats, harnesses: (await import('../src/installer.mjs')).detectInstalledHarnesses() };
-    if (emitJsonOrOut(flags, payload, { enabled: repo.enabled, summary: repo.summary })) return;
-  }
+  const debt = flags.debt ? analyzeDebt(root) : null;
+  if ((flags.json || flags.out) && (await emitStatusJson(root, flags, stats, debt))) return;
+
   if (positional[1] || flags['repo-only'] || hasConfig) {
     printRepoStatus(root, runCheck(root, { skipExtraChecks }), stats);
+    printDebtLines(debt, flags);
     if (flags['repo-only']) return;
+  } else {
+    printDebtLines(debt, flags);
   }
   const { detectInstalledHarnesses } = await import('../src/installer.mjs');
   console.log('[code-ratchet] Harness status:');

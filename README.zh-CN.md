@@ -63,9 +63,9 @@ codex plugin add ratchet@code-ratchet
 
 直接在 AI 对话框里敲 **`/ratchet`**（或终端执行 `npx code-ratchet`），把生成的 `.ratchet.json` 提交即可：
 
-- **`/ratchet`**（`code-ratchet check`）—— 唯一日常命令：空仓自动初始化、插件升级自动补规则、违规打回、修完过关自动压低水位线。
+- **`/ratchet`**（`code-ratchet check --debt`）—— 主动分级清债 + 日常巡检：先消新增红错，再输出按 ROI 排序的 **P0–P3** 老债/`[yellow-zone]` 榜单供勾选，选中后分批重构 + 每批跑测试 + 自动锁紧 `.ratchet.json`。
 - **`/ratchet approve`** —— 人工盖章：你亲手加了 `ratchet-*` 豁免注释后，登记放行并重采基线。
-- **`/ratchet status`** —— 查看仓库健康度与本机各 Harness 挂载状态。
+- **`/ratchet status [--debt]`** —— 查看仓库健康度、P0–P3 ROI 债务榜单（`--debt`）与本机各 Harness 挂载状态。
 
 > **零打扰**：没有 `.ratchet.json` 的其他仓库在 **< 5ms** 内静默跳过，绝不擅自写入任何文件。
 
@@ -78,11 +78,11 @@ codex plugin add ratchet@code-ratchet
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
 | **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩函数 | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 工具函数 |
-| **`deadExports`** | 新增的全仓 0 引用 JS/TS 具名导出（引用扫描覆盖全仓含 `tests/` 与 `bin/`） | 自动冻结 | 自动豁免 Next.js 路由入口（`page.*`/`layout.*`/`route.*`/`middleware.*` 等）、`index.*`、`*.config.*`、`*.d.ts`、`bin/*` 与测试；仅本文件自用的多余 `export` 走 `[yellow-zone]` 提醒（配 `"mode": "strict"` 可硬拦） |
+| **`deadExports`** | 新增的全仓 0 引用或同文件多余 JS/TS 具名导出（默认 `"mode": "strict"`，引用扫描覆盖全仓含 `tests/` 与 `bin/`） | 自动冻结 | 自动豁免 Next.js 路由入口（`page.*`/`layout.*`/`route.*`/`middleware.*` 等）、`components/ui/`（shadcn 原语库）、`index.*`、`*.config.*`、`*.d.ts`、`bin/*` 与测试；支持 `**`/`*` glob；老仓存量自动冻结，可改 `"mode": "dead-only"` 降级为 `[yellow-zone]` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |
 | **`duplicateCode`** | 跨文件复制粘贴且改了函数名/局部变量的重复函数（Baker Type-2 归一化哈希） | 自动冻结 | 多语言通用（默认 `>= 10` 行、`>= 40` tokens）；借助 `.git/code-ratchet.cache.json` + 锚点词预筛，745 文件增量检查仅 **~5–22ms** |
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
-| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **450 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py` **900 行**）、函数 **160 行**、认知复杂度 **20** | 自动冻结 | 超标时自动算局部调用图闭包给出 **`surgical split hint`** 拆分建议；自动豁免测试、DTO、Schema、迁移与生成代码 |
+| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **450 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py` **900 行**）、函数 **120 行**（`.tsx/.jsx` **240 行**）、认知复杂度 **20**（`.tsx/.jsx` **40**） | 自动冻结 | 超标时自动算局部调用图闭包给出 **`surgical split hint`** 拆分建议；自动豁免测试、DTO、Schema、迁移与 `/generated*/` 生成目录 |
 | **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
 
 ### 聚焦 4 大高频高确定性语言
@@ -95,7 +95,7 @@ codex plugin add ratchet@code-ratchet
 | **Python** | 裸 `except:`、无错误码的裸 `# type: ignore`、`placeholder`、`duplicateCode` |
 | **Rust** | 生产代码 `.unwrap()`、`let _ = ...`、`todo!()`/`unimplemented!()`（遇到 `#[cfg(test)]` / `#[cfg(all(test, ...))]` 自动停手） |
 | **Go** | 业务包 `panic(`（豁免 `cmd/` 与 `_test.go`）、`placeholder`、`duplicateCode` |
-| **全 4 栈通用** | 分级文件/函数上限、认知复杂度、`placeholder`、`duplicateCode`、`long-line`（`> 160` 字符）；其他语言也随时可通过 `.ratchet.json` 自定义 `patterns` / `extraChecks` 扩展 |
+| **全 4 栈通用** | 分级文件/函数上限、认知复杂度、`placeholder`、`duplicateCode`、`long-line`（逻辑文件 `> 160` 字符，默认跳过 `.tsx/.jsx`）；其他语言也随时可通过 `.ratchet.json` 自定义 `patterns` / `extraChecks` 扩展 |
 
 ---
 
@@ -155,9 +155,9 @@ codex plugin add ratchet@code-ratchet
 ## 常用命令 & 特批豁免
 
 ```bash
-code-ratchet [check] [dir] [--changed] [--readonly] [--verbose] [--json] [--out <file>]
+code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet approve [dir] [--dry-run] [--json]
-code-ratchet status [dir] [--repo-only] [--json]
+code-ratchet status [dir] [--repo-only] [--debt] [--verbose] [--json]
 code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```

@@ -15,6 +15,7 @@
     "./complexity": "./src/complexity.mjs",
     "./contracts": "./src/contracts.mjs",
     "./dead-exports": "./src/dead-exports.mjs",
+    "./debt": "./src/debt.mjs",
     "./hook": "./src/hook.mjs",
     "./installer": "./src/installer.mjs",
     "./slop": "./src/slop.mjs",

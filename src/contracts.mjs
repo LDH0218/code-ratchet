@@ -1,7 +1,6 @@
 import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
 import { scanCommentSlicesByLine } from './lexer.mjs';
-
-const DEFAULT_FN_MAX_LINES = 160;
+import { DEFAULT_MAX_FN_LINES } from './rules.mjs';
 
 export function makeContractError(code, message) {
   const err = new Error(message);
@@ -197,6 +196,24 @@ function validateDuplicateCodeSection(dup, prefix) {
   if (dup.baseline !== undefined) assertStringArray(dup.baseline, `${label}.baseline`);
 }
 
+function validateFunctionSizeSection(fnSize, prefix) {
+  const label = `${prefix}.functionSize`;
+  assertPlainObject(fnSize, label);
+  assertOptionalBool(fnSize.enabled, `${label}.enabled`);
+  if (fnSize.defaultMaxLines !== undefined) assertPositiveInt(fnSize.defaultMaxLines, `${label}.defaultMaxLines`);
+  if (fnSize.tierMaxLines !== undefined) assertIntMap(fnSize.tierMaxLines, `${label}.tierMaxLines`, false);
+  if (fnSize.maxLines !== undefined) assertIntMap(fnSize.maxLines, `${label}.maxLines`, false);
+}
+
+function validateComplexitySection(comp, prefix) {
+  const label = `${prefix}.complexity`;
+  assertPlainObject(comp, label);
+  assertOptionalBool(comp.enabled, `${label}.enabled`);
+  if (comp.defaultMaxScore !== undefined) assertPositiveInt(comp.defaultMaxScore, `${label}.defaultMaxScore`);
+  if (comp.tierMaxScores !== undefined) assertIntMap(comp.tierMaxScores, `${label}.tierMaxScores`, false);
+  if (comp.maxScores !== undefined) assertIntMap(comp.maxScores, `${label}.maxScores`, false);
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -209,29 +226,6 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   if (raw.roots !== undefined) assertStringArray(raw.roots, `${sourceLabel}.roots`, { nonEmpty: true });
   if (raw.extensions !== undefined) assertStringArray(raw.extensions, `${sourceLabel}.extensions`);
   if (raw.ignore !== undefined) assertStringArray(raw.ignore, `${sourceLabel}.ignore`);
-  if (raw.fileSize !== undefined) validateFileSizeSection(raw.fileSize, sourceLabel);
-
-  if (raw.functionSize !== undefined) {
-    assertPlainObject(raw.functionSize, `${sourceLabel}.functionSize`);
-    assertOptionalBool(raw.functionSize.enabled, `${sourceLabel}.functionSize.enabled`);
-    if (raw.functionSize.defaultMaxLines !== undefined) {
-      assertPositiveInt(raw.functionSize.defaultMaxLines, `${sourceLabel}.functionSize.defaultMaxLines`);
-    }
-    if (raw.functionSize.maxLines !== undefined) {
-      assertIntMap(raw.functionSize.maxLines, `${sourceLabel}.functionSize.maxLines`, false);
-    }
-  }
-
-  if (raw.complexity !== undefined) {
-    assertPlainObject(raw.complexity, `${sourceLabel}.complexity`);
-    assertOptionalBool(raw.complexity.enabled, `${sourceLabel}.complexity.enabled`);
-    if (raw.complexity.defaultMaxScore !== undefined) {
-      assertPositiveInt(raw.complexity.defaultMaxScore, `${sourceLabel}.complexity.defaultMaxScore`);
-    }
-    if (raw.complexity.maxScores !== undefined) {
-      assertIntMap(raw.complexity.maxScores, `${sourceLabel}.complexity.maxScores`, false);
-    }
-  }
 
   if (raw.antiGaming !== undefined) {
     assertPlainObject(raw.antiGaming, `${sourceLabel}.antiGaming`);
@@ -248,6 +242,9 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   }
 
   for (const [key, validator] of [
+    ['fileSize', validateFileSizeSection],
+    ['functionSize', validateFunctionSizeSection],
+    ['complexity', validateComplexitySection],
     ['extraChecks', validateExtraChecks],
     ['tauriIpc', validateTauriIpcSection],
     ['deadExports', validateDeadExportsSection],
@@ -434,10 +431,22 @@ function tightenDeadExportsMap(prevBase, curMap) {
 
 function reconcileDeadExportsBaseline(next, measurement, policy, changes) {
   if (!next.deadExports || next.deadExports.enabled === false) return;
+  const prevBase = next.deadExports.baseline ?? {};
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDeadExports));
   const nextBase = reconcileSymbolBaselineMap(
-    next.deadExports.baseline ?? {}, measurement.currentDeadExports ?? {}, 'deadExports', acceptAll, changes
+    prevBase, measurement.currentDeadExports ?? {}, 'deadExports', acceptAll, changes
   );
+  if (!acceptAll && policy.mode === 'upgrade' && policy.upgradedDeadExportsStrict) {
+    for (const [file, details] of Object.entries(measurement.deadExportDetails ?? {})) {
+      const locals = details.filter(d => d.localOnly).map(d => d.name);
+      if (locals.length === 0) continue;
+      const prevSet = new Set(prevBase[file] ?? []);
+      nextBase[file] = [...new Set([...(nextBase[file] ?? []), ...locals])].sort();
+      for (const s of locals) {
+        if (!prevSet.has(s)) changes.push({ kind: 'deadExports', key: `${file}::${s}`, from: null, to: 'baseline' });
+      }
+    }
+  }
   next.deadExports = { ...next.deadExports, baseline: nextBase };
 }
 
@@ -477,6 +486,13 @@ function reconcilePlaceholderBaseline(next, measurement, policy, changes) {
   next.placeholder = { ...next.placeholder, baseline: nextBase };
 }
 
+function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
+  return {
+    acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedFnSize) || Boolean(policy.allowSizeRaise))),
+    freezeNewIf: isUpgrade && policy.loweredFnDefaultCap ? lines => lines <= policy.oldFnDefaultCap : null,
+  };
+}
+
 export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   if (!policy || !['tighten', 'update', 'upgrade'].includes(policy.mode)) {
     throw makeContractError('INVALID_ARGUMENT', `Unsupported reconcile policy mode: ${policy?.mode}`);
@@ -487,53 +503,30 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   const isUpgrade = policy.mode === 'upgrade';
 
   const prevFileMax = next.fileSize?.maxLines ?? {};
-  const nextFileMax = reconcileKeyedWatermarks(
-    prevFileMax,
-    measurement.currentMaxLines ?? {},
-    'fileSize',
-    {
-      acceptAll: isUpdate || (isUpgrade && Boolean(policy.allowSizeRaise)),
-      freezeNewIf: isUpgrade && policy.addedTierMaxLines ? lines => lines <= policy.oldDefaultCap : null,
-    },
-    changes
-  );
+  const nextFileMax = reconcileKeyedWatermarks(prevFileMax, measurement.currentMaxLines ?? {}, 'fileSize', {
+    acceptAll: isUpdate || (isUpgrade && Boolean(policy.allowSizeRaise)),
+    freezeNewIf: isUpgrade && policy.addedTierMaxLines ? lines => lines <= policy.oldDefaultCap : null,
+  }, changes);
   next.fileSize = { ...(next.fileSize ?? {}), maxLines: nextFileMax };
 
   if (next.functionSize?.enabled !== false) {
-    const prevFnMax = next.functionSize?.maxLines ?? {};
     const nextFnMax = reconcileKeyedWatermarks(
-      prevFnMax,
-      measurement.currentMaxFnLines ?? {},
-      'functionSize',
-      {
-        acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedFnSize) || Boolean(policy.allowSizeRaise))),
-      },
-      changes
+      next.functionSize?.maxLines ?? {}, measurement.currentMaxFnLines ?? {}, 'functionSize',
+      buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy), changes
     );
     next.functionSize = {
-      enabled: true,
-      defaultMaxLines: next.functionSize?.defaultMaxLines ?? DEFAULT_FN_MAX_LINES,
-      ...(next.functionSize ?? {}),
-      maxLines: nextFnMax,
+      enabled: true, defaultMaxLines: next.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES,
+      ...(next.functionSize ?? {}), maxLines: nextFnMax,
     };
   }
 
   if (next.complexity && next.complexity.enabled !== false) {
-    const prevComp = next.complexity.maxScores ?? {};
-    const nextComp = reconcileKeyedWatermarks(
-      prevComp,
-      measurement.currentMaxComplexity ?? {},
-      'complexity',
-      {
-        acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedComplexity) || Boolean(policy.allowSizeRaise))),
-      },
-      changes
-    );
+    const nextComp = reconcileKeyedWatermarks(next.complexity.maxScores ?? {}, measurement.currentMaxComplexity ?? {}, 'complexity', {
+      acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedComplexity) || Boolean(policy.allowSizeRaise))),
+    }, changes);
     next.complexity = {
-      enabled: true,
-      defaultMaxScore: next.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY,
-      ...next.complexity,
-      maxScores: nextComp,
+      enabled: true, defaultMaxScore: next.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY,
+      ...next.complexity, maxScores: nextComp,
     };
   }
 

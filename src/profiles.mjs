@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeContractError } from './contracts.mjs';
+import { DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES } from './rules.mjs';
 
 function hasAnyExt(files, exts) {
   const set = new Set(exts);
@@ -143,9 +144,9 @@ function buildBackendPatterns(ctx, maxLineChars) {
   }
   patterns.push({
     id: 'long-line',
-    description: `Disallow overly long lines (> ${maxLineChars} chars) that pack logic onto a single line`,
+    description: `Disallow overly long lines (> ${maxLineChars} chars) in logic files (excludes JSX/TSX templates)`,
     roots: effectiveSizeRoots,
-    extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.rs', '.go', '.py'],
+    extensions: ['.ts', '.js', '.mjs', '.cjs', '.rs', '.go', '.py'],
     exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '.test.', '.spec.', '.d.ts', '.gen.'],
     stopAtPattern: '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)',
     skipCommentLines: true,
@@ -229,11 +230,7 @@ export function detectProjectProfileWithDeps(root, deps) {
       ignore: ['src-tauri/target', 'scripts'],
       fileSize: {
         defaultMaxLines: DEFAULT_MAX_LINES,
-        tierMaxLines: {
-          '.tsx': 450, '.jsx': 450, '.vue': 450, '.svelte': 450,
-          '.ts': 600, '.js': 600, '.mjs': 600, '.cjs': 600, '.css': 600, '.scss': 600,
-          '.rs': 900, '.go': 900, '.py': 900,
-        },
+        tierMaxLines: structuredClone(DEFAULT_TIER_MAX_LINES),
         roots: effectiveSizeRoots,
         exclude: DEFAULT_SIZE_EXCLUDES,
         maxLines: {},
@@ -241,16 +238,18 @@ export function detectProjectProfileWithDeps(root, deps) {
       functionSize: {
         enabled: true,
         defaultMaxLines: DEFAULT_MAX_FN_LINES,
+        tierMaxLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES),
         maxLines: {},
       },
       complexity: {
         enabled: true,
         defaultMaxScore: DEFAULT_MAX_COMPLEXITY,
+        tierMaxScores: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY),
         maxScores: {},
       },
       ...(hasJsOrTs
         ? {
-            deadExports: { enabled: true, mode: 'dead-only', ignore: [], baseline: {} },
+            deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
             thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
           }
         : {}),

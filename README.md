@@ -63,9 +63,9 @@ codex plugin add ratchet@code-ratchet
 
 Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your terminal) to snapshot `.ratchet.json` and commit it:
 
-- **`/ratchet`** (`code-ratchet check`) — Daily command: auto-inits empty repos, auto-upgrades rules, blocks regressions, and auto-tightens improved baselines.
+- **`/ratchet`** (`code-ratchet check --debt`) — Active debt clearer & daily check: clears new regressions first, then presents an ROI-ordered **P0–P3** legacy + `[yellow-zone]` debt board so you can pick tiers to refactor in verified batches and auto-tighten `.ratchet.json`.
 - **`/ratchet approve`** — Human sign-off: blesses intentional `ratchet-*` directives and re-samples baselines.
-- **`/ratchet status`** — Inspects repo health and local harness hook status.
+- **`/ratchet status [--debt]`** — Inspects repo health, P0–P3 ROI debt tiers (`--debt`), and local harness hook status.
 
 > Repositories **without** `.ratchet.json` are skipped silently in **< 5ms** above Node startup—zero interference with other projects.
 
@@ -78,11 +78,11 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 | Guardrail | What It Blocks | Legacy Baseline | Notes |
 | :--- | :--- | :---: | :--- |
 | **`placeholder`** | Lazy AI comments (`// ... existing code ...`), `throw new Error("TODO")`, Rust `todo!()`/`unimplemented!()`, Go `panic("TODO")`, Python `raise NotImplementedError("TODO")`, empty exported stub functions | Auto-frozen | Respects `#[cfg(test)]` & `noop` helpers |
-| **`deadExports`** | Newly added 0-reference JS/TS named exports (searches entire repo including `tests/` and `bin/`) | Auto-frozen | Auto-exempts Next.js routes (`page.*`, `layout.*`, `route.*`, `middleware.*`), `index.*`, `*.config.*`, `*.d.ts`, `bin/*`, tests; local-only over-exports warn in `[yellow-zone]` (`"mode": "strict"` to hard-block) |
+| **`deadExports`** | Newly added 0-reference or local-only extra JS/TS named exports (`"mode": "strict"` by default; searches entire repo including `tests/` and `bin/`) | Auto-frozen | Auto-exempts Next.js routes (`page.*`, `layout.*`, `route.*`, `middleware.*`), `components/ui/` (shadcn primitives), `index.*`, `*.config.*`, `*.d.ts`, `bin/*`, tests; supports glob patterns (`**`/`*`); set `"mode": "dead-only"` to downgrade local-only exports to `[yellow-zone]` |
 | **`thinShim`** | Newly added 1-line exported pass-through wrappers (`export function old(a) { return importedNew(a); }`) | Auto-frozen | Only tracks internal imports (`./`, `../`, `@/`, `~/`, `#`) with pure argument pass-through—0 false positives on npm wrappers (`cn -> twMerge`) or DI facades |
 | **`duplicateCode`** | Copy-pasted functions across files even after renaming function & local variables (Baker Type-2 alpha-renaming hash) | Auto-frozen | Polyglot (`>= 10` lines, `>= 40` tokens); `.git/code-ratchet.cache.json` + anchor prefilter keeps Stop hooks ~5–22ms |
 | **`anti-gaming`** | Unauthorized `// ratchet-ignore`, `// ratchet-max-lines`, or `// ratchet-max-complexity` added vs Git `HEAD` | Git `HEAD` + `approve` | Prevents agents from silencing guardrails behind your back |
-| **Size & Complexity** | Tiered file caps (`.tsx/.jsx/.vue/.svelte`: **450L**, `.ts/.js/.css`: **600L**, `.rs/.go/.py`: **900L**), function cap (**160L**), cognitive complexity (**20**) | Auto-frozen | Emits call-graph **`surgical split hint`** showing which cohesive cluster to extract; auto-exempts tests, DTOs, schemas, migrations, generated code |
+| **Size & Complexity** | Tiered file caps (`.tsx/.jsx/.vue/.svelte`: **450L**, `.ts/.js/.css`: **600L**, `.rs/.go/.py`: **900L**), function cap (**120L** logic / **240L** `.tsx/.jsx`), cognitive complexity (**20** logic / **40** `.tsx/.jsx`) | Auto-frozen | Emits call-graph **`surgical split hint`** showing which cohesive cluster to extract; auto-exempts tests, DTOs, schemas, migrations, `/generated*/` dirs |
 | **`extraChecks`** | Custom fast project commands (e.g. `cargo fmt --check`, contract validators) | Pass/fail | Supports `extensions: [".rs"]` and `onHook: false` so frontend edits never spawn backend toolchains |
 
 ### Focused Core Language Support (High-Determinism Only)
@@ -95,7 +95,7 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 | **Python** | `python-bare-except` (`except:`), `python-bare-type-ignore` (uncoded `# type: ignore`), `placeholder`, `duplicateCode` |
 | **Rust** | `rust-unwrap`, `rust-silent-discard` (`let _ = ...`), `todo!()`/`unimplemented!()` (all auto-stop at `#[cfg(test)]` / `#[cfg(all(test, ...))]`) |
 | **Go** | `go-panic` in business packages (excludes `cmd/` and `_test.go`), `placeholder`, `duplicateCode` |
-| **Shared Across All 4** | Tiered file/function caps, cognitive complexity, `placeholder`, `duplicateCode`, `long-line` (`> 160` chars), and custom `.ratchet.json` `patterns` / `extraChecks` for any other language |
+| **Shared Across All 4** | Tiered file/function caps, cognitive complexity, `placeholder`, `duplicateCode`, `long-line` (`> 160` chars in logic files; excludes `.tsx/.jsx`), and custom `.ratchet.json` `patterns` / `extraChecks` for any other language |
 
 ---
 
@@ -155,9 +155,9 @@ Pure zero-dependency Node.js ESM with `changedOnly` Stop hooks, shared `lexCache
 ## CLI & Escape Hatches
 
 ```bash
-code-ratchet [check] [dir] [--changed] [--readonly] [--verbose] [--json] [--out <file>]
+code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet approve [dir] [--dry-run] [--json]
-code-ratchet status [dir] [--repo-only] [--json]
+code-ratchet status [dir] [--repo-only] [--debt] [--verbose] [--json]
 code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
