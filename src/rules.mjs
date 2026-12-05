@@ -2,22 +2,22 @@ import path from 'node:path';
 import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
 
 export const DEFAULT_MAX_LINES = 800;
-export const DEFAULT_MAX_FN_LINES = 120;
+export const DEFAULT_MAX_FN_LINES = 150;
 
-// Tiered file-size caps by responsibility: tight on UI, moderate on scripts, generous on backend engines
+// Tiered file-size caps by responsibility: catch true monoliths without forcing UI/backend fragmentation
 export const DEFAULT_TIER_MAX_LINES = {
-  '.tsx': 450, '.jsx': 450, '.vue': 450, '.svelte': 450,
+  '.tsx': 650, '.jsx': 650, '.vue': 650, '.svelte': 650,
   '.ts': 600, '.js': 600, '.mjs': 600, '.cjs': 600, '.css': 600, '.scss': 600,
-  '.rs': 900, '.go': 900, '.py': 900,
+  '.rs': 1100, '.go': 1100, '.py': 1100,
 };
 
 // Relaxed function & complexity caps for JSX/TSX components (JSX trees & conditional rendering naturally inflate metrics)
 export const DEFAULT_TIER_MAX_FN_LINES = {
-  '.tsx': 240, '.jsx': 240,
+  '.tsx': 260, '.jsx': 260,
 };
 
 export const DEFAULT_TIER_MAX_COMPLEXITY = {
-  '.tsx': 40, '.jsx': 40,
+  '.tsx': 55, '.jsx': 55,
 };
 
 // Tests, pure DTO/contract/schema definitions, migrations, and generated code/dirs are exempt from line/function caps

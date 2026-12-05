@@ -3,6 +3,10 @@ import path from 'node:path';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES } from './rules.mjs';
 
+export const LEGACY_RUST_SILENT_DISCARD_PATTERN = '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)';
+export const RUST_SILENT_DISCARD_PATTERN =
+  '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)(?!.*\\.(?:send|try_send|send_replace)\\s*\\()';
+
 function hasAnyExt(files, exts) {
   const set = new Set(exts);
   return files.some(f => set.has(path.extname(f)));
@@ -93,12 +97,12 @@ function buildWebAndRustPatterns(ctx) {
       },
       {
         id: 'rust-silent-discard',
-        description: 'Disallow new silent Result/error discards (let _ = ...) in production Rust code',
+        description: 'Disallow new silent Result/error discards (let _ = ...) in production Rust code (exempts channel send/try_send)',
         roots,
         extensions: ['.rs'],
         exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs'],
         stopAtPattern: rustStop,
-        pattern: '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)',
+        pattern: RUST_SILENT_DISCARD_PATTERN,
         budget: {},
       }
     );
@@ -167,7 +171,7 @@ function readPackageJsonSafe(root) {
 }
 
 export function detectProjectProfileWithDeps(root, deps) {
-  const { walkSourceFiles, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES, MARKUP_EXTS } = deps;
+  const { walkSourceFiles, relPath, isSizeExemptPath, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES, MARKUP_EXTS } = deps;
   const { DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_LINE_CHARS } = deps;
 
   const pkg = readPackageJsonSafe(root);
@@ -190,10 +194,13 @@ export function detectProjectProfileWithDeps(root, deps) {
     fs.existsSync(tauriLibPath) && fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
   const hasRust = fs.existsSync(path.join(root, 'Cargo.toml')) || hasTauri || hasAnyExt(allFiles, ['.rs']);
   const hasGo = fs.existsSync(path.join(root, 'go.mod')) || hasAnyExt(allFiles, ['.go']);
+  const nonExemptFiles = relPath && isSizeExemptPath
+    ? allFiles.filter(f => !isSizeExemptPath(relPath(root, f), DEFAULT_SIZE_EXCLUDES))
+    : allFiles;
   const hasPython =
     fs.existsSync(path.join(root, 'pyproject.toml')) ||
     fs.existsSync(path.join(root, 'requirements.txt')) ||
-    hasAnyExt(allFiles, ['.py']);
+    hasAnyExt(nonExemptFiles, ['.py']);
   const hasMarkup = hasAnyExt(allFiles, [...MARKUP_EXTS]);
   const hasCss = hasAnyExt(allFiles, ['.css', '.scss']);
 

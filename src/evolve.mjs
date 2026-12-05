@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import { makeContractError, reconcileBudgets } from './contracts.mjs';
+import { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN } from './profiles.mjs';
 import { DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES } from './rules.mjs';
 import { measureDirectiveBudget } from './surgery.mjs';
 
@@ -59,6 +60,45 @@ function upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields) {
   }
 }
 
+function bumpExactTierValues(tiers, oldVal, newVal, keys) {
+  if (!tiers || typeof tiers !== 'object') return false;
+  let changed = false;
+  for (const k of keys) {
+    if (tiers[k] === oldVal) {
+      tiers[k] = newVal;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedFields) {
+  if (prevEngineGen >= 8) return;
+  const uiChanged = bumpExactTierValues(config.fileSize?.tierMaxLines, 450, 650, ['.tsx', '.jsx', '.vue', '.svelte']);
+  const sysChanged = bumpExactTierValues(config.fileSize?.tierMaxLines, 900, 1100, ['.rs', '.go', '.py']);
+  if (uiChanged || sysChanged) upgradedFields.push('fileSize.tierMaxLines');
+
+  if (config.functionSize?.defaultMaxLines === 120) {
+    config.functionSize.defaultMaxLines = deps.DEFAULT_MAX_FN_LINES;
+    upgradedFields.push('functionSize.defaultMaxLines');
+  }
+  if (bumpExactTierValues(config.functionSize?.tierMaxLines, 240, 260, ['.tsx', '.jsx'])) {
+    upgradedFields.push('functionSize.tierMaxLines');
+  }
+  if (config.complexity?.defaultMaxScore === 20) {
+    config.complexity.defaultMaxScore = deps.DEFAULT_MAX_COMPLEXITY;
+    upgradedFields.push('complexity.defaultMaxScore');
+  }
+  if (bumpExactTierValues(config.complexity?.tierMaxScores, 40, 55, ['.tsx', '.jsx'])) {
+    upgradedFields.push('complexity.tierMaxScores');
+  }
+  const discardRule = Array.isArray(config.patterns) ? config.patterns.find(r => r.id === 'rust-silent-discard') : null;
+  if (discardRule?.pattern === LEGACY_RUST_SILENT_DISCARD_PATTERN) {
+    discardRule.pattern = RUST_SILENT_DISCARD_PATTERN;
+    upgradedFields.push('patterns.rust-silent-discard');
+  }
+}
+
 function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   const prevEngineGen = config.engineGen ?? 1;
   if (prevEngineGen < deps.CURRENT_ENGINE_GEN) {
@@ -107,6 +147,7 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   }
 
   upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields);
+  upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedFields);
   const slopFlags = upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields);
   return {
     prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize,

@@ -22,13 +22,13 @@ export const DEBT_TIER_META = {
   },
   P2: {
     id: 'P2', roi: 'medium', roiLabel: 'Medium ROI',
-    title: 'High-complexity functions (>20) & oversized functions',
-    complexity: 'medium-high', risk: 'medium', effortLabel: 'medium-high complexity · logic refactoring',
+    title: 'High-complexity functions (>35 logic / >55 JSX) & oversized functions (>150L / >260L JSX)',
+    complexity: 'medium-high', risk: 'medium', effortLabel: 'medium-high complexity · selective logic refactoring',
   },
   P3: {
     id: 'P3', roi: 'low', roiLabel: 'Low ROI / Review',
-    title: 'Oversized source modules & large stylesheets',
-    complexity: 'high', risk: 'medium-high', effortLabel: 'high complexity · module split or human approve',
+    title: 'Oversized source modules & large stylesheets (split only cohesive sub-domains; approve cohesive files)',
+    complexity: 'high', risk: 'medium-high', effortLabel: 'high complexity · cohesive split or human approve',
   },
 };
 

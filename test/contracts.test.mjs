@@ -546,7 +546,10 @@ test('Contract 6: cognitive complexity scoring, anti-fragmentation, anti-gaming,
     '        if (o.paid && o.verified || o.force) {',
     '          if (o.amount > 0) {',
     '            for (const item of o.items) {',
-    '              if (item.valid) { console.log(item); }',
+    '              if (item.valid) {',
+    '                if (item.qty > 1) { console.log(item); }',
+    '                else if (item.retry) { console.log(item.id); }',
+    '              }',
     '            }',
     '          }',
     '        }',
@@ -598,7 +601,7 @@ test('Contract 6: cognitive complexity scoring, anti-fragmentation, anti-gaming,
   const pyScore = measureFunctionComplexity(pyNestedSrc, { startLine: 1, lines: pyNestedSrc.split('\n').length }, '.py');
 
   assert.ok(flatScore.score <= 2, `Flat 25-case switch must stay low (got ${flatScore.score})`);
-  assert.ok(deepScore.score > 20 && deepScore.maxNesting >= 5, `Deep nesting must exceed 20 (got ${JSON.stringify(deepScore)})`);
+  assert.ok(deepScore.score > 35 && deepScore.maxNesting >= 6, `Deep nesting must exceed 35 (got ${JSON.stringify(deepScore)})`);
   assert.ok(cleanScore.score < deepScore.score / 2, `Early-return version (${cleanScore.score}) must score far lower than nested (${deepScore.score})`);
   assert.equal(noiseScore.score, 0, 'Comments, strings, and nested object literals must score 0');
   assert.ok(pyScore.score >= 10 && pyScore.maxNesting >= 4, `Python nesting must be scored (got ${JSON.stringify(pyScore)})`);
@@ -1199,21 +1202,21 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
   });
 });
 
-test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default strictness (120L/strict), gen-6 upgrade, and restrained Stop hook', () => {
-  assert.equal(DEFAULT_MAX_FN_LINES, 120);
+test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default strictness (150L/strict), gen-6/8 upgrade, and restrained Stop hook', () => {
+  assert.equal(DEFAULT_MAX_FN_LINES, 150);
   assert.equal(DEBT_TIER_META.P0.roi, 'highest');
   assert.equal(DEBT_TIER_META.P3.roi, 'low');
 
   const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
 
-  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 120 freezes legacy without breaking, blocks new regressions
+  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 150 freezes legacy without breaking, blocks new regressions
   withTempDir(repo => {
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    const legacy135Fn = `export function legacyMidFn() {\n${mkLines('mid', 132)}\n  return mid_0;\n}\n`;
+    const legacy155Fn = `export function legacyMidFn() {\n${mkLines('mid', 152)}\n  return mid_0;\n}\n`;
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
-      `export function localOnlyLegacy() { return 1; }\nexport function usedEntry() { return localOnlyLegacy(); }\n${legacy135Fn}`
+      `export function localOnlyLegacy() { return 1; }\nexport function usedEntry() { return localOnlyLegacy(); }\n${legacy155Fn}`
     );
     fs.writeFileSync(path.join(repo, 'src', 'main.ts'), "import { usedEntry, legacyMidFn } from './legacy';\nusedEntry();\nlegacyMidFn();\n");
     fs.writeFileSync(
@@ -1232,13 +1235,13 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
     const up = upgradeConfig(repo);
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.deadExports.mode, 'strict');
-    assert.equal(up.config.functionSize.defaultMaxLines, 120);
+    assert.equal(up.config.functionSize.defaultMaxLines, 150);
     assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['localOnlyLegacy']);
-    assert.ok(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'] >= 134);
+    assert.ok(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'] >= 154);
     assert.equal(runCheck(repo).ok, true, 'upgraded legacy repo must pass without breaking');
 
-    // Newly added 125-line function is blocked under new 120L default
-    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 124)}\n  return n_0;\n}\n`);
+    // Newly added 155-line function is blocked under new 150L default
+    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 154)}\n  return n_0;\n}\n`);
     fs.appendFileSync(path.join(repo, 'src', 'main.ts'), "import { tooLongNew } from './fresh';\ntooLongNew();\n");
     const blocked = runCheck(repo);
     assert.equal(blocked.ok, false);
@@ -1283,7 +1286,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
       ].join('\n')
     );
 
-    // P2: high complexity (>20) + oversized phased function (>120L -> surgical fn hint) + yellow-zone fn (112/120 = 93%)
+    // P2: high complexity (>35) + oversized phased function (>150L -> surgical fn hint) + yellow-zone fn (142/150 = 95%)
     const deeplyNested = [
       'export function knottyFn(a: number, b: number, c: number) {',
       '  if (a > 0) {',
@@ -1292,9 +1295,15 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
       '        while (c > 0) {',
       '          if (i % 2 === 0 && b > 1 || c > 2) {',
       '            if (a > 3) {',
-      '              if (b > 4) {',
-      '                c--;',
-      '              } else {',
+      "              if (b > 4) {",
+      "                if (c > 5) {",
+      "                  if (a > 6) {",
+      "                    c--;",
+      "                  } else {",
+      "                    c -= 3;",
+      "                  }",
+      "                }",
+      "              } else {",
       '                c -= 2;',
       '              }',
       '            }',
@@ -1309,15 +1318,15 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
     const oversizedPhasedFn = [
       'export function oversizedPipeline(step: string) {',
       '  // 1. Validate request payload',
-      mkLines('val', 45),
+      mkLines('val', 55),
       '  // 2. Persist state ledger',
-      mkLines('per', 45),
+      mkLines('per', 55),
       '  // 3. Emit audit event',
-      mkLines('aud', 45),
+      mkLines('aud', 55),
       '  return step;',
       '}',
     ].join('\n');
-    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 109)}\n  return yf_0;\n}\n`;
+    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 139)}\n  return yf_0;\n}\n`;
     fs.writeFileSync(path.join(repo, 'src', 'p2.ts'), `${deeplyNested}\n${oversizedPhasedFn}\n${yellowFn}`);
 
     // P3: oversized code monolith (>600L with cohesive cluster -> surgical split hint) + large stylesheet (>600L)
@@ -1355,7 +1364,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
 
     const { config } = initConfig(repo);
     assert.equal(config.deadExports.mode, 'strict');
-    assert.equal(config.functionSize.defaultMaxLines, 120);
+    assert.equal(config.functionSize.defaultMaxLines, 150);
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'freeze'], { cwd: repo, stdio: 'ignore' });
 
@@ -1444,11 +1453,11 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
   }
 
   // 2. Tiered fn/complexity caps & Crash Early config validation
-  assert.equal(defaultFnCapForFile('src/App.tsx'), 240);
-  assert.equal(defaultFnCapForFile('src/App.jsx'), 240);
-  assert.equal(defaultFnCapForFile('src/engine.ts'), 120);
-  assert.equal(defaultComplexityCapForFile('src/App.tsx'), 40);
-  assert.equal(defaultComplexityCapForFile('src/engine.ts'), 20);
+  assert.equal(defaultFnCapForFile('src/App.tsx'), 260);
+  assert.equal(defaultFnCapForFile('src/App.jsx'), 260);
+  assert.equal(defaultFnCapForFile('src/engine.ts'), 150);
+  assert.equal(defaultComplexityCapForFile('src/App.tsx'), 55);
+  assert.equal(defaultComplexityCapForFile('src/engine.ts'), 35);
   assert.throws(
     () => parseRatchetConfig({ version: 1, functionSize: { tierMaxLines: { '.tsx': 0 } } }),
     err => err.code === 'VALIDATION_ERROR'
@@ -1511,10 +1520,10 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
     assert.equal(okRes.ok, true, `Expected clean pass for realistic TSX/shadcn/generated*, got: ${okRes.errors.join('\n')}`);
     assert.ok(!okRes.warnings.some(w => w.includes('PracticeApp')), '180L TSX fn must not trigger 120L yellow-zone warning');
 
-    // Oversized >240L TSX component IS still blocked, and logic .ts long-line IS still blocked
+    // Oversized >260L TSX component IS still blocked, and logic .ts long-line IS still blocked
     fs.writeFileSync(
       path.join(repo, 'src', 'PracticeApp.tsx'),
-      `export function PracticeApp() {\n${mkLines('huge', 245)}\n  return <div />;\n}\n`
+      `export function PracticeApp() {\n${mkLines('huge', 265)}\n  return <div />;\n}\n`
     );
     fs.writeFileSync(path.join(repo, 'src', 'logic.ts'), `export const packed = "${'x'.repeat(175)}";\n`);
     fs.appendFileSync(path.join(repo, 'src', 'index.ts'), "export { packed } from './logic';\n");
@@ -1557,8 +1566,12 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
 
     const up = upgradeConfig(repo);
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 240);
-    assert.equal(up.config.complexity.tierMaxScores['.tsx'], 40);
+    assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 650);
+    assert.equal(up.config.fileSize.tierMaxLines['.py'], 1100);
+    assert.equal(up.config.functionSize.defaultMaxLines, 150);
+    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 260);
+    assert.equal(up.config.complexity.defaultMaxScore, 35);
+    assert.equal(up.config.complexity.tierMaxScores['.tsx'], 55);
     assert.ok(up.config.fileSize.exclude.includes('/generated*/'));
     const longRule = up.config.patterns.find(p => p.id === 'long-line');
     assert.ok(!longRule.extensions.includes('.tsx'));
@@ -1566,6 +1579,29 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
     assert.deepEqual(up.config.functionSize.maxLines, {});
     assert.deepEqual(up.config.deadExports.baseline, {});
     assert.equal(runCheck(repo).ok, true);
+  });
+
+  // 5. Rust silent-discard exempts channel send/try_send while blocking real I/O discard; test-only .py does not activate Python rules
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'tests', 'mock.py'), 'def m():\n    pass\n');
+    fs.writeFileSync(path.join(repo, 'src', 'lib.rs'), 'pub fn init() {}\n');
+    const { config } = initConfig(repo);
+    assert.ok(!config.patterns.some(p => p.id === 'python-bare-except'), 'test-only .py must not enable python rules');
+
+    // Channel sends are idiomatic in async Rust -> allowed; atomic_write_json discard -> blocked
+    fs.writeFileSync(
+      path.join(repo, 'src', 'lib.rs'),
+      'pub fn notify(tx: &Tx) {\n  let _ = tx.send(true);\n  let _ = tx.try_send(1);\n  let _ = tx.send_replace(2);\n}\n'
+    );
+    assert.equal(runCheck(repo).ok, true, 'Rust channel send/try_send discards must not false-positive');
+
+    fs.appendFileSync(path.join(repo, 'src', 'lib.rs'), 'pub fn save() { let _ = atomic_write_json("/tmp/x"); }\n');
+    const blocked = runCheck(repo);
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.errors.some(e => e.includes('[rust-silent-discard]')));
   });
 });
 

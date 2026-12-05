@@ -1,7 +1,7 @@
 import { stripCodeByLine } from './lexer.mjs';
 
 export { stripCodeByLine };
-export const DEFAULT_MAX_COMPLEXITY = 20;
+export const DEFAULT_MAX_COMPLEXITY = 35;
 
 const NESTING_KEYWORDS = new Set(['if', 'for', 'while', 'do', 'switch', 'match', 'catch']);
 

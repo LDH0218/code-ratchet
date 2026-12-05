@@ -29,7 +29,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 7;
+export const CURRENT_ENGINE_GEN = 8;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 export const IGNORED_DIRS = new Set([
@@ -321,7 +321,7 @@ export function checkTauriIpc(root, cfg) {
 
 export function detectProjectProfile(root) {
   return detectProjectProfileWithDeps(root, {
-    walkSourceFiles, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES,
+    walkSourceFiles, relPath, isSizeExemptPath, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES,
     DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_LINE_CHARS, MARKUP_EXTS,
   });
 }

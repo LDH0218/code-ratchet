@@ -42,16 +42,16 @@
   "fileSize": {
     "defaultMaxLines": 800,
     "tierMaxLines": {
-      ".tsx": 450,
-      ".jsx": 450,
-      ".vue": 450,
-      ".svelte": 450,
+      ".tsx": 650,
+      ".jsx": 650,
+      ".vue": 650,
+      ".svelte": 650,
       ".ts": 600,
       ".js": 600,
       ".mjs": 600,
-      ".rs": 900,
-      ".go": 900,
-      ".py": 900,
+      ".rs": 1100,
+      ".go": 1100,
+      ".py": 1100,
       ".java": 900,
       ".kt": 900,
       ".cs": 900,
@@ -97,11 +97,11 @@
   },
   "functionSize": {
     "enabled": true,
-    "defaultMaxLines": 120,
+    "defaultMaxLines": 150,
     "maxLines": {},
     "tierMaxLines": {
-      ".tsx": 240,
-      ".jsx": 240
+      ".tsx": 260,
+      ".jsx": 260
     }
   },
   "nestedButton": false,
@@ -179,30 +179,19 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 7,
+  "engineGen": 8,
   "complexity": {
     "enabled": true,
-    "defaultMaxScore": 20,
+    "defaultMaxScore": 35,
     "maxScores": {
-      "bin/code-ratchet.mjs::parseArgs": 23,
-      "bin/code-ratchet.mjs::handleInstallUninstall": 30,
-      "src/complexity.mjs::handleBraceToken": 27,
-      "src/contracts.mjs::parseFileDirectives": 32,
       "src/contracts.mjs::reconcileBudgets": 49,
       "src/core.mjs::scanFunctions": 61,
       "src/core.mjs::measureSizeAndFunctions": 55,
-      "src/core.mjs::evaluatePatternBudgets": 32,
-      "src/core.mjs::evaluateSizeBudgets": 28,
-      "src/installer.mjs::installHarness": 26,
-      "src/installer.mjs::uninstallHarness": 21,
-      "src/surgery.mjs::checkAntiGaming": 26,
-      "src/surgery.mjs::suggestFileSplit": 47,
-      "src/surgery.mjs::computeYellowZoneWarnings": 26,
-      "src/tauri-ipc.mjs::parseContractCommands": 22
+      "src/surgery.mjs::suggestFileSplit": 47
     },
     "tierMaxScores": {
-      ".tsx": 40,
-      ".jsx": 40
+      ".tsx": 55,
+      ".jsx": 55
     }
   },
   "deadExports": {

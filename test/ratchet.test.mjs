@@ -260,10 +260,10 @@ test('detectHarness handles explicit overrides and payload signatures without ge
 
 test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slash commands work end-to-end', async () => {
   await withTempDir(async root => {
-    // 1. Tiered caps: UI 450, TS 600, Rust/Go/Py 900
-    assert.equal(defaultCapForFile('src/features/App.tsx'), 450);
+    // 1. Tiered caps: UI 650, TS 600, Rust/Go/Py 1100
+    assert.equal(defaultCapForFile('src/features/App.tsx'), 650);
     assert.equal(defaultCapForFile('src/lib/store.ts'), 600);
-    assert.equal(defaultCapForFile('src-tauri/src/engine.rs'), 900);
+    assert.equal(defaultCapForFile('src-tauri/src/engine.rs'), 1100);
 
     // 2. DTO, contracts, schema, generated, and frontend test files are auto-exempt
     assert.equal(isSizeExemptPath('src-tauri/src/commands/dto.rs'), true);
@@ -487,11 +487,11 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
       )
     );
 
-    // Project B: legacy TS/React project with 500-line .tsx (under old flat 800 cap, over new 450 .tsx tier cap) and empty catch
+    // Project B: legacy TS/React project with 680-line .tsx (under old flat 800 cap, over new 650 .tsx tier cap) and empty catch
     const projB = path.join(workspace, 'proj-b');
     fs.mkdirSync(path.join(projB, 'src'), { recursive: true });
     fs.writeFileSync(path.join(projB, 'tsconfig.json'), '{}');
-    const tsxLines = Array.from({ length: 500 }, (_, i) => `export const v${i} = ${i};`).join('\n');
+    const tsxLines = Array.from({ length: 680 }, (_, i) => `export const v${i} = ${i};`).join('\n');
     fs.writeFileSync(
       path.join(projB, 'src', 'View.tsx'),
       `${tsxLines}\nexport function swallow(p: Promise<void>) { p.catch(() => {}); }\n`
@@ -550,9 +550,9 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
     assert.equal(cfgA.patterns.find(p => p.id === 'long-line').budget['src/lib.rs'], 1);
     assert.equal(runCheck(projA).ok, true);
 
-    // Verify Project B froze 502-line View.tsx under new .tsx=450 tier cap AND froze ts-empty-catch=1 so check passes 100%!
+    // Verify Project B froze 682-line View.tsx under new .tsx=650 tier cap AND froze ts-empty-catch=1 so check passes 100%!
     const cfgB = JSON.parse(fs.readFileSync(path.join(projB, '.ratchet.json'), 'utf8'));
-    assert.equal(cfgB.fileSize.maxLines['src/View.tsx'], 502);
+    assert.equal(cfgB.fileSize.maxLines['src/View.tsx'], 682);
     assert.equal(cfgB.patterns.find(p => p.id === 'ts-empty-catch').budget['src/View.tsx'], 1);
     assert.equal(runCheck(projB).ok, true);
 

@@ -83,7 +83,7 @@ codex plugin add ratchet@code-ratchet
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |
 | **`duplicateCode`** | 跨文件复制粘贴且改了函数名/局部变量的重复函数（Baker Type-2 归一化哈希） | 自动冻结 | 多语言通用（默认 `>= 10` 行、`>= 40` tokens）；借助 `.git/code-ratchet.cache.json` + 锚点词预筛，745 文件增量检查仅 **~5–22ms** |
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
-| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **450 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py` **900 行**）、函数 **120 行**（`.tsx/.jsx` **240 行**）、认知复杂度 **20**（`.tsx/.jsx` **40**） | 自动冻结 | 超标时自动算局部调用图闭包给出 **`surgical split hint`** 拆分建议；自动豁免测试、DTO、Schema、迁移与 `/generated*/` 生成目录 |
+| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **650 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py` **1100 行**）、函数 **150 行**（`.tsx/.jsx` **260 行**）、认知复杂度 **35**（`.tsx/.jsx` **55**） | 自动冻结 | 专门校准为只拦真正失控的巨无霸、绝不逼出透传多参数的 `*_helpers` / `*-parts` 碎片；超标时给出调用图 **`surgical split hint`**；自动豁免测试、DTO、Schema、迁移与 `/generated*/` 生成目录 |
 | **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
 
 ### 聚焦 4 大高频高确定性语言
