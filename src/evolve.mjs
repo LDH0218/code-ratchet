@@ -328,9 +328,15 @@ export function upgradeConfigWithDeps(root, options, deps) {
   }
   return withConfigLock(root, () => {
     const config = readValidatedConfig(cfgPath);
+    if (options?.ifOutdated && (config.engineGen ?? 1) >= deps.CURRENT_ENGINE_GEN) {
+      return {
+        root: path.resolve(root), cfgPath, dryRun: false, skipped: true,
+        config, stackTags: [], addedRules: [], upgradedFields: [], changes: [],
+      };
+    }
     const res = computeUpgradedConfig(root, config, opts, deps);
     writeConfigAtomic(cfgPath, res.config);
-    return { root: path.resolve(root), cfgPath, dryRun: false, ...res };
+    return { root: path.resolve(root), cfgPath, dryRun: false, skipped: false, ...res };
   });
 }
 
@@ -341,8 +347,8 @@ export function maybeAutoEvolveRepoWithDeps(dir, deps) {
     const cfg = readValidatedConfig(cfgPath);
     let autoUpgraded = false;
     if (cfg.autoUpgrade !== false && (cfg.engineGen ?? 1) < deps.CURRENT_ENGINE_GEN) {
-      upgradeConfigWithDeps(dir, {}, deps);
-      autoUpgraded = true;
+      const up = upgradeConfigWithDeps(dir, { ifOutdated: true }, deps);
+      autoUpgraded = !up.skipped;
     }
     return { autoUpgraded, autoTighten: cfg.autoTighten !== false };
   } catch {

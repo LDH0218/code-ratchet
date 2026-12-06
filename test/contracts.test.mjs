@@ -2278,3 +2278,93 @@ test('Contract 15: code-only pattern stripping, Next.js 15/16 convention stems, 
     assert.ok(pyHuge.errors.some(e => e.includes('[function-size]') && e.includes('src/worker.py::huge_with_doc')));
   });
 });
+
+test('Contract 16: concurrent-session isolation (read-only Q&A unblocked, per-session Stop scope, autoTighten restrained, and commit reset)', () => {
+  withTempDir(repo => {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export function aOk() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export function bOk() { return 2; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'c.ts'), 'export function cLegacy(x: any) { return x; }\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      "export { aOk } from './a';\nexport { bOk } from './b';\nexport { cLegacy } from './c';\n"
+    );
+    initConfig(repo);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    // Session A starts editing src/a.ts via PreToolUse and leaves a WIP dead export on disk
+    const wipAContent = 'export function aOk() { return 1; }\nexport function wipFromSessionA() { return 9; }\n';
+    const preA = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        conversationId: 'conv-session-A',
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'src', 'a.ts'), Content: wipAContent } },
+      }),
+      { harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(preA.stdout).decision, 'allow');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), wipAContent);
+
+    // 1. Read-only Q&A Session B (0 edits) finishes its turn -> must NOT be blocked by Session A's dirty a.ts
+    const stopReadOnlyB = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'conv-session-B', terminationReason: 'NO_TOOL_CALL' }),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(stopReadOnlyB.stdout), {}, 'read-only Q&A session must pass while another session edits');
+
+    // 2. Session B edits src/b.ts cleanly -> passes Stop without checking A's a.ts, and skips autoTighten while A is active
+    const cleanBContent = 'export function bOk() { return 22; }\n';
+    const preB = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        conversationId: 'conv-session-B',
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'src', 'b.ts'), Content: cleanBContent } },
+      }),
+      { harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(preB.stdout).decision, 'allow');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), cleanBContent);
+    // Clean cLegacy's `any` without touching B's scope — B must not silently rewrite .ratchet.json while A is active
+    const cPreCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(cPreCfg.patterns.find(p => p.id === 'ts-explicit-any').budget['src/c.ts'], 1);
+
+    const stopCleanB = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'conv-session-B', terminationReason: 'NO_TOOL_CALL' }),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(stopCleanB.stdout), {});
+
+    // 3. Session B introduces its own regression in src/b.ts -> Stop blocks on b.ts ONLY (never blames Session A's a.ts)
+    const badBContent = 'export function bOk(x: any) { return x; }\n';
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), badBContent);
+    const stopBadB = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'conv-session-B', terminationReason: 'NO_TOOL_CALL' }),
+      { harness: 'antigravity' }
+    );
+    const parsedBadB = JSON.parse(stopBadB.stdout);
+    assert.equal(parsedBadB.decision, 'continue');
+    assert.match(parsedBadB.reason, /\[ts-explicit-any\].*src\/b\.ts/);
+    assert.ok(!parsedBadB.reason.includes('wipFromSessionA'), 'Session B must not be blamed for Session A WIP dead export');
+
+    // 4. Once Session A & B commit their changes, single-session fallback resumes for unrecorded/manual edits
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export function aOk() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), cleanBContent);
+    execFileSync('git', ['add', 'src/a.ts', 'src/b.ts'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'land A and B'], { cwd: repo, stdio: 'ignore' });
+
+    // Manual edit in IDE (not via PreToolUse) in single-session state must still be caught on Stop
+    fs.writeFileSync(path.join(repo, 'src', 'c.ts'), 'export function cLegacy(x: any, y: any) { return x ?? y; }\n');
+    const stopManual = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'conv-session-B', terminationReason: 'NO_TOOL_CALL' }),
+      { harness: 'antigravity' }
+    );
+    const parsedManual = JSON.parse(stopManual.stdout);
+    assert.equal(parsedManual.decision, 'continue');
+    assert.match(parsedManual.reason, /\[ts-explicit-any\].*src\/c\.ts/);
+  });
+});

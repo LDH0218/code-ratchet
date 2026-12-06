@@ -6,6 +6,7 @@ import { parseFileDirectives } from './contracts.mjs';
 import { DEFAULT_SOURCE_EXTS, relPath, scanFunctions } from './core.mjs';
 import { defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isSizeExemptPath, matchesPathPattern } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
+import { extractSessionId, recordSessionTouch } from './sessions.mjs';
 import { recordRunStats } from './stats.mjs';
 import { suggestFileSplit } from './surgery.mjs';
 
@@ -391,6 +392,13 @@ function appendRootItems(map, root, slice) {
   map.set(root, [...(map.get(root) ?? []), ...slice]);
 }
 
+function recordPreEditTouches(touchedByRoot, sessionId) {
+  if (!sessionId) return;
+  for (const [root, absPaths] of touchedByRoot) {
+    recordSessionTouch(root, sessionId, absPaths);
+  }
+}
+
 export function evaluatePreEditResult(rawStdin, options = {}) {
   let payload = {};
   const trimmed = (rawStdin ?? '').trim();
@@ -410,6 +418,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const askReasons = [];
   const denyByRoot = new Map();
   const askByRoot = new Map();
+  const touchedByRoot = new Map();
   for (const op of ops) {
     const root = findRatchetRootForFile(op.absPath);
     if (!root) continue;
@@ -420,6 +429,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     checkSingleOperation(op, root, config, denyErrors, askReasons);
     appendRootItems(denyByRoot, root, denyErrors.slice(prevDeny));
     appendRootItems(askByRoot, root, askReasons.slice(prevAsk));
+    if (denyErrors.length === prevDeny) appendRootItems(touchedByRoot, root, [op.absPath]);
   }
 
   if (denyErrors.length > 0) {
@@ -427,6 +437,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     const reason = `[code-ratchet] Pre-edit gate blocked ${denyErrors.length} issue(s):\n${denyErrors.map(e => `- ${e}`).join('\n')}`;
     return formatPreEditResponse(harness, 'deny', reason);
   }
+  recordPreEditTouches(touchedByRoot, extractSessionId(payload));
   if (askReasons.length > 0) {
     if (harness === 'antigravity' || harness === 'claude') recordPreEditStatsByRoot(askByRoot, 'ask');
     const reason = `[code-ratchet] Human confirmation required:\n${askReasons.map(r => `- ${r}`).join('\n')}`;

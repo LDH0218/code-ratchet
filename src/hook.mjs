@@ -17,6 +17,7 @@ import {
   runHookCliFast,
   shouldBypassHook,
 } from './hook-proto.mjs';
+import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
 import { recordRunStats } from './stats.mjs';
 
 export {
@@ -29,7 +30,7 @@ export {
   shouldBypassHook,
 };
 
-function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget) {
+function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOtherActiveSessions = false) {
   const evolve = disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
   let res;
   try {
@@ -50,7 +51,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget) {
     return { errors: res.errors.map(e => `${prefix}${e}`), diag: null };
   }
   if (!res.skipped) {
-    const baselinesTightened = evolve ? maybeAutoTightenAfterPass(dir, res, evolve) : 0;
+    const baselinesTightened = evolve && !hasOtherActiveSessions ? maybeAutoTightenAfterPass(dir, res, evolve) : 0;
     recordRunStats(dir, { source: 'hook', blocked: false, autoUpgraded, baselinesTightened });
   }
   return { errors: [], diag: null };
@@ -76,12 +77,15 @@ export function evaluateHookResult(rawStdin, options = {}) {
     return formatAllowResult(harness);
   }
 
+  const sessionId = extractSessionId(payload);
   const activeTargets = [];
   for (const dir of collectCandidateDirs(payload, options.cwd)) {
     if (!fs.existsSync(path.join(dir, CONFIG_NAME))) continue;
     const changed = listGitChangedRelFiles(dir);
-    if (changed === null || changed.size > 0) {
-      activeTargets.push({ dir, changed });
+    if (changed !== null && changed.size === 0) continue;
+    const scope = resolveSessionHookScope(dir, sessionId, changed);
+    if (!scope.skipCheck) {
+      activeTargets.push({ dir, changed: scope.scopedChanged, hasOtherActiveSessions: scope.hasOtherActiveSessions });
     }
   }
 
@@ -92,8 +96,8 @@ export function evaluateHookResult(rawStdin, options = {}) {
   const allErrors = [];
   const diagNotes = [];
   const multiTarget = activeTargets.length > 1;
-  for (const { dir, changed } of activeTargets) {
-    const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget);
+  for (const { dir, changed, hasOtherActiveSessions } of activeTargets) {
+    const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget, hasOtherActiveSessions);
     if (out.diag) diagNotes.push(out.diag);
     allErrors.push(...out.errors);
   }
