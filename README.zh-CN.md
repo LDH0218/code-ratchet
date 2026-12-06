@@ -32,7 +32,7 @@
 ### 为什么用 `code-ratchet`？
 
 - **老债原地冻结，新债零容忍，变干净自动锁紧**：首次运行把存量超标文件、复杂函数、旧转发壳和重复代码拍快照记入 `.ratchet.json`。老代码不动永远绿灯；任何新增腐化当场打回；只要你清掉一点旧债，水位线自动永久往下压低。
-- **专治 AI 编程时代的新型“屎山”**：补齐传统 Linter 管不到的盲区——偷懒省略注释/空实现桩、重构死导出、还被老测试调着的 1 行透传壳、改名复制粘贴的重复函数，以及对比 Git `HEAD` 拦住 AI 自己偷加豁免注释作弊。
+- **专治 AI 编程时代的新型“屎山”**：补齐传统 Linter 管不到的盲区——偷懒省略注释/空实现桩、重构死导出、还被老测试调着的 1 行透传壳、改名复制粘贴的重复函数、偷加 `.skip` / `#[ignore]` / 永真断言的测试作弊，以及对比 Git `HEAD` 拦住 AI 自己偷加豁免注释作弊。
 - **零依赖一套通吃 10+ AI Harness**：原生适配 **Claude Code**、**Codex CLI**、**Antigravity**、**Cursor**、**OpenCode**、**Cline**、**Factory Droid**、**GitHub Copilot**、**Windsurf**、**AWS Kiro** 与 **Git `pre-commit`**，自带循环防呆，绝不卡死会话或无限烧额度。
 
 ---
@@ -94,11 +94,11 @@ codex plugin add ratchet@code-ratchet
 
 | 技术栈 | 开箱深度支持的规则 |
 | :--- | :--- |
-| **TypeScript / JavaScript / React / Tailwind / Tauri** | 完整覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`：`deadExports`、`thinShim`、`fragmentation`、`ts-explicit-any`、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
-| **Python** | 裸 `except:`、无错误码的裸 `# type: ignore`、`placeholder`、`duplicateCode` |
-| **Rust** | 生产代码 `.unwrap()`、`let _ = ...`、`todo!()`/`unimplemented!()`（遇到 `#[cfg(test)]` / `#[cfg(all(test, ...))]` 自动停手） |
-| **Go** | 业务包 `panic(`（豁免 `cmd/` 与 `_test.go`）、`placeholder`、`duplicateCode` |
-| **全 4 栈通用** | 分级文件/函数上限、认知复杂度、`placeholder`、`duplicateCode`、`long-line`（逻辑文件 `> 160` 字符，默认跳过 `.tsx/.jsx`）；其他语言也随时可通过 `.ratchet.json` 自定义 `patterns` / `extraChecks` 扩展 |
+| **TypeScript / JavaScript / React / Tailwind / Tauri** | 完整覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`：`deadExports`、`thinShim`、`fragmentation`、`testIntegrity`、`ts-explicit-any`、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
+| **Python** | 裸 `except:`、无错误码的裸 `# type: ignore`、`placeholder`、`testIntegrity`、`duplicateCode` |
+| **Rust** | 生产代码 `.unwrap()`、`let _ = ...`、`todo!()`/`unimplemented!()`（遇到 `#[cfg(test)]` 自动停手），以及 `testIntegrity`（`#[ignore]` / `assert!(true)` / 空 `#[test]`） |
+| **Go** | 业务包 `panic(`（豁免 `cmd/` 与 `_test.go`）、`placeholder`、`testIntegrity`（`t.Skip` / 空 `Test*`）、`duplicateCode` |
+| **全 4 栈通用** | 分级文件/函数上限、认知复杂度、`boyScout` 退阶、`placeholder`、`testIntegrity`、`duplicateCode`、`long-line`（逻辑文件 `> 160` 字符，默认跳过 `.tsx/.jsx`）；其他语言也随时可通过 `.ratchet.json` 自定义 `patterns` / `extraChecks` 扩展 |
 
 ---
 
@@ -108,16 +108,16 @@ codex plugin add ratchet@code-ratchet
 
 ![主动 vs 被动护栏边界与工具链分工](./assets/workflow-layers.zh-CN.svg)
 
-| 能力 | **code-ratchet** | **slopguard** | **aislop** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 零依赖（0 npm / 无外部二进制） | **✔** | ✔ | ✖ | ✖ | ✖ | ✖ |
-| 老仓棘轮冻结 + 清理自动收紧 | **✔** | ✖ | ✖ | ✖ *(需自写 CI)* | ✖ | ✔ |
-| 反 AI 偷加 `ignore` 作弊（vs `HEAD`） | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
-| 跨 10+ AI Harness 原生 Stop Hook | **✔** | ◐ *(Claude/Codex)* | ◐ | ✖ | ✖ | ✖ |
-| 重构 1 行兼容透传壳（`thinShim`） | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
-| 假实现占位符 + 改名重复函数检测 | **✔** | ✔ *(占位符)* | ✔ | ✖ | ✖ | ✖ |
-| 局部调用图拆分导航（`surgical split`） | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
-| 完整 TS/AST 模块可达性图 & 依赖审计 | ◐ *(词法增量)* | ✖ | ◐ | **✔** | ✖ | ✖ |
+| 能力 | **code-ratchet** | **slopguard** | **aislop** | **test-ratchet** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 零依赖（0 npm / 无外部二进制） | **✔** | ✔ | ✖ | ✔ | ✖ | ✖ | ✖ |
+| 老仓棘轮冻结 + 清理自动收紧 | **✔** | ✖ | ✖ | ◐ *(PR 跳过计数)* | ✖ *(需自写 CI)* | ✖ | ✔ |
+| `PreToolUse` 写前门禁 + 10+ Harness Stop Hook（会话隔离） | **✔** | ◐ *(Claude/Codex)* | ◐ *(Claude)* | ✖ *(仅 CI)* | ✖ | ✖ | ✖ |
+| 反 `ignore` 作弊（vs `HEAD`）+ 防测试篡改（`testIntegrity`） | **✔** | ✖ | ✖ | ◐ *(JS/Py skip)* | ✖ | ✖ | ✖ |
+| 1 行转发壳（`thinShim`）+ 反碎片化 + `boyScout` 退阶 | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ | ✖ |
+| 假实现占位符 + 改名重复函数检测 | **✔** | ✔ *(占位符)* | ✔ | ✖ | ✖ | ✖ | ✖ |
+| 局部调用图拆分导航（`surgical split`）+ 30 天热度债务榜 | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ | ✖ |
+| 完整 TS/AST 模块可达性图 & 依赖审计 | ◐ *(词法增量)* | ✖ | ◐ | ✖ | **✔** | ✖ | ✖ |
 
 ---
 

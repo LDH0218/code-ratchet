@@ -32,7 +32,7 @@ When an agent tries to finish a turn, **`code-ratchet` intercepts it via native 
 ### Why `code-ratchet`?
 
 - **Freeze legacy debt, block only new debt**: First run snapshots existing oversized files, complex functions, shims, clones, and anti-patterns into `.ratchet.json`. Old code passes untouched; new regressions fail immediately; every cleanup automatically ratchets watermarks downward.
-- **Built for AI failure modes**: Catches what standard linters miss—lazy omission stubs, 0-reference refactoring exports, 1-line compatibility shims still called by old tests, variable-renamed copy-paste clones, and unauthorized `ignore` comments added relative to Git `HEAD`.
+- **Built for AI failure modes**: Catches what standard linters miss—lazy omission stubs, 0-reference refactoring exports, 1-line compatibility shims still called by old tests, variable-renamed copy-paste clones, sneaky `.skip` / `#[ignore]` / tautological test tampering, and unauthorized `ignore` comments added relative to Git `HEAD`.
 - **One zero-dependency runtime, every AI harness**: Native adapters for **Claude Code**, **Codex CLI**, **Antigravity**, **Cursor**, **OpenCode**, **Cline**, **Factory Droid**, **GitHub Copilot**, **Windsurf**, **AWS Kiro**, and **Git `pre-commit`**—with built-in loop guards so hooks never brick a session or spin infinitely.
 
 ---
@@ -94,11 +94,11 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 
 | Stack | Out-of-the-Box Rules |
 | :--- | :--- |
-| **TypeScript / JavaScript / React / Tailwind / Tauri** | Full `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs` coverage: `deadExports`, `thinShim`, `fragmentation`, `ts-explicit-any`, `ts-empty-catch`, `tailwind-arbitrary-px` (suggests your CSS theme tokens; falls back to `css-important`), `nestedButton`, bidirectional `tauriIpc` sync |
-| **Python** | `python-bare-except` (`except:`), `python-bare-type-ignore` (uncoded `# type: ignore`), `placeholder`, `duplicateCode` |
-| **Rust** | `rust-unwrap`, `rust-silent-discard` (`let _ = ...`), `todo!()`/`unimplemented!()` (all auto-stop at `#[cfg(test)]` / `#[cfg(all(test, ...))]`) |
-| **Go** | `go-panic` in business packages (excludes `cmd/` and `_test.go`), `placeholder`, `duplicateCode` |
-| **Shared Across All 4** | Tiered file/function caps, cognitive complexity, `placeholder`, `duplicateCode`, `long-line` (`> 160` chars in logic files; excludes `.tsx/.jsx`), and custom `.ratchet.json` `patterns` / `extraChecks` for any other language |
+| **TypeScript / JavaScript / React / Tailwind / Tauri** | Full `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs` coverage: `deadExports`, `thinShim`, `fragmentation`, `testIntegrity`, `ts-explicit-any`, `ts-empty-catch`, `tailwind-arbitrary-px` (suggests your CSS theme tokens; falls back to `css-important`), `nestedButton`, bidirectional `tauriIpc` sync |
+| **Python** | `python-bare-except` (`except:`), `python-bare-type-ignore` (uncoded `# type: ignore`), `placeholder`, `testIntegrity`, `duplicateCode` |
+| **Rust** | `rust-unwrap`, `rust-silent-discard` (`let _ = ...`), `todo!()`/`unimplemented!()` (production stops at `#[cfg(test)]`), `testIntegrity` (`#[ignore]` / `assert!(true)` / empty `#[test]`) |
+| **Go** | `go-panic` in business packages (excludes `cmd/` and `_test.go`), `placeholder`, `testIntegrity` (`t.Skip` / empty `Test*`), `duplicateCode` |
+| **Shared Across All 4** | Tiered file/function caps, cognitive complexity, `boyScout` step-down, `placeholder`, `testIntegrity`, `duplicateCode`, `long-line` (`> 160` chars in logic files; excludes `.tsx/.jsx`), and custom `.ratchet.json` `patterns` / `extraChecks` for any other language |
 
 ---
 
@@ -108,16 +108,16 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 
 ![Passive vs. Active Boundary & Toolchain](./assets/workflow-layers.svg)
 
-| Capability | **code-ratchet** | **slopguard** | **aislop** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Zero dependencies (0 npm / no external binary) | **✔** | ✔ | ✖ | ✖ | ✖ | ✖ |
-| Legacy baseline freeze + auto-tighten ratchet | **✔** | ✖ | ✖ | ✖ *(DIY CI)* | ✖ | ✔ |
-| Anti-gaming guard (blocks sneaky `ignore` vs `HEAD`) | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
-| Native `Stop` hooks across 10+ AI harnesses | **✔** | ◐ *(Claude/Codex)* | ◐ | ✖ | ✖ | ✖ |
-| 1-line forwarding shim detection (`thinShim`) | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
-| Placeholder stubs + variable-renamed clone detection | **✔** | ✔ *(stubs)* | ✔ | ✖ | ✖ | ✖ |
-| Call-graph `surgical split hint` guidance | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ |
-| Full AST module reachability & npm dep audit | ◐ *(lexical)* | ✖ | ◐ | **✔** | ✖ | ✖ |
+| Capability | **code-ratchet** | **slopguard** | **aislop** | **test-ratchet** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Zero dependencies (0 npm / no external binary) | **✔** | ✔ | ✖ | ✔ | ✖ | ✖ | ✖ |
+| Legacy baseline freeze + auto-tighten ratchet | **✔** | ✖ | ✖ | ◐ *(PR skip count)* | ✖ *(DIY CI)* | ✖ | ✔ |
+| `PreToolUse` write-gate + `Stop` hooks (10+ harnesses, session-isolated) | **✔** | ◐ *(Claude/Codex)* | ◐ *(Claude)* | ✖ *(CI only)* | ✖ | ✖ | ✖ |
+| Anti-gaming (`ignore` vs `HEAD`) + anti-test-tampering (`testIntegrity`) | **✔** | ✖ | ✖ | ◐ *(JS/Py skips)* | ✖ | ✖ | ✖ |
+| `thinShim` + anti-fragmentation (`>7` params / `>12` props) + `boyScout` | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ | ✖ |
+| Placeholder stubs + variable-renamed clone detection | **✔** | ✔ *(stubs)* | ✔ | ✖ | ✖ | ✖ | ✖ |
+| Call-graph `surgical split hint` + 30d churn P0–P3 debt | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ | ✖ |
+| Full AST module reachability & npm dep audit | ◐ *(lexical)* | ✖ | ◐ | ✖ | **✔** | ✖ | ✖ |
 
 ---
 
