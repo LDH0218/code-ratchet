@@ -98,7 +98,7 @@
       ".d.cts"
     ],
     "maxLines": {
-      "src/core.mjs": 765
+      "src/core.mjs": 762
     }
   },
   "functionSize": {

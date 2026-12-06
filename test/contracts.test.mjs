@@ -2053,4 +2053,86 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
     assert.ok(afterReg.errors.some(e => e.includes('[dead-exports]') && e.includes('brandNewDeadMts')));
     assert.ok(afterReg.errors.some(e => e.includes('[ts-explicit-any]') && e.includes('src/old-script.mts')));
   });
+
+  // 3. Real-world calibration: size-bound companion split exempt, TS options bag != React props, long-line skips prompt/SVG template prose
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    // 3a. Size-bound companion split: 380L helper + 446L runner = 826L > 700L cap -> must NOT warn to merge back
+    const helperBody = Array.from({ length: 377 }, (_, i) => `const h_${i} = ${i};`).join('\n');
+    const runnerBody = Array.from({ length: 443 }, (_, i) => `const r_${i} = ${i};`).join('\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'english-helpers.mts'),
+      `export function buildPrompt() {\n${helperBody}\n  return h_0;\n}\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'runner-english.mts'),
+      `import { buildPrompt } from './english-helpers.mjs';\nexport function runEnglish() {\n${runnerBody}\n  return buildPrompt() + r_0;\n}\n`
+    );
+
+    // 3b. TS options bag with 17 destructured fields in .mts & lowercase helper in .tsx -> allowed (not React props)
+    const opts17 = Array.from({ length: 17 }, (_, i) => `opt${i}`).join(', ');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'llm.mts'),
+      `export function runLlm({ ${opts17} }: Record<string, unknown>) {\n  return opt0;\n}\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'view.tsx'),
+      `function buildViewOptions({ ${opts17} }: Record<string, unknown>) { return opt0; }\nexport function View() { return <div>{String(buildViewOptions({}))}</div>; }\n`
+    );
+
+    // 3c. Prompt template literal, string-array prose, and SVG template literal >160 chars -> allowed by long-line
+    fs.writeFileSync(
+      path.join(repo, 'src', 'catalog.mts'),
+      [
+        'export const PROMPT_TPL = `',
+        `  ${'instruction '.repeat(22)}`,
+        '`;',
+        'export const PROMPT_LIST = [',
+        `  "${'prompt prose '.repeat(18)}",`,
+        '];',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'render-stack-queue.mts'),
+      `export function renderSvg() {\n  return \`<path d="M 0 0 ${'L 10 10 '.repeat(25)}"/>\`;\n}\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      [
+        "export { runEnglish } from './runner-english.mjs';",
+        "export { runLlm } from './llm.mjs';",
+        "export { View } from './view';",
+        "export { PROMPT_TPL, PROMPT_LIST } from './catalog.mjs';",
+        "export { renderSvg } from './render-stack-queue.mjs';",
+      ].join('\n') + '\n'
+    );
+
+    initConfig(repo);
+    const clean = runCheck(repo);
+    assert.equal(clean.ok, true, `unexpected errors: ${clean.errors.join('; ')}`);
+    assert.ok(
+      !clean.warnings.some(w => w.includes('english-helpers.mts')),
+      'companion file whose merge exceeds caller 700L cap must not emit merge-back warning'
+    );
+
+    // Packed code line (>160 chars with code tokens) is STILL blocked, and PascalCase .tsx >12 props is STILL blocked
+    fs.writeFileSync(
+      path.join(repo, 'src', 'bad.mts'),
+      `export const packed = "${'x'.repeat(175)}";\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'BadPanel.tsx'),
+      `export function BadPanel({ ${opts17} }: Record<string, unknown>) { return <div>{String(opt0)}</div>; }\n`
+    );
+    fs.appendFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      "export { packed } from './bad.mjs';\nexport { BadPanel } from './BadPanel';\n"
+    );
+    const bad = runCheck(repo);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.errors.some(e => e.includes('[long-line] src/bad.mts')));
+    assert.ok(bad.errors.some(e => e.includes('[fragmentation]') && e.includes('BadPanel') && e.includes('17 props')));
+  });
 });

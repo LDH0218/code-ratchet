@@ -265,24 +265,23 @@ function fileMatchesRule(rel, rule) {
   return true;
 }
 
-export function scanPattern(content, rule, precomputedDirectives) {
+export function scanPattern(content, rule, precomputedDirectives, precomputedStripped, ext = '') {
   const directives = precomputedDirectives ?? parseFileDirectives(content);
   if (directives.ignoreFile) return [];
   const re = new RegExp(rule.pattern, rule.flags ?? 'g');
   const stopRe = rule.stopAtPattern ? new RegExp(rule.stopAtPattern) : null;
   const hits = [];
   const lines = content.split('\n');
+  let stripped = precomputedStripped ?? null;
+  const skipProse = rule.id === 'long-line';
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (stopRe && stopRe.test(line)) break;
-    if (isLineIgnoredByDirective(directives, i + 1, rule.id)) {
-      continue;
-    }
-    if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(line)) {
-      continue;
-    }
+    if (isLineIgnoredByDirective(directives, i + 1, rule.id)) continue;
+    if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(line)) continue;
     re.lastIndex = 0;
     for (const m of line.matchAll(re)) {
+      if (skipProse && !/[A-Za-z0-9_$]/.test((stripped ??= stripCodeByLine(content, ext))[i] ?? '')) continue;
       hits.push({ line: i + 1, match: m[0] });
     }
   }
@@ -420,7 +419,8 @@ function measurePatternRules(root, config, ctx) {
       const key = relPath(root, file);
       if (!fileMatchesRule(key, rule)) continue;
       const content = readCachedContent(file, key, lexCache);
-      const hits = scanPattern(content, rule, lexCache.get(key)?.directives);
+      const cached = lexCache.get(key);
+      const hits = scanPattern(content, rule, cached?.directives, cached?.strippedLines, path.extname(key));
       if (hits.length > 0) {
         counts[key] = hits.length;
         details[key] = hits;
@@ -472,7 +472,7 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
   const fragMetrics = measureFragmentation(root, config, rawSizeFiles, {
-    walkSourceFiles, relPath, fnsByFile: sizeMetrics.fnsByFile, lexCache, ...measureOpts,
+    walkSourceFiles, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
   });
 
   return {
@@ -510,10 +510,7 @@ export function initConfig(root) {
 
 function applyReconcileForProject(root, policy, options = {}) {
   if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw makeContractError(
-      'INVALID_ARGUMENT',
-      'options must be an object (use updateConfig() instead of boolean allowRaise)'
-    );
+    throw makeContractError('INVALID_ARGUMENT', 'options must be an object (use updateConfig() instead of boolean allowRaise)');
   }
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {

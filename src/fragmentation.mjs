@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { stripCodeByLine } from './lexer.mjs';
-import { JS_TS_EXTS, isSizeExemptPath, matchesPathPattern } from './rules.mjs';
+import { JS_TS_EXTS, defaultCapForFile, isSizeExemptPath, matchesPathPattern } from './rules.mjs';
 
 export const DEFAULT_MAX_PARAMS = 7;
 export const DEFAULT_MAX_PROPS = 12;
 
 const COMPANION_SPLIT_RE = /(?:[_-](?:helpers?|parts?|sections?|fragments?|extra|part\d+))(?=\.[^.]+$)/i;
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
+const UI_COMPONENT_EXT_SET = new Set(['.tsx', '.jsx', '.vue', '.svelte']);
 const SKIP_PARAM_FN_NAMES = new Set(['constructor', 'new']);
 
 export function resolveFragmentationConfig(raw) {
@@ -141,8 +142,10 @@ function inspectFunctionSignature(strippedLines, fn, ext) {
   const rawParams = splitTopLevel(inside);
   if (rawParams.length === 0) return { kind: 'params', count: 0 };
 
-  // Destructured props object (common React component or config-bag signature)
-  if (JS_TS_EXT_SET.has(ext) && rawParams.length <= 2 && rawParams[0].startsWith('{')) {
+  // Destructured props object: only treat PascalCase UI component signatures in JSX/SFC files as React props
+  // (TS/JS options bags like `runLlm({ model, temperature, ... })` are idiomatic named parameters, not prop-drilling)
+  const isUiComponentFn = UI_COMPONENT_EXT_SET.has(ext) && /^[A-Z]/.test(fn.name);
+  if (isUiComponentFn && rawParams.length <= 2 && rawParams[0].startsWith('{')) {
     const braceSpan = extractMatchingSpan(rawParams[0], 0, '{', '}');
     if (braceSpan) {
       const propItems = splitTopLevel(braceSpan.inside).filter(p => !p.startsWith('...'));
@@ -255,9 +258,20 @@ function scanSignatureBloat(root, config, fragCfg, sizeFiles, options) {
   return { signatureBloat, currentSignatureBloat };
 }
 
+function getLineCount(root, rel, allLineCounts, lexCache) {
+  if (typeof allLineCounts?.[rel] === 'number') return allLineCounts[rel];
+  const cached = lexCache?.get(rel)?.content;
+  if (typeof cached === 'string') return cached.split('\n').length;
+  try {
+    return fs.readFileSync(path.join(root, rel), 'utf8').split('\n').length;
+  } catch {
+    return 0;
+  }
+}
+
 function scanCompanionSplits(root, config, fragCfg, sizeFiles, options) {
   if (!fragCfg.companionWarn || options.skipWarnings) return [];
-  const { walkSourceFiles, relPath, fnsByFile, lexCache } = options;
+  const { walkSourceFiles, relPath, fnsByFile, lexCache, allLineCounts } = options;
   const sizeExclude = config.fileSize?.exclude ?? [];
   const allRoots = config.roots ?? ['.'];
   const ignore = config.ignore ?? [];
@@ -288,9 +302,13 @@ function scanCompanionSplits(root, config, fragCfg, sizeFiles, options) {
     }
     const callers = countCompanionExternalCallers(root, cand.rel, cand.ext, cand.fns, corpus, relPath, lexCache);
     if (callers.length === 1) {
+      const callerRel = callers[0];
+      const callerLines = getLineCount(root, callerRel, allLineCounts, lexCache);
+      const callerCap = defaultCapForFile(callerRel, config.fileSize);
+      if (callerLines + cand.lines > callerCap) continue;
       smells.push({
         file: cand.rel,
-        caller: callers[0],
+        caller: callerRel,
         fnCount: cand.fns.length,
         lines: cand.lines,
       });
