@@ -63,7 +63,7 @@ codex plugin add ratchet@code-ratchet
 
 直接在 AI 对话框里敲 **`/ratchet`**（或终端执行 `npx code-ratchet`），把生成的 `.ratchet.json` 提交即可：
 
-- **`/ratchet`**（`code-ratchet check --debt`）—— 主动分级清债 + 日常巡检：先消新增红错，再输出按 ROI 排序的 **P0–P3** 老债/`[yellow-zone]` 榜单供勾选，选中后分批重构 + 每批跑测试 + 自动锁紧 `.ratchet.json`。
+- **`/ratchet`**（`code-ratchet check --debt`）—— 主动分级清债 + 日常巡检：先消新增红错，再输出按 ROI 排序的 **P0–P3** 老债/`[yellow-zone]` 榜单（P2/P3 附 30 天 Git 修改热度 `HOT`/`COLD`），优先重构 `HOT` 热点、直接豁免高内聚 `COLD` 模块，并自动锁紧 `.ratchet.json`。
 - **`/ratchet approve`** —— 人工盖章：你亲手加了 `ratchet-*` 豁免注释后，登记放行并重采基线。
 - **`/ratchet status [--debt]`** —— 查看仓库健康度、P0–P3 ROI 债务榜单（`--debt`）与本机各 Harness 挂载状态。
 
@@ -79,11 +79,12 @@ codex plugin add ratchet@code-ratchet
 | :--- | :--- | :---: | :--- |
 | **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex 落盘**之前**：拦截选配 `protectedPaths`（如 `migrations/**`）禁改目录、拦截净增 `> 5` 行且会突破文件上限的硬塞写入（附 `surgical split hint` 逼其先删/先抽）、直接拦截新写入中的 `placeholder` 占位，新增 `ratchet-*` 豁免时弹人工确认（`ask`） | 自动冻结 | 删代码/缩行数（`delta <= 0`）永远秒放行（鼓励先删后写）；`<= 5` 行过渡改法放行防死锁，最终由 Stop Hook 收口 |
 | **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩函数 | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 工具函数 |
-| **`deadExports`** | 新增的全仓 0 引用或同文件多余 JS/TS 具名导出（默认 `"mode": "strict"`，引用扫描覆盖全仓含 `tests/` 与 `bin/`） | 自动冻结 | 自动豁免 Next.js 路由入口（`page.*`/`layout.*`/`route.*`/`middleware.*` 等）、`components/ui/`（shadcn 原语库）、`index.*`、`*.config.*`、`*.d.ts`、`bin/*` 与测试；支持 `**`/`*` glob；老仓存量自动冻结，可改 `"mode": "dead-only"` 降级为 `[yellow-zone]` |
+| **`deadExports`** | 新增的全仓 0 引用或同文件多余 JS/TS 具名导出，统一覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`（默认 `"mode": "strict"`，引用扫描覆盖全仓含 `tests/` 与 `bin/`） | 自动冻结 | 自动豁免 Next.js 路由入口（`page.*`/`layout.*`/`route.*`/`middleware.*` 等）、`components/ui/`（shadcn 原语库）、`index.*`、`*.config.*`、`*.d.ts`/`*.d.mts`/`*.d.cts`、`bin/*` 与测试；支持 `**`/`*` glob；老仓存量自动冻结，可改 `"mode": "dead-only"` 降级为 `[yellow-zone]` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |
 | **`duplicateCode`** | 跨文件复制粘贴且改了函数名/局部变量的重复函数（Baker Type-2 归一化哈希） | 自动冻结 | 多语言通用（默认 `>= 10` 行、`>= 40` tokens）；借助 `.git/code-ratchet.cache.json` + 锚点词预筛，745 文件增量检查仅 **~5–22ms** |
+| **`fragmentation`** | 反强行拆碎门禁：拦截函数形参/组件 Props 膨胀（`> 7` 位置参数 / `> 12` 解构 Props），并对仅 1 处调用的 `*_helpers` / `*-parts` / `*-sections` 伴生文件给出 `[fragmentation-warn]` | 自动冻结 | 自动豁免接收器（`self`/`this`）、`new()` 构造器以及 `next/dynamic` / `React.lazy` 懒加载拆包 |
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
-| **体积 & 认知复杂度** | 分级文件上限（`.tsx/.jsx/.vue/.svelte` **650 行**、`.ts/.js/.css` **600 行**、`.rs/.go/.py` **1100 行**）、函数 **150 行**（`.tsx/.jsx` **260 行**）、认知复杂度 **35**（`.tsx/.jsx` **55**） | 自动冻结 | 专门校准为只拦真正失控的巨无霸、绝不逼出透传多参数的 `*_helpers` / `*-parts` 碎片；超标时给出调用图 **`surgical split hint`**；自动豁免测试、DTO、Schema、迁移与 `/generated*/` 生成目录 |
+| **体积 & 认知复杂度** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.mts/.cts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（`.tsx/.jsx` **300 行**）、认知复杂度 **40**（`.tsx/.jsx` **65**） | 自动冻结 | 专门校准为只拦真正失控的巨无霸、绝不逼出透传多参数的 `*_helpers` / `*-parts` 碎片；超标时给出调用图 **`surgical split hint`**；自动豁免测试、DTO、Schema、迁移与 `/generated*/` 生成目录 |
 | **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
 
 ### 聚焦 4 大高频高确定性语言
@@ -92,7 +93,7 @@ codex plugin add ratchet@code-ratchet
 
 | 技术栈 | 开箱深度支持的规则 |
 | :--- | :--- |
-| **TypeScript / JavaScript / React / Tailwind / Tauri** | `deadExports`、`thinShim`、`ts-explicit-any`、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
+| **TypeScript / JavaScript / React / Tailwind / Tauri** | 完整覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`：`deadExports`、`thinShim`、`fragmentation`、`ts-explicit-any`、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
 | **Python** | 裸 `except:`、无错误码的裸 `# type: ignore`、`placeholder`、`duplicateCode` |
 | **Rust** | 生产代码 `.unwrap()`、`let _ = ...`、`todo!()`/`unimplemented!()`（遇到 `#[cfg(test)]` / `#[cfg(all(test, ...))]` 自动停手） |
 | **Go** | 业务包 `panic(`（豁免 `cmd/` 与 `_test.go`）、`placeholder`、`duplicateCode` |
