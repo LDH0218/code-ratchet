@@ -2,22 +2,27 @@ import path from 'node:path';
 import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
 
 export const DEFAULT_MAX_LINES = 800;
-export const DEFAULT_MAX_FN_LINES = 150;
+export const DEFAULT_MAX_FN_LINES = 180;
 
-// Tiered file-size caps by responsibility: catch true monoliths without forcing UI/backend fragmentation
+export const TS_ONLY_EXTS = ['.ts', '.tsx', '.mts', '.cts'];
+export const JS_TS_LOGIC_EXTS = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'];
+export const JS_TS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+export const TS_DECL_EXCLUDES = ['.d.ts', '.d.mts', '.d.cts'];
+
+// Cliff file-size caps by responsibility: catch true monoliths without forcing UI/backend fragmentation
 export const DEFAULT_TIER_MAX_LINES = {
-  '.tsx': 650, '.jsx': 650, '.vue': 650, '.svelte': 650,
-  '.ts': 600, '.js': 600, '.mjs': 600, '.cjs': 600, '.css': 600, '.scss': 600,
+  '.tsx': 750, '.jsx': 750, '.vue': 750, '.svelte': 750,
+  '.ts': 700, '.mts': 700, '.cts': 700, '.js': 700, '.mjs': 700, '.cjs': 700, '.css': 800, '.scss': 800,
   '.rs': 1100, '.go': 1100, '.py': 1100,
 };
 
 // Relaxed function & complexity caps for JSX/TSX components (JSX trees & conditional rendering naturally inflate metrics)
 export const DEFAULT_TIER_MAX_FN_LINES = {
-  '.tsx': 260, '.jsx': 260,
+  '.tsx': 300, '.jsx': 300,
 };
 
 export const DEFAULT_TIER_MAX_COMPLEXITY = {
-  '.tsx': 55, '.jsx': 55,
+  '.tsx': 65, '.jsx': 65,
 };
 
 // Tests, pure DTO/contract/schema definitions, migrations, and generated code/dirs are exempt from line/function caps
@@ -25,7 +30,7 @@ export const DEFAULT_SIZE_EXCLUDES = [
   '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.',
   '/tests/', '/Tests/', '/__tests__/',
   'dto.rs', 'dto.ts', 'dto.py', 'dto.go', 'contracts.ts', 'schema.ts', 'schema.rs', 'types.ts',
-  '.d.ts', '.gen.', '.pb.', '_generated.', '/generated*/', '/migrations/',
+  ...TS_DECL_EXCLUDES, '.gen.', '.pb.', '_generated.', '/generated*/', '/migrations/',
 ];
 
 const globRegexCache = new Map();

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseFileDirectives } from './contracts.mjs';
 import { formatDeadExportAndShimWarnings } from './dead-exports.mjs';
+import { formatFragmentationWarnings } from './fragmentation.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { formatDuplicateWarnings } from './slop.mjs';
 
@@ -298,6 +299,10 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
       }
     }
   }
-  warnings.push(...formatDeadExportAndShimWarnings(m, config), ...formatDuplicateWarnings(m, config));
+  warnings.push(
+    ...formatDeadExportAndShimWarnings(m, config),
+    ...formatDuplicateWarnings(m, config),
+    ...formatFragmentationWarnings(m, config)
+  );
   return warnings;
 }

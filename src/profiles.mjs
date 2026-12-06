@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeContractError } from './contracts.mjs';
-import { DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES } from './rules.mjs';
+import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './fragmentation.mjs';
+import {
+  DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES,
+  JS_TS_EXTS, JS_TS_LOGIC_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
+} from './rules.mjs';
 
 export const LEGACY_RUST_SILENT_DISCARD_PATTERN = '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)';
 export const RUST_SILENT_DISCARD_PATTERN =
@@ -62,8 +66,8 @@ function buildWebAndRustPatterns(ctx) {
       id: 'ts-explicit-any',
       description: 'Disallow new explicit any annotations',
       roots,
-      extensions: ['.ts', '.tsx'],
-      exclude: ['.d.ts'],
+      extensions: [...TS_ONLY_EXTS],
+      exclude: [...TS_DECL_EXCLUDES],
       pattern: '(?::\\s*any\\b|\\bas\\s+any\\b)',
       budget: {},
     });
@@ -76,7 +80,7 @@ function buildWebAndRustPatterns(ctx) {
       id: 'ts-empty-catch',
       description: 'Disallow empty catch blocks or silent Promise catch handlers',
       roots,
-      extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
+      extensions: [...JS_TS_EXTS],
       exclude: ['.test.', '.spec.', '__tests__/', 'tests/'],
       pattern: emptyCatchPattern,
       budget: {},
@@ -150,8 +154,8 @@ function buildBackendPatterns(ctx, maxLineChars) {
     id: 'long-line',
     description: `Disallow overly long lines (> ${maxLineChars} chars) in logic files (excludes JSX/TSX templates)`,
     roots: effectiveSizeRoots,
-    extensions: ['.ts', '.js', '.mjs', '.cjs', '.rs', '.go', '.py'],
-    exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '.test.', '.spec.', '.d.ts', '.gen.'],
+    extensions: [...JS_TS_LOGIC_EXTS, '.rs', '.go', '.py'],
+    exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '.test.', '.spec.', ...TS_DECL_EXCLUDES, '.gen.'],
     stopAtPattern: '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)',
     skipCommentLines: true,
     pattern: `^.{${maxLineChars + 1},}$`,
@@ -187,7 +191,7 @@ export function detectProjectProfileWithDeps(root, deps) {
   const allFiles = walkSourceFiles(root, roots, DEFAULT_SOURCE_EXTS);
   const hasTailwind = Boolean(allDeps.tailwindcss || allDeps['@tailwindcss/vite'] || allDeps['@tailwindcss/postcss']);
   const hasTs =
-    fs.existsSync(path.join(root, 'tsconfig.json')) || Boolean(allDeps.typescript) || hasAnyExt(allFiles, ['.ts', '.tsx']);
+    fs.existsSync(path.join(root, 'tsconfig.json')) || Boolean(allDeps.typescript) || hasAnyExt(allFiles, TS_ONLY_EXTS);
   const hasJsOrTs = hasTs || hasAnyExt(allFiles, ['.js', '.jsx', '.mjs', '.cjs']);
   const tauriLibPath = path.join(root, 'src-tauri', 'src', 'lib.rs');
   const hasTauri =
@@ -262,6 +266,14 @@ export function detectProjectProfileWithDeps(root, deps) {
         : {}),
       placeholder: { enabled: true, exclude: [], baseline: {} },
       duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
+      fragmentation: {
+        mode: 'error',
+        maxParams: DEFAULT_MAX_PARAMS,
+        maxProps: DEFAULT_MAX_PROPS,
+        companionWarn: true,
+        exclude: [],
+        baseline: {},
+      },
       nestedButton: hasMarkup,
       ...(hasTauri
         ? { tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', srcRoot: 'src', contractsFile: 'src/lib/contracts.ts' } }

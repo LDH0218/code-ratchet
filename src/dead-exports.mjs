@@ -2,12 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { stripCodeByLine } from './lexer.mjs';
-import { matchesPathPattern } from './rules.mjs';
+import { JS_TS_EXTS, matchesPathPattern } from './rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
 
-const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx']);
 const REF_CORPUS_EXTS = new Set([
-  '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.vue', '.svelte', '.astro', '.mdx',
+  ...JS_TS_EXTS, '.vue', '.svelte', '.astro', '.mdx',
 ]);
 
 const DEFAULT_FRAMEWORK_ENTRY_STEMS = new Set([
@@ -385,7 +384,7 @@ function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache) {
 
 function scanDeadExportTargets(root, deadCfg, options, cache) {
   const { walkSourceFiles, relPath, isSizeExemptPath, deadExportFilterSet, allRoots, ignore, sizeExclude } = options;
-  const targetFiles = walkSourceFiles(root, deadCfg.roots ?? allRoots, [...JS_TS_EXTS], ignore, deadExportFilterSet).filter(
+  const targetFiles = walkSourceFiles(root, deadCfg.roots ?? allRoots, JS_TS_EXTS, ignore, deadExportFilterSet).filter(
     file => !isDeadExportExemptPath(relPath(root, file), sizeExclude, isSizeExemptPath, deadCfg.exclude)
   );
 
@@ -419,7 +418,7 @@ export function measureDeadExportsAndShims(root, config, options) {
   const skipShim = shimCfg.mode === 'off' || (options.skipWarnings && shimCfg.mode === 'warn');
   if (!skipShim) {
     const shimFilter = options.filterRelSet ?? options.deadExportFilterSet;
-    const shimFiles = options.walkSourceFiles(root, allRoots, [...JS_TS_EXTS], ignore, shimFilter).filter(
+    const shimFiles = options.walkSourceFiles(root, allRoots, JS_TS_EXTS, ignore, shimFilter).filter(
       file => !isThinShimExemptPath(options.relPath(root, file), sizeExclude, options.isSizeExemptPath, shimCfg.exclude)
     );
     for (const file of shimFiles) {

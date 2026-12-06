@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { scanLinesLex } from './lexer.mjs';
-import { matchesPathPattern } from './rules.mjs';
+import { JS_TS_EXTS, matchesPathPattern } from './rules.mjs';
 import { resolveGitDir } from './stats.mjs';
 
-const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx']);
+const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
 const DEFAULT_DUP_MIN_LINES = 10;
 const DEFAULT_DUP_MIN_BODY_LINES = 8;
 const DEFAULT_DUP_MIN_TOKENS = 40;
@@ -78,14 +78,14 @@ function detectCodePlaceholderOnLine(raw, code, ext) {
   if (ext === '.rs') return RUST_TODO_RE.test(code) ? 'rust-todo-macro' : null;
   if (ext === '.go') return GO_TODO_PANIC_RE.test(raw) && /\bpanic\s*\(/.test(code) ? 'go-todo-panic' : null;
   if (ext === '.py') return PY_TODO_RAISE_RE.test(raw) && /\braise\b/.test(code) ? 'py-todo-raise' : null;
-  if (JS_TS_EXTS.has(ext) && PLACEHOLDER_THROW_RE.test(raw) && /\bthrow\b/.test(code)) {
+  if (JS_TS_EXT_SET.has(ext) && PLACEHOLDER_THROW_RE.test(raw) && /\bthrow\b/.test(code)) {
     return 'js-todo-throw';
   }
   return null;
 }
 
 function isEmptyExportedStub(codeLines, fn, ext, directives) {
-  if (!JS_TS_EXTS.has(ext) || NOOP_NAME_RE.test(fn.name)) return false;
+  if (!JS_TS_EXT_SET.has(ext) || NOOP_NAME_RE.test(fn.name)) return false;
   if (isLineIgnoredByDirective(directives, fn.startLine, 'placeholder')) return false;
   if (isLineIgnoredByDirective(directives, fn.startLine - 1, 'placeholder')) return false;
   const firstTrim = (codeLines[fn.startLine - 1] ?? '').trim();

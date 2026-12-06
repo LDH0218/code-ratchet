@@ -260,9 +260,9 @@ test('detectHarness handles explicit overrides and payload signatures without ge
 
 test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slash commands work end-to-end', async () => {
   await withTempDir(async root => {
-    // 1. Tiered caps: UI 650, TS 600, Rust/Go/Py 1100
-    assert.equal(defaultCapForFile('src/features/App.tsx'), 650);
-    assert.equal(defaultCapForFile('src/lib/store.ts'), 600);
+    // 1. Cliff tiered caps: UI 750, TS 700, Rust/Go/Py 1100
+    assert.equal(defaultCapForFile('src/features/App.tsx'), 750);
+    assert.equal(defaultCapForFile('src/lib/store.ts'), 700);
     assert.equal(defaultCapForFile('src-tauri/src/engine.rs'), 1100);
 
     // 2. DTO, contracts, schema, generated, and frontend test files are auto-exempt
@@ -272,14 +272,14 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     assert.equal(isSizeExemptPath('api/service.pb.go'), true);
     assert.equal(isSizeExemptPath('src/features/chat.tsx'), false);
 
-    // 3. Function-size ratchet blocks newly added >160-line mega-functions
+    // 3. Function-size ratchet blocks newly added >180-line mega-functions
     fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src', 'svc.ts'), 'export function small() {\n  return 1;\n}\n');
     initConfig(root);
     assert.equal(runCheck(root).ok, true);
 
-    const megaBody = Array.from({ length: 170 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const megaBody = Array.from({ length: 186 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     fs.writeFileSync(path.join(root, 'src', 'svc.ts'), `function megaFn() {\n${megaBody}\n  return v0;\n}\n`);
     const res = runCheck(root);
     assert.equal(res.ok, false);
@@ -288,7 +288,7 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     // Function-level escape hatch allows intentional cohesive function
     fs.writeFileSync(
       path.join(root, 'src', 'svc.ts'),
-      `// ratchet-max-fn-lines: 200\nfunction megaFn() {\n${megaBody}\n  return v0;\n}\n`
+      `// ratchet-max-fn-lines: 220\nfunction megaFn() {\n${megaBody}\n  return v0;\n}\n`
     );
     assert.equal(runCheck(root).ok, true);
     assert.equal(scanFunctions('def py_fn():\n  a = 1\n  return a\n', '.py')[0].lines, 3);
@@ -487,11 +487,11 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
       )
     );
 
-    // Project B: legacy TS/React project with 680-line .tsx (under old flat 800 cap, over new 650 .tsx tier cap) and empty catch
+    // Project B: legacy TS/React project with 770-line .tsx (under old flat 800 cap, over new 750 .tsx tier cap) and empty catch
     const projB = path.join(workspace, 'proj-b');
     fs.mkdirSync(path.join(projB, 'src'), { recursive: true });
     fs.writeFileSync(path.join(projB, 'tsconfig.json'), '{}');
-    const tsxLines = Array.from({ length: 680 }, (_, i) => `export const v${i} = ${i};`).join('\n');
+    const tsxLines = Array.from({ length: 770 }, (_, i) => `export const v${i} = ${i};`).join('\n');
     fs.writeFileSync(
       path.join(projB, 'src', 'View.tsx'),
       `${tsxLines}\nexport function swallow(p: Promise<void>) { p.catch(() => {}); }\n`
@@ -550,9 +550,9 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
     assert.equal(cfgA.patterns.find(p => p.id === 'long-line').budget['src/lib.rs'], 1);
     assert.equal(runCheck(projA).ok, true);
 
-    // Verify Project B froze 682-line View.tsx under new .tsx=650 tier cap AND froze ts-empty-catch=1 so check passes 100%!
+    // Verify Project B froze 772-line View.tsx under new .tsx=750 tier cap AND froze ts-empty-catch=1 so check passes 100%!
     const cfgB = JSON.parse(fs.readFileSync(path.join(projB, '.ratchet.json'), 'utf8'));
-    assert.equal(cfgB.fileSize.maxLines['src/View.tsx'], 682);
+    assert.equal(cfgB.fileSize.maxLines['src/View.tsx'], 772);
     assert.equal(cfgB.patterns.find(p => p.id === 'ts-empty-catch').budget['src/View.tsx'], 1);
     assert.equal(runCheck(projB).ok, true);
 
@@ -699,14 +699,14 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     execSync('git add .', { cwd: repo, stdio: 'ignore' });
     execSync('git -c user.name="t" -c user.email="t@t" commit -m "baseline"', { cwd: repo, stdio: 'ignore' });
 
-    // 1. Yellow-zone warning at >=90% of 600-line .ts cap (552 lines)
-    const yellowBody = Array.from({ length: 551 }, (_, i) => `const c${i} = ${i};`).join('\n');
+    // 1. Yellow-zone warning at >=90% of 700-line .ts cap (640 lines)
+    const yellowBody = Array.from({ length: 639 }, (_, i) => `const c${i} = ${i};`).join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'warn.ts'), `${yellowBody}\n`);
     const yellowCheck = runCheck(repo);
     assert.equal(yellowCheck.ok, true);
-    assert.ok(yellowCheck.warnings.some(w => w.includes('[yellow-zone] src/warn.ts: 552/600')));
+    assert.ok(yellowCheck.warnings.some(w => w.includes('[yellow-zone] src/warn.ts: 640/700')));
 
-    // 2. Synthetic 635-line monolith with a cohesive 3-fn invoice cluster + 140-line phased mega-function
+    // 2. Synthetic 740-line monolith with a cohesive 3-fn invoice cluster + 190-line phased mega-function
     const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
     const invoiceCluster = [
       'function formatInvoiceRow(n: number) {',
@@ -728,17 +728,17 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     const megaPipeline = [
       'export function settleOrderPipeline(step: string) {',
       '  // 1. Validate cart payload',
-      mkLines('val', 55),
+      mkLines('val', 62),
       '  // 2. Reserve warehouse stock',
-      mkLines('res', 55),
+      mkLines('res', 62),
       '  // 3. Dispatch payment capture',
-      mkLines('pay', 55),
+      mkLines('pay', 62),
       '  return step;',
       '}',
     ].join('\n');
 
-    const fillerFns = Array.from({ length: 8 }, (_, idx) =>
-      `export function miscTask${idx}() {\n${mkLines(`m${idx}`, 46)}\n  return ${idx};\n}`
+    const fillerFns = Array.from({ length: 9 }, (_, idx) =>
+      `export function miscTask${idx}() {\n${mkLines(`m${idx}`, 48)}\n  return ${idx};\n}`
     ).join('\n');
 
     fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), `${invoiceCluster}\n${megaPipeline}\n${fillerFns}\n`);

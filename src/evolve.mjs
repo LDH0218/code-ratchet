@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
-import { makeContractError, reconcileBudgets } from './contracts.mjs';
+import { makeContractError } from './contracts.mjs';
 import { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN } from './profiles.mjs';
-import { DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES } from './rules.mjs';
+import { reconcileBudgets } from './reconcile.mjs';
+import {
+  DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, TS_DECL_EXCLUDES,
+} from './rules.mjs';
 import { measureDirectiveBudget } from './surgery.mjs';
 
 function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields) {
@@ -36,7 +39,14 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
     config.duplicateCode = structuredClone(detected.duplicateCode);
     upgradedFields.push('duplicateCode');
   }
-  return { addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder, addedDuplicateCode };
+  const addedFragmentation = Boolean(detected.fragmentation && config.fragmentation === undefined);
+  if (addedFragmentation) {
+    config.fragmentation = structuredClone(detected.fragmentation);
+    upgradedFields.push('fragmentation');
+  }
+  return {
+    addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder, addedDuplicateCode, addedFragmentation,
+  };
 }
 
 function upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields) {
@@ -99,6 +109,77 @@ function upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedField
   }
 }
 
+function upgradeGen9CliffWatermarks(config, prevEngineGen, deps, upgradedFields) {
+  if (prevEngineGen >= 9) return;
+  const tiers = config.fileSize?.tierMaxLines;
+  const uiChanged = bumpExactTierValues(tiers, 650, 750, ['.tsx', '.jsx', '.vue', '.svelte']);
+  const jsChanged = bumpExactTierValues(tiers, 600, 700, ['.ts', '.js', '.mjs', '.cjs']);
+  const cssChanged = bumpExactTierValues(tiers, 600, 800, ['.css', '.scss']);
+  if (uiChanged || jsChanged || cssChanged) upgradedFields.push('fileSize.tierMaxLines');
+
+  if (config.functionSize?.defaultMaxLines === 150) {
+    config.functionSize.defaultMaxLines = deps.DEFAULT_MAX_FN_LINES;
+    upgradedFields.push('functionSize.defaultMaxLines');
+  }
+  if (bumpExactTierValues(config.functionSize?.tierMaxLines, 260, 300, ['.tsx', '.jsx'])) {
+    upgradedFields.push('functionSize.tierMaxLines');
+  }
+  if (config.complexity?.defaultMaxScore === 35) {
+    config.complexity.defaultMaxScore = deps.DEFAULT_MAX_COMPLEXITY;
+    upgradedFields.push('complexity.defaultMaxScore');
+  }
+  if (bumpExactTierValues(config.complexity?.tierMaxScores, 55, 65, ['.tsx', '.jsx'])) {
+    upgradedFields.push('complexity.tierMaxScores');
+  }
+}
+
+function appendMissingUnique(list, triggers, extras) {
+  if (!Array.isArray(list) || !triggers.some(t => list.includes(t))) return false;
+  let changed = false;
+  for (const item of extras) {
+    if (!list.includes(item)) {
+      list.push(item);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function upgradeGen10MtsCtsSupport(config, prevEngineGen, upgradedFields) {
+  if (prevEngineGen >= 10) return false;
+  if (appendMissingUnique(config.extensions, ['.ts', '.mjs', '.js'], ['.mts', '.cts'])) {
+    upgradedFields.push('extensions');
+  }
+  const tiers = config.fileSize?.tierMaxLines;
+  if (tiers && typeof tiers['.ts'] === 'number') {
+    let tierChanged = false;
+    for (const ext of ['.mts', '.cts']) {
+      if (tiers[ext] === undefined) {
+        tiers[ext] = tiers['.ts'];
+        tierChanged = true;
+      }
+    }
+    if (tierChanged) upgradedFields.push('fileSize.tierMaxLines');
+  }
+  if (appendMissingUnique(config.fileSize?.exclude, ['.d.ts'], TS_DECL_EXCLUDES)) {
+    upgradedFields.push('fileSize.exclude');
+  }
+  let patChanged = false;
+  for (const rule of Array.isArray(config.patterns) ? config.patterns : []) {
+    if (rule.id === 'ts-explicit-any') {
+      patChanged = appendMissingUnique(rule.extensions, ['.ts'], ['.mts', '.cts']) || patChanged;
+      patChanged = appendMissingUnique(rule.exclude, ['.d.ts'], TS_DECL_EXCLUDES) || patChanged;
+    } else if (rule.id === 'ts-empty-catch') {
+      patChanged = appendMissingUnique(rule.extensions, ['.ts', '.mjs'], ['.mts', '.cts']) || patChanged;
+    } else if (rule.id === 'long-line') {
+      patChanged = appendMissingUnique(rule.extensions, ['.ts', '.mjs'], ['.mts', '.cts']) || patChanged;
+      patChanged = appendMissingUnique(rule.exclude, ['.d.ts'], TS_DECL_EXCLUDES) || patChanged;
+    }
+  }
+  if (patChanged) upgradedFields.push('patterns.mts-cts');
+  return true;
+}
+
 function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   const prevEngineGen = config.engineGen ?? 1;
   if (prevEngineGen < deps.CURRENT_ENGINE_GEN) {
@@ -148,10 +229,12 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
 
   upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields);
   upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedFields);
+  upgradeGen9CliffWatermarks(config, prevEngineGen, deps, upgradedFields);
+  const freezeNewMtsCts = upgradeGen10MtsCtsSupport(config, prevEngineGen, upgradedFields);
   const slopFlags = upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields);
   return {
     prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize,
-    loweredFnDefaultCap, oldFnDefaultCap, addedComplexity, ...slopFlags,
+    loweredFnDefaultCap, oldFnDefaultCap, addedComplexity, freezeNewMtsCts, ...slopFlags,
   };
 }
 
@@ -220,6 +303,8 @@ function computeUpgradedConfig(root, config, options, deps) {
       addedThinShim: flags.addedThinShim,
       addedPlaceholder: flags.addedPlaceholder,
       addedDuplicateCode: flags.addedDuplicateCode,
+      addedFragmentation: flags.addedFragmentation,
+      freezeNewMtsCts: flags.freezeNewMtsCts,
       newlyAddedRuleIds,
       refreshDirectiveBudget,
     },

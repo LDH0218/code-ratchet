@@ -236,8 +236,8 @@ test('Contract 2: single-source directive parser blocks string/template spoofing
     );
     assert.equal(runCheck(root).ok, false, 'Multiline template + inline string spoof must not bypass check');
 
-    // Attack 3: string spoofing ratchet-max-fn-lines above mega function (>160 default cap)
-    const mega = Array.from({ length: 170 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    // Attack 3: string spoofing ratchet-max-fn-lines above mega function (>180 default cap)
+    const mega = Array.from({ length: 188 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     fs.writeFileSync(
       path.join(root, 'src', 'a.ts'),
       `const fake = "ratchet-max-fn-lines: 999";\nexport function mega() {\n${mega}\n  return v0;\n}\n`
@@ -547,8 +547,9 @@ test('Contract 6: cognitive complexity scoring, anti-fragmentation, anti-gaming,
     '          if (o.amount > 0) {',
     '            for (const item of o.items) {',
     '              if (item.valid) {',
-    '                if (item.qty > 1) { console.log(item); }',
-    '                else if (item.retry) { console.log(item.id); }',
+    '                if (item.qty > 1) {',
+    '                  if (item.discount > 0 && item.taxable) { console.log(item); }',
+    '                } else if (item.retry) { console.log(item.id); }',
     '              }',
     '            }',
     '          }',
@@ -601,7 +602,7 @@ test('Contract 6: cognitive complexity scoring, anti-fragmentation, anti-gaming,
   const pyScore = measureFunctionComplexity(pyNestedSrc, { startLine: 1, lines: pyNestedSrc.split('\n').length }, '.py');
 
   assert.ok(flatScore.score <= 2, `Flat 25-case switch must stay low (got ${flatScore.score})`);
-  assert.ok(deepScore.score > 35 && deepScore.maxNesting >= 6, `Deep nesting must exceed 35 (got ${JSON.stringify(deepScore)})`);
+  assert.ok(deepScore.score > 40 && deepScore.maxNesting >= 6, `Deep nesting must exceed 40 (got ${JSON.stringify(deepScore)})`);
   assert.ok(cleanScore.score < deepScore.score / 2, `Early-return version (${cleanScore.score}) must score far lower than nested (${deepScore.score})`);
   assert.equal(noiseScore.score, 0, 'Comments, strings, and nested object literals must score 0');
   assert.ok(pyScore.score >= 10 && pyScore.maxNesting >= 4, `Python nesting must be scored (got ${JSON.stringify(pyScore)})`);
@@ -1202,14 +1203,14 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
   });
 });
 
-test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default strictness (150L/strict), gen-6/8 upgrade, and restrained Stop hook', () => {
-  assert.equal(DEFAULT_MAX_FN_LINES, 150);
+test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff caps (180L/strict), gen-6/9 upgrade, and restrained Stop hook', () => {
+  assert.equal(DEFAULT_MAX_FN_LINES, 180);
   assert.equal(DEBT_TIER_META.P0.roi, 'highest');
   assert.equal(DEBT_TIER_META.P3.roi, 'low');
 
   const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
 
-  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 150 freezes legacy without breaking, blocks new regressions
+  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 180 releases 155L fn, freezes dead export, blocks >180L regressions
   withTempDir(repo => {
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -1235,13 +1236,13 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
     const up = upgradeConfig(repo);
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.deadExports.mode, 'strict');
-    assert.equal(up.config.functionSize.defaultMaxLines, 150);
+    assert.equal(up.config.functionSize.defaultMaxLines, 180);
     assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['localOnlyLegacy']);
-    assert.ok(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'] >= 154);
+    assert.deepEqual(up.config.functionSize.maxLines, {});
     assert.equal(runCheck(repo).ok, true, 'upgraded legacy repo must pass without breaking');
 
-    // Newly added 155-line function is blocked under new 150L default
-    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 154)}\n  return n_0;\n}\n`);
+    // Newly added 186-line function is blocked under new 180L cliff default
+    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 184)}\n  return n_0;\n}\n`);
     fs.appendFileSync(path.join(repo, 'src', 'main.ts'), "import { tooLongNew } from './fresh';\ntooLongNew();\n");
     const blocked = runCheck(repo);
     assert.equal(blocked.ok, false);
@@ -1318,18 +1319,18 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
     const oversizedPhasedFn = [
       'export function oversizedPipeline(step: string) {',
       '  // 1. Validate request payload',
-      mkLines('val', 55),
+      mkLines('val', 64),
       '  // 2. Persist state ledger',
-      mkLines('per', 55),
+      mkLines('per', 64),
       '  // 3. Emit audit event',
-      mkLines('aud', 55),
+      mkLines('aud', 64),
       '  return step;',
       '}',
     ].join('\n');
-    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 139)}\n  return yf_0;\n}\n`;
+    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 166)}\n  return yf_0;\n}\n`;
     fs.writeFileSync(path.join(repo, 'src', 'p2.ts'), `${deeplyNested}\n${oversizedPhasedFn}\n${yellowFn}`);
 
-    // P3: oversized code monolith (>600L with cohesive cluster -> surgical split hint) + large stylesheet (>600L)
+    // P3: oversized code monolith (>700L with cohesive cluster -> surgical split hint) + large stylesheet (>800L)
     const invoiceCluster = [
       'function formatInvoiceRow(n: number) {', mkLines('row', 28), '  return String(n);', '}',
       'function calculateInvoiceTax(n: number) {', mkLines('tax', 28), '  return n * 2;', '}',
@@ -1340,13 +1341,13 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
       '  return a + String(b);',
       '}',
     ].join('\n');
-    const fillerFns = Array.from({ length: 11 }, (_, idx) =>
+    const fillerFns = Array.from({ length: 13 }, (_, idx) =>
       `export function miscTask${idx}() {\n${mkLines(`m${idx}`, 48)}\n  return ${idx};\n}`
     ).join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'monolith.ts'), `${invoiceCluster}\n${fillerFns}\n`);
     fs.writeFileSync(
       path.join(repo, 'src', 'theme.css'),
-      Array.from({ length: 630 }, (_, i) => `.tok-${i} { color: #111; }`).join('\n')
+      Array.from({ length: 830 }, (_, i) => `.tok-${i} { color: #111; }`).join('\n')
     );
 
     // Entrypoint referencing non-dead symbols so dead-export classification is crisp
@@ -1364,7 +1365,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, default 
 
     const { config } = initConfig(repo);
     assert.equal(config.deadExports.mode, 'strict');
-    assert.equal(config.functionSize.defaultMaxLines, 150);
+    assert.equal(config.functionSize.defaultMaxLines, 180);
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'freeze'], { cwd: repo, stdio: 'ignore' });
 
@@ -1453,11 +1454,11 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
   }
 
   // 2. Tiered fn/complexity caps & Crash Early config validation
-  assert.equal(defaultFnCapForFile('src/App.tsx'), 260);
-  assert.equal(defaultFnCapForFile('src/App.jsx'), 260);
-  assert.equal(defaultFnCapForFile('src/engine.ts'), 150);
-  assert.equal(defaultComplexityCapForFile('src/App.tsx'), 55);
-  assert.equal(defaultComplexityCapForFile('src/engine.ts'), 35);
+  assert.equal(defaultFnCapForFile('src/App.tsx'), 300);
+  assert.equal(defaultFnCapForFile('src/App.jsx'), 300);
+  assert.equal(defaultFnCapForFile('src/engine.ts'), 180);
+  assert.equal(defaultComplexityCapForFile('src/App.tsx'), 65);
+  assert.equal(defaultComplexityCapForFile('src/engine.ts'), 40);
   assert.throws(
     () => parseRatchetConfig({ version: 1, functionSize: { tierMaxLines: { '.tsx': 0 } } }),
     err => err.code === 'VALIDATION_ERROR'
@@ -1520,10 +1521,10 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
     assert.equal(okRes.ok, true, `Expected clean pass for realistic TSX/shadcn/generated*, got: ${okRes.errors.join('\n')}`);
     assert.ok(!okRes.warnings.some(w => w.includes('PracticeApp')), '180L TSX fn must not trigger 120L yellow-zone warning');
 
-    // Oversized >260L TSX component IS still blocked, and logic .ts long-line IS still blocked
+    // Oversized >300L TSX component IS still blocked, and logic .ts long-line IS still blocked
     fs.writeFileSync(
       path.join(repo, 'src', 'PracticeApp.tsx'),
-      `export function PracticeApp() {\n${mkLines('huge', 265)}\n  return <div />;\n}\n`
+      `export function PracticeApp() {\n${mkLines('huge', 305)}\n  return <div />;\n}\n`
     );
     fs.writeFileSync(path.join(repo, 'src', 'logic.ts'), `export const packed = "${'x'.repeat(175)}";\n`);
     fs.appendFileSync(path.join(repo, 'src', 'index.ts'), "export { packed } from './logic';\n");
@@ -1566,12 +1567,14 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
 
     const up = upgradeConfig(repo);
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 650);
+    assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 750);
+    assert.equal(up.config.fileSize.tierMaxLines['.ts'], 700);
     assert.equal(up.config.fileSize.tierMaxLines['.py'], 1100);
-    assert.equal(up.config.functionSize.defaultMaxLines, 150);
-    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 260);
-    assert.equal(up.config.complexity.defaultMaxScore, 35);
-    assert.equal(up.config.complexity.tierMaxScores['.tsx'], 55);
+    assert.equal(up.config.functionSize.defaultMaxLines, 180);
+    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 300);
+    assert.equal(up.config.complexity.defaultMaxScore, 40);
+    assert.equal(up.config.complexity.tierMaxScores['.tsx'], 65);
+    assert.equal(up.config.fragmentation.mode, 'error');
     assert.ok(up.config.fileSize.exclude.includes('/generated*/'));
     const longRule = up.config.patterns.find(p => p.id === 'long-line');
     assert.ok(!longRule.extensions.includes('.tsx'));
@@ -1619,7 +1622,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
 
-    // Create a 598-line file (just under 600L .ts cap) with a cohesive extractable cluster so surgical split hint triggers
+    // Create a ~695-line file (just under 700L .ts cap) with a cohesive extractable cluster so surgical split hint triggers
     const cluster = [
       'function formatInvoiceRow(n: number) {', mkLines('row', 28), '  return String(n);', '}',
       'function calculateInvoiceTax(n: number) {', mkLines('tax', 28), '  return n * 2;', '}',
@@ -1627,7 +1630,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
       '  return formatInvoiceRow(n) + String(calculateInvoiceTax(n));',
       '}',
     ].join('\n');
-    const filler = Array.from({ length: 10 }, (_, idx) =>
+    const filler = Array.from({ length: 12 }, (_, idx) =>
       `export function task${idx}() {\n${mkLines(`t${idx}`, 49)}\n  return ${idx};\n}`
     ).join('\n');
     const fullSrc = `${cluster}\n${filler}\n// MARKER_A\nexport const tail = 1;\n`;
@@ -1636,7 +1639,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
     fs.writeFileSync(path.join(repo, 'src', 'small.ts'), '// ratchet-ignore:ts-empty-catch\ntry {} catch (e) {}\nexport const x = 1;\n');
     initConfig(repo);
     const bigLines = fullSrc.split('\n').length;
-    assert.ok(bigLines >= 580 && bigLines <= 600, `expected ~595 lines, got ${bigLines}`);
+    assert.ok(bigLines >= 680 && bigLines <= 700, `expected ~695 lines, got ${bigLines}`);
 
     // 1. Antigravity edit_file: delete/shrink (delta < 0) -> ALLOW
     const agShrink = evaluatePreEditResult(JSON.stringify({
@@ -1693,7 +1696,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
       cwd: repo,
       hook_event_name: 'PreToolUse',
       tool_name: 'Write',
-      tool_input: { file_path: path.join(repo, 'src', 'huge-new.ts'), content: Array.from({ length: 615 }, (_, i) => `const v${i} = ${i};`).join('\n') },
+      tool_input: { file_path: path.join(repo, 'src', 'huge-new.ts'), content: Array.from({ length: 715 }, (_, i) => `const v${i} = ${i};`).join('\n') },
     }), { harness: 'claude' });
     const claudeDenyObj = JSON.parse(claudeDenySize.stdout);
     assert.equal(claudeDenyObj.hookSpecificOutput.permissionDecision, 'deny');
@@ -1832,5 +1835,222 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
 
     const statusOut = execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only'], { encoding: 'utf8' });
     assert.match(statusOut, /2 Pre-edit \(1 blocked, 1 ask\)/);
+  });
+});
+
+test('Contract 13: anti-fragmentation counter-metrics (prop/param bloat + single-caller companion splits) and 30d git-churn debt ranking', () => {
+  // 1. Config Crash Early on invalid fragmentation section
+  for (const bad of [
+    { fragmentation: 'bogus' },
+    { fragmentation: { mode: 'strict' } },
+    { fragmentation: { maxParams: 0 } },
+    { fragmentation: { maxProps: -1 } },
+    { fragmentation: { companionWarn: 'yes' } },
+  ]) {
+    assert.throws(() => parseRatchetConfig(bad), err => err?.code === 'VALIDATION_ERROR');
+  }
+
+  // 2. Signature bloat blocks >12 destructured props & >7 positional params (exempting receivers & constructors), and flags single-caller companion splits
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { ParentView } from './contacts';\n");
+    fs.writeFileSync(path.join(repo, 'src', 'contacts.tsx'), 'export function ParentView() { return <div />; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'workspace.rs'), 'pub fn init() {}\n');
+    initConfig(repo);
+
+    // 2a. Valid Rust method with &mut self + 7 params (=7 effective) & constructor with 9 params -> allowed
+    fs.writeFileSync(
+      path.join(repo, 'src', 'workspace.rs'),
+      [
+        'pub struct Repo;',
+        'impl Repo {',
+        '  pub fn new(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> Self { Self }',
+        '  pub fn update(&mut self, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32) -> i32 { a + b + c + d + e + f + g }',
+        '}',
+      ].join('\n')
+    );
+    assert.equal(runCheck(repo).ok, true, 'receiver + 7 params and Rust new() constructor must not false-positive');
+
+    // 2b. Forced companion split with 14 destructured props & single caller -> hard error + companion-split warning + P1 debt
+    const props14 = Array.from({ length: 14 }, (_, i) => `p${i}`).join(', ');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'contacts-sections.tsx'),
+      `export function SidebarSectionChats({ ${props14} }: any) {\n  return <div>{p0}</div>;\n}\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'contacts.tsx'),
+      "import { SidebarSectionChats } from './contacts-sections';\nexport function ParentView() { return <SidebarSectionChats />; }\n"
+    );
+    // Forced Rust helper with 8 positional params + single caller
+    fs.writeFileSync(
+      path.join(repo, 'src', 'workspace_helpers.rs'),
+      'pub fn apply_bot_scalar_updates(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 { a + h }\n'
+    );
+    fs.appendFileSync(path.join(repo, 'src', 'workspace.rs'), '\npub fn call_helper() -> i32 { apply_bot_scalar_updates(1,2,3,4,5,6,7,8) }\n');
+
+    const bad = runCheck(repo);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.errors.some(e => e.includes('[fragmentation]') && e.includes('SidebarSectionChats') && e.includes('14 props')));
+    assert.ok(bad.errors.some(e => e.includes('[fragmentation]') && e.includes('apply_bot_scalar_updates') && e.includes('8 params')));
+    assert.ok(bad.warnings.some(w => w.includes('[fragmentation-warn]') && w.includes('contacts-sections.tsx')));
+    assert.ok(bad.warnings.some(w => w.includes('[fragmentation-warn]') && w.includes('workspace_helpers.rs')));
+
+    // Inline escape hatch ratchet-ignore:fragmentation works when explicitly needed
+    fs.writeFileSync(
+      path.join(repo, 'src', 'workspace_helpers.rs'),
+      '// ratchet-ignore:fragmentation\npub fn apply_bot_scalar_updates(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 { a + h }\n'
+    );
+    const afterIgnore = runCheck(repo);
+    assert.ok(!afterIgnore.errors.some(e => e.includes('apply_bot_scalar_updates')));
+
+    // Shared companion file referenced by >=2 files must NOT trigger single-caller companion warning
+    fs.writeFileSync(path.join(repo, 'src', 'other.tsx'), "import { SidebarSectionChats } from './contacts-sections';\nexport const x = SidebarSectionChats;\n");
+    const sharedRes = runCheck(repo);
+    assert.ok(!sharedRes.warnings.some(w => w.includes('contacts-sections.tsx')), 'multi-caller module must not trigger single-caller split warning');
+  });
+
+  // 3. Git churn ranking: HOT file ranks ahead of larger COLD file in P3 debt report with explicit COLD keep-exempt guidance
+  withTempDir(repo => {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const mkBody = (prefix, n) => Array.from({ length: n }, (_, i) => `const ${prefix}_${i} = ${i};`).join('\n');
+    // coldBig is larger (780L) but touched only once; hotMid is smaller (725L) but edited 5 times in last 30 days
+    fs.writeFileSync(path.join(repo, 'src', 'coldBig.ts'), `${mkBody('c', 778)}\nexport const cold = c_0;\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'hotMid.ts'), `${mkBody('h', 723)}\nexport const hot = h_0;\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { cold } from './coldBig';\nexport { hot } from './hotMid';\n");
+    initConfig(repo);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    for (let i = 1; i <= 4; i++) {
+      fs.writeFileSync(path.join(repo, 'src', 'hotMid.ts'), `${mkBody('h', 723)}\nexport const hot = h_0 + ${i};\n`);
+      execFileSync('git', ['add', 'src/hotMid.ts'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', `churn ${i}`], { cwd: repo, stdio: 'ignore' });
+    }
+
+    const debt = analyzeDebt(repo);
+    assert.equal(debt.churn.available, true);
+    const p3 = debt.tiers.P3.items;
+    assert.equal(p3.length, 2);
+    assert.equal(p3[0].file, 'src/hotMid.ts', 'HOT churn file must rank ahead of larger COLD file');
+    assert.equal(p3[0].churn.heat, 'HOT');
+    assert.equal(p3[1].file, 'src/coldBig.ts');
+    assert.equal(p3[1].churn.heat, 'COLD');
+    assert.match(p3[1].hint, /COLD 1 commits\/30d.*avoid splitting/);
+
+    const formatted = formatDebtReport(debt).join('\n');
+    assert.match(formatted, /hotMid\.ts.*\[HOT 5c\/30d\]/);
+    assert.match(formatted, /coldBig\.ts.*\[COLD 1c\/30d · keep exempt\?\]/);
+  });
+});
+
+test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, and lazy code-split exemption', () => {
+  // 1. Fresh repo with .mts/.cts: deadExports, ref corpus, .d.mts/.d.cts exempt, fn scan (typed arrow), patterns, 700L cap, lazy split
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'types.d.mts'), 'export declare const ignoredDtsExport: string;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'shared.ts'), 'export function usedByMts() { return 1; }\n');
+    fs.writeFileSync(
+      path.join(repo, 'scripts', 'runner.mts'),
+      "import { usedByMts } from '../src/shared.mjs';\nexport const run = () => usedByMts();\n"
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'english-question-section.tsx'),
+      'export function EnglishQuestionSection() { return <div>ok</div>; }\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'page-view.tsx'),
+      "import dynamic from 'next/dynamic';\nconst LazySection = dynamic(() => import('./english-question-section'), { ssr: false });\nexport function PageView() { return <LazySection />; }\n"
+    );
+
+    const { config } = initConfig(repo);
+    assert.ok(config.extensions.includes('.mts') && config.extensions.includes('.cts'));
+    assert.equal(config.fileSize.tierMaxLines['.mts'], 700);
+    assert.equal(config.fileSize.tierMaxLines['.cts'], 700);
+    assert.ok(config.fileSize.exclude.includes('.d.mts') && config.fileSize.exclude.includes('.d.cts'));
+
+    const clean = runCheck(repo);
+    assert.equal(clean.ok, true, `unexpected errors: ${clean.errors.join('; ')}`);
+    assert.ok(!clean.warnings.some(w => w.includes('english-question-section.tsx')), 'next/dynamic lazy chunk must not warn as forced split');
+
+    // Typed-return TS/MTS arrow fn must be scanned
+    const bigTypedArrow = [
+      'export const typedArrow = async (x: string): Promise<number> => {',
+      ...Array.from({ length: 185 }, (_, i) => `  const v_${i} = ${i};`),
+      '  return x.length + v_0;',
+      '};',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'job.mts'), bigTypedArrow);
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.cts'),
+      'export function deadCtsHelper(a: any) {\n  try { return a; } catch {}\n}\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      "export { usedByMts } from './shared';\nexport { typedArrow } from './job.mjs';\nexport { PageView } from './page-view';\n"
+    );
+
+    const reg = runCheck(repo);
+    assert.equal(reg.ok, false);
+    assert.ok(reg.errors.some(e => e.includes('[function-size]') && e.includes('src/job.mts::typedArrow')));
+    assert.ok(reg.errors.some(e => e.includes('[dead-exports]') && e.includes('src/legacy.cts') && e.includes('deadCtsHelper')));
+    assert.ok(reg.errors.some(e => e.includes('[ts-explicit-any]') && e.includes('src/legacy.cts')));
+    assert.ok(reg.errors.some(e => e.includes('[ts-empty-catch]') && e.includes('src/legacy.cts')));
+  });
+
+  // 2. Existing engineGen=9 repo with pre-existing .mts/.cts debt auto-upgrades to Gen 10, freezes legacy .mts/.cts debt, and blocks new regressions
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'old-script.mts'),
+      'export function oldDeadMts(val: any) {\n  try { return val; } catch {}\n}\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          engineGen: 9,
+          roots: ['src'],
+          extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
+          fileSize: { defaultMaxLines: 800, tierMaxLines: { '.ts': 700, '.tsx': 750 }, exclude: ['.d.ts'], maxLines: {} },
+          functionSize: { enabled: true, defaultMaxLines: 180, maxLines: {} },
+          complexity: { enabled: true, defaultMaxScore: 40, maxScores: {} },
+          deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
+          thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+          placeholder: { enabled: true, exclude: [], baseline: {} },
+          duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
+          fragmentation: { mode: 'error', maxParams: 7, maxProps: 12, companionWarn: true, exclude: [], baseline: {} },
+          patterns: [
+            { id: 'ts-explicit-any', roots: ['src'], extensions: ['.ts', '.tsx'], exclude: ['.d.ts'], pattern: '(?::\\s*any\\b|\\bas\\s+any\\b)', budget: {} },
+            { id: 'ts-empty-catch', roots: ['src'], extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'], exclude: [], pattern: '\\bcatch\\s*\\{\\s*\\}', budget: {} },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    const up = upgradeConfig(repo);
+    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
+    assert.ok(up.config.extensions.includes('.mts') && up.config.extensions.includes('.cts'));
+    assert.equal(up.config.fileSize.tierMaxLines['.mts'], 700);
+    assert.ok(up.config.fileSize.exclude.includes('.d.mts') && up.config.fileSize.exclude.includes('.d.cts'));
+    assert.deepEqual(up.config.deadExports.baseline['src/old-script.mts'], ['oldDeadMts']);
+    assert.equal(up.config.patterns.find(p => p.id === 'ts-explicit-any').budget['src/old-script.mts'], 1);
+    assert.equal(up.config.patterns.find(p => p.id === 'ts-empty-catch').budget['src/old-script.mts'], 1);
+
+    assert.equal(runCheck(repo).ok, true, 'Gen-10 upgrade must freeze existing .mts debt without breaking check');
+
+    // New dead export or any in .mts after upgrade must be blocked
+    fs.appendFileSync(path.join(repo, 'src', 'old-script.mts'), '\nexport function brandNewDeadMts(x: any) { return x; }\n');
+    const afterReg = runCheck(repo);
+    assert.equal(afterReg.ok, false);
+    assert.ok(afterReg.errors.some(e => e.includes('[dead-exports]') && e.includes('brandNewDeadMts')));
+    assert.ok(afterReg.errors.some(e => e.includes('[ts-explicit-any]') && e.includes('src/old-script.mts')));
   });
 });

@@ -1,6 +1,4 @@
-import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
 import { scanCommentSlicesByLine } from './lexer.mjs';
-import { DEFAULT_MAX_FN_LINES } from './rules.mjs';
 
 export function makeContractError(code, message) {
   const err = new Error(message);
@@ -214,6 +212,19 @@ function validateComplexitySection(comp, prefix) {
   if (comp.maxScores !== undefined) assertIntMap(comp.maxScores, `${label}.maxScores`, false);
 }
 
+function validateFragmentationSection(frag, prefix) {
+  const label = `${prefix}.fragmentation`;
+  const validModes = ['off', 'warn', 'error'];
+  if (typeof frag === 'string') return assertModeEnum(frag, label, validModes);
+  assertPlainObject(frag, label);
+  if (frag.mode !== undefined) assertModeEnum(frag.mode, `${label}.mode`, validModes);
+  if (frag.maxParams !== undefined) assertPositiveInt(frag.maxParams, `${label}.maxParams`);
+  if (frag.maxProps !== undefined) assertPositiveInt(frag.maxProps, `${label}.maxProps`);
+  assertOptionalBool(frag.companionWarn, `${label}.companionWarn`);
+  if (frag.exclude !== undefined) assertStringArray(frag.exclude, `${label}.exclude`);
+  if (frag.baseline !== undefined) assertIntMap(frag.baseline, `${label}.baseline`, false);
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -252,6 +263,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['thinShim', validateThinShimSection],
     ['placeholder', validatePlaceholderSection],
     ['duplicateCode', validateDuplicateCodeSection],
+    ['fragmentation', validateFragmentationSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {
     if (raw[key] !== undefined) validator(raw[key], sourceLabel);
@@ -370,215 +382,4 @@ export function getFnComplexityCap(directives, fnStartLine) {
   const prev = directives.maxComplexityByLine.get(fnStartLine - 1) ?? 0;
   const cap = Math.max(same, prev);
   return cap > 0 ? cap : null;
-}
-
-function reconcileKeyedWatermarks(prevMap, curMap, kind, opts, changes) {
-  const nextMap = {};
-  for (const [key, cur] of Object.entries(curMap)) {
-    const prev = prevMap[key];
-    if (opts.acceptAll) {
-      nextMap[key] = cur;
-      if (prev !== cur) changes.push({ kind, key, from: prev ?? null, to: cur });
-    } else if (prev !== undefined) {
-      const capped = Math.min(prev, cur);
-      nextMap[key] = capped;
-      if (capped !== prev) changes.push({ kind, key, from: prev, to: capped });
-    } else if (opts.freezeNewIf?.(cur)) {
-      nextMap[key] = cur;
-      changes.push({ kind, key, from: null, to: cur });
-    }
-  }
-  for (const [key, prev] of Object.entries(prevMap)) {
-    if (!(key in nextMap)) changes.push({ kind, key, from: prev, to: null });
-  }
-  return nextMap;
-}
-
-function reconcileSymbolBaselineMap(prevBase, curMap, kind, acceptAll, changes) {
-  const nextBase = acceptAll
-    ? collectAcceptedDeadExports(prevBase, curMap, changes, kind)
-    : tightenDeadExportsMap(prevBase, curMap);
-  for (const [file, prevSyms] of Object.entries(prevBase)) {
-    const keptSet = new Set(nextBase[file] ?? []);
-    for (const s of prevSyms) {
-      if (!keptSet.has(s)) changes.push({ kind, key: `${file}::${s}`, from: 'baseline', to: null });
-    }
-  }
-  return nextBase;
-}
-
-function collectAcceptedDeadExports(prevBase, curMap, changes, kind = 'deadExports') {
-  const nextBase = {};
-  for (const [file, syms] of Object.entries(curMap)) {
-    const sorted = [...new Set(syms)].sort();
-    if (sorted.length > 0) nextBase[file] = sorted;
-    const prevSet = new Set(prevBase[file] ?? []);
-    for (const s of sorted) {
-      if (!prevSet.has(s)) changes.push({ kind, key: `${file}::${s}`, from: null, to: 'baseline' });
-    }
-  }
-  return nextBase;
-}
-
-function tightenDeadExportsMap(prevBase, curMap) {
-  const nextBase = {};
-  for (const [file, prevSyms] of Object.entries(prevBase)) {
-    const curSet = new Set(curMap[file] ?? []);
-    const kept = prevSyms.filter(s => curSet.has(s)).sort();
-    if (kept.length > 0) nextBase[file] = kept;
-  }
-  return nextBase;
-}
-
-function reconcileDeadExportsBaseline(next, measurement, policy, changes) {
-  if (!next.deadExports || next.deadExports.enabled === false) return;
-  const prevBase = next.deadExports.baseline ?? {};
-  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDeadExports));
-  const nextBase = reconcileSymbolBaselineMap(
-    prevBase, measurement.currentDeadExports ?? {}, 'deadExports', acceptAll, changes
-  );
-  if (!acceptAll && policy.mode === 'upgrade' && policy.upgradedDeadExportsStrict) {
-    for (const [file, details] of Object.entries(measurement.deadExportDetails ?? {})) {
-      const locals = details.filter(d => d.localOnly).map(d => d.name);
-      if (locals.length === 0) continue;
-      const prevSet = new Set(prevBase[file] ?? []);
-      nextBase[file] = [...new Set([...(nextBase[file] ?? []), ...locals])].sort();
-      for (const s of locals) {
-        if (!prevSet.has(s)) changes.push({ kind: 'deadExports', key: `${file}::${s}`, from: null, to: 'baseline' });
-      }
-    }
-  }
-  next.deadExports = { ...next.deadExports, baseline: nextBase };
-}
-
-function reconcileThinShimBaseline(next, measurement, policy, changes) {
-  if (!next.thinShim || typeof next.thinShim !== 'object' || next.thinShim.mode === 'off') return;
-  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedThinShim));
-  const nextBase = reconcileSymbolBaselineMap(
-    next.thinShim.baseline ?? {}, measurement.currentThinShims ?? {}, 'thinShim', acceptAll, changes
-  );
-  next.thinShim = { ...next.thinShim, baseline: nextBase };
-}
-
-function reconcileDuplicateBaseline(next, measurement, policy, changes) {
-  if (!next.duplicateCode || typeof next.duplicateCode !== 'object' || next.duplicateCode.mode === 'off') return;
-  const prevList = next.duplicateCode.baseline ?? [];
-  const curList = measurement.currentDuplicatePairs ?? [];
-  const curSet = new Set(curList);
-  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDuplicateCode));
-  const nextList = acceptAll ? [...new Set(curList)].sort() : prevList.filter(k => curSet.has(k)).sort();
-  const prevSet = new Set(prevList);
-  const nextSet = new Set(nextList);
-  for (const k of nextList) {
-    if (!prevSet.has(k)) changes.push({ kind: 'duplicateCode', key: k, from: null, to: 'baseline' });
-  }
-  for (const k of prevList) {
-    if (!nextSet.has(k)) changes.push({ kind: 'duplicateCode', key: k, from: 'baseline', to: null });
-  }
-  next.duplicateCode = { ...next.duplicateCode, baseline: nextList };
-}
-
-function reconcilePlaceholderBaseline(next, measurement, policy, changes) {
-  if (!next.placeholder || next.placeholder.enabled === false) return;
-  const prevBase = next.placeholder.baseline ?? {};
-  const curMap = measurement.currentPlaceholders ?? {};
-  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedPlaceholder));
-  const nextBase = reconcileKeyedWatermarks(prevBase, curMap, 'placeholder', { acceptAll }, changes);
-  next.placeholder = { ...next.placeholder, baseline: nextBase };
-}
-
-function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
-  return {
-    acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedFnSize) || Boolean(policy.allowSizeRaise))),
-    freezeNewIf: isUpgrade && policy.loweredFnDefaultCap ? lines => lines <= policy.oldFnDefaultCap : null,
-  };
-}
-
-export function reconcileBudgets(config, measurement, policy, directiveBudget) {
-  if (!policy || !['tighten', 'update', 'upgrade'].includes(policy.mode)) {
-    throw makeContractError('INVALID_ARGUMENT', `Unsupported reconcile policy mode: ${policy?.mode}`);
-  }
-  const next = structuredClone(config);
-  const changes = [];
-  const isUpdate = policy.mode === 'update';
-  const isUpgrade = policy.mode === 'upgrade';
-
-  const prevFileMax = next.fileSize?.maxLines ?? {};
-  const nextFileMax = reconcileKeyedWatermarks(prevFileMax, measurement.currentMaxLines ?? {}, 'fileSize', {
-    acceptAll: isUpdate || (isUpgrade && Boolean(policy.allowSizeRaise)),
-    freezeNewIf: isUpgrade && policy.addedTierMaxLines ? lines => lines <= policy.oldDefaultCap : null,
-  }, changes);
-  next.fileSize = { ...(next.fileSize ?? {}), maxLines: nextFileMax };
-
-  if (next.functionSize?.enabled !== false) {
-    const nextFnMax = reconcileKeyedWatermarks(
-      next.functionSize?.maxLines ?? {}, measurement.currentMaxFnLines ?? {}, 'functionSize',
-      buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy), changes
-    );
-    next.functionSize = {
-      enabled: true, defaultMaxLines: next.functionSize?.defaultMaxLines ?? DEFAULT_MAX_FN_LINES,
-      ...(next.functionSize ?? {}), maxLines: nextFnMax,
-    };
-  }
-
-  if (next.complexity && next.complexity.enabled !== false) {
-    const nextComp = reconcileKeyedWatermarks(next.complexity.maxScores ?? {}, measurement.currentMaxComplexity ?? {}, 'complexity', {
-      acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedComplexity) || Boolean(policy.allowSizeRaise))),
-    }, changes);
-    next.complexity = {
-      enabled: true, defaultMaxScore: next.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY,
-      ...next.complexity, maxScores: nextComp,
-    };
-  }
-
-  for (let i = 0; i < (next.patterns ?? []).length; i++) {
-    const rule = next.patterns[i];
-    const isNewRule = isUpgrade && Boolean(policy.newlyAddedRuleIds?.has(rule.id));
-    const prevBudget = rule.budget ?? {};
-    const counts = measurement.patternResults?.[i]?.counts ?? {};
-    const nextBudget = {};
-
-    for (const [file, count] of Object.entries(counts)) {
-      const prev = prevBudget[file];
-      if (isUpdate) {
-        if (count > 0) nextBudget[file] = count;
-        if ((prev ?? 0) !== count) {
-          changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev ?? 0, to: count });
-        }
-      } else if (isNewRule) {
-        if (count > 0) {
-          nextBudget[file] = count;
-          changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: null, to: count });
-        }
-      } else if (prev !== undefined) {
-        const capped = Math.min(prev, count);
-        if (capped > 0) nextBudget[file] = capped;
-        if (capped !== prev) {
-          changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: capped });
-        }
-      }
-    }
-    if (!isNewRule) {
-      for (const [file, prev] of Object.entries(prevBudget)) {
-        if (!(file in nextBudget)) {
-          changes.push({ kind: 'pattern', ruleId: rule.id, key: file, from: prev, to: 0 });
-        }
-      }
-    }
-    rule.budget = nextBudget;
-  }
-
-  reconcileDeadExportsBaseline(next, measurement, policy, changes);
-  reconcileThinShimBaseline(next, measurement, policy, changes);
-  reconcilePlaceholderBaseline(next, measurement, policy, changes);
-  reconcileDuplicateBaseline(next, measurement, policy, changes);
-
-  if (isUpdate) {
-    if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;
-    else delete next.directiveBudget;
-  } else if (isUpgrade && policy.refreshDirectiveBudget && !next.directiveBudget) {
-    if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;
-  }
-
-  return { config: next, changes };
 }

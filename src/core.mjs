@@ -5,14 +5,16 @@ import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './complexity.
 import { CONFIG_NAME, LOCK_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import {
   getFnComplexityCap, getFnDirectiveCap, isLineIgnoredByDirective,
-  makeContractError, parseFileDirectives, parseRatchetConfig, reconcileBudgets,
+  makeContractError, parseFileDirectives, parseRatchetConfig,
 } from './contracts.mjs';
 import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-exports.mjs';
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
+import { evaluateFragmentation, measureFragmentation } from './fragmentation.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
+import { reconcileBudgets } from './reconcile.mjs';
 import {
-  DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
+  DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES, JS_TS_EXTS,
   defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile,
   isSizeExemptPath, matchesPathPattern,
 } from './rules.mjs';
@@ -29,7 +31,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 8;
+export const CURRENT_ENGINE_GEN = 10;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 export const IGNORED_DIRS = new Set([
@@ -39,16 +41,16 @@ export const IGNORED_DIRS = new Set([
 ]);
 
 export const DEFAULT_SOURCE_EXTS = [
-  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.svelte', '.rs', '.go', '.py', '.css', '.scss',
+  ...JS_TS_EXTS, '.vue', '.svelte', '.rs', '.go', '.py', '.css', '.scss',
 ];
 
 const MARKUP_EXTS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.html']);
-const BRACE_FN_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.rs', '.go']);
+const BRACE_FN_EXTS = new Set([...JS_TS_EXTS, '.rs', '.go']);
 
 const RUST_FN_RE = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/;
 const GO_FN_RE = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
 const JS_FN_RE = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/;
-const JS_ARROW_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/;
+const JS_ARROW_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)(?:\s*:\s*(?:(?!=>)[^\n{])+)?\s*=>/;
 function detectBraceFnName(trimmed, ext) {
   const m = ext === '.rs' ? trimmed.match(RUST_FN_RE) : ext === '.go' ? trimmed.match(GO_FN_RE) : trimmed.match(JS_FN_RE) || trimmed.match(JS_ARROW_RE);
   return m ? m[1] : null;
@@ -391,17 +393,9 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
   }
 
   return {
-    fnsByFile,
-    allLineCounts,
-    customLineCaps,
-    currentMaxLines,
-    allFnLengths,
-    customFnCaps,
-    currentMaxFnLines,
-    allComplexity,
-    complexityMeta,
-    customComplexityCaps,
-    currentMaxComplexity,
+    fnsByFile, allLineCounts, customLineCaps, currentMaxLines,
+    allFnLengths, customFnCaps, currentMaxFnLines,
+    allComplexity, complexityMeta, customComplexityCaps, currentMaxComplexity,
   };
 }
 
@@ -413,7 +407,8 @@ function readCachedContent(file, key, lexCache) {
   return content;
 }
 
-function measurePatternRules(root, config, allFiles, allRoots, allExts, ignore, filterRelSet, lexCache) {
+function measurePatternRules(root, config, ctx) {
+  const { allFiles, allRoots, allExts, ignore, filterRelSet, lexCache } = ctx;
   const patternResults = [];
   for (const rule of config.patterns ?? []) {
     const ruleFiles = !rule.roots && !rule.extensions
@@ -467,7 +462,7 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     }
   }
 
-  const patternResults = measurePatternRules(root, config, allFiles, allRoots, allExts, ignore, filterRelSet, lexCache);
+  const patternResults = measurePatternRules(root, config, { allFiles, allRoots, allExts, ignore, filterRelSet, lexCache });
 
   const deadMetrics = measureDeadExportsAndShims(root, config, {
     walkSourceFiles, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache, ...measureOpts,
@@ -476,15 +471,13 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     walkSourceFiles, relPath, isSizeExemptPath, scanFunctions, filterRelSet,
     changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
+  const fragMetrics = measureFragmentation(root, config, rawSizeFiles, {
+    walkSourceFiles, relPath, fnsByFile: sizeMetrics.fnsByFile, lexCache, ...measureOpts,
+  });
 
   return {
-    sizeFiles: rawSizeFiles,
-    allScannedFiles: allFiles,
-    ...sizeMetrics,
-    ...deadMetrics,
-    ...slopMetrics,
-    nestedIssues,
-    patternResults,
+    sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
+    ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...fragMetrics, nestedIssues, patternResults,
   };
 }
 
@@ -500,6 +493,9 @@ export function initConfig(root) {
     if (config.placeholder) config.placeholder.baseline = m.currentPlaceholders;
     if (config.duplicateCode && typeof config.duplicateCode === 'object') {
       config.duplicateCode.baseline = m.currentDuplicatePairs;
+    }
+    if (config.fragmentation && typeof config.fragmentation === 'object') {
+      config.fragmentation.baseline = m.currentSignatureBloat;
     }
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
@@ -683,18 +679,9 @@ export function runCheck(root, options = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
     return {
-      enabled: false,
-      skipped: true,
-      ok: true,
-      defaultMaxLines: DEFAULT_MAX_LINES,
-      scannedFiles: 0,
-      ruleCount: 0,
-      ipcCount: 0,
-      oversizedFiles: 0,
-      errors: [],
-      tightenHints: [],
-      activeRules: [],
-      summary: 'no .ratchet.json',
+      enabled: false, skipped: true, ok: true, defaultMaxLines: DEFAULT_MAX_LINES,
+      scannedFiles: 0, ruleCount: 0, ipcCount: 0, oversizedFiles: 0,
+      errors: [], tightenHints: [], activeRules: [], summary: 'no .ratchet.json',
     };
   }
   const config = readValidatedConfig(cfgPath);
@@ -730,9 +717,10 @@ export function runCheck(root, options = {}) {
   if (options.antiGaming !== false) {
     errors.push(...checkAntiGaming(root, m.allScannedFiles, config, changedRelSet, relPath));
   }
-  // 5b. Dead exports, thin forwarding shims, placeholders & duplicate code
+  // 5b. Dead exports, thin forwarding shims, placeholders, duplicates & anti-fragmentation
   evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints);
+  evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
 
   // 6. Optional Tauri bidirectional IPC sync

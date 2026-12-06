@@ -36,26 +36,30 @@
     ".exs",
     ".zig",
     ".css",
-    ".scss"
+    ".scss",
+    ".mts",
+    ".cts"
   ],
   "ignore": [],
   "fileSize": {
     "defaultMaxLines": 800,
     "tierMaxLines": {
-      ".tsx": 650,
-      ".jsx": 650,
-      ".vue": 650,
-      ".svelte": 650,
-      ".ts": 600,
-      ".js": 600,
-      ".mjs": 600,
+      ".tsx": 750,
+      ".jsx": 750,
+      ".vue": 750,
+      ".svelte": 750,
+      ".ts": 700,
+      ".js": 700,
+      ".mjs": 700,
       ".rs": 1100,
       ".go": 1100,
       ".py": 1100,
       ".java": 900,
       ".kt": 900,
       ".cs": 900,
-      ".cpp": 900
+      ".cpp": 900,
+      ".mts": 700,
+      ".cts": 700
     },
     "roots": [
       "src",
@@ -89,19 +93,21 @@
       ".pb.",
       "_generated.",
       "/generated*/",
-      "/migrations/"
+      "/migrations/",
+      ".d.mts",
+      ".d.cts"
     ],
     "maxLines": {
-      "src/core.mjs": 777
+      "src/core.mjs": 765
     }
   },
   "functionSize": {
     "enabled": true,
-    "defaultMaxLines": 150,
+    "defaultMaxLines": 180,
     "maxLines": {},
     "tierMaxLines": {
-      ".tsx": 260,
-      ".jsx": 260
+      ".tsx": 300,
+      ".jsx": 300
     }
   },
   "nestedButton": false,
@@ -120,7 +126,9 @@
         ".js",
         ".jsx",
         ".mjs",
-        ".cjs"
+        ".cjs",
+        ".mts",
+        ".cts"
       ],
       "exclude": [
         ".test.",
@@ -154,7 +162,9 @@
         ".cc",
         ".cpp",
         ".h",
-        ".hpp"
+        ".hpp",
+        ".mts",
+        ".cts"
       ],
       "exclude": [
         "tests/",
@@ -164,7 +174,9 @@
         ".test.",
         ".spec.",
         ".d.ts",
-        ".gen."
+        ".gen.",
+        ".d.mts",
+        ".d.cts"
       ],
       "stopAtPattern": "^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)",
       "skipCommentLines": true,
@@ -179,19 +191,18 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 8,
+  "engineGen": 10,
   "complexity": {
     "enabled": true,
-    "defaultMaxScore": 35,
+    "defaultMaxScore": 40,
     "maxScores": {
-      "src/contracts.mjs::reconcileBudgets": 49,
       "src/core.mjs::scanFunctions": 61,
       "src/core.mjs::measureSizeAndFunctions": 55,
       "src/surgery.mjs::suggestFileSplit": 47
     },
     "tierMaxScores": {
-      ".tsx": 55,
-      ".jsx": 55
+      ".tsx": 65,
+      ".jsx": 65
     }
   },
   "deadExports": {
@@ -226,5 +237,13 @@
     "exclude": [],
     "baseline": {}
   },
-  "duplicateCode": "warn"
+  "duplicateCode": "warn",
+  "fragmentation": {
+    "mode": "error",
+    "maxParams": 7,
+    "maxProps": 12,
+    "companionWarn": true,
+    "exclude": [],
+    "baseline": {}
+  }
 }

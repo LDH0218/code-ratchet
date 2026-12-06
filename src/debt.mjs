@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from './config-io.mjs';
 import { CONFIG_NAME, measureConfig } from './core.mjs';
+import { resolveFragmentationConfig } from './fragmentation.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 import { resolveThinShimConfig } from './thin-shim.mjs';
@@ -17,18 +19,18 @@ export const DEBT_TIER_META = {
   },
   P1: {
     id: 'P1', roi: 'high', roiLabel: 'High ROI',
-    title: 'Pattern & style-hygiene debt (silent-discard, explicit-any, empty-catch, long-line, ...)',
+    title: 'Anti-fragmentation (prop/param bloat, single-caller splits) & pattern debt (silent-discard, empty-catch, ...)',
     complexity: 'low-medium', risk: 'low', effortLabel: 'low-medium complexity · local cleanup',
   },
   P2: {
     id: 'P2', roi: 'medium', roiLabel: 'Medium ROI',
-    title: 'High-complexity functions (>35 logic / >55 JSX) & oversized functions (>150L / >260L JSX)',
-    complexity: 'medium-high', risk: 'medium', effortLabel: 'medium-high complexity · selective logic refactoring',
+    title: 'High-complexity (>40 logic / >65 JSX) & oversized functions (>180L / >300L JSX), ranked by 30d git churn',
+    complexity: 'medium-high', risk: 'medium', effortLabel: 'medium-high complexity · prioritize HOT churn',
   },
   P3: {
     id: 'P3', roi: 'low', roiLabel: 'Low ROI / Review',
-    title: 'Oversized source modules & large stylesheets (split only cohesive sub-domains; approve cohesive files)',
-    complexity: 'high', risk: 'medium-high', effortLabel: 'high complexity · cohesive split or human approve',
+    title: 'Oversized modules (HOT churn first; keep COLD cohesive files exempt) & large stylesheets',
+    complexity: 'high', risk: 'medium-high', effortLabel: 'high complexity · split HOT only or approve',
   },
 };
 
@@ -146,9 +148,38 @@ function collectP0PlaceholdersAndDuplicates(config, m, items) {
   }
 }
 
+function collectP1Fragmentation(config, m, items) {
+  const fragCfg = resolveFragmentationConfig(config.fragmentation);
+  const liveByKey = new Map((m.signatureBloat ?? []).map(s => [s.fnKey, s]));
+  for (const [fnKey, baseline] of Object.entries(fragCfg.baseline ?? {})) {
+    const live = liveByKey.get(fnKey);
+    const [file, fnName] = fnKey.split('::');
+    const cap = live?.cap ?? fragCfg.maxParams;
+    const current = live?.count ?? 0;
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'fragmentation-signature',
+      ruleId: 'fragmentation', file, symbol: fnName, line: live?.line ?? null,
+      target: fnKey, unit: live?.kind ?? 'params',
+      current, baseline, cap, reducible: Math.max(0, current - cap), stale: current <= cap,
+      action: live?.kind === 'props'
+        ? `reduce ${current} props -> <=${cap} (merge split or pass domain object)`
+        : `reduce ${current} params -> <=${cap} (merge split or group context struct)`,
+    });
+  }
+  for (const s of m.companionSplits ?? []) {
+    items.push({
+      tier: 'P1', source: 'yellow-zone', kind: 'companion-split',
+      ruleId: 'fragmentation-companion', file: s.file, caller: s.caller,
+      target: s.file, current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
+      action: `only referenced by '${s.caller}' (${s.lines}L, ${s.fnCount} fn) — merge back if forced split`,
+    });
+  }
+}
+
 function collectP1Items(config, m) {
   const byRuleId = new Map((m.patternResults ?? []).map(pr => [pr.rule.id, pr]));
   const items = [];
+  collectP1Fragmentation(config, m, items);
   for (const rule of config.patterns ?? []) {
     const pr = byRuleId.get(rule.id);
     for (const [file, baseline] of Object.entries(rule.budget ?? {})) {
@@ -167,10 +198,23 @@ function collectP1Items(config, m) {
       });
     }
   }
-  return items.sort((a, b) => b.reducible - a.reducible || a.ruleId.localeCompare(b.ruleId) || a.file.localeCompare(b.file));
+  return items.sort(
+    (a, b) =>
+      (a.kind === 'pattern' ? 1 : 0) - (b.kind === 'pattern' ? 1 : 0) ||
+      b.reducible - a.reducible ||
+      a.ruleId.localeCompare(b.ruleId) ||
+      a.file.localeCompare(b.file)
+  );
 }
 
-function collectP2Complexity(root, config, m, fileCache, items) {
+function appendColdChurnAdvice(hint, churn) {
+  if (churn?.heat !== 'COLD') return hint;
+  const note = `[COLD ${churn.commits} commits/${churn.windowDays}d] stable file — avoid splitting just to clear watermarks; prefer keeping exempt`;
+  return hint ? `${note} | ${hint}` : note;
+}
+
+function collectP2Complexity(root, config, m, ctx, items) {
+  const { fileCache, churn } = ctx;
   for (const [fnKey, baseline] of Object.entries(config.complexity?.maxScores ?? {})) {
     const [file, fnName] = fnKey.split('::');
     const compCap = defaultComplexityCapForFile(file, config.complexity);
@@ -180,17 +224,20 @@ function collectP2Complexity(root, config, m, fileCache, items) {
     const content = fnObj && fnObj.lines >= 40 ? readFileCached(root, file, fileCache) : null;
     const fnHint = content ? suggestFunctionSplit(content, fnObj) : null;
     const nestNote = meta ? `maxNesting=${meta.maxNesting} at L${meta.deepestLine}` : null;
+    const fileChurn = getFileChurnMeta(churn, file);
+    const baseHint = fnHint ?? (nestNote ? `flatten nesting (${nestNote}) with early returns/guard clauses` : null);
     items.push({
       tier: 'P2', source: 'frozen', kind: 'complexity', unit: 'score',
       file, symbol: fnName, line: fnObj?.startLine ?? null, target: fnKey,
       current, baseline, cap: compCap, reducible: Math.max(0, current - compCap), stale: current <= compCap,
       maxNesting: meta?.maxNesting ?? null, deepestLine: meta?.deepestLine ?? null,
-      hint: fnHint ?? (nestNote ? `flatten nesting (${nestNote}) with early returns/guard clauses` : null),
+      churn: fileChurn, hint: appendColdChurnAdvice(baseHint, fileChurn),
     });
   }
 }
 
-function collectP2FunctionSizes(root, config, m, fileCache, items) {
+function collectP2FunctionSizes(root, config, m, ctx, items) {
+  const { fileCache, churn } = ctx;
   const frozenFns = config.functionSize?.maxLines ?? {};
   for (const [fnKey, baseline] of Object.entries(frozenFns)) {
     const [file, fnName] = fnKey.split('::');
@@ -198,11 +245,12 @@ function collectP2FunctionSizes(root, config, m, fileCache, items) {
     const current = m.allFnLengths?.[fnKey] ?? 0;
     const fnObj = findFnObj(m.fnsByFile?.[file], fnName, current);
     const content = current > fnCap ? readFileCached(root, file, fileCache) : null;
+    const fileChurn = getFileChurnMeta(churn, file);
     items.push({
       tier: 'P2', source: 'frozen', kind: 'function-size', unit: 'lines',
       file, symbol: fnName, line: fnObj?.startLine ?? null, target: fnKey,
       current, baseline, cap: fnCap, reducible: Math.max(0, current - fnCap), stale: current <= fnCap,
-      hint: content && fnObj ? suggestFunctionSplit(content, fnObj) : null,
+      churn: fileChurn, hint: appendColdChurnAdvice(content && fnObj ? suggestFunctionSplit(content, fnObj) : null, fileChurn),
     });
   }
   if (config.functionSize?.enabled === false) return;
@@ -216,30 +264,39 @@ function collectP2FunctionSizes(root, config, m, fileCache, items) {
       tier: 'P2', source: 'yellow-zone', kind: 'yellow-zone-function', unit: 'lines',
       file, symbol: fnName, line: fnObj?.startLine ?? null, target: fnKey,
       current: lines, baseline: null, cap: fnCap, pct: Math.round((lines / fnCap) * 100),
-      reducible: 0, stale: false, hint: content && fnObj ? suggestFunctionSplit(content, fnObj) : null,
+      reducible: 0, stale: false, churn: getFileChurnMeta(churn, file),
+      hint: content && fnObj ? suggestFunctionSplit(content, fnObj) : null,
     });
   }
 }
 
-function collectP2Items(root, config, m, fileCache) {
+function collectP2Items(root, config, m, ctx) {
   const items = [];
-  collectP2Complexity(root, config, m, fileCache, items);
-  collectP2FunctionSizes(root, config, m, fileCache, items);
+  collectP2Complexity(root, config, m, ctx, items);
+  collectP2FunctionSizes(root, config, m, ctx, items);
   return items.sort(
-    (a, b) => (a.source === 'frozen' ? 0 : 1) - (b.source === 'frozen' ? 0 : 1) || b.reducible - a.reducible || b.current - a.current
+    (a, b) =>
+      (a.source === 'frozen' ? 0 : 1) - (b.source === 'frozen' ? 0 : 1) ||
+      churnHeatRank(a.churn?.heat) - churnHeatRank(b.churn?.heat) ||
+      (b.churn?.commits ?? 0) - (a.churn?.commits ?? 0) ||
+      b.reducible - a.reducible ||
+      b.current - a.current
   );
 }
 
-function buildP3Hint(root, file, ext, isStylesheet, stale, cap, fnsByFile, fileCache) {
+function buildP3Hint(root, ctx) {
+  const { file, ext, isStylesheet, stale, cap, fnsByFile, fileCache, fileChurn } = ctx;
   if (isStylesheet) {
     return 'high-cohesion stylesheet — do not fragment; prefer ratchet-max-lines + code-ratchet approve';
   }
   if (stale) return null;
   const content = readFileCached(root, file, fileCache);
-  return content ? suggestFileSplit(file, content, ext, fnsByFile?.[file], cap) : null;
+  const splitHint = content ? suggestFileSplit(file, content, ext, fnsByFile?.[file], cap) : null;
+  return appendColdChurnAdvice(splitHint, fileChurn);
 }
 
-function collectP3Items(root, config, m, fileCache) {
+function collectP3Items(root, config, m, ctx) {
+  const { fileCache, churn } = ctx;
   const items = [];
   const frozenFiles = config.fileSize?.maxLines ?? {};
   for (const [file, baseline] of Object.entries(frozenFiles)) {
@@ -248,11 +305,12 @@ function collectP3Items(root, config, m, fileCache) {
     const ext = path.extname(file).toLowerCase();
     const isStylesheet = STYLESHEET_EXTS.has(ext);
     const stale = current <= cap;
+    const fileChurn = getFileChurnMeta(churn, file);
     items.push({
       tier: 'P3', source: 'frozen', kind: isStylesheet ? 'stylesheet-size' : 'file-size',
       isStylesheet, unit: 'lines', file, target: file,
-      current, baseline, cap, reducible: Math.max(0, current - cap), stale,
-      hint: buildP3Hint(root, file, ext, isStylesheet, stale, cap, m.fnsByFile, fileCache),
+      current, baseline, cap, reducible: Math.max(0, current - cap), stale, churn: fileChurn,
+      hint: buildP3Hint(root, { file, ext, isStylesheet, stale, cap, fnsByFile: m.fnsByFile, fileCache, fileChurn }),
     });
   }
   for (const [file, lines] of Object.entries(m.allLineCounts ?? {})) {
@@ -261,18 +319,21 @@ function collectP3Items(root, config, m, fileCache) {
     if (lines < Math.ceil(cap * 0.9) || lines > cap) continue;
     const ext = path.extname(file).toLowerCase();
     const isStylesheet = STYLESHEET_EXTS.has(ext);
+    const fileChurn = getFileChurnMeta(churn, file);
     items.push({
       tier: 'P3', source: 'yellow-zone', kind: 'yellow-zone-file',
       isStylesheet, unit: 'lines', file, target: file,
       current: lines, baseline: null, cap, pct: Math.round((lines / cap) * 100),
-      reducible: 0, stale: false,
-      hint: buildP3Hint(root, file, ext, isStylesheet, false, cap, m.fnsByFile, fileCache),
+      reducible: 0, stale: false, churn: fileChurn,
+      hint: buildP3Hint(root, { file, ext, isStylesheet, stale: false, cap, fnsByFile: m.fnsByFile, fileCache, fileChurn }),
     });
   }
   return items.sort(
     (a, b) =>
       (a.source === 'frozen' ? 0 : 1) - (b.source === 'frozen' ? 0 : 1) ||
       (a.isStylesheet ? 1 : 0) - (b.isStylesheet ? 1 : 0) ||
+      churnHeatRank(a.churn?.heat) - churnHeatRank(b.churn?.heat) ||
+      (b.churn?.commits ?? 0) - (a.churn?.commits ?? 0) ||
       b.reducible - a.reducible ||
       b.current - a.current
   );
@@ -310,7 +371,7 @@ function summarizeP1(items) {
     .map(([id, n]) => `${id}: ${n}`)
     .join(', ');
   return {
-    summary: totalHits > 0 ? `-${totalHits} pattern hit(s) across ${items.length} file(s) -> 0 (${breakdown})` : 'none',
+    summary: totalHits > 0 ? `-${totalHits} cleanup item(s) across ${items.length} target(s) -> 0 (${breakdown})` : 'none',
     totalHits, byRule,
   };
 }
@@ -385,14 +446,15 @@ export function analyzeDebt(root, options = {}) {
   }
   const config = options.config ?? readValidatedConfig(cfgPath);
   const m = options.measurement ?? measureConfig(resolvedRoot, config, null, null, { skipWarnings: false, readOnly: true });
-  const fileCache = new Map();
+  const churn = options.churn ?? measureGitChurn(resolvedRoot);
+  const ctx = { fileCache: new Map(), churn };
   const p0Items = [];
   collectP0DeadExports(config, m, p0Items);
   collectP0ThinShims(config, m, p0Items);
   collectP0PlaceholdersAndDuplicates(config, m, p0Items);
   const p1Items = collectP1Items(config, m);
-  const p2Items = collectP2Items(resolvedRoot, config, m, fileCache);
-  const p3Items = collectP3Items(resolvedRoot, config, m, fileCache);
+  const p2Items = collectP2Items(resolvedRoot, config, m, ctx);
+  const p3Items = collectP3Items(resolvedRoot, config, m, ctx);
   const tiers = {
     P0: buildTierRecord('P0', p0Items, summarizeP0(p0Items)),
     P1: buildTierRecord('P1', p1Items, summarizeP1(p1Items)),
@@ -405,9 +467,16 @@ export function analyzeDebt(root, options = {}) {
     frozenTotal: allItems.filter(i => i.source === 'frozen').length,
     yellowZoneTotal: allItems.filter(i => i.source === 'yellow-zone').length,
     staleCount: allItems.filter(i => i.stale).length,
+    churn: { available: churn.available, windowDays: churn.windowDays },
     summary: `total=${allItems.length} (P0=${p0Items.length}, P1=${p1Items.length}, P2=${p2Items.length}, P3=${p3Items.length})`,
     tiers,
   };
+}
+
+function formatChurnTag(churn) {
+  if (!churn) return '';
+  if (churn.heat === 'COLD') return ` [COLD ${churn.commits}c/${churn.windowDays}d · keep exempt?]`;
+  return ` [${churn.heat} ${churn.commits}c/${churn.windowDays}d]`;
 }
 
 function formatDebtItemLine(item) {
@@ -417,16 +486,23 @@ function formatDebtItemLine(item) {
     return `    - ${tag}[${item.kind}] ${item.target}${extra} — ${item.action}`;
   }
   if (item.tier === 'P1') {
+    if (item.kind === 'companion-split') {
+      return `    - ${tag}[companion-split] ${item.file} — ${item.action}`;
+    }
+    if (item.kind === 'fragmentation-signature') {
+      return `    - [fragmentation] ${item.target}: ${item.current} ${item.unit} > cap ${item.cap} — ${item.action}`;
+    }
     const ex = item.examples?.length ? ` (${item.examples.join(', ')})` : '';
     return `    - [${item.ruleId}] ${item.file}: ${item.current} (baseline ${item.baseline} -> 0)${ex}`;
   }
+  const churnTag = formatChurnTag(item.churn);
   if (item.source === 'yellow-zone') {
-    return `    - ${tag}[${item.kind}] ${item.target}: ${item.current}/${item.cap} ${item.unit} (${item.pct}%)`;
+    return `    - ${tag}[${item.kind}] ${item.target}: ${item.current}/${item.cap} ${item.unit} (${item.pct}%)${churnTag}`;
   }
   const metric = item.kind === 'complexity'
     ? `score=${item.current} > cap ${item.cap} (-${item.reducible} pts)`
     : `${item.current}L > cap ${item.cap}L (-${item.reducible}L)`;
-  return `    - [${item.kind}] ${item.target}: ${metric}`;
+  return `    - [${item.kind}] ${item.target}: ${metric}${churnTag}`;
 }
 
 export function formatDebtReport(report, options = {}) {
