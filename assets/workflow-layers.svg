@@ -52,26 +52,27 @@
   <!-- Arrow 1 -> 2 -->
   <line x1="216" y1="238" x2="234" y2="238" stroke="#10B981" stroke-width="2" marker-end="url(#arrEmerald)"/>
 
-  <!-- STAGE 2: code-ratchet PASSIVE Stop Hook (HERO) -->
+  <!-- STAGE 2: code-ratchet PASSIVE Pre-Edit + Stop Hook (HERO) -->
   <rect x="238" y="114" width="256" height="248" rx="12" fill="url(#ratchetGlow)" stroke="#10B981" stroke-width="2"/>
-  <rect x="252" y="128" width="136" height="20" rx="5" fill="#064E3B"/>
-  <text x="320" y="142" fill="#6EE7B7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">2 · AGENT STOP HOOK</text>
-  <rect x="394" y="128" width="86" height="20" rx="5" fill="#10B981"/>
-  <text x="437" y="142" fill="#052E16" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">~20ms engine</text>
+  <rect x="252" y="128" width="138" height="20" rx="5" fill="#064E3B"/>
+  <text x="321" y="142" fill="#6EE7B7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">2 · PRE-EDIT + STOP</text>
+  <rect x="396" y="128" width="84" height="20" rx="5" fill="#10B981"/>
+  <text x="438" y="142" fill="#052E16" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">~20ms engine</text>
 
   <text x="252" y="172" fill="#FAFAFA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="15" font-weight="700">code-ratchet (Passive)</text>
   <text x="252" y="190" fill="#A7F3D0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">10+ Harnesses · Git pre-commit</text>
   <line x1="252" y1="204" x2="480" y2="204" stroke="#10B981" stroke-opacity="0.35"/>
 
-  <g fill="#FAFAFA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">
-    <text x="252" y="226">✓ placeholder stubs &amp; // ... existing</text>
-    <text x="252" y="246">✓ deadExports &amp; 1-line thinShim</text>
-    <text x="252" y="266">✓ duplicateCode (.git/ warm cache)</text>
-    <text x="252" y="286">✓ anti-gaming (ignore vs Git HEAD)</text>
-    <text x="252" y="306">✓ file/fn caps + complexity + tighten ↓</text>
+  <g fill="#FAFAFA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">
+    <text x="252" y="222">✓ PreToolUse write &amp; stub gate</text>
+    <text x="252" y="240">✓ placeholder &amp; // ... existing</text>
+    <text x="252" y="258">✓ deadExports &amp; 1-line thinShim</text>
+    <text x="252" y="276">✓ duplicateCode (.git/ cache)</text>
+    <text x="252" y="294">✓ fragmentation (params / props)</text>
+    <text x="252" y="312">✓ anti-gaming + caps + tighten ↓</text>
   </g>
-  <rect x="252" y="324" width="228" height="24" rx="6" fill="#052E16" stroke="#10B981" stroke-opacity="0.5"/>
-  <text x="366" y="340" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">↻ Auto-bounces regressions with FIX:</text>
+  <rect x="252" y="326" width="228" height="24" rx="6" fill="#052E16" stroke="#10B981" stroke-opacity="0.5"/>
+  <text x="366" y="342" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">↻ Auto-bounces regressions with FIX:</text>
 
   <!-- Arrow 2 -> 3 -->
   <line x1="494" y1="238" x2="514" y2="238" stroke="#52525B" stroke-width="2" marker-end="url(#arrGray)"/>
@@ -81,16 +82,16 @@
   <rect x="532" y="128" width="136" height="20" rx="5" fill="#1E1B4B"/>
   <text x="600" y="142" fill="#C7D2FE" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">3 · HUMAN COMMANDS</text>
   <text x="532" y="172" fill="#FAFAFA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="14" font-weight="700">code-ratchet (Active)</text>
-  <text x="532" y="190" fill="#A5B4FC" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">/ratchet · approve</text>
+  <text x="532" y="190" fill="#A5B4FC" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">/ratchet · --debt · approve</text>
   <line x1="532" y1="204" x2="706" y2="204" stroke="#27272A"/>
 
-  <g fill="#E4E4E7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">
-    <text x="532" y="226">• init (opt-in only; never</text>
-    <text x="541" y="242" fill="#A1A1AA">pollutes random repos)</text>
-    <text x="532" y="264">• approve (human blesses</text>
-    <text x="541" y="280" fill="#A1A1AA">ratchet-* exemptions)</text>
-    <text x="532" y="302">• Soft [yellow-zone] hints</text>
-    <text x="541" y="318" fill="#A1A1AA">90% caps &amp; local exports</text>
+  <g fill="#E4E4E7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">
+    <text x="532" y="224">• /ratchet (opt-in auto-init;</text>
+    <text x="541" y="239" fill="#A1A1AA">never pollutes other repos)</text>
+    <text x="532" y="260">• --debt (P0–P3 ROI board +</text>
+    <text x="541" y="275" fill="#A1A1AA">30d git HOT/COLD ranking)</text>
+    <text x="532" y="296">• approve &amp; [yellow-zone]</text>
+    <text x="541" y="311" fill="#A1A1AA">bless ratchet-* &amp; 90% hints</text>
   </g>
   <rect x="532" y="332" width="114" height="20" rx="5" fill="#1E1B4B"/>
   <text x="589" y="346" fill="#C7D2FE" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">Explicit / opt-in</text>
