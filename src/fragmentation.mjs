@@ -208,9 +208,36 @@ function countCompanionExternalCallers(root, rel, ext, fns, corpusFiles, relPath
   return callers;
 }
 
-function isFragmentationExempt(rel, sizeExclude, extraExclude) {
+export function isFragmentationExempt(rel, sizeExclude, extraExclude) {
   if (isSizeExemptPath(rel, sizeExclude)) return true;
   return extraExclude.some(ex => matchesPathPattern(rel, ex));
+}
+
+export function scanFileSignatureBloat(rel, ext, fns, directives, strippedLines, fragCfg) {
+  if (!fns?.length || directives?.ignoreFile) return [];
+  const hits = [];
+  for (const fn of fns) {
+    if (
+      isLineIgnoredByDirective(directives, fn.startLine, 'fragmentation') ||
+      isLineIgnoredByDirective(directives, fn.startLine - 1, 'fragmentation')
+    ) {
+      continue;
+    }
+    const sig = inspectFunctionSignature(strippedLines, fn, ext);
+    if (!sig) continue;
+    const cap = sig.kind === 'props' ? fragCfg.maxProps : fragCfg.maxParams;
+    if (sig.count <= cap) continue;
+    hits.push({
+      file: rel,
+      name: fn.name,
+      fnKey: `${rel}::${fn.name}`,
+      line: fn.startLine,
+      kind: sig.kind,
+      count: sig.count,
+      cap,
+    });
+  }
+  return hits;
 }
 
 function scanSignatureBloat(root, config, fragCfg, sizeFiles, options) {
@@ -231,28 +258,9 @@ function scanSignatureBloat(root, config, fragCfg, sizeFiles, options) {
     if (directives.ignoreFile) continue;
     const strippedLines = cached?.strippedLines ?? stripCodeByLine(content, ext);
 
-    for (const fn of fns) {
-      if (
-        isLineIgnoredByDirective(directives, fn.startLine, 'fragmentation') ||
-        isLineIgnoredByDirective(directives, fn.startLine - 1, 'fragmentation')
-      ) {
-        continue;
-      }
-      const sig = inspectFunctionSignature(strippedLines, fn, ext);
-      if (!sig) continue;
-      const cap = sig.kind === 'props' ? fragCfg.maxProps : fragCfg.maxParams;
-      if (sig.count <= cap) continue;
-      const fnKey = `${rel}::${fn.name}`;
-      currentSignatureBloat[fnKey] = Math.max(currentSignatureBloat[fnKey] ?? 0, sig.count);
-      signatureBloat.push({
-        file: rel,
-        name: fn.name,
-        fnKey,
-        line: fn.startLine,
-        kind: sig.kind,
-        count: sig.count,
-        cap,
-      });
+    for (const item of scanFileSignatureBloat(rel, ext, fns, directives, strippedLines, fragCfg)) {
+      currentSignatureBloat[item.fnKey] = Math.max(currentSignatureBloat[item.fnKey] ?? 0, item.count);
+      signatureBloat.push(item);
     }
   }
   return { signatureBloat, currentSignatureBloat };

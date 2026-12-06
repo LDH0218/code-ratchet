@@ -55,14 +55,14 @@ function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExcl
   return hasPathStem(rel, DEFAULT_FRAMEWORK_ENTRY_STEMS);
 }
 
-function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
+export function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
   if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
   if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
   if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;
   return isThinShimIndexOrConfig(rel);
 }
 
-function isIgnoredByList(rel, name, ignoreList = []) {
+export function isIgnoredByList(rel, name, ignoreList = []) {
   if (!ignoreList?.length) return false;
   const scoped = `${rel}::${name}`;
   for (const entry of ignoreList) {

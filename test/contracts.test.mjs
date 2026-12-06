@@ -2368,3 +2368,148 @@ test('Contract 16: concurrent-session isolation (read-only Q&A unblocked, per-se
     assert.match(parsedManual.reason, /\[ts-explicit-any\].*src\/c\.ts/);
   });
 });
+
+test('Contract 17: PreToolUse projectedContent gate catches function-size, complexity, fragmentation, patterns, nested-button, thin-shim, empty-exported-fn, and huge-new split hints upfront', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    const fn179 = [
+      'export function bigFn(a: number) {',
+      ...Array.from({ length: 177 }, (_, i) => `  const v${i} = ${i};`),
+      '  return v0 + a;',
+      '}',
+    ].join('\n');
+    const legacy186 = [
+      'export function legacyBig(a: number) {',
+      ...Array.from({ length: 184 }, (_, i) => `  const l${i} = ${i};`),
+      '  return l0 + a;',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), `${fn179}\nexport const helper = (x: number) => x;\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), `${legacy186}\nexport const legacyAny = (x: any) => x;\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'target.ts'), 'export function newTarget(x: number) { return x * 2; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'View.tsx'), 'export function View() { return <button>ok</button>; }\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      "export { bigFn, helper } from './app';\nexport { legacyBig, legacyAny } from './legacy';\nexport { newTarget } from './target';\nexport { View } from './View';\n"
+    );
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.nestedButton = true;
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const runPreEdit = (fileRel, target, replacement) =>
+      JSON.parse(
+        evaluatePreEditResult(
+          JSON.stringify({
+            cwd: repo,
+            hookEventName: 'PreToolUse',
+            toolCall: { name: 'edit_file', args: { Path: path.join(repo, fileRel), Target: target, Replacement: replacement } },
+          }),
+          { harness: 'antigravity' }
+        ).stdout
+      );
+
+    // 1. function-size blocked upfront even in small file, with surgical fn hint
+    const fnRes = runPreEdit(
+      'src/app.ts',
+      '  return v0 + a;',
+      `${Array.from({ length: 12 }, (_, i) => `  const extra_${i} = ${i};`).join('\n')}\n  return v0 + a;`
+    );
+    assert.equal(fnRes.decision, 'deny');
+    assert.match(fnRes.reason, /\[pre-edit:function-size\] src\/app\.ts::bigFn/);
+
+    // 1b. Delete-First: shrinking an oversized watermarked function (186 -> 184) MUST still be allowed
+    const shrinkLegacy = runPreEdit('src/legacy.ts', '  const l0 = 0;\n  const l1 = 1;\n  const l2 = 2;', '  const l0 = 0;');
+    assert.equal(shrinkLegacy.decision, 'allow');
+
+    // 2. complexity blocked upfront
+    const deepBody = [
+      'export function helper(x: number) {',
+      ...Array.from({ length: 10 }, (_, i) => `${'  '.repeat(i + 1)}if (x > ${i}) {`),
+      `${'  '.repeat(11)}return x;`,
+      ...Array.from({ length: 10 }, (_, i) => `${'  '.repeat(10 - i)}}`),
+      '  return 0;',
+      '}',
+    ].join('\n');
+    const compRes = runPreEdit('src/app.ts', 'export const helper = (x: number) => x;', deepBody);
+    assert.equal(compRes.decision, 'deny');
+    assert.match(compRes.reason, /\[pre-edit:complexity\] src\/app\.ts::helper: projected score=55/);
+
+    // 3. fragmentation (>7 params & >12 PascalCase JSX props) blocked upfront, while 17-field TS options bag allowed
+    const fragParams = runPreEdit(
+      'src/app.ts',
+      'export const helper = (x: number) => x;',
+      'export function helper(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) { return a + h; }'
+    );
+    assert.equal(fragParams.decision, 'deny');
+    assert.match(fragParams.reason, /\[pre-edit:fragmentation\] src\/app\.ts:.*'helper' takes 8 params > cap 7/);
+
+    const opts17 = Array.from({ length: 17 }, (_, i) => `opt${i}`).join(', ');
+    const tsOptionsOk = runPreEdit(
+      'src/app.ts',
+      'export const helper = (x: number) => x;',
+      `export function helper({\n  ${opts17},\n}: Record<string, unknown>) {\n  return opt0;\n}`
+    );
+    assert.equal(tsOptionsOk.decision, 'allow');
+
+    // 4. patterns (ts-explicit-any, ts-empty-catch, long-line) & nested-button blocked upfront
+    const patRes = runPreEdit(
+      'src/app.ts',
+      'export const helper = (x: number) => x;',
+      `export function helper(x: any) { try { return x; } catch {} }\nexport const packed = "${'z'.repeat(170)}";`
+    );
+    assert.equal(patRes.decision, 'deny');
+    assert.match(patRes.reason, /\[pre-edit:ts-explicit-any\]/);
+    assert.match(patRes.reason, /\[pre-edit:ts-empty-catch\]/);
+    assert.match(patRes.reason, /\[pre-edit:long-line\]/);
+
+    // Editing another line in legacy.ts without increasing legacy `any` (baseline=1) must remain allowed
+    const legacyOk = runPreEdit('src/legacy.ts', '  return l0 + a;', '  return l0 + a + 1;');
+    assert.equal(legacyOk.decision, 'allow');
+
+    const nestedRes = runPreEdit('src/View.tsx', '<button>ok</button>', '<button>\n  <button>bad</button>\n</button>');
+    assert.equal(nestedRes.decision, 'deny');
+    assert.match(nestedRes.reason, /\[pre-edit:nested-button\]/);
+
+    // 5. thin-shim blocked upfront
+    const shimRes = runPreEdit(
+      'src/app.ts',
+      'export const helper = (x: number) => x;',
+      "import { newTarget } from './target';\nexport function helper(x: number) { return newTarget(x); }"
+    );
+    assert.equal(shimRes.decision, 'deny');
+    assert.match(shimRes.reason, /\[pre-edit:thin-shim\] src\/app\.ts:.*'helper' forwards directly to imported 'newTarget'/);
+
+    // 6. empty-exported-fn placeholder blocked upfront
+    const emptyStubRes = runPreEdit(
+      'src/app.ts',
+      'export const helper = (x: number) => x;',
+      'export function unimplementedStub() {}'
+    );
+    assert.equal(emptyStubRes.decision, 'deny');
+    assert.match(emptyStubRes.reason, /\[pre-edit:placeholder\].*empty-exported-fn/);
+
+    // 7. write_file new huge file emits surgical split hint from projectedContent
+    const cluster = [
+      'function alphaOne(n: number) {', ...Array.from({ length: 30 }, (_, i) => `  const a${i} = n + ${i};`), '  return a0;', '}',
+      'function alphaTwo(n: number) {', ...Array.from({ length: 30 }, (_, i) => `  const b${i} = alphaOne(n) + ${i};`), '  return b0;', '}',
+      ...Array.from({ length: 14 }, (_, f) => `export function filler_${f}() {\n${Array.from({ length: 48 }, (_, i) => `  const f${i} = ${i};`).join('\n')}\n  return f0;\n}`),
+    ].join('\n');
+    const newHugeRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'write_file', args: { Path: path.join(repo, 'src', 'huge-new.ts'), Content: cluster } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(newHugeRes.decision, 'deny');
+    assert.match(newHugeRes.reason, /\[pre-edit:file-size\] src\/huge-new\.ts/);
+    assert.match(newHugeRes.reason, /surgical split hint: extract \[alphaOne, alphaTwo\]/);
+  });
+});

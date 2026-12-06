@@ -210,8 +210,6 @@
     "baseline": {
       "src/core.mjs": [
         "IGNORED_DIRS",
-        "scanNestedButton",
-        "scanPattern",
         "toPosix"
       ],
       "src/dead-exports.mjs": [

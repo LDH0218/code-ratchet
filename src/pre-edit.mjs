@@ -4,6 +4,7 @@ import process from 'node:process';
 import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
 import { parseFileDirectives } from './contracts.mjs';
 import { DEFAULT_SOURCE_EXTS, relPath, scanFunctions } from './core.mjs';
+import { checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import { defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isSizeExemptPath, matchesPathPattern } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
 import { extractSessionId, recordSessionTouch } from './sessions.mjs';
@@ -63,6 +64,28 @@ function resolveFilePath(rawPath, cwd) {
   return path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
 }
 
+function applyHunkStrings(oldContent, hunks, defaultReplaceAll) {
+  let text = oldContent;
+  for (const h of hunks) {
+    const oldStr = String(h.oldStr ?? '');
+    const newStr = String(h.newStr ?? '');
+    if (text === null) return null;
+    if (!oldStr) {
+      text = newStr;
+      continue;
+    }
+    const replaceAll = Boolean(h.replaceAll ?? defaultReplaceAll);
+    if (!text.includes(oldStr)) return null;
+    if (replaceAll) {
+      text = text.split(oldStr).join(newStr);
+    } else {
+      const idx = text.indexOf(oldStr);
+      text = text.slice(0, idx) + newStr + text.slice(idx + oldStr.length);
+    }
+  }
+  return text;
+}
+
 function buildHunkOp(absPath, hunks, defaultReplaceAll) {
   const oldContent = readExistingSafe(absPath);
   const currentLines = countLines(oldContent);
@@ -75,7 +98,11 @@ function buildHunkOp(absPath, hunks, defaultReplaceAll) {
     netDelta += mult * (countLines(newStr) - countLines(oldStr));
     addedLines.push(...diffAddedLines(oldStr, newStr));
   }
-  return { absPath, oldContent, currentLines, netDelta, newLineCount: currentLines + netDelta, isFullWrite: false, addedLines };
+  const projectedContent = applyHunkStrings(oldContent, hunks, defaultReplaceAll);
+  return {
+    absPath, oldContent, projectedContent, currentLines, netDelta,
+    newLineCount: currentLines + netDelta, isFullWrite: false, addedLines,
+  };
 }
 
 function buildWriteOp(absPath, content, append = false) {
@@ -84,14 +111,17 @@ function buildWriteOp(absPath, content, append = false) {
   const newStr = String(content ?? '');
   if (append) {
     const delta = countLines(newStr);
+    const projectedContent = oldContent !== null
+      ? (oldContent.endsWith('\n') || !oldContent ? `${oldContent}${newStr}` : `${oldContent}\n${newStr}`)
+      : newStr;
     return {
-      absPath, oldContent, currentLines, netDelta: delta,
+      absPath, oldContent, projectedContent, currentLines, netDelta: delta,
       newLineCount: currentLines + delta, isFullWrite: false, addedLines: newStr ? newStr.split('\n') : [],
     };
   }
   const newLineCount = countLines(newStr);
   return {
-    absPath, oldContent, currentLines, netDelta: newLineCount - currentLines,
+    absPath, oldContent, projectedContent: newStr, currentLines, netDelta: newLineCount - currentLines,
     newLineCount, isFullWrite: true, addedLines: diffAddedLines(oldContent ?? '', newStr),
   };
 }
@@ -101,7 +131,7 @@ function flushCodexPatchEntry(cur, ops) {
   if (cur.mode === 'add') {
     const n = cur.addedLines.length;
     ops.push({
-      absPath: cur.absPath, oldContent: null, currentLines: 0,
+      absPath: cur.absPath, oldContent: null, projectedContent: cur.addedLines.join('\n'), currentLines: 0,
       netDelta: n, newLineCount: n, isFullWrite: true, addedLines: cur.addedLines,
     });
     return;
@@ -111,7 +141,7 @@ function flushCodexPatchEntry(cur, ops) {
   const currentLines = countLines(oldContent);
   const netDelta = cur.added - cur.removed;
   ops.push({
-    absPath: cur.absPath, oldContent, currentLines, netDelta,
+    absPath: cur.absPath, oldContent, projectedContent: null, currentLines, netDelta,
     newLineCount: currentLines + netDelta, isFullWrite: false, addedLines: cur.addedLines,
   });
 }
@@ -259,10 +289,12 @@ function isIgnoredByConfig(rel, ignorePaths = []) {
   return ignorePaths.some(p => (p.includes('*') ? matchesPathPattern(rel, p) : rel === p.replace(/\/$/, '') || rel.startsWith(`${p.replace(/\/$/, '')}/`)));
 }
 
-function checkAddedTextHygiene(rel, ext, addedLines, sizeExclude, config, denyErrors, askReasons) {
+function checkAddedTextHygiene(target, addedLines, config, denyErrors, askReasons) {
   if (addedLines.length === 0) return;
+  const { rel, ext, sizeExclude, checkPlaceholders } = target;
   const addedText = addedLines.join('\n');
   const inPlaceholderScope =
+    checkPlaceholders &&
     config.placeholder?.enabled !== false &&
     isInRoots(rel, config.roots ?? ['.']) &&
     (config.extensions ?? DEFAULT_SOURCE_EXTS).includes(ext) &&
@@ -270,7 +302,7 @@ function checkAddedTextHygiene(rel, ext, addedLines, sizeExclude, config, denyEr
     !(config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex));
 
   if (inPlaceholderScope) {
-    const hits = scanPlaceholdersInFile(addedText, ext, []);
+    const hits = scanPlaceholdersInFile(addedText, ext, scanFunctions(addedText, ext));
     if (hits.length > 0) {
       const preview = hits.slice(0, 3).map(h => `[${h.kind}] ${h.detail}`).join('; ');
       denyErrors.push(
@@ -317,8 +349,10 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
   if (inSizeScope && op.netDelta > PRE_EDIT_DELTA_BUFFER) {
     const cap = oldDirectives.maxLines ?? config.fileSize?.maxLines?.[rel] ?? defaultCapForFile(rel, config.fileSize);
     if (op.newLineCount > cap) {
-      const hint = op.oldContent
-        ? suggestFileSplit(rel, op.oldContent, ext, scanFunctions(op.oldContent, ext, oldDirectives), cap)
+      const hintSource = op.projectedContent ?? op.oldContent;
+      const hintDirectives = op.projectedContent ? parseFileDirectives(op.projectedContent) : oldDirectives;
+      const hint = hintSource
+        ? suggestFileSplit(rel, hintSource, ext, scanFunctions(hintSource, ext, hintDirectives), cap)
         : null;
       denyErrors.push(
         `[pre-edit:file-size] ${rel}: projected ${op.newLineCount} lines > cap ${cap} (+${op.netDelta} lines) — ` +
@@ -327,7 +361,14 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
     }
   }
 
-  checkAddedTextHygiene(rel, ext, op.addedLines, sizeExclude, config, denyErrors, askReasons);
+  const hasProjected = typeof op.projectedContent === 'string';
+  if (hasProjected) {
+    checkProjectedFileGuardrails({
+      rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
+      config, inSizeScope, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), sizeExclude, denyErrors,
+    });
+  }
+  checkAddedTextHygiene({ rel, ext, sizeExclude, checkPlaceholders: !hasProjected }, op.addedLines, config, denyErrors, askReasons);
 }
 
 function detectPreEditHarness(payload, explicitHarness) {
