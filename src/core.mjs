@@ -25,6 +25,7 @@ import {
 import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './slop.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import { checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget } from './surgery.mjs';
+import { evaluateTestIntegrity, measureTestIntegrity } from './test-integrity.mjs';
 
 export {
   CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
@@ -33,7 +34,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 11;
+export const CURRENT_ENGINE_GEN = 12;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 export const IGNORED_DIRS = new Set([
@@ -63,6 +64,74 @@ function detectBraceFnName(trimmed, ext) {
   const m = ext === '.rs' ? trimmed.match(RUST_FN_RE) : ext === '.go' ? trimmed.match(GO_FN_RE) : trimmed.match(JS_FN_RE) || trimmed.match(JS_ARROW_RE);
   return m ? m[1] : null;
 }
+
+function countParens(str) {
+  let delta = 0;
+  for (const ch of str) {
+    if (ch === '(') delta++;
+    else if (ch === ')') delta--;
+  }
+  return delta;
+}
+
+function scanPythonFunctions(lines, stripped, directives) {
+  const fns = [];
+  for (let i = 0; i < lines.length; i++) {
+    const lineNum = i + 1;
+    if (
+      isLineIgnoredByDirective(directives, lineNum, 'function-size') ||
+      isLineIgnoredByDirective(directives, lineNum - 1, 'function-size')
+    ) {
+      continue;
+    }
+    const cleanHead = stripped[i] ?? '';
+    const m = cleanHead.match(/^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+    if (!m) continue;
+    const indent = m[1].length;
+    const name = m[2];
+    const customCap = getFnDirectiveCap(directives, lineNum);
+    let bodyStart = i + 1;
+    let sigDepth = countParens(cleanHead);
+    while (sigDepth > 0 && bodyStart < lines.length && bodyStart - i <= 25) {
+      sigDepth += countParens(stripped[bodyStart] ?? '');
+      bodyStart++;
+    }
+    let lastCodeLine = bodyStart - 1;
+    for (let j = bodyStart; j < lines.length; j++) {
+      const sub = stripped[j] ?? '';
+      if (!sub.trim()) continue;
+      const subIndent = sub.match(/^(\s*)/)[1].length;
+      if (subIndent <= indent) break;
+      lastCodeLine = j;
+    }
+    fns.push({ name, startLine: lineNum, lines: lastCodeLine - i + 1, customCap });
+  }
+  return fns;
+}
+
+function findBraceFnEndLine(lines, stripped, startIdx, sigDepth, rustTestStop) {
+  let openLine = -1;
+  for (let k = startIdx; k < Math.min(lines.length, startIdx + 20); k++) {
+    const seg = stripped[k] ?? '';
+    if (seg.includes('{')) {
+      openLine = k;
+      break;
+    }
+    if (seg.trimEnd().endsWith(';')) return -1;
+  }
+  if (openLine === -1) return -1;
+  let depth = sigDepth;
+  for (let k = openLine; k < lines.length; k++) {
+    if (rustTestStop && k > openLine && rustTestStop.test(lines[k])) return openLine;
+    for (const ch of stripped[k] ?? '') {
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+    }
+    if (depth <= sigDepth) return k;
+  }
+  return openLine;
+}
+
 export function scanFunctions(content, ext, precomputedDirectives, precomputedStripped) {
   const directives = precomputedDirectives ?? parseFileDirectives(content);
   if (directives.ignoreFile) return [];
@@ -71,42 +140,14 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
 
   const stripped = precomputedStripped ?? stripCodeByLine(content, ext);
 
-  if (ext === '.py') {
-    const fns = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const lineNum = i + 1;
-      if (
-        isLineIgnoredByDirective(directives, lineNum, 'function-size') ||
-        isLineIgnoredByDirective(directives, lineNum - 1, 'function-size')
-      ) {
-        continue;
-      }
-      const m = line.match(/^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
-      if (!m) continue;
-      const indent = m[1].length;
-      const name = m[2];
-      const customCap = getFnDirectiveCap(directives, lineNum);
-      let lastCodeLine = i;
-      for (let j = i + 1; j < lines.length; j++) {
-        const sub = stripped[j] ?? '';
-        if (!sub.trim()) continue;
-        const subIndent = sub.match(/^(\s*)/)[1].length;
-        if (subIndent <= indent) break;
-        lastCodeLine = j;
-      }
-      fns.push({ name, startLine: lineNum, lines: lastCodeLine - i + 1, customCap });
-    }
-    return fns;
-  }
+  if (ext === '.py') return scanPythonFunctions(lines, stripped, directives);
 
   if (!BRACE_FN_EXTS.has(ext)) return [];
 
   const fns = [];
   let braceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    if (rustTestStop && rustTestStop.test(raw)) break;
+    if (rustTestStop && rustTestStop.test(lines[i])) break;
     const cleaned = stripped[i] ?? '';
     const trimmed = cleaned.trim();
     if (!trimmed) continue;
@@ -119,31 +160,8 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
       !isLineIgnoredByDirective(directives, lineNum, 'function-size') &&
       !isLineIgnoredByDirective(directives, lineNum - 1, 'function-size')
     ) {
-      let openLine = -1;
-      let sigDepth = braceDepth;
-      for (let k = i; k < Math.min(lines.length, i + 20); k++) {
-        const seg = stripped[k] ?? '';
-        if (seg.includes('{')) {
-          openLine = k;
-          break;
-        }
-        if (seg.trimEnd().endsWith(';')) break;
-      }
-      if (openLine !== -1) {
-        let depth = sigDepth;
-        let endLine = openLine;
-        for (let k = openLine; k < lines.length; k++) {
-          if (rustTestStop && k > openLine && rustTestStop.test(lines[k])) break;
-          const seg = stripped[k] ?? '';
-          for (const ch of seg) {
-            if (ch === '{') depth++;
-            else if (ch === '}') depth--;
-          }
-          if (depth <= sigDepth) {
-            endLine = k;
-            break;
-          }
-        }
+      const endLine = findBraceFnEndLine(lines, stripped, i, braceDepth, rustTestStop);
+      if (endLine !== -1) {
         const customCap = getFnDirectiveCap(directives, lineNum);
         fns.push({
           name: candidateName,
@@ -247,9 +265,18 @@ export function walkSourceFiles(root, roots, exts, ignorePaths = [], filterRelSe
     }
   }
 
+  const seenRoots = new Set();
   for (const r of roots) {
     const abs = path.resolve(root, r);
     if (!fs.existsSync(abs)) continue;
+    let real = abs;
+    try {
+      real = (fs.realpathSync.native ?? fs.realpathSync)(abs);
+    } catch {
+      /* fallback to abs */
+    }
+    if (seenRoots.has(real)) continue;
+    seenRoots.add(real);
     if (fs.statSync(abs).isFile()) out.push(abs);
     else visit(abs);
   }
@@ -465,13 +492,16 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     walkSourceFiles, relPath, isSizeExemptPath, scanFunctions, filterRelSet,
     changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
+  const testIntegrityMetrics = measureTestIntegrity(root, config, {
+    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache,
+  });
   const fragMetrics = measureFragmentation(root, config, rawSizeFiles, {
     walkSourceFiles, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
   });
 
   return {
     sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
-    ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...fragMetrics, nestedIssues, patternResults,
+    ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics, nestedIssues, patternResults,
   };
 }
 
@@ -485,6 +515,9 @@ export function initConfig(root) {
     if (config.deadExports) config.deadExports.baseline = m.currentDeadExports;
     if (config.thinShim && typeof config.thinShim === 'object') config.thinShim.baseline = m.currentThinShims;
     if (config.placeholder) config.placeholder.baseline = m.currentPlaceholders;
+    if (config.testIntegrity && typeof config.testIntegrity === 'object') {
+      config.testIntegrity.baseline = m.currentTestSkips;
+    }
     if (config.duplicateCode && typeof config.duplicateCode === 'object') {
       config.duplicateCode.baseline = m.currentDuplicatePairs;
     }
@@ -581,6 +614,7 @@ export function runCheck(root, options = {}) {
   // 5b. Dead exports, thin forwarding shims, placeholders, duplicates & anti-fragmentation
   evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints);
+  evaluateTestIntegrity(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
 

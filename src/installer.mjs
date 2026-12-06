@@ -260,7 +260,7 @@ function installCodexHarness(home, binPath) {
   const block = [
     BLOCK_START,
     `${featuresSnippet}[[hooks.PreToolUse]]`,
-    'matcher = "Edit|Write|MultiEdit"',
+    'matcher = "Edit|Write|MultiEdit|apply_patch"',
     '[[hooks.PreToolUse.hooks]]',
     'type = "command"',
     `command = "${preCmd}"`,

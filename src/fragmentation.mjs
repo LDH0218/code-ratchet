@@ -43,6 +43,23 @@ export function resolveFragmentationConfig(raw) {
   };
 }
 
+function hasMatchingGtAhead(text, startIdx) {
+  let nested = 0;
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '=' && text[i + 1] === '>') {
+      i++;
+      continue;
+    }
+    if (ch === '<') nested++;
+    else if (ch === '>') {
+      if (nested === 0) return true;
+      nested--;
+    }
+  }
+  return false;
+}
+
 function splitTopLevel(text) {
   const parts = [];
   let paren = 0;
@@ -66,7 +83,7 @@ function splitTopLevel(text) {
     else if (ch === '}') brace = Math.max(0, brace - 1);
     else if (ch === '[') bracket++;
     else if (ch === ']') bracket = Math.max(0, bracket - 1);
-    else if (ch === '<' && /[A-Za-z0-9_$:,[(<]/.test(prevNonSpace)) angle++;
+    else if (ch === '<' && /[A-Za-z_$>\]<]/.test(prevNonSpace) && hasMatchingGtAhead(text, i + 1)) angle++;
     else if (ch === '>' && angle > 0) angle--;
     else if (ch === ',' && paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
       const seg = text.slice(start, i).trim();

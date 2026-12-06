@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { measureFunctionComplexity } from './complexity.mjs';
 import { parseFileDirectives } from './contracts.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 
@@ -33,6 +34,8 @@ function sliceFnBody(lines, fn) {
  */
 export function findEditedLegacyFns(oldContent, oldFns, newContent, newFns) {
   const result = new Map();
+  const byStartLine = new Map();
+  result.byStartLine = byStartLine;
   if (!Array.isArray(newFns) || newFns.length === 0) return result;
   const oldLines = oldContent ? oldContent.split('\n') : [];
   const newLines = newContent ? newContent.split('\n') : [];
@@ -43,25 +46,74 @@ export function findEditedLegacyFns(oldContent, oldFns, newContent, newFns) {
       list = [];
       oldByName.set(fn.name, list);
     }
-    list.push({ fn, slice: sliceFnBody(oldLines, fn) });
+    list.push({ fn, slice: sliceFnBody(oldLines, fn), matched: false });
   }
 
   for (const fn of newFns) {
     const candidates = oldByName.get(fn.name);
+    let entry;
     if (!candidates || candidates.length === 0) {
-      result.set(fn.name, { oldFn: null, touched: true });
-      continue;
+      entry = { oldFn: null, newFn: fn, touched: true };
+    } else {
+      const newSlice = sliceFnBody(newLines, fn);
+      const unchanged = candidates.find(c => !c.matched && c.slice === newSlice)
+        ?? candidates.find(c => c.slice === newSlice);
+      if (unchanged) {
+        unchanged.matched = true;
+        entry = { oldFn: unchanged.fn, newFn: fn, touched: false };
+      } else {
+        const pool = candidates.filter(c => !c.matched);
+        const search = pool.length > 0 ? pool : candidates;
+        const maxOld = search.reduce((best, cur) => (cur.fn.lines > best.lines ? cur.fn : best), search[0].fn);
+        entry = { oldFn: maxOld, newFn: fn, touched: true };
+      }
     }
-    const newSlice = sliceFnBody(newLines, fn);
-    const unchanged = candidates.find(c => c.slice === newSlice);
-    if (unchanged) {
-      if (!result.has(fn.name)) result.set(fn.name, { oldFn: unchanged.fn, touched: false });
-      continue;
+    byStartLine.set(`${fn.name}@${fn.startLine}`, entry);
+    const prev = result.get(fn.name);
+    const entryScale = Math.max(fn.lines ?? 0, entry.oldFn?.lines ?? 0);
+    const prevScale = prev ? Math.max(prev.newFn?.lines ?? 0, prev.oldFn?.lines ?? 0) : -1;
+    if (!prev || entryScale >= prevScale) {
+      result.set(fn.name, entry);
     }
-    const maxOld = candidates.reduce((best, cur) => (cur.fn.lines > best.lines ? cur.fn : best), candidates[0].fn);
-    result.set(fn.name, { oldFn: maxOld, touched: true });
   }
   return result;
+}
+
+export function getFnTouchEntry(touchedMap, fnObj, fallbackName) {
+  if (!touchedMap) return null;
+  if (fnObj && touchedMap.byStartLine) {
+    const exact = touchedMap.byStartLine.get(`${fnObj.name}@${fnObj.startLine}`);
+    if (exact) return exact;
+  }
+  return touchedMap.get(fnObj?.name ?? fallbackName) ?? null;
+}
+
+export function getHeadRatchetConfig(root, headCache) {
+  if (headCache.has('__headConfig__')) return headCache.get('__headConfig__');
+  let parsed = null;
+  try {
+    const raw = execFileSync('git', ['show', 'HEAD:.ratchet.json'], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  headCache.set('__headConfig__', parsed);
+  return parsed;
+}
+
+export function getHeadFnMetric(touchedMap, entry, kind) {
+  if (!entry?.oldFn) return null;
+  if (kind === 'lines') return entry.oldFn.lines ?? null;
+  if (kind === 'complexity' && touchedMap?.__headMeta) {
+    if (entry.oldScore === undefined) {
+      const { headStripped, ext } = touchedMap.__headMeta;
+      entry.oldScore = measureFunctionComplexity(headStripped, entry.oldFn, ext).score;
+    }
+    return entry.oldScore;
+  }
+  return null;
 }
 
 export function getTouchedFnMapForFile(root, relFile, scanFunctionsFn, curContent, curFns, headCache) {
@@ -81,6 +133,7 @@ export function getTouchedFnMapForFile(root, relFile, scanFunctionsFn, curConten
   const headFns = scanFunctionsFn(headText, ext, headDirectives, headStripped);
   const content = curContent ?? fs.readFileSync(path.join(root, relFile), 'utf8');
   const map = findEditedLegacyFns(headText, headFns, content, curFns);
+  map.__headMeta = { ext, headStripped };
   headCache.set(relFile, map);
   return map;
 }

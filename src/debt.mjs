@@ -6,6 +6,7 @@ import { CONFIG_NAME, measureConfig } from './core.mjs';
 import { resolveFragmentationConfig } from './fragmentation.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
+import { resolveTestIntegrityConfig } from './test-integrity.mjs';
 import { resolveThinShimConfig } from './thin-shim.mjs';
 
 const STYLESHEET_EXTS = new Set(['.css', '.scss', '.sass', '.less']);
@@ -14,7 +15,7 @@ const DEBT_TIER_ORDER = ['P0', 'P1', 'P2', 'P3'];
 export const DEBT_TIER_META = {
   P0: {
     id: 'P0', roi: 'highest', roiLabel: 'Highest ROI',
-    title: 'Dead exports, local-only exports, 1-line shims, placeholders & duplicates',
+    title: 'Dead exports, test-only exports, local-only exports, 1-line shims, placeholders & duplicates',
     complexity: 'low', risk: 'zero', effortLabel: 'low complexity · zero risk',
   },
   P1: {
@@ -164,6 +165,33 @@ function collectP0PlaceholdersAndDuplicates(config, m, items) {
       file: pair.a.file, target: pair.key, lines: pair.a.lines, tokens: pair.a.tokens,
       current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
       action: 'extract single shared helper',
+    });
+  }
+}
+
+function collectP0TestIntegrity(config, m, items) {
+  const tiCfg = resolveTestIntegrityConfig(config.testIntegrity);
+  if (!tiCfg.enabled) return;
+  for (const [file, baseline] of Object.entries(tiCfg.baseline ?? {})) {
+    if (baseline <= 0) continue;
+    const hits = (m.testIntegrityDetails?.[file] ?? []).filter(h => h.category === 'disabled');
+    items.push({
+      tier: 'P0', source: 'frozen', kind: 'test-skip', file, target: file,
+      current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
+      examples: hits.slice(0, 3).map(h => `L${h.line} ${h.detail}`),
+      action: 'fix and re-enable skipped test(s)',
+    });
+  }
+  if (tiCfg.disabledMode !== 'warn') return;
+  for (const [file, hits] of Object.entries(m.testIntegrityDetails ?? {})) {
+    const disabled = hits.filter(h => h.category === 'disabled');
+    const baseline = tiCfg.baseline?.[file] ?? 0;
+    if (disabled.length <= baseline) continue;
+    items.push({
+      tier: 'P0', source: 'yellow-zone', kind: 'test-skip', file, target: file,
+      current: disabled.length, baseline, cap: 0, reducible: disabled.length - baseline, stale: false,
+      examples: disabled.slice(0, 3).map(h => `L${h.line} ${h.detail}`),
+      action: 'fix and re-enable skipped test(s)',
     });
   }
 }
@@ -360,13 +388,17 @@ function collectP3Items(root, config, m, ctx) {
 }
 
 function summarizeP0(items) {
-  const counts = { deadExports: 0, localOnlyExports: 0, testOnlyExports: 0, thinShims: 0, placeholders: 0, duplicatePairs: 0 };
+  const counts = {
+    deadExports: 0, localOnlyExports: 0, testOnlyExports: 0,
+    thinShims: 0, placeholders: 0, testSkips: 0, duplicatePairs: 0,
+  };
   for (const item of items) {
     if (item.kind === 'dead-export') counts.deadExports += item.reducible;
     else if (item.kind === 'local-only-export') counts.localOnlyExports += item.reducible;
     else if (item.kind === 'test-only-export') counts.testOnlyExports += item.reducible;
     else if (item.kind === 'thin-shim') counts.thinShims += item.reducible;
     else if (item.kind === 'placeholder') counts.placeholders += item.reducible;
+    else if (item.kind === 'test-skip') counts.testSkips += item.reducible;
     else if (item.kind === 'duplicate-code') counts.duplicatePairs += item.reducible;
   }
   const parts = [
@@ -375,6 +407,7 @@ function summarizeP0(items) {
     counts.testOnlyExports && `${counts.testOnlyExports} test-only export(s)`,
     counts.thinShims && `${counts.thinShims} thin shim(s)`,
     counts.placeholders && `${counts.placeholders} placeholder hit(s)`,
+    counts.testSkips && `${counts.testSkips} skipped test(s)`,
     counts.duplicatePairs && `${counts.duplicatePairs} duplicate pair(s)`,
   ].filter(Boolean);
   return { summary: parts.length > 0 ? `remove ${parts.join(', ')} -> 0` : 'none', ...counts };
@@ -474,6 +507,7 @@ export function analyzeDebt(root, options = {}) {
   collectP0DeadExports(config, m, p0Items);
   collectP0ThinShims(config, m, p0Items);
   collectP0PlaceholdersAndDuplicates(config, m, p0Items);
+  collectP0TestIntegrity(config, m, p0Items);
   const p1Items = collectP1Items(config, m);
   const p2Items = collectP2Items(resolvedRoot, config, m, ctx);
   const p3Items = collectP3Items(resolvedRoot, config, m, ctx);

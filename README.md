@@ -77,14 +77,15 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 
 | Guardrail | What It Blocks | Legacy Baseline | Notes |
 | :--- | :--- | :---: | :--- |
-| **`pre-edit` (`PreToolUse`)** | Before writing to disk on Antigravity, Claude Code & Codex: blocks edits to opt-in `protectedPaths` (e.g. `migrations/**`), blocks net additions (`> 5` lines) that push a file past its cap (with `surgical split hint`), blocks `placeholder` stubs in new text, and prompts (`ask`) before adding `ratchet-*` directives | Auto-frozen | Deletions/shrinks (`delta <= 0`) always pass immediately (Delete-First); small transitions (`<= 5L`) pass to avoid multi-step refactor deadlocks |
+| **`pre-edit` (`PreToolUse`)** | Before writing to disk on Antigravity, Claude Code & Codex (`Edit\|Write\|MultiEdit\|apply_patch`): blocks `protectedPaths` (`migrations/**`), net additions `> 5L` over file cap (with `surgical split hint`), and projected regressions (`function-size`, `complexity`, `fragmentation`, `patterns`, `nested-button`, `thin-shim`, `placeholder`, `test-integrity` tautologies/empty/`.only`, and `boyScout` step-down), plus `ask` before adding `ratchet-*` directives or skipped tests; tracks per-session touched files for concurrent isolation | Auto-frozen | File-size shrinks (`delta <= 0`) and small transitions (`<= 5L`) pass immediately (Delete-First) |
 | **`placeholder`** | Lazy AI comments (`// ... existing code ...`), `throw new Error("TODO")`, Rust `todo!()`/`unimplemented!()`, Go `panic("TODO")`, Python `raise NotImplementedError("TODO")`, empty exported stub functions — across production AND `tests/` | Auto-frozen | Respects `#[cfg(test)]` & `noop` helpers; strips string literals so test fixture strings do not trigger |
+| **`testIntegrity`** | Anti-test-tampering across JS/TS, Python, Rust (`#[cfg(test)]`), and Go: blocks new `.skip` / `#[ignore]` / `t.Skip` / `@pytest.mark.skip`, `.only` focus locks, tautological assertions (`expect(true).toBe(true)`, `assert True`, `assert_eq!(1, 1)`), and empty test bodies | Auto-frozen (`baseline`) | Existing skips freeze into `testIntegrity.baseline` & P0 debt; `PreToolUse` prompts `ask` on new skips and `deny` on `.only`/tautologies/empty tests; never penalizes table-driven test merges |
 | **`deadExports`** | Newly added 0-reference or local-only extra JS/TS named exports across `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs` (`"mode": "strict"`, `"testOnlyMode": "warn"` by default) | Auto-frozen | Distinguishes production vs test callers: exports kept alive only by tests surface as `[yellow-zone] [test-only-export]` & P0 debt (set `"testOnlyMode": "error"` to block); auto-exempts Next.js routes, `components/ui/`, `index.*`, configs, `.d.ts`, `bin/*` |
 | **`thinShim`** | Newly added 1-line exported pass-through wrappers (`export function old(a) { return importedNew(a); }`) | Auto-frozen | Only tracks internal imports (`./`, `../`, `@/`, `~/`, `#`) with pure argument pass-through—0 false positives on npm wrappers (`cn -> twMerge`) or DI facades |
 | **`duplicateCode`** | Copy-pasted functions across files even after renaming function & local variables (Baker Type-2 alpha-renaming hash) | Auto-frozen | Polyglot (`>= 10` lines, `>= 40` tokens); `.git/code-ratchet.cache.json` + anchor prefilter keeps Stop hooks ~5–22ms |
 | **`fragmentation`** | Forced-split smells: signature bloat (`> 7` positional params / `> 12` destructured props) and single-caller `*_helpers` / `*-parts` / `*-sections` companion files (`[fragmentation-warn]`) | Auto-frozen | Exempts receivers (`self`/`this`), `new()` constructors, and intentional `next/dynamic` / `React.lazy` code-split chunks |
 | **`anti-gaming`** | Unauthorized `// ratchet-ignore`, `// ratchet-max-lines`, or `// ratchet-max-complexity` added vs Git `HEAD` | Git `HEAD` + `approve` | Prevents agents from silencing guardrails behind your back |
-| **Size, Complexity & `boyScout`** | Cliff file caps (`.tsx/.jsx/.vue/.svelte`: **750L**, `.ts/.mts/.cts/.js/.mjs/.cjs`: **700L**, `.css/.scss`: **800L**, `.rs/.go/.py`: **1100L**), function cap (**180L** logic / **300L** `.tsx/.jsx`), cognitive complexity (**40** logic / **65** `.tsx/.jsx`) | Auto-frozen + active step-down | Editing inside any watermarked oversized/complex function requires stepping down by `>= 10L` / `>= 2` complexity pts per edit by default (while editing sibling functions stays allowed and emits `[boy-scout]` hints); configure `boyScout.stepDownLines` / `stepDownComplexity` or `boyScout: false` |
+| **Size, Complexity & `boyScout`** | Cliff file caps (`.tsx/.jsx/.vue/.svelte`: **750L**, `.ts/.mts/.cts/.js/.mjs/.cjs`: **700L**, `.css/.scss`: **800L**, `.rs/.go/.py`: **1100L**), function cap (**180L** logic / **300L** `.tsx/.jsx`), cognitive complexity (**40** logic / **65** `.tsx/.jsx`) | Auto-frozen + active step-down | Editing inside any watermarked oversized/complex function requires stepping down by `>= 10L` / `>= 2` complexity pts per edit by default (while editing sibling/same-name peer methods stays allowed with `[boy-scout]` hints and `autoTighten` won't self-lock across turns before commit); configure `boyScout.stepDownLines` / `stepDownComplexity` or `boyScout: false` |
 | **`extraChecks`** | Custom fast project commands (e.g. `cargo fmt --check`, contract validators) | Pass/fail | Supports `extensions: [".rs"]` and `onHook: false` so frontend edits never spawn backend toolchains |
 
 ### Focused Core Language Support (High-Determinism Only)
@@ -124,9 +125,9 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 
 | Harness | Hook / Event | Config Path | Block Protocol |
 | :--- | :--- | :--- | :--- |
-| **Claude Code** | `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
-| **Codex CLI** | `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
-| **Antigravity** | `Stop` native plugin | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
+| **Claude Code** | `PreToolUse` + `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
+| **Codex CLI** | `PreToolUse` (`apply_patch`) + `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
+| **Antigravity** | `PreToolUse` + `Stop` native plugin | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` hook | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
 | **OpenCode** | `session.idle` plugin | `~/.config/opencode/plugins/code-ratchet.mjs` | `client.session.prompt(...)` |
 | **Factory Droid** | `Stop` hook | `~/.factory/settings.json` | `{"decision":"block","reason":"..."}` |
@@ -167,7 +168,7 @@ code-ratchet uninstall [--all | ...]
 When a human intentionally approves an exception, add a directive comment and run `code-ratchet approve`:
 - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`
 - Above function: `// ratchet-max-fn-lines: <N>` or `// ratchet-max-complexity: <N>`
-- Specific line: `// ratchet-ignore:<rule-id>` (e.g., `dead-exports`, `thin-shim`, `placeholder`, `duplicate-code`) or `// ratchet-ignore`
+- Specific line: `// ratchet-ignore:<rule-id>` (e.g., `dead-exports`, `thin-shim`, `placeholder`, `test-integrity`, `duplicate-code`, `fragmentation`) or `// ratchet-ignore`
 
 ## License
 

@@ -32,6 +32,11 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
     config.placeholder = structuredClone(detected.placeholder);
     upgradedFields.push('placeholder');
   }
+  const addedTestIntegrity = Boolean(detected.testIntegrity && config.testIntegrity === undefined);
+  if (addedTestIntegrity) {
+    config.testIntegrity = structuredClone(detected.testIntegrity);
+    upgradedFields.push('testIntegrity');
+  }
   const addedDuplicateCode = Boolean(
     detected.duplicateCode && (config.duplicateCode === undefined || (prevEngineGen < 5 && config.duplicateCode === 'warn'))
   );
@@ -45,7 +50,8 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
     upgradedFields.push('fragmentation');
   }
   return {
-    addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder, addedDuplicateCode, addedFragmentation,
+    addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder,
+    addedTestIntegrity, addedDuplicateCode, addedFragmentation,
   };
 }
 
@@ -302,6 +308,7 @@ function computeUpgradedConfig(root, config, options, deps) {
       upgradedDeadExportsStrict: flags.upgradedDeadExportsStrict,
       addedThinShim: flags.addedThinShim,
       addedPlaceholder: flags.addedPlaceholder,
+      addedTestIntegrity: flags.addedTestIntegrity,
       addedDuplicateCode: flags.addedDuplicateCode,
       addedFragmentation: flags.addedFragmentation,
       freezeNewMtsCts: flags.freezeNewMtsCts,

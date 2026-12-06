@@ -77,14 +77,15 @@ codex plugin add ratchet@code-ratchet
 
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
-| **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex 落盘**之前**：拦截选配 `protectedPaths`（如 `migrations/**`）禁改目录、拦截净增 `> 5` 行且会突破文件上限的硬塞写入（附 `surgical split hint` 逼其先删/先抽）、直接拦截新写入中的 `placeholder` 占位，新增 `ratchet-*` 豁免时弹人工确认（`ask`） | 自动冻结 | 删代码/缩行数（`delta <= 0`）永远秒放行（鼓励先删后写）；`<= 5` 行过渡改法放行防死锁，最终由 Stop Hook 收口 |
+| **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex（`Edit\|Write\|MultiEdit\|apply_patch`）落盘**之前**：拦截 `protectedPaths`（如 `migrations/**`）、净增 `> 5L` 突破文件上限（附 `surgical split hint`）以及按写后内容预检的退化（`function-size`、`complexity`、`fragmentation`、`patterns`、`nested-button`、`thin-shim`、`placeholder`、`test-integrity` 永真/空测试/`.only` 与 `boyScout` 退阶），新增 `ratchet-*` 豁免或测试跳过弹 `ask`；并按会话记录触碰文件以支持多会话并发隔离 | 自动冻结 | 文件级删代码/缩行数（`delta <= 0`）与 `<= 5L` 小幅过渡立即放行（Delete-First） |
 | **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩函数 —— 同步扫描生产目录与 `tests/` | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 工具函数；只扫真实代码与注释，字符串 Fixture 字面量不会误报 |
+| **`testIntegrity`** | 多语言防测试篡改（JS/TS、Python、Rust `#[cfg(test)]`、Go）：拦截新增 `.skip` / `#[ignore]` / `t.Skip` / `@pytest.mark.skip`、`.only` 聚焦测试、永真断言（`expect(true).toBe(true)`、`assert True`、`assert_eq!(1, 1)`）与空测试体 | 自动冻结（`baseline`） | 存量跳过自动冻结入 `testIntegrity.baseline` 与 P0 债单；写前门禁对新增跳过弹 `ask`、对永真/空测试体/`.only` 直接 `deny`；不误伤表驱动测试合并 |
 | **`deadExports`** | 新增的全仓 0 引用、同文件多余或**仅剩测试在调的半死兼容导出**，覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`（默认 `"mode": "strict"`、`"testOnlyMode": "warn"`） | 自动冻结 | 区分生产调用与测试调用：0 生产引用但被测试引用的导出标为 `[yellow-zone] [test-only-export]` 并入 P0 债单（改 `"testOnlyMode": "error"` 可硬拦截）；自动豁免 Next.js 路由、`components/ui/`、`index.*`、`*.config.*`、`.d.ts`、`bin/*` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |
 | **`duplicateCode`** | 跨文件复制粘贴且改了函数名/局部变量的重复函数（Baker Type-2 归一化哈希） | 自动冻结 | 多语言通用（默认 `>= 10` 行、`>= 40` tokens）；借助 `.git/code-ratchet.cache.json` + 锚点词预筛，745 文件增量检查仅 **~5–22ms** |
 | **`fragmentation`** | 反强行拆碎门禁：拦截函数形参/组件 Props 膨胀（`> 7` 位置参数 / `> 12` 解构 Props），并对仅 1 处调用的 `*_helpers` / `*-parts` / `*-sections` 伴生文件给出 `[fragmentation-warn]` | 自动冻结 | 自动豁免接收器（`self`/`this`）、`new()` 构造器以及 `next/dynamic` / `React.lazy` 懒加载拆包 |
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
-| **体积、复杂度 & `boyScout`** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.mts/.cts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（`.tsx/.jsx` **300 行**）、认知复杂度 **40**（`.tsx/.jsx` **65**） | 自动冻结 + 默认主动退阶 | 默认只要改到历史超大/高复杂度函数内部，就必须顺手缩掉至少 **10 行 / 2 分复杂度**（同文件改其他小函数直接放行并附 `[boy-scout]` 提醒）；可通过 `boyScout.stepDownLines` / `stepDownComplexity` 调幅或 `"boyScout": false` 关闭 |
+| **体积、复杂度 & `boyScout`** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.mts/.cts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（`.tsx/.jsx` **300 行**）、认知复杂度 **40**（`.tsx/.jsx` **65**） | 自动冻结 + 默认主动退阶 | 默认只要改到历史超大/高复杂度函数内部，就必须顺手缩掉至少 **10 行 / 2 分复杂度**（同文件改其他小函数或跨类同名未动函数直接放行并附 `[boy-scout]` 提醒；未提交前连续收紧也不会自锁）；可通过 `boyScout.stepDownLines` / `stepDownComplexity` 调幅或 `"boyScout": false` 关闭 |
 | **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
 
 ### 聚焦 4 大高频高确定性语言
@@ -124,9 +125,9 @@ codex plugin add ratchet@code-ratchet
 
 | Harness | 原生机制 | `install` 挂载位置 | 打回返工协议 |
 | :--- | :--- | :--- | :--- |
-| **Claude Code** | `Stop` 钩子 / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
-| **Codex CLI** | `Stop` 钩子 / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
-| **Antigravity** | `Stop` 原生插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
+| **Claude Code** | `PreToolUse` + `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
+| **Codex CLI** | `PreToolUse`（`apply_patch`）+ `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
+| **Antigravity** | `PreToolUse` + `Stop` 原生插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` 钩子 | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
 | **OpenCode** | `session.idle` 插件 | `~/.config/opencode/plugins/code-ratchet.mjs` | `client.session.prompt(...)` |
 | **Factory Droid** | `Stop` 钩子 | `~/.factory/settings.json` | `{"decision":"block","reason":"..."}` |
@@ -167,7 +168,7 @@ code-ratchet uninstall [--all | ...]
 确属人工认可的合理特例，在代码里加上豁免注释并运行 `code-ratchet approve` 即可登记放行：
 - 文件头前 10 行：`// ratchet-max-lines: <N>` 或 `// ratchet-ignore-file`
 - 函数签名上方：`// ratchet-max-fn-lines: <N>` 或 `// ratchet-max-complexity: <N>`
-- 单行精准豁免：`// ratchet-ignore:<规则ID>`（如 `dead-exports`、`thin-shim`、`placeholder`、`duplicate-code`）或 `// ratchet-ignore`
+- 单行精准豁免：`// ratchet-ignore:<规则ID>`（如 `dead-exports`、`thin-shim`、`placeholder`、`test-integrity`、`duplicate-code`、`fragmentation`）或 `// ratchet-ignore`
 
 ## 开源协议
 

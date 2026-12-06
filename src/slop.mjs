@@ -104,7 +104,7 @@ export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives,
   const directives = precomputedDirectives ?? parseFileDirectives(content);
   if (directives.ignoreFile) return [];
   const rawLines = content.split('\n');
-  const lex = precomputedLex ?? scanLinesLex(rawLines, { includeHtml: true });
+  const lex = precomputedLex ?? scanLinesLex(rawLines, { includeHtml: true, ext });
   const hits = [];
 
   for (let i = 0; i < rawLines.length; i++) {

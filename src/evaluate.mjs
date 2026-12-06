@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
-import { computeStepDownRequirement, getTouchedFnMapForFile } from './boy-scout.mjs';
+import {
+  computeStepDownRequirement, getFnTouchEntry, getHeadFnMetric, getHeadRatchetConfig, getTouchedFnMapForFile,
+} from './boy-scout.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, matchesPathPattern } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 
@@ -26,11 +28,24 @@ function checkLegacyFnStepDown(item, stepCtx) {
   const { root, boyCfg, changedRelSet, scanFunctions, headCache } = stepCtx;
   if (!boyCfg?.enabled || !changedRelSet?.has(item.relFile) || !item.watermark || item.customCap) return null;
   if (!scanFunctions || !headCache) return null;
-  const touched = getTouchedFnMapForFile(root, item.relFile, scanFunctions, null, item.fnsInFile, headCache);
-  return touched && computeStepDownRequirement({
-    metric: item.metric, defaultCap: item.defaultCap, baselineCap: item.watermark,
-    stepDown: item.stepDown, customCap: item.customCap,
-    touched: Boolean(touched.get(item.fnName)?.touched),
+  const touchedMap = getTouchedFnMapForFile(root, item.relFile, scanFunctions, null, item.fnsInFile, headCache);
+  if (!touchedMap) return null;
+  const entry = getFnTouchEntry(touchedMap, item.fnObj, item.fnName);
+  if (!entry?.touched) return null;
+  const headCfg = getHeadRatchetConfig(root, headCache);
+  const headWatermark = item.metricKind === 'complexity'
+    ? headCfg?.complexity?.maxScores?.[item.fnKey]
+    : headCfg?.functionSize?.maxLines?.[item.fnKey];
+  const refBaseline = headWatermark !== undefined
+    ? headWatermark
+    : (getHeadFnMetric(touchedMap, entry, item.metricKind) ?? 0);
+  return computeStepDownRequirement({
+    metric: item.metric,
+    defaultCap: item.defaultCap,
+    baselineCap: Math.max(item.watermark, refBaseline),
+    stepDown: item.stepDown,
+    customCap: item.customCap,
+    touched: true,
   });
 }
 
@@ -52,8 +67,10 @@ export function evaluateComplexityBudgets(m, config, filterRelSet, errors, tight
       errors.push(`[complexity] ${fnKey}: score=${score}${nestInfo} > cap ${cap} — ${advice}`);
       continue;
     }
+    const fnsInFile = m.fnsByFile?.[relFile];
+    const fnObj = (fnsInFile ?? []).find(f => f.name === fnName);
     const req = checkLegacyFnStepDown(
-      { relFile, fnName, metric: score, defaultCap: compDefault, watermark, customCap, stepDown, fnsInFile: m.fnsByFile?.[relFile] },
+      { relFile, fnName, fnKey, fnObj, metricKind: 'complexity', metric: score, defaultCap: compDefault, watermark, customCap, stepDown, fnsInFile },
       stepCtx
     );
     if (req) {
@@ -158,8 +175,10 @@ function evaluateFunctionSizeBudgets(root, m, config, filterRelSet, errors, tigh
       errors.push(`[function-size] ${fnKey}: ${lines} lines > cap ${cap} lines (${advice})${fnHint ? `\n    ${fnHint}` : ''}`);
       continue;
     }
+    const fnsInFile = m.fnsByFile?.[relFile];
+    const fnObj = (fnsInFile ?? []).find(f => f.name === fnName && f.lines === lines);
     const req = checkLegacyFnStepDown(
-      { relFile, fnName, metric: lines, defaultCap: fnDefault, watermark, customCap, stepDown, fnsInFile: m.fnsByFile?.[relFile] },
+      { relFile, fnName, fnKey, fnObj, metricKind: 'lines', metric: lines, defaultCap: fnDefault, watermark, customCap, stepDown, fnsInFile },
       stepCtx
     );
     if (req) {

@@ -301,6 +301,9 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     installHarness('opencode', { homeDir: fakeHome });
     assert.equal(claudeRes.slashCommand, '/ratchet');
     assert.equal(codexRes.slashCommand, '/ratchet');
+    assert.match(fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8'), /matcher = "Edit\|Write\|MultiEdit\|apply_patch"/);
+    const pluginHooks = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../hooks/hooks.json', import.meta.url)), 'utf8'));
+    assert.match(pluginHooks.hooks.PreToolUse[0].matcher, /\bapply_patch\b/);
     assert.ok(fs.existsSync(path.join(fakeHome, '.code-ratchet', 'runtime', 'bin', 'code-ratchet.mjs')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'ratchet', 'SKILL.md')));

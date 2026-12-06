@@ -139,6 +139,15 @@ function reconcilePlaceholderBaseline(next, measurement, policy, changes) {
   next.placeholder = { ...next.placeholder, baseline: nextBase };
 }
 
+function reconcileTestIntegrityBaseline(next, measurement, policy, changes) {
+  if (!next.testIntegrity || typeof next.testIntegrity !== 'object' || next.testIntegrity.enabled === false) return;
+  const prevBase = next.testIntegrity.baseline ?? {};
+  const curMap = measurement.currentTestSkips ?? {};
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedTestIntegrity));
+  const nextBase = reconcileKeyedWatermarks(prevBase, curMap, 'testIntegrity', { acceptAll }, changes);
+  next.testIntegrity = { ...next.testIntegrity, baseline: nextBase };
+}
+
 function reconcileFragmentationBaseline(next, measurement, policy, changes) {
   if (!next.fragmentation || typeof next.fragmentation !== 'object' || next.fragmentation.mode === 'off') return;
   const prevBase = next.fragmentation.baseline ?? {};
@@ -245,6 +254,7 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   reconcileDeadExportsBaseline(next, measurement, policy, changes);
   reconcileThinShimBaseline(next, measurement, policy, changes);
   reconcilePlaceholderBaseline(next, measurement, policy, changes);
+  reconcileTestIntegrityBaseline(next, measurement, policy, changes);
   reconcileDuplicateBaseline(next, measurement, policy, changes);
   reconcileFragmentationBaseline(next, measurement, policy, changes);
 

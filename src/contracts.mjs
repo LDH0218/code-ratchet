@@ -240,6 +240,21 @@ function validateBoyScoutSection(boyScout, prefix) {
   }
 }
 
+function validateTestIntegritySection(ti, prefix) {
+  const label = `${prefix}.testIntegrity`;
+  if (typeof ti === 'boolean') return;
+  assertPlainObject(ti, label);
+  assertOptionalBool(ti.enabled, `${label}.enabled`);
+  const modes = ['off', 'warn', 'error'];
+  if (ti.disabledMode !== undefined) assertModeEnum(ti.disabledMode, `${label}.disabledMode`, modes);
+  if (ti.tautology !== undefined) assertModeEnum(ti.tautology, `${label}.tautology`, modes);
+  if (ti.emptyTest !== undefined) assertModeEnum(ti.emptyTest, `${label}.emptyTest`, modes);
+  assertOptionalBool(ti.noAssertWarn, `${label}.noAssertWarn`);
+  if (ti.roots !== undefined) assertStringArray(ti.roots, `${label}.roots`, { nonEmpty: true });
+  if (ti.exclude !== undefined) assertStringArray(ti.exclude, `${label}.exclude`);
+  if (ti.baseline !== undefined) assertIntMap(ti.baseline, `${label}.baseline`, true);
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -280,6 +295,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['duplicateCode', validateDuplicateCodeSection],
     ['fragmentation', validateFragmentationSection],
     ['boyScout', validateBoyScoutSection],
+    ['testIntegrity', validateTestIntegritySection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {
     if (raw[key] !== undefined) validator(raw[key], sourceLabel);

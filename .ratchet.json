@@ -189,12 +189,11 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 11,
+  "engineGen": 12,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
     "maxScores": {
-      "src/core.mjs::scanFunctions": 60,
       "src/core.mjs::measureSizeAndFunctions": 55,
       "src/surgery.mjs::suggestFileSplit": 47
     },
@@ -239,6 +238,15 @@
     "maxParams": 7,
     "maxProps": 12,
     "companionWarn": true,
+    "exclude": [],
+    "baseline": {}
+  },
+  "testIntegrity": {
+    "enabled": true,
+    "disabledMode": "error",
+    "tautology": "error",
+    "emptyTest": "error",
+    "noAssertWarn": true,
     "exclude": [],
     "baseline": {}
   }

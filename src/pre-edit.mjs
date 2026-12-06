@@ -6,13 +6,16 @@ import { parseFileDirectives } from './contracts.mjs';
 import { DEFAULT_SOURCE_EXTS, relPath, scanFunctions } from './core.mjs';
 import { checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import {
-  defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, matchesPathPattern,
+  defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, matchesPathPattern,
   placeholderSizeExcludes, resolvePlaceholderRoots,
 } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
 import { extractSessionId, recordSessionTouch } from './sessions.mjs';
 import { recordRunStats } from './stats.mjs';
 import { suggestFileSplit } from './surgery.mjs';
+import {
+  evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
+} from './test-integrity.mjs';
 
 export const PRE_EDIT_DELTA_BUFFER = 5;
 
@@ -102,9 +105,11 @@ function buildHunkOp(absPath, hunks, defaultReplaceAll) {
     addedLines.push(...diffAddedLines(oldStr, newStr));
   }
   const projectedContent = applyHunkStrings(oldContent, hunks, defaultReplaceAll);
+  const newLineCount = projectedContent !== null ? countLines(projectedContent) : currentLines + netDelta;
+  const exactDelta = projectedContent !== null ? newLineCount - currentLines : netDelta;
   return {
-    absPath, oldContent, projectedContent, currentLines, netDelta,
-    newLineCount: currentLines + netDelta, isFullWrite: false, addedLines,
+    absPath, oldContent, projectedContent, currentLines, netDelta: exactDelta,
+    newLineCount, isFullWrite: false, addedLines,
   };
 }
 
@@ -289,11 +294,12 @@ function checkAddedTextHygiene(target, addedLines, config, denyErrors, askReason
   if (addedLines.length === 0) return;
   const { rel, ext, sizeExclude, checkPlaceholders } = target;
   const addedText = addedLines.join('\n');
+  const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
   const inPlaceholderScope =
     checkPlaceholders &&
     config.placeholder?.enabled !== false &&
     isInRoots(rel, resolvePlaceholderRoots(config)) &&
-    (config.extensions ?? DEFAULT_SOURCE_EXTS).includes(ext) &&
+    (configExts.length === 0 || configExts.includes(ext)) &&
     !isSizeExemptPath(rel, placeholderSizeExcludes(sizeExclude)) &&
     !(config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex));
 
@@ -305,6 +311,21 @@ function checkAddedTextHygiene(target, addedLines, config, denyErrors, askReason
         `[pre-edit:placeholder] ${rel}: ${hits.length} placeholder/stub in new code (${preview}) — ` +
           'write real implementation instead of lazy omissions or TODO stubs'
       );
+    }
+  }
+
+  if (checkPlaceholders) {
+    const tiCfg = resolveTestIntegrityConfig(config.testIntegrity);
+    if (isTestIntegrityTarget(rel, ext, config, tiCfg)) {
+      const { hits } = scanTestIntegrityInFile(addedText, ext, null, null, {
+        config: { ...tiCfg, emptyTest: 'off', noAssertWarn: false },
+        isTestFile: isTestFilePath(rel) || ext === '.rs',
+      });
+      if (hits.length > 0) {
+        evaluateTestIntegrityDelta({
+          hits, oldHits: [], baselineCount: 0, tiCfg, rel, denyErrors, askReasons,
+        });
+      }
     }
   }
 
@@ -361,7 +382,7 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
   if (hasProjected) {
     checkProjectedFileGuardrails({
       rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
-      config, inSizeScope, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), sizeExclude, denyErrors,
+      config, inSizeScope, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), sizeExclude, denyErrors, askReasons,
     });
   }
   checkAddedTextHygiene({ rel, ext, sizeExclude, checkPlaceholders: !hasProjected }, op.addedLines, config, denyErrors, askReasons);

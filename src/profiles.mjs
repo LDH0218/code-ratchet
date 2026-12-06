@@ -265,6 +265,10 @@ export function detectProjectProfileWithDeps(root, deps) {
           }
         : {}),
       placeholder: { enabled: true, exclude: [], baseline: {} },
+      testIntegrity: {
+        enabled: true, disabledMode: 'error', tautology: 'error', emptyTest: 'error',
+        noAssertWarn: true, exclude: [], baseline: {},
+      },
       duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
       fragmentation: {
         mode: 'error',

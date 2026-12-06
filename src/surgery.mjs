@@ -8,6 +8,7 @@ import { formatFragmentationWarnings } from './fragmentation.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { defaultComplexityCapForFile } from './rules.mjs';
 import { formatDuplicateWarnings } from './slop.mjs';
+import { formatTestIntegrityWarnings } from './test-integrity.mjs';
 
 const JS_STOPWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'return',
@@ -328,6 +329,7 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
   warnings.push(
     ...formatDeadExportAndShimWarnings(m, config),
     ...formatDuplicateWarnings(m, config),
+    ...formatTestIntegrityWarnings(m, config),
     ...formatFragmentationWarnings(m, config)
   );
   return warnings;

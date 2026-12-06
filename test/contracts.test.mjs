@@ -2684,3 +2684,342 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isolation, Go/pattern PreToolUse scope, Python signatures/docstrings, and comparison defaults', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c19-'));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+  try {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+
+    const mkBody = (prefix, count) =>
+      Array.from({ length: count }, (_, i) => `  const ${prefix}${i} = n + ${i};`).join('\n');
+    const mkFn = (name, count) =>
+      `export function ${name}(n: number) {\n${mkBody('v', count)}\n  return v0;\n}`;
+
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      `${mkFn('legacyMonolith', 199)}\nexport function tinyHelper(x: number) { return x + 1; }\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'classes.ts'),
+      [
+        'export class Alpha {',
+        '  render(n: number) {',
+        ...Array.from({ length: 190 }, (_, i) => `    const a${i} = n + ${i};`),
+        '    return a0;',
+        '  }',
+        '}',
+        'export class Beta {',
+        '  render(n: number) {',
+        '    return n + 1;',
+        '  }',
+        '}',
+      ].join('\n')
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export function cleanFn(x: number) { return x; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'paths.go'), 'package main\nfunc ok() string {\n  return `C:\\\\foo\\\\`\n}\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'worker.py'),
+      [
+        '"""',
+        'Example docstring only:',
+        'def fake_in_doc():',
+        '    pass',
+        '"""',
+        'def clean_py(x):',
+        '    return x + 1',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(path.join(repo, 'scripts', 'util.ts'), 'export function scriptTool() { return 1; }\n');
+
+    git('init');
+    git('config', 'user.email', 't@t.local');
+    git('config', 'user.name', 'T');
+    git('add', '.');
+    git('commit', '-m', 'init');
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = initConfig(repo).config;
+    cfg.roots = ['src'];
+    cfg.patterns.push({ id: 'no-legacy-api', extensions: ['.ts'], pattern: '\\blegacyApi\\b', budget: {} });
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    git('add', '.ratchet.json');
+    git('commit', '-m', 'add ratchet config');
+
+    // 1. boyScout + autoTighten multi-turn: shrinking 202->192 auto-tightens watermark to 192; editing peer fn or clean.ts next turn must NOT self-lock
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      `${mkFn('legacyMonolith', 189)}\nexport function tinyHelper(x: number) { return x + 1; }\n`
+    );
+    const stop1 = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(stop1.stdout, '');
+    const tightenedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(tightenedCfg.functionSize.maxLines['src/legacy.ts::legacyMonolith'], 192);
+
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      `${mkFn('legacyMonolith', 189)}\nexport function tinyHelper(x: number) { return x + 2; }\n`
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export function cleanFn(x: number) { return x + 1; }\n');
+    const stop2 = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(stop2.stdout, '', `unexpected Stop lock after autoTighten: ${stop2.stdout}`);
+    assert.equal(runCheck(repo).ok, true);
+
+    // Growing legacyMonolith above tightened watermark (192 -> 193) is still caught
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      `${mkFn('legacyMonolith', 190)}\nexport function tinyHelper(x: number) { return x + 2; }\n`
+    );
+    assert.equal(runCheck(repo, { readonly: true }).ok, false);
+    git('checkout', '--', 'src/legacy.ts', 'src/clean.ts', '.ratchet.json');
+
+    // 2. Same-name methods in same file: editing Beta.render() must NOT falsely flag untouched oversized Alpha.render()
+    const runPreEdit = (relFile, target, replacement) => JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: path.join(repo, relFile), Target: target, Replacement: replacement } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    const betaPre = runPreEdit('src/classes.ts', '    return n + 1;', '    return n + 2;');
+    assert.equal(betaPre.decision, 'allow');
+
+    fs.writeFileSync(
+      path.join(repo, 'src', 'classes.ts'),
+      fs.readFileSync(path.join(repo, 'src', 'classes.ts'), 'utf8').replace('    return n + 1;', '    return n + 2;')
+    );
+    const betaStop = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(betaStop.stdout, '');
+    git('checkout', '--', 'src/classes.ts');
+
+    // 3. Go raw backtick ending with `\` + panic("TODO") caught in PreToolUse; extension-only pattern ignores files outside config.roots
+    const goPre = runPreEdit(
+      'src/paths.go',
+      '  return `C:\\\\foo\\\\`',
+      '  _ = `C:\\foo\\`\n  panic("TODO implement")\n  return ""'
+    );
+    assert.equal(goPre.decision, 'deny');
+    assert.match(goPre.reason, /\[pre-edit:placeholder\] src\/paths\.go/);
+
+    const outsidePatternOk = runPreEdit('scripts/util.ts', 'return 1;', 'return legacyApi();');
+    assert.equal(outsidePatternOk.decision, 'allow');
+
+    // 4. Python: docstring `def` ignored, multiline signature `) -> int:` still measures full body (>180L)
+    const docFns = scanFunctions(fs.readFileSync(path.join(repo, 'src', 'worker.py'), 'utf8'), '.py');
+    assert.deepEqual(docFns.map(f => f.name), ['clean_py']);
+
+    const pyMultiHuge = [
+      'def huge_multiline(',
+      '    items: list[str],',
+      '    flag: bool = False,',
+      ') -> int:',
+      ...Array.from({ length: 185 }, (_, i) => `    x_${i} = ${i}`),
+      '    return x_0',
+    ].join('\n');
+    const pyFns = scanFunctions(pyMultiHuge, '.py');
+    assert.equal(pyFns.length, 1);
+    assert.equal(pyFns[0].lines, 190);
+
+    // 5. Fragmentation: `<` comparison in default parameter must not mask subsequent parameter count
+    const cmpBloat = runPreEdit(
+      'src/clean.ts',
+      'export function cleanFn(x: number) { return x; }',
+      'export function cleanFn(a = 1 < 2, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8) { return b + h; }'
+    );
+    assert.equal(cmpBloat.decision, 'deny');
+    assert.match(cmpBloat.reason, /\[pre-edit:fragmentation\].*'cleanFn' takes 8 params > cap 7/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, PreToolUse ask/deny, Stop block, Gen-12 upgrade, table-driven safety)', () => {
+  assert.throws(
+    () => parseRatchetConfig({ version: 1, testIntegrity: { disabledMode: 'bogus' } }),
+    err => err.code === 'VALIDATION_ERROR'
+  );
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c20-'));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+  try {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'calc.ts'), 'export function add(a: number, b: number) { return a + b; }\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'lib.rs'),
+      [
+        'pub fn add_rs(a: i32, b: i32) -> i32 { a + b }',
+        '#[cfg(test)]',
+        'mod tests {',
+        '    use super::*;',
+        '    #[test]',
+        '    #[ignore = "legacy hw test"]',
+        '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }',
+        '}',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'calc.test.ts'),
+      [
+        "import { add } from '../src/calc';",
+        "const fixtureText = \"it.skip('fixture string', () => {}); expect(true).toBe(true);\";",
+        "test.skip('legacy skipped js test', () => { expect(add(1, 2)).toBe(3); });",
+        "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });",
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'test_calc.py'),
+      [
+        'import pytest',
+        '@pytest.mark.skip(reason="legacy")',
+        'def test_legacy_skip():',
+        '    assert 1 + 1 == 2',
+        'def test_active():',
+        '    assert 2 + 2 == 4',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'calc_test.go'),
+      [
+        'package calc',
+        'import "testing"',
+        'func TestLegacySkip(t *testing.T) {',
+        '    t.Skip("legacy")',
+        '}',
+        'func TestActiveGo(t *testing.T) {',
+        '    if 1+1 != 2 { t.Fatal("bad") }',
+        '}',
+      ].join('\n') + '\n'
+    );
+
+    git('init');
+    git('config', 'user.email', 't@t.local');
+    git('config', 'user.name', 'T');
+    git('add', '.');
+    git('commit', '-m', 'init');
+
+    // 1. Gen-11 -> Gen-12 upgrade freezes legacy skipped tests across JS/TS, Py, Rust #[cfg(test)], Go (ignoring string fixtures)
+    const legacyCfg = initConfig(repo).config;
+    legacyCfg.engineGen = 11;
+    delete legacyCfg.testIntegrity;
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(legacyCfg, null, 2)}\n`);
+
+    const up = upgradeConfig(repo);
+    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up.config.testIntegrity.baseline['tests/calc.test.ts'], 1);
+    assert.equal(up.config.testIntegrity.baseline['tests/test_calc.py'], 1);
+    assert.equal(up.config.testIntegrity.baseline['src/lib.rs'], 1);
+    assert.equal(up.config.testIntegrity.baseline['tests/calc_test.go'], 1);
+    assert.equal(runCheck(repo, { readonly: true }).ok, true);
+
+    const debt = analyzeDebt(repo);
+    assert.equal(debt.tiers.P0.items.filter(i => i.kind === 'test-skip').length, 4);
+
+    // 2. PreToolUse: new .skip / #[ignore] triggers 'ask'; .only / tautology / empty test triggers 'deny'
+    const runPreEdit = (relFile, target, replacement) => JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: path.join(repo, relFile), Target: target, Replacement: replacement } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+
+    const skipAsk = runPreEdit(
+      'tests/calc.test.ts',
+      "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });",
+      "test.skip('active js test', () => { expect(add(1, 2)).toBe(3); });"
+    );
+    assert.equal(skipAsk.decision, 'ask');
+    assert.match(skipAsk.reason, /\[pre-edit:test-integrity\] tests\/calc\.test\.ts/);
+
+    const rustIgnoreAsk = runPreEdit(
+      'src/lib.rs',
+      '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }',
+      '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }\n    #[test]\n    #[ignore]\n    fn extra_skip() { assert_eq!(1, 2); }'
+    );
+    assert.equal(rustIgnoreAsk.decision, 'ask');
+
+    for (const [rel, target, repl] of [
+      ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "it.only('focused', () => { expect(1).toBe(2); });"],
+      ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "test('taut', () => { expect(true).toBe(true); });"],
+      ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "test('empty', () => {});"],
+      ['tests/test_calc.py', '    assert 2 + 2 == 4', '    assert True'],
+      ['tests/test_calc.py', 'def test_active():\n    assert 2 + 2 == 4', 'def test_active():\n    pass'],
+      ['src/lib.rs', '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }', '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }\n    #[test]\n    fn bad_rs() { assert_eq!(1, 1); }'],
+      ['tests/calc_test.go', '    if 1+1 != 2 { t.Fatal("bad") }', ''],
+    ]) {
+      const res = runPreEdit(rel, target, repl);
+      assert.equal(res.decision, 'deny', `expected deny for ${rel}: ${repl}`);
+      assert.match(res.reason, /\[pre-edit:test-integrity\]/);
+    }
+
+    // Codex apply_patch catches tautology upfront too
+    const codexPatchDeny = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        hook_event_name: 'PreToolUse',
+        tool_name: 'apply_patch',
+        tool_input: {
+          patch: [
+            '*** Begin Patch',
+            '*** Update File: tests/calc.test.ts',
+            '@@',
+            "+test('taut', () => { expect(true).toBe(true); });",
+            '*** End Patch',
+          ].join('\n'),
+        },
+      }),
+      { harness: 'codex' }
+    );
+    assert.equal(JSON.parse(codexPatchDeny.stdout).hookSpecificOutput.permissionDecision, 'deny');
+
+    // 3. Stop hook blocks new skip / tautology / empty test on disk, while table-driven test & helper-only test stay allowed
+    const origTs = fs.readFileSync(path.join(repo, 'tests', 'calc.test.ts'), 'utf8');
+    fs.writeFileSync(path.join(repo, 'tests', 'calc.test.ts'), `${origTs}\ntest.skip('sneaky', () => { expect(1).toBe(1); });\n`);
+    const stopBlocked = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(JSON.parse(stopBlocked.stdout).decision, 'block');
+    assert.match(JSON.parse(stopBlocked.stdout).reason, /\[test-integrity\] tests\/calc\.test\.ts/);
+
+    // Refactoring to table-driven test (and cleaning legacy skip) passes & auto-tightens baseline 1 -> 0
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'calc.test.ts'),
+      [
+        "import { add } from '../src/calc';",
+        "function verifyCase(a: number, b: number, exp: number) { expect(add(a, b)).toBe(exp); }",
+        "test('table-driven cases', () => {",
+        '  for (const [a, b, exp] of [[1, 2, 3], [2, 3, 5]]) verifyCase(a, b, exp);',
+        '});',
+      ].join('\n') + '\n'
+    );
+    const stopClean = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(stopClean.stdout, '');
+    const afterCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(afterCfg.testIntegrity.baseline['tests/calc.test.ts'], undefined);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

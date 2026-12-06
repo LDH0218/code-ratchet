@@ -1,4 +1,4 @@
-import { computeStepDownRequirement, findEditedLegacyFns, resolveBoyScoutConfig } from './boy-scout.mjs';
+import { computeStepDownRequirement, findEditedLegacyFns, getFnTouchEntry, resolveBoyScoutConfig } from './boy-scout.mjs';
 import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
 import { DEFAULT_SOURCE_EXTS, measureFunctionComplexity, scanFunctions, scanNestedButton, scanPattern } from './core.mjs';
 import { isIgnoredByList, isThinShimExemptPath } from './dead-exports.mjs';
@@ -7,10 +7,13 @@ import { isFragmentationExempt, resolveFragmentationConfig, scanFileSignatureBlo
 import { stripCodeByLine } from './lexer.mjs';
 import {
   JS_TS_EXTS, defaultComplexityCapForFile, defaultFnCapForFile, isInRoots, isSizeExemptPath,
-  matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots,
+  isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots,
 } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
 import { suggestFunctionSplit } from './surgery.mjs';
+import {
+  evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
+} from './test-integrity.mjs';
 import { resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
 
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
@@ -48,7 +51,7 @@ function checkProjectedSingleFnSize(fn, state) {
   const req = computeStepDownRequirement({
     metric: fn.lines, defaultCap: fnDefault, baselineCap: watermark,
     stepDown: boyCfg.stepDownLines, customCap: fn.customCap,
-    touched: Boolean(snap.editedFns?.get(fn.name)?.touched),
+    touched: Boolean(getFnTouchEntry(snap.editedFns, fn)?.touched),
   });
   if (!req) return;
   const hint = suggestFunctionSplit(projectedContent, fn);
@@ -80,7 +83,7 @@ function checkProjectedSingleComplexity(fn, state) {
   const req = computeStepDownRequirement({
     metric: comp.score, defaultCap: compDefault, baselineCap: watermark,
     stepDown: boyCfg.stepDownComplexity, customCap,
-    touched: Boolean(snap.editedFns?.get(fn.name)?.touched),
+    touched: Boolean(getFnTouchEntry(snap.editedFns, fn)?.touched),
   });
   if (!req) return;
   denyErrors.push(
@@ -153,8 +156,9 @@ function checkProjectedPatternsAndMarkup(ctx) {
   const inDefaultScope = inConfigRoots && (configExts.length === 0 || configExts.includes(ext));
 
   for (const rule of config.patterns ?? []) {
-    if (!rule.roots && !rule.extensions && !inDefaultScope) continue;
-    if (!rule.extensions?.length && configExts.length > 0 && !configExts.includes(ext)) continue;
+    if (!rule.roots && !inConfigRoots) continue;
+    const allowedExts = rule.extensions?.length ? rule.extensions : configExts;
+    if (allowedExts.length > 0 && !allowedExts.includes(ext)) continue;
     if (!fileMatchesRule(rel, rule)) continue;
     const hits = scanPattern(projectedContent, rule, newDirectives, newStripped, ext);
     if (hits.length === 0) continue;
@@ -225,8 +229,23 @@ function checkProjectedPlaceholders(ctx) {
   }
 }
 
+function checkProjectedTestIntegrity(ctx) {
+  const { rel, ext, oldContent, projectedContent, newDirectives, config, getOldCtx, denyErrors, askReasons } = ctx;
+  const tiCfg = resolveTestIntegrityConfig(config.testIntegrity);
+  if (!isTestIntegrityTarget(rel, ext, config, tiCfg)) return;
+  const isTestFile = isTestFilePath(rel);
+  const { hits } = scanTestIntegrityInFile(projectedContent, ext, newDirectives, null, { config: tiCfg, isTestFile });
+  if (hits.length === 0) return;
+  const oldHits = oldContent
+    ? scanTestIntegrityInFile(oldContent, ext, getOldCtx().directives, null, { config: tiCfg, isTestFile }).hits
+    : [];
+  evaluateTestIntegrityDelta({
+    hits, oldHits, baselineCount: tiCfg.baseline?.[rel] ?? 0, tiCfg, rel, denyErrors, askReasons,
+  });
+}
+
 export function checkProjectedFileGuardrails(params) {
-  const { rel, ext, oldContent, projectedContent, oldDirectives, config, inSizeScope, inConfigRoots, sizeExclude, denyErrors } = params;
+  const { rel, ext, oldContent, projectedContent, oldDirectives, config, inSizeScope, inConfigRoots, sizeExclude, denyErrors, askReasons } = params;
   const newDirectives = parseFileDirectives(projectedContent);
   if (newDirectives.ignoreFile) return;
 
@@ -248,13 +267,14 @@ export function checkProjectedFileGuardrails(params) {
 
   const ctx = {
     rel, ext, oldContent, projectedContent, newDirectives, newStripped, newFns,
-    config, inConfigRoots, sizeExclude, getOldCtx, denyErrors,
+    config, inConfigRoots, sizeExclude, getOldCtx, denyErrors, askReasons,
   };
   if (inSizeScope) {
     checkProjectedFnAndComplexity(ctx);
     checkProjectedFragmentation(ctx);
   }
   checkProjectedPlaceholders(ctx);
+  checkProjectedTestIntegrity(ctx);
   checkProjectedPatternsAndMarkup(ctx);
   checkProjectedThinShim(ctx);
 }
