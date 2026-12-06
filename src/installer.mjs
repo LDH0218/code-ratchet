@@ -13,7 +13,7 @@ const MARKER = 'code-ratchet';
 const BLOCK_START = '# >>> code-ratchet >>>';
 const BLOCK_END = '# <<< code-ratchet <<<';
 const PLUGIN_COPY_SKIP = new Set([
-  '.git', 'node_modules', 'test', '.agents', 'AGENTS.md', 'CLAUDE.md', 'HANDOFF.md', '.ratchet.json', '.ratchet.json.lock',
+  '.git', 'node_modules', 'test', '.agents', 'AGENTS.md', 'CLAUDE.md', '.ratchet.json', '.ratchet.json.lock',
 ]);
 
 export const GLOBAL_HARNESSES = [
