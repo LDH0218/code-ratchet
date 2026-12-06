@@ -11,7 +11,9 @@ const REF_CORPUS_EXTS = new Set([
 
 const DEFAULT_FRAMEWORK_ENTRY_STEMS = new Set([
   'index', 'page', 'layout', 'route', 'loading', 'error', 'not-found',
-  'template', 'middleware', 'instrumentation', 'global-error',
+  'template', 'middleware', 'proxy', 'instrumentation', 'global-error', 'global-not-found',
+  'default', 'forbidden', 'unauthorized', 'mdx-components',
+  'sitemap', 'robots', 'manifest', 'opengraph-image', 'twitter-image', 'icon', 'apple-icon',
 ]);
 
 const BUILTIN_DEAD_EXCLUDES = [
@@ -295,7 +297,7 @@ function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn,
     combinedRe.lastIndex = 0;
     if (!combinedRe.test(raw)) continue;
 
-    const strippedText = cached?.strippedText ?? stripCodeByLine(raw).join('\n');
+    const strippedText = cached?.strippedText ?? stripCodeByLine(raw, path.extname(rel)).join('\n');
     combinedRe.lastIndex = 0;
     let removedAny = false;
     for (const m of strippedText.matchAll(combinedRe)) {
@@ -313,7 +315,7 @@ function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn,
     if (unresolved.size === 0) break;
     const rel = relPathFn(root, file);
     const cached = lexCache.get(rel);
-    const strippedText = cached?.strippedText ?? stripCodeByLine(fs.readFileSync(file, 'utf8')).join('\n');
+    const strippedText = cached?.strippedText ?? stripCodeByLine(fs.readFileSync(file, 'utf8'), path.extname(rel)).join('\n');
     const seenInFile = new Set();
     for (const m of strippedText.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
       const sym = m[0];
@@ -329,7 +331,7 @@ function getFileLexEntry(file, rel, lexCache) {
   if (entry) return entry;
   const content = fs.readFileSync(file, 'utf8');
   const directives = parseFileDirectives(content);
-  const strippedLines = stripCodeByLine(content);
+  const strippedLines = stripCodeByLine(content, path.extname(rel));
   entry = { content, directives, strippedLines, strippedText: strippedLines.join('\n') };
   lexCache.set(rel, entry);
   return entry;

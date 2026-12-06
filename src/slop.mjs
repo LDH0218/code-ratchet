@@ -63,7 +63,12 @@ function extractBraceFunctionBody(bodyLines, ext) {
   if (openParen !== -1) {
     const closeParen = findMatchingDelim(joined, openParen, '(', ')');
     if (closeParen === -1) return null;
-    const openBrace = joined.indexOf('{', closeParen + 1);
+    const firstBrace = joined.indexOf('{', closeParen + 1);
+    const arrowIdx = joined.indexOf('=>', closeParen + 1);
+    const openBrace =
+      arrowIdx !== -1 && (firstBrace === -1 || arrowIdx < firstBrace)
+        ? joined.indexOf('{', arrowIdx + 2)
+        : firstBrace;
     if (openBrace === -1) return null;
     const closeBrace = findMatchingDelim(joined, openBrace, '{', '}');
     return closeBrace === -1 ? null : joined.slice(openBrace + 1, closeBrace);

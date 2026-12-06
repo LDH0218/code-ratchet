@@ -2136,3 +2136,96 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
     assert.ok(bad.errors.some(e => e.includes('[fragmentation]') && e.includes('BadPanel') && e.includes('17 props')));
   });
 });
+
+test('Contract 15: code-only pattern stripping, Next.js 15/16 convention stems, typed React.FC arrows, and Gen-11 stale baseline cleanup', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'app'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    // 1. Prompt prose & trailing comments mentioning `: any` / `as any` / `catch {}` must NOT false-positive
+    fs.writeFileSync(
+      path.join(repo, 'src', 'prompts.mts'),
+      [
+        'export const RULES_PROMPT = `',
+        '  Never write x: any or cast as any, and avoid catch {} blocks.',
+        '`;',
+        'export const SAFE_VAL = 1; // previously typed as any before refactor',
+      ].join('\n') + '\n'
+    );
+
+    // 2. Next.js 15/16 framework convention files must be auto-exempt from deadExports
+    fs.writeFileSync(path.join(repo, 'src', 'proxy.ts'), 'export function proxy() { return null; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'mdx-components.tsx'), 'export function useMDXComponents(c: Record<string, unknown>) { return c; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'default.tsx'), 'export function DefaultSlot() { return null; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'forbidden.tsx'), 'export function ForbiddenPage() { return null; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'sitemap.ts'), 'export const dynamic = "force-dynamic";\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'opengraph-image.tsx'), 'export const size = { width: 1200, height: 630 };\n');
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { RULES_PROMPT, SAFE_VAL } from './prompts.mjs';\n");
+
+    initConfig(repo);
+    const clean = runCheck(repo);
+    assert.equal(clean.ok, true, `unexpected errors: ${clean.errors.join('; ')}`);
+
+    // Real `: any` in code & typed React.FC arrow component (>12 props) ARE caught
+    const props14 = Array.from({ length: 14 }, (_, i) => `p${i}`).join(', ');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'FcPanel.tsx'),
+      `export const FcPanel: React.FC<Record<string, unknown>> = ({ ${props14} }) => <div>{String(p0)}</div>;\n`
+    );
+    fs.appendFileSync(path.join(repo, 'src', 'prompts.mts'), 'export function badCode(x: any) { return x; }\n');
+    fs.appendFileSync(path.join(repo, 'src', 'index.ts'), "export { FcPanel } from './FcPanel';\nexport { badCode } from './prompts.mjs';\n");
+    const blocked = runCheck(repo);
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.errors.some(e => e.includes('[ts-explicit-any]') && e.includes('src/prompts.mts')));
+    assert.ok(blocked.errors.some(e => e.includes('[fragmentation]') && e.includes('FcPanel') && e.includes('14 props')));
+  });
+
+  // 3. Gen-10 -> Gen-11 auto-upgrade cleans stale false-positive long-line, ts-explicit-any, and TS options-bag fragmentation baselines
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    const opts17 = Array.from({ length: 17 }, (_, i) => `opt${i}`).join(', ');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'catalog.mts'),
+      [
+        'export const PROMPT = `',
+        `  Never use as any here; ${'prose '.repeat(35)}`,
+        '`;',
+        `export function runLlm({\n  ${opts17},\n}: Record<string, unknown>) {\n  return opt0;\n}`,
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { PROMPT, runLlm } from './catalog.mjs';\n");
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          engineGen: 10,
+          roots: ['src'],
+          extensions: ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'],
+          fileSize: { defaultMaxLines: 800, tierMaxLines: { '.ts': 700, '.mts': 700 }, exclude: ['.d.ts', '.d.mts'], maxLines: {} },
+          functionSize: { enabled: true, defaultMaxLines: 180, maxLines: {} },
+          complexity: { enabled: true, defaultMaxScore: 40, maxScores: {} },
+          deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
+          thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+          placeholder: { enabled: true, exclude: [], baseline: {} },
+          duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
+          fragmentation: { mode: 'error', maxParams: 7, maxProps: 12, companionWarn: true, exclude: [], baseline: { 'src/catalog.mts::runLlm': 17 } },
+          patterns: [
+            { id: 'ts-explicit-any', roots: ['src'], extensions: ['.ts', '.tsx', '.mts', '.cts'], exclude: ['.d.ts'], pattern: '(?::\\s*any\\b|\\bas\\s+any\\b)', budget: { 'src/catalog.mts': 1 } },
+            { id: 'long-line', roots: ['src'], extensions: ['.ts', '.mts'], exclude: [], pattern: '^.{161,}$', budget: { 'src/catalog.mts': 1 } },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    const up = upgradeConfig(repo);
+    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
+    assert.deepEqual(up.config.fragmentation.baseline, {});
+    assert.deepEqual(up.config.patterns.find(p => p.id === 'ts-explicit-any').budget, {});
+    assert.deepEqual(up.config.patterns.find(p => p.id === 'long-line').budget, {});
+    assert.equal(runCheck(repo).ok, true);
+  });
+});

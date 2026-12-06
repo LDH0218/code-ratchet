@@ -8,6 +8,9 @@ import {
   makeContractError, parseFileDirectives, parseRatchetConfig,
 } from './contracts.mjs';
 import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-exports.mjs';
+import {
+  evaluateComplexityBudgets, evaluatePatternBudgets, evaluateSizeBudgets, fileMatchesRule, runProjectExtraChecks,
+} from './evaluate.mjs';
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
 import { evaluateFragmentation, measureFragmentation } from './fragmentation.mjs';
 import { stripCodeByLine } from './lexer.mjs';
@@ -20,9 +23,7 @@ import {
 } from './rules.mjs';
 import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './slop.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
-import {
-  checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget, suggestFileSplit, suggestFunctionSplit,
-} from './surgery.mjs';
+import { checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget } from './surgery.mjs';
 
 export {
   CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
@@ -31,7 +32,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 10;
+export const CURRENT_ENGINE_GEN = 11;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 export const IGNORED_DIRS = new Set([
@@ -47,10 +48,16 @@ export const DEFAULT_SOURCE_EXTS = [
 const MARKUP_EXTS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.html']);
 const BRACE_FN_EXTS = new Set([...JS_TS_EXTS, '.rs', '.go']);
 
+const CODE_ONLY_PATTERN_IDS = new Set([
+  'ts-explicit-any', 'ts-empty-catch', 'rust-unwrap', 'rust-silent-discard', 'go-panic', 'python-bare-except',
+]);
 const RUST_FN_RE = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/;
 const GO_FN_RE = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
 const JS_FN_RE = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/;
-const JS_ARROW_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)(?:\s*:\s*(?:(?!=>)[^\n{])+)?\s*=>/;
+const JS_ARROW_RE = new RegExp(
+  '^(?:export\\s+)?const\\s+([A-Za-z_$][\\w$]*)(?:\\s*:\\s*[A-Za-z_$][\\w$.<>\\[\\]|&\\s,]*)?\\s*=\\s*' +
+    '(?:async\\s*)?(?:<[^>\\n]+>\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)(?:\\s*:\\s*(?:(?!=>)[^\\n{])+)?\\s*=>'
+);
 function detectBraceFnName(trimmed, ext) {
   const m = ext === '.rs' ? trimmed.match(RUST_FN_RE) : ext === '.go' ? trimmed.match(GO_FN_RE) : trimmed.match(JS_FN_RE) || trimmed.match(JS_ARROW_RE);
   return m ? m[1] : null;
@@ -248,23 +255,6 @@ export function walkSourceFiles(root, roots, exts, ignorePaths = [], filterRelSe
   return [...new Set(out)].sort();
 }
 
-function fileMatchesRule(rel, rule) {
-  if (rule.roots?.length) {
-    const inRoot = rule.roots.some(r => {
-      const clean = r.replace(/\/$/, '');
-      return clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
-    });
-    if (!inRoot) return false;
-  }
-  if (rule.extensions?.length) {
-    if (!rule.extensions.includes(path.extname(rel))) return false;
-  }
-  if (rule.exclude?.length) {
-    if (rule.exclude.some(ex => matchesPathPattern(rel, ex))) return false;
-  }
-  return true;
-}
-
 export function scanPattern(content, rule, precomputedDirectives, precomputedStripped, ext = '') {
   const directives = precomputedDirectives ?? parseFileDirectives(content);
   if (directives.ignoreFile) return [];
@@ -274,13 +264,16 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const lines = content.split('\n');
   let stripped = precomputedStripped ?? null;
   const skipProse = rule.id === 'long-line';
+  const codeOnly = Boolean(rule.codeOnly || CODE_ONLY_PATTERN_IDS.has(rule.id));
+  if (codeOnly) stripped ??= stripCodeByLine(content, ext);
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (stopRe && stopRe.test(line)) break;
+    const rawLine = lines[i];
+    if (stopRe && stopRe.test(rawLine)) break;
     if (isLineIgnoredByDirective(directives, i + 1, rule.id)) continue;
-    if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(line)) continue;
+    if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(rawLine)) continue;
+    const scanTarget = codeOnly ? (stripped[i] ?? '') : rawLine;
     re.lastIndex = 0;
-    for (const m of line.matchAll(re)) {
+    for (const m of scanTarget.matchAll(re)) {
       if (skipProse && !/[A-Za-z0-9_$]/.test((stripped ??= stripCodeByLine(content, ext))[i] ?? '')) continue;
       hits.push({ line: i + 1, match: m[0] });
     }
@@ -537,140 +530,6 @@ export function updateConfig(root, options = {}) {
 }
 
 export { updateConfig as approveConfig };
-
-function evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints) {
-  if (!config.complexity || config.complexity.enabled === false) return;
-  for (const [fnKey, score] of Object.entries(m.allComplexity ?? {})) {
-    const compDefault = defaultComplexityCapForFile(fnKey.split('::')[0], config.complexity);
-    const cap = m.customComplexityCaps?.[fnKey] ?? config.complexity.maxScores?.[fnKey] ?? compDefault;
-    if (score > cap) {
-      const meta = m.complexityMeta?.[fnKey];
-      const nestInfo = meta ? ` (maxNesting=${meta.maxNesting} at L${meta.deepestLine})` : '';
-      const advice =
-        'flatten nesting with early returns/guard clauses; do NOT split into single-use multi-param helpers ' +
-        "(or ask user for '// ratchet-max-complexity: <N>')";
-      errors.push(`[complexity] ${fnKey}: score=${score}${nestInfo} > cap ${cap} — ${advice}`);
-    } else if (config.complexity.maxScores?.[fnKey] && score < config.complexity.maxScores[fnKey] && !m.customComplexityCaps?.[fnKey]) {
-      tightenHints.push(`complexity ${fnKey} reduced to ${score} (watermark ${config.complexity.maxScores[fnKey]})`);
-    }
-  }
-  if (!filterRelSet) {
-    for (const [fnKey, prev] of Object.entries(config.complexity.maxScores ?? {})) {
-      if (!(fnKey in (m.allComplexity ?? {}))) {
-        tightenHints.push(`complexity ${fnKey} removed (watermark ${prev})`);
-      }
-    }
-  }
-}
-
-function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHints) {
-  for (const { rule, files, counts, details } of m.patternResults) {
-    const visitedKeys = new Set();
-    for (const file of files) {
-      const key = relPath(root, file);
-      if (!fileMatchesRule(key, rule)) continue;
-      visitedKeys.add(key);
-      const current = counts[key] ?? 0;
-      const allowed = rule.budget?.[key] ?? 0;
-      if (current > allowed) {
-        const examples = (details[key] ?? [])
-          .slice(0, 6)
-          .map(({ line, match }) => {
-            const hint = rule.hints?.[match];
-            const preview = match.length > 48 ? `${match.slice(0, 45)}... (${match.length} chars)` : match;
-            return `L${line} ${preview}${hint ? ` (prefer ${hint})` : ''}`;
-          })
-          .join(', ');
-        errors.push(`[${rule.id}] ${key}: ${current} > baseline ${allowed}\n    examples: ${examples}`);
-      } else if (current < allowed) {
-        tightenHints.push(`${rule.id} · ${key} reduced to ${current} (baseline ${allowed})`);
-      }
-    }
-    if (!filterRelSet) {
-      for (const [key, allowed] of Object.entries(rule.budget ?? {})) {
-        if (allowed > 0 && !visitedKeys.has(key)) {
-          tightenHints.push(`${rule.id} · ${key} removed (baseline ${allowed})`);
-        }
-      }
-    }
-  }
-}
-
-function shouldRunExtraCheck(extra, options, changedRelSet) {
-  if (!extra?.command) return false;
-  if (options.isHook && extra.onHook === false) return false;
-  if (changedRelSet && extra.extensions?.length) {
-    const extSet = new Set(extra.extensions);
-    let matched = false;
-    for (const rel of changedRelSet) {
-      if (extSet.has(path.extname(rel))) {
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) return false;
-  }
-  return true;
-}
-
-function runProjectExtraChecks(root, config, options, changedRelSet, errors) {
-  if (options.skipExtraChecks) return;
-  for (const extra of config.extraChecks ?? []) {
-    if (!shouldRunExtraCheck(extra, options, changedRelSet)) continue;
-    try {
-      execSync(extra.command, { cwd: root, stdio: 'pipe', timeout: (extra.timeoutSec ?? 10) * 1000 });
-    } catch (err) {
-      const out = `${err.stdout?.toString?.() ?? ''}\n${err.stderr?.toString?.() ?? ''}`.trim().slice(0, 600);
-      errors.push(`[extra:${extra.name ?? extra.command}] failed\n    ${out || err.message}`);
-    }
-  }
-}
-
-function evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints) {
-  for (const [file, lines] of Object.entries(m.allLineCounts)) {
-    const tierCap = defaultCapForFile(file, config.fileSize);
-    const cap = m.customLineCaps?.[file] ?? config.fileSize?.maxLines?.[file] ?? tierCap;
-    if (lines > cap) {
-      const content = fs.readFileSync(path.join(root, file), 'utf8');
-      const hint = suggestFileSplit(file, content, path.extname(file), m.fnsByFile?.[file], cap);
-      const advice =
-        'extract only cohesive modules with narrow interfaces; do NOT create fragment helpers/part2 files — ' +
-        "ask user for '// ratchet-max-lines: <N>' if genuinely cohesive";
-      errors.push(`[file-size] ${file}: ${lines} lines > cap ${cap} lines (${advice})${hint ? `\n    ${hint}` : ''}`);
-    } else if (config.fileSize?.maxLines?.[file] && lines < config.fileSize.maxLines[file] && !m.customLineCaps?.[file]) {
-      tightenHints.push(`${file} reduced to ${lines} lines (watermark ${config.fileSize.maxLines[file]})`);
-    }
-  }
-  if (!filterRelSet) {
-    for (const [file, prev] of Object.entries(config.fileSize?.maxLines ?? {})) {
-      if (!(file in m.allLineCounts)) tightenHints.push(`${file} removed or exempt (watermark ${prev})`);
-    }
-  }
-
-  if (config.functionSize && config.functionSize.enabled !== false) {
-    for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
-      const [relFile, fnName] = fnKey.split('::');
-      const fnDefault = defaultFnCapForFile(relFile, config.functionSize);
-      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? fnDefault;
-      if (lines > cap) {
-        const content = fs.readFileSync(path.join(root, relFile), 'utf8');
-        const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
-        const fnHint = suggestFunctionSplit(content, fnObj);
-        const advice =
-          'split only meaningful sub-steps; do NOT create single-use multi-param helpers — ' +
-          "ask user for '// ratchet-max-fn-lines: <N>' if cohesive";
-        errors.push(`[function-size] ${fnKey}: ${lines} lines > cap ${cap} lines (${advice})${fnHint ? `\n    ${fnHint}` : ''}`);
-      } else if (config.functionSize.maxLines?.[fnKey] && lines < config.functionSize.maxLines[fnKey] && !m.customFnCaps?.[fnKey]) {
-        tightenHints.push(`fn ${fnKey} reduced to ${lines} lines (watermark ${config.functionSize.maxLines[fnKey]})`);
-      }
-    }
-    if (!filterRelSet) {
-      for (const [fnKey, prev] of Object.entries(config.functionSize.maxLines ?? {})) {
-        if (!(fnKey in m.allFnLengths)) tightenHints.push(`fn ${fnKey} removed (watermark ${prev})`);
-      }
-    }
-  }
-}
 
 export function runCheck(root, options = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);

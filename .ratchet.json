@@ -97,9 +97,7 @@
       ".d.mts",
       ".d.cts"
     ],
-    "maxLines": {
-      "src/core.mjs": 762
-    }
+    "maxLines": {}
   },
   "functionSize": {
     "enabled": true,
@@ -191,7 +189,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 10,
+  "engineGen": 11,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,

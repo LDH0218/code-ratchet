@@ -29,7 +29,9 @@ export const DEFAULT_TIER_MAX_COMPLEXITY = {
 export const DEFAULT_SIZE_EXCLUDES = [
   '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.',
   '/tests/', '/Tests/', '/__tests__/',
-  'dto.rs', 'dto.ts', 'dto.py', 'dto.go', 'contracts.ts', 'schema.ts', 'schema.rs', 'types.ts',
+  'dto.rs', 'dto.ts', 'dto.mts', 'dto.cts', 'dto.py', 'dto.go',
+  'contracts.ts', 'contracts.mts', 'contracts.cts', 'schema.ts', 'schema.mts', 'schema.cts',
+  'schema.rs', 'types.ts', 'types.mts', 'types.cts',
   ...TS_DECL_EXCLUDES, '.gen.', '.pb.', '_generated.', '/generated*/', '/migrations/',
 ];
 
