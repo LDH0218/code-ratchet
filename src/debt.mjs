@@ -60,12 +60,22 @@ function collectP0DeadExports(config, m, items) {
       const detail = detailByName.get(sym);
       const present = liveSet.has(sym);
       const localOnly = Boolean(detail?.localOnly);
+      const testFile = detail?.testFile ?? null;
+      let kind = 'dead-export';
+      let action = 'delete unused export';
+      if (testFile) {
+        kind = 'test-only-export';
+        action = `remove obsolete compat export + test (${testFile}) or inline into tests`;
+      } else if (localOnly) {
+        kind = 'local-only-export';
+        action = "drop 'export' to keep private";
+      }
       items.push({
-        tier: 'P0', source: 'frozen', kind: localOnly ? 'local-only-export' : 'dead-export',
-        file, symbol: sym, line: detail?.line ?? null,
+        tier: 'P0', source: 'frozen', kind,
+        file, symbol: sym, line: detail?.line ?? null, testFile,
         target: `${file}${detail?.line ? `:${detail.line}` : ''}::${sym}`,
         current: present ? 1 : 0, baseline: 1, cap: 0, reducible: present ? 1 : 0, stale: !present,
-        action: localOnly ? "drop 'export' to keep private" : 'delete unused export',
+        action,
       });
     }
   }
@@ -77,6 +87,16 @@ function collectP0DeadExports(config, m, items) {
       target: `${item.file}:${item.line}::${item.name}`,
       current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
       action: "drop 'export' to keep private",
+    });
+  }
+  for (const item of m.testOnlyExports ?? []) {
+    if (baseline[item.file]?.includes(item.name)) continue;
+    items.push({
+      tier: 'P0', source: 'yellow-zone', kind: 'test-only-export',
+      file: item.file, symbol: item.name, line: item.line, testFile: item.testFile,
+      target: `${item.file}:${item.line}::${item.name}`,
+      current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
+      action: `remove obsolete compat export + test (${item.testFile}) or inline into tests`,
     });
   }
 }
@@ -340,10 +360,11 @@ function collectP3Items(root, config, m, ctx) {
 }
 
 function summarizeP0(items) {
-  const counts = { deadExports: 0, localOnlyExports: 0, thinShims: 0, placeholders: 0, duplicatePairs: 0 };
+  const counts = { deadExports: 0, localOnlyExports: 0, testOnlyExports: 0, thinShims: 0, placeholders: 0, duplicatePairs: 0 };
   for (const item of items) {
     if (item.kind === 'dead-export') counts.deadExports += item.reducible;
     else if (item.kind === 'local-only-export') counts.localOnlyExports += item.reducible;
+    else if (item.kind === 'test-only-export') counts.testOnlyExports += item.reducible;
     else if (item.kind === 'thin-shim') counts.thinShims += item.reducible;
     else if (item.kind === 'placeholder') counts.placeholders += item.reducible;
     else if (item.kind === 'duplicate-code') counts.duplicatePairs += item.reducible;
@@ -351,6 +372,7 @@ function summarizeP0(items) {
   const parts = [
     counts.deadExports && `${counts.deadExports} dead export(s)`,
     counts.localOnlyExports && `${counts.localOnlyExports} local-only export(s)`,
+    counts.testOnlyExports && `${counts.testOnlyExports} test-only export(s)`,
     counts.thinShims && `${counts.thinShims} thin shim(s)`,
     counts.placeholders && `${counts.placeholders} placeholder hit(s)`,
     counts.duplicatePairs && `${counts.duplicatePairs} duplicate pair(s)`,

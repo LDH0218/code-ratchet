@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { computeStepDownRequirement, getTouchedFnMapForFile } from './boy-scout.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, matchesPathPattern } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 
@@ -21,11 +22,27 @@ export function fileMatchesRule(rel, rule) {
   return true;
 }
 
-export function evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints) {
+function checkLegacyFnStepDown(item, stepCtx) {
+  const { root, boyCfg, changedRelSet, scanFunctions, headCache } = stepCtx;
+  if (boyCfg?.mode !== 'step-down' || !changedRelSet?.has(item.relFile) || !item.watermark || item.customCap) return null;
+  if (!scanFunctions || !headCache) return null;
+  const touched = getTouchedFnMapForFile(root, item.relFile, scanFunctions, null, item.fnsInFile, headCache);
+  return touched && computeStepDownRequirement({
+    metric: item.metric, defaultCap: item.defaultCap, baselineCap: item.watermark,
+    stepDown: item.stepDown, customCap: item.customCap,
+    touched: Boolean(touched.get(item.fnName)?.touched),
+  });
+}
+
+export function evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints, stepCtx = {}) {
   if (!config.complexity || config.complexity.enabled === false) return;
+  const stepDown = stepCtx.boyCfg?.stepDownComplexity ?? 2;
   for (const [fnKey, score] of Object.entries(m.allComplexity ?? {})) {
-    const compDefault = defaultComplexityCapForFile(fnKey.split('::')[0], config.complexity);
-    const cap = m.customComplexityCaps?.[fnKey] ?? config.complexity.maxScores?.[fnKey] ?? compDefault;
+    const [relFile, fnName] = fnKey.split('::');
+    const compDefault = defaultComplexityCapForFile(relFile, config.complexity);
+    const watermark = config.complexity.maxScores?.[fnKey];
+    const customCap = m.customComplexityCaps?.[fnKey];
+    const cap = customCap ?? watermark ?? compDefault;
     if (score > cap) {
       const meta = m.complexityMeta?.[fnKey];
       const nestInfo = meta ? ` (maxNesting=${meta.maxNesting} at L${meta.deepestLine})` : '';
@@ -33,8 +50,21 @@ export function evaluateComplexityBudgets(m, config, filterRelSet, errors, tight
         'flatten nesting with early returns/guard clauses; do NOT split into single-use multi-param helpers ' +
         "(or ask user for '// ratchet-max-complexity: <N>')";
       errors.push(`[complexity] ${fnKey}: score=${score}${nestInfo} > cap ${cap} — ${advice}`);
-    } else if (config.complexity.maxScores?.[fnKey] && score < config.complexity.maxScores[fnKey] && !m.customComplexityCaps?.[fnKey]) {
-      tightenHints.push(`complexity ${fnKey} reduced to ${score} (watermark ${config.complexity.maxScores[fnKey]})`);
+      continue;
+    }
+    const req = checkLegacyFnStepDown(
+      { relFile, fnName, metric: score, defaultCap: compDefault, watermark, customCap, stepDown, fnsInFile: m.fnsByFile?.[relFile] },
+      stepCtx
+    );
+    if (req) {
+      errors.push(
+        `[boy-scout:complexity] ${fnKey}: modified legacy complex fn (score=${score} > step-down cap ${req.requiredCap}, ` +
+          `default ${compDefault}, watermark ${watermark}) — flatten nesting by >=${req.minShrink} pts while editing here`
+      );
+      continue;
+    }
+    if (watermark && score < watermark && !customCap) {
+      tightenHints.push(`complexity ${fnKey} reduced to ${score} (watermark ${watermark})`);
     }
   }
   if (!filterRelSet) {
@@ -109,7 +139,51 @@ export function runProjectExtraChecks(root, config, options, changedRelSet, erro
   }
 }
 
-export function evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints) {
+function evaluateFunctionSizeBudgets(root, m, config, filterRelSet, errors, tightenHints, stepCtx) {
+  if (!config.functionSize || config.functionSize.enabled === false) return;
+  const stepDown = stepCtx.boyCfg?.stepDownLines ?? 10;
+  for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
+    const [relFile, fnName] = fnKey.split('::');
+    const fnDefault = defaultFnCapForFile(relFile, config.functionSize);
+    const watermark = config.functionSize.maxLines?.[fnKey];
+    const customCap = m.customFnCaps?.[fnKey];
+    const cap = customCap ?? watermark ?? fnDefault;
+    if (lines > cap) {
+      const content = fs.readFileSync(path.join(root, relFile), 'utf8');
+      const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
+      const fnHint = suggestFunctionSplit(content, fnObj);
+      const advice =
+        'split only meaningful sub-steps; do NOT create single-use multi-param helpers — ' +
+        "ask user for '// ratchet-max-fn-lines: <N>' if cohesive";
+      errors.push(`[function-size] ${fnKey}: ${lines} lines > cap ${cap} lines (${advice})${fnHint ? `\n    ${fnHint}` : ''}`);
+      continue;
+    }
+    const req = checkLegacyFnStepDown(
+      { relFile, fnName, metric: lines, defaultCap: fnDefault, watermark, customCap, stepDown, fnsInFile: m.fnsByFile?.[relFile] },
+      stepCtx
+    );
+    if (req) {
+      const content = fs.readFileSync(path.join(root, relFile), 'utf8');
+      const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
+      const fnHint = suggestFunctionSplit(content, fnObj);
+      errors.push(
+        `[boy-scout:function-size] ${fnKey}: modified legacy oversized fn (${lines}L > step-down cap ${req.requiredCap}L, ` +
+          `default ${fnDefault}L, watermark ${watermark}L) — shrink by >=${req.minShrink}L while editing here${fnHint ? `\n    ${fnHint}` : ''}`
+      );
+      continue;
+    }
+    if (watermark && lines < watermark && !customCap) {
+      tightenHints.push(`fn ${fnKey} reduced to ${lines} lines (watermark ${watermark})`);
+    }
+  }
+  if (!filterRelSet) {
+    for (const [fnKey, prev] of Object.entries(config.functionSize.maxLines ?? {})) {
+      if (!(fnKey in m.allFnLengths)) tightenHints.push(`fn ${fnKey} removed (watermark ${prev})`);
+    }
+  }
+}
+
+export function evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints, stepCtx = {}) {
   for (const [file, lines] of Object.entries(m.allLineCounts)) {
     const tierCap = defaultCapForFile(file, config.fileSize);
     const cap = m.customLineCaps?.[file] ?? config.fileSize?.maxLines?.[file] ?? tierCap;
@@ -129,28 +203,5 @@ export function evaluateSizeBudgets(root, m, config, filterRelSet, errors, tight
       if (!(file in m.allLineCounts)) tightenHints.push(`${file} removed or exempt (watermark ${prev})`);
     }
   }
-
-  if (config.functionSize && config.functionSize.enabled !== false) {
-    for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
-      const [relFile, fnName] = fnKey.split('::');
-      const fnDefault = defaultFnCapForFile(relFile, config.functionSize);
-      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? fnDefault;
-      if (lines > cap) {
-        const content = fs.readFileSync(path.join(root, relFile), 'utf8');
-        const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
-        const fnHint = suggestFunctionSplit(content, fnObj);
-        const advice =
-          'split only meaningful sub-steps; do NOT create single-use multi-param helpers — ' +
-          "ask user for '// ratchet-max-fn-lines: <N>' if cohesive";
-        errors.push(`[function-size] ${fnKey}: ${lines} lines > cap ${cap} lines (${advice})${fnHint ? `\n    ${fnHint}` : ''}`);
-      } else if (config.functionSize.maxLines?.[fnKey] && lines < config.functionSize.maxLines[fnKey] && !m.customFnCaps?.[fnKey]) {
-        tightenHints.push(`fn ${fnKey} reduced to ${lines} lines (watermark ${config.functionSize.maxLines[fnKey]})`);
-      }
-    }
-    if (!filterRelSet) {
-      for (const [fnKey, prev] of Object.entries(config.functionSize.maxLines ?? {})) {
-        if (!(fnKey in m.allFnLengths)) tightenHints.push(`fn ${fnKey} removed (watermark ${prev})`);
-      }
-    }
-  }
+  evaluateFunctionSizeBudgets(root, m, config, filterRelSet, errors, tightenHints, stepCtx);
 }

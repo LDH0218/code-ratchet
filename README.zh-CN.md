@@ -78,13 +78,13 @@ codex plugin add ratchet@code-ratchet
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
 | **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex 落盘**之前**：拦截选配 `protectedPaths`（如 `migrations/**`）禁改目录、拦截净增 `> 5` 行且会突破文件上限的硬塞写入（附 `surgical split hint` 逼其先删/先抽）、直接拦截新写入中的 `placeholder` 占位，新增 `ratchet-*` 豁免时弹人工确认（`ask`） | 自动冻结 | 删代码/缩行数（`delta <= 0`）永远秒放行（鼓励先删后写）；`<= 5` 行过渡改法放行防死锁，最终由 Stop Hook 收口 |
-| **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩函数 | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 工具函数 |
-| **`deadExports`** | 新增的全仓 0 引用或同文件多余 JS/TS 具名导出，统一覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`（默认 `"mode": "strict"`，引用扫描覆盖全仓含 `tests/` 与 `bin/`） | 自动冻结 | 自动豁免 Next.js 路由入口（`page.*`/`layout.*`/`route.*`/`middleware.*` 等）、`components/ui/`（shadcn 原语库）、`index.*`、`*.config.*`、`*.d.ts`/`*.d.mts`/`*.d.cts`、`bin/*` 与测试；支持 `**`/`*` glob；老仓存量自动冻结，可改 `"mode": "dead-only"` 降级为 `[yellow-zone]` |
+| **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩函数 —— 同步扫描生产目录与 `tests/` | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 工具函数；只扫真实代码与注释，字符串 Fixture 字面量不会误报 |
+| **`deadExports`** | 新增的全仓 0 引用、同文件多余或**仅剩测试在调的半死兼容导出**，覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`（默认 `"mode": "strict"`、`"testOnlyMode": "warn"`） | 自动冻结 | 区分生产调用与测试调用：0 生产引用但被测试引用的导出标为 `[yellow-zone] [test-only-export]` 并入 P0 债单（改 `"testOnlyMode": "error"` 可硬拦截）；自动豁免 Next.js 路由、`components/ui/`、`index.*`、`*.config.*`、`.d.ts`、`bin/*` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳（`export function old(a) { return importedNew(a); }`） | 自动冻结 | 仅追踪仓内导入（`.` / `..` / `@/` / `~/` / `#`）+ 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）与 DI 注入；可设 `"warn"`/`"off"` |
 | **`duplicateCode`** | 跨文件复制粘贴且改了函数名/局部变量的重复函数（Baker Type-2 归一化哈希） | 自动冻结 | 多语言通用（默认 `>= 10` 行、`>= 40` tokens）；借助 `.git/code-ratchet.cache.json` + 锚点词预筛，745 文件增量检查仅 **~5–22ms** |
 | **`fragmentation`** | 反强行拆碎门禁：拦截函数形参/组件 Props 膨胀（`> 7` 位置参数 / `> 12` 解构 Props），并对仅 1 处调用的 `*_helpers` / `*-parts` / `*-sections` 伴生文件给出 `[fragmentation-warn]` | 自动冻结 | 自动豁免接收器（`self`/`this`）、`new()` 构造器以及 `next/dynamic` / `React.lazy` 懒加载拆包 |
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
-| **体积 & 认知复杂度** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.mts/.cts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（`.tsx/.jsx` **300 行**）、认知复杂度 **40**（`.tsx/.jsx` **65**） | 自动冻结 | 专门校准为只拦真正失控的巨无霸、绝不逼出透传多参数的 `*_helpers` / `*-parts` 碎片；超标时给出调用图 **`surgical split hint`**；自动豁免测试、DTO、Schema、迁移与 `/generated*/` 生成目录 |
+| **体积、复杂度 & `boyScout`** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.mts/.cts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（`.tsx/.jsx` **300 行**）、认知复杂度 **40**（`.tsx/.jsx` **65**） | 自动冻结 + `[boy-scout]` | 改动含历史大函数/高复杂度基线的文件时主动给出 `[boy-scout]` 提醒；设为 `"boyScout": "step-down"`（默认每改退 **10L / 2 pts**）可要求顺手瘦身，否则门禁直接拦截 |
 | **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
 
 ### 聚焦 4 大高频高确定性语言

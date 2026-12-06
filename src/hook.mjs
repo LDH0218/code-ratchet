@@ -53,6 +53,10 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
   if (!res.skipped) {
     const baselinesTightened = evolve && !hasOtherActiveSessions ? maybeAutoTightenAfterPass(dir, res, evolve) : 0;
     recordRunStats(dir, { source: 'hook', blocked: false, autoUpgraded, baselinesTightened });
+    const boyNotes = (res.warnings ?? []).filter(w => w.includes('[boy-scout]')).slice(0, 3);
+    if (boyNotes.length > 0) {
+      return { errors: [], diag: `[code-ratchet] ${boyNotes.join(' | ')}` };
+    }
   }
   return { errors: [], diag: null };
 }

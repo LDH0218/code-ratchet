@@ -1,3 +1,4 @@
+import { computeStepDownRequirement, findEditedLegacyFns, resolveBoyScoutConfig } from './boy-scout.mjs';
 import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
 import { DEFAULT_SOURCE_EXTS, measureFunctionComplexity, scanFunctions, scanNestedButton, scanPattern } from './core.mjs';
 import { isIgnoredByList, isThinShimExemptPath } from './dead-exports.mjs';
@@ -5,7 +6,8 @@ import { fileMatchesRule } from './evaluate.mjs';
 import { isFragmentationExempt, resolveFragmentationConfig, scanFileSignatureBloat } from './fragmentation.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import {
-  JS_TS_EXTS, defaultComplexityCapForFile, defaultFnCapForFile, isSizeExemptPath, matchesPathPattern,
+  JS_TS_EXTS, defaultComplexityCapForFile, defaultFnCapForFile, isInRoots, isSizeExemptPath,
+  matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots,
 } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
 import { suggestFunctionSplit } from './surgery.mjs';
@@ -23,56 +25,92 @@ function maxByFnName(fns, getVal) {
   return map;
 }
 
+function checkProjectedSingleFnSize(fn, state) {
+  const { rel, projectedContent, config, boyCfg, getSnap, denyErrors } = state;
+  const fnKey = `${rel}::${fn.name}`;
+  const fnDefault = defaultFnCapForFile(rel, config.functionSize);
+  const watermark = config.functionSize?.maxLines?.[fnKey];
+  const cap = fn.customCap ?? watermark ?? fnDefault;
+  if (fn.lines > cap) {
+    const snap = getSnap();
+    const prev = snap.oldFnMax.get(fn.name) ?? 0;
+    if (fn.lines <= prev) return;
+    const hint = suggestFunctionSplit(projectedContent, fn);
+    const delta = prev > 0 ? `+${fn.lines - prev}` : `${fn.lines}`;
+    denyErrors.push(
+      `[pre-edit:function-size] ${fnKey}: projected ${fn.lines} lines > cap ${cap} (${delta} lines) — ` +
+        `extract cohesive sub-steps before writing${hint ? `\n    ${hint}` : ''}`
+    );
+    return;
+  }
+  if (boyCfg.mode !== 'step-down' || !watermark || fn.customCap || !state.oldContent) return;
+  const snap = getSnap();
+  const req = computeStepDownRequirement({
+    metric: fn.lines, defaultCap: fnDefault, baselineCap: watermark,
+    stepDown: boyCfg.stepDownLines, customCap: fn.customCap,
+    touched: Boolean(snap.editedFns?.get(fn.name)?.touched),
+  });
+  if (!req) return;
+  const hint = suggestFunctionSplit(projectedContent, fn);
+  denyErrors.push(
+    `[pre-edit:boy-scout] ${fnKey}: edited inside legacy oversized fn (${fn.lines}L > step-down cap ${req.requiredCap}L, ` +
+      `default ${fnDefault}L, watermark ${watermark}L) — shrink by >=${req.minShrink}L while editing here${hint ? `\n    ${hint}` : ''}`
+  );
+}
+
+function checkProjectedSingleComplexity(fn, state) {
+  const { rel, ext, newDirectives, newStripped, config, boyCfg, getSnap, denyErrors } = state;
+  const fnKey = `${rel}::${fn.name}`;
+  const compDefault = defaultComplexityCapForFile(rel, config.complexity);
+  const customCap = getFnComplexityCap(newDirectives, fn.startLine);
+  const watermark = config.complexity.maxScores?.[fnKey];
+  const cap = customCap ?? watermark ?? compDefault;
+  const comp = measureFunctionComplexity(newStripped, fn, ext);
+  if (comp.score > cap) {
+    const snap = getSnap();
+    if (comp.score <= (snap.oldCompMax.get(fn.name) ?? 0)) return;
+    denyErrors.push(
+      `[pre-edit:complexity] ${fnKey}: projected score=${comp.score} (maxNesting=${comp.maxNesting} at L${comp.deepestLine}) > cap ${cap} — ` +
+        'flatten nesting with early returns/guard clauses before writing'
+    );
+    return;
+  }
+  if (boyCfg.mode !== 'step-down' || !watermark || customCap || !state.oldContent) return;
+  const snap = getSnap();
+  const req = computeStepDownRequirement({
+    metric: comp.score, defaultCap: compDefault, baselineCap: watermark,
+    stepDown: boyCfg.stepDownComplexity, customCap,
+    touched: Boolean(snap.editedFns?.get(fn.name)?.touched),
+  });
+  if (!req) return;
+  denyErrors.push(
+    `[pre-edit:boy-scout] complexity ${fnKey}: edited inside legacy complex fn (score=${comp.score} > step-down cap ${req.requiredCap}, ` +
+      `default ${compDefault}, watermark ${watermark}) — flatten nesting by >=${req.minShrink} pts while editing here`
+  );
+}
+
 function checkProjectedFnAndComplexity(ctx) {
-  const { rel, ext, projectedContent, newDirectives, newStripped, newFns, config, getOldCtx, denyErrors } = ctx;
+  const { rel, ext, oldContent, projectedContent, newDirectives, newStripped, newFns, config, getOldCtx, denyErrors } = ctx;
   const fnEnabled = config.functionSize?.enabled !== false;
   const compEnabled = Boolean(config.complexity && config.complexity.enabled !== false);
   if ((!fnEnabled && !compEnabled) || newFns.length === 0) return;
 
-  let oldFnMax = null;
-  let oldCompMax = null;
-  const ensureOld = () => {
-    if (oldFnMax) return;
+  const boyCfg = resolveBoyScoutConfig(config.boyScout);
+  let snapCache = null;
+  const getSnap = () => {
+    if (snapCache) return snapCache;
     const old = getOldCtx();
-    oldFnMax = maxByFnName(old.fns, fn => fn.lines);
-    oldCompMax = compEnabled
-      ? maxByFnName(old.fns, fn => measureFunctionComplexity(old.stripped, fn, ext).score)
-      : new Map();
+    snapCache = {
+      oldFnMax: maxByFnName(old.fns, fn => fn.lines),
+      oldCompMax: compEnabled ? maxByFnName(old.fns, fn => measureFunctionComplexity(old.stripped, fn, ext).score) : new Map(),
+      editedFns: boyCfg.mode === 'step-down' && oldContent ? findEditedLegacyFns(oldContent, old.fns, projectedContent, newFns) : null,
+    };
+    return snapCache;
   };
-
+  const state = { rel, ext, oldContent, projectedContent, newDirectives, newStripped, config, boyCfg, getSnap, denyErrors };
   for (const fn of newFns) {
-    const fnKey = `${rel}::${fn.name}`;
-    if (fnEnabled) {
-      const cap = fn.customCap ?? config.functionSize?.maxLines?.[fnKey] ?? defaultFnCapForFile(rel, config.functionSize);
-      if (fn.lines > cap) {
-        ensureOld();
-        const prev = oldFnMax.get(fn.name) ?? 0;
-        if (fn.lines > prev) {
-          const hint = suggestFunctionSplit(projectedContent, fn);
-          const delta = prev > 0 ? `+${fn.lines - prev}` : `${fn.lines}`;
-          denyErrors.push(
-            `[pre-edit:function-size] ${fnKey}: projected ${fn.lines} lines > cap ${cap} (${delta} lines) — ` +
-              `extract cohesive sub-steps before writing${hint ? `\n    ${hint}` : ''}`
-          );
-        }
-      }
-    }
-    if (compEnabled) {
-      const cap =
-        getFnComplexityCap(newDirectives, fn.startLine) ??
-        config.complexity.maxScores?.[fnKey] ??
-        defaultComplexityCapForFile(rel, config.complexity);
-      const comp = measureFunctionComplexity(newStripped, fn, ext);
-      if (comp.score > cap) {
-        ensureOld();
-        if (comp.score > (oldCompMax.get(fn.name) ?? 0)) {
-          denyErrors.push(
-            `[pre-edit:complexity] ${fnKey}: projected score=${comp.score} (maxNesting=${comp.maxNesting} at L${comp.deepestLine}) > cap ${cap} — ` +
-              'flatten nesting with early returns/guard clauses before writing'
-          );
-        }
-      }
-    }
+    if (fnEnabled) checkProjectedSingleFnSize(fn, state);
+    if (compEnabled) checkProjectedSingleComplexity(fn, state);
   }
 }
 
@@ -116,6 +154,7 @@ function checkProjectedPatternsAndMarkup(ctx) {
 
   for (const rule of config.patterns ?? []) {
     if (!rule.roots && !rule.extensions && !inDefaultScope) continue;
+    if (!rule.extensions?.length && configExts.length > 0 && !configExts.includes(ext)) continue;
     if (!fileMatchesRule(rel, rule)) continue;
     const hits = scanPattern(projectedContent, rule, newDirectives, newStripped, ext);
     if (hits.length === 0) continue;
@@ -164,11 +203,12 @@ function checkProjectedThinShim(ctx) {
 }
 
 function checkProjectedPlaceholders(ctx) {
-  const { rel, ext, oldContent, projectedContent, newDirectives, newFns, config, inConfigRoots, sizeExclude, getOldCtx, denyErrors } = ctx;
-  if (config.placeholder?.enabled === false || !inConfigRoots) return;
+  const { rel, ext, oldContent, projectedContent, newDirectives, newFns, config, sizeExclude, getOldCtx, denyErrors } = ctx;
+  if (config.placeholder?.enabled === false || !isInRoots(rel, resolvePlaceholderRoots(config))) return;
   const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
   if (configExts.length > 0 && !configExts.includes(ext)) return;
-  if (isSizeExemptPath(rel, sizeExclude) || (config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex))) {
+  const phExcludes = placeholderSizeExcludes(sizeExclude);
+  if (isSizeExemptPath(rel, phExcludes) || (config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex))) {
     return;
   }
 

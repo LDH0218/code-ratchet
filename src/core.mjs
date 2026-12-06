@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { resolveBoyScoutConfig } from './boy-scout.mjs';
 import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './complexity.mjs';
 import { CONFIG_NAME, LOCK_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import {
@@ -553,11 +554,17 @@ export function runCheck(root, options = {}) {
   const errors = [];
   const tightenHints = [];
 
+  const changedRelSet =
+    filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : listGitChangedRelFiles(root));
+  const stepCtx = {
+    root, boyCfg: resolveBoyScoutConfig(config.boyScout), changedRelSet, scanFunctions, headCache: new Map(),
+  };
+
   // 1 & 2. Tiered file & function line-count watermarks
-  evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints);
+  evaluateSizeBudgets(root, m, config, filterRelSet, errors, tightenHints, stepCtx);
 
   // 2b. Cognitive complexity watermarks
-  evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints);
+  evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints, stepCtx);
 
   // 3. Anti-pattern ratchets
   evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHints);
@@ -568,8 +575,6 @@ export function runCheck(root, options = {}) {
   }
 
   // 5. Anti-gaming guard (blocks unauthorized new escape hatches vs HEAD) & yellow-zone warnings
-  const changedRelSet =
-    filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : listGitChangedRelFiles(root));
   if (options.antiGaming !== false) {
     errors.push(...checkAntiGaming(root, m.allScannedFiles, config, changedRelSet, relPath));
   }

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { stripCodeByLine } from './lexer.mjs';
-import { JS_TS_EXTS, matchesPathPattern } from './rules.mjs';
+import { JS_TS_EXTS, isTestFilePath, matchesPathPattern } from './rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
 
 const REF_CORPUS_EXTS = new Set([
@@ -226,10 +226,13 @@ function isUsedLocallyInFile(exp, strippedText) {
 }
 
 function resolveDeadExportsConfig(rawDead) {
-  if (!rawDead) return { enabled: false, mode: 'strict', exclude: [], ignore: [], baseline: {}, roots: null };
+  if (!rawDead) {
+    return { enabled: false, mode: 'strict', testOnlyMode: 'warn', exclude: [], ignore: [], baseline: {}, roots: null };
+  }
   return {
     enabled: rawDead.enabled !== false,
     mode: rawDead.mode ?? 'strict',
+    testOnlyMode: rawDead.testOnlyMode ?? 'warn',
     exclude: rawDead.exclude ?? [],
     ignore: rawDead.ignore ?? [],
     baseline: rawDead.baseline ?? {},
@@ -273,9 +276,17 @@ function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn) {
   return [...new Set(out)].sort();
 }
 
-function markExternalHit(sym, rel, candidateByName, unresolved) {
+function markExternalHit(sym, rel, candidateByName, unresolved, testRefByKey = null) {
   const owners = candidateByName.get(sym);
   if (!owners) return false;
+  if (testRefByKey) {
+    for (const ownerRel of owners) {
+      if (ownerRel === rel) continue;
+      const key = `${ownerRel}::${sym}`;
+      if (!testRefByKey.has(key)) testRefByKey.set(key, rel);
+    }
+    return false;
+  }
   for (const ownerRel of owners) {
     if (ownerRel !== rel) owners.delete(ownerRel);
   }
@@ -284,7 +295,7 @@ function markExternalHit(sym, rel, candidateByName, unresolved) {
   return true;
 }
 
-function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn, lexCache) {
+function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn, lexCache, testRefByKey = null) {
   const unresolved = new Set(candidateByName.keys());
   if (unresolved.size === 0) return;
   let combinedRe = new RegExp(`\\b(?:${[...unresolved].map(escapeRegExp).join('|')})\\b`, 'g');
@@ -301,7 +312,7 @@ function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn,
     combinedRe.lastIndex = 0;
     let removedAny = false;
     for (const m of strippedText.matchAll(combinedRe)) {
-      if (markExternalHit(m[0], rel, candidateByName, unresolved)) removedAny = true;
+      if (markExternalHit(m[0], rel, candidateByName, unresolved, testRefByKey)) removedAny = true;
     }
     if (removedAny && unresolved.size > 0) {
       combinedRe = new RegExp(`\\b(?:${[...unresolved].map(escapeRegExp).join('|')})\\b`, 'g');
@@ -309,7 +320,7 @@ function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn,
   }
 }
 
-function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn, lexCache) {
+function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn, lexCache, testRefByKey = null) {
   const unresolved = new Set(candidateByName.keys());
   for (const file of corpusFiles) {
     if (unresolved.size === 0) break;
@@ -321,7 +332,7 @@ function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn,
       const sym = m[0];
       if (!unresolved.has(sym) || seenInFile.has(sym)) continue;
       seenInFile.add(sym);
-      markExternalHit(sym, rel, candidateByName, unresolved);
+      markExternalHit(sym, rel, candidateByName, unresolved, testRefByKey);
     }
   }
 }
@@ -360,16 +371,26 @@ function collectExportCandidates(targetFiles, root, deadCfg, relPathFn, cache) {
   return { exportsByFile, candidateByName };
 }
 
-function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache) {
+function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache, testRefByKey) {
   const currentDeadExports = {};
   const deadExportDetails = {};
   const localOnlyExports = [];
+  const testOnlyExports = [];
   for (const [rel, found] of exportsByFile) {
     const strippedText = cache.get(rel).strippedText;
     const hardDead = [];
     for (const exp of found) {
       if (!candidateByName.get(exp.name)?.has(rel)) continue;
+      const testFile = testRefByKey.get(`${rel}::${exp.name}`) ?? null;
       const localOnly = isUsedLocallyInFile(exp, strippedText);
+      if (testFile) {
+        if (deadCfg.testOnlyMode === 'error') {
+          hardDead.push({ name: exp.name, line: exp.line, localOnly, testFile });
+        } else if (deadCfg.testOnlyMode !== 'off') {
+          testOnlyExports.push({ file: rel, name: exp.name, line: exp.line, testFile });
+        }
+        continue;
+      }
       if (localOnly && deadCfg.mode !== 'strict') {
         localOnlyExports.push({ file: rel, name: exp.name, line: exp.line });
       } else {
@@ -381,7 +402,16 @@ function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache) {
       deadExportDetails[rel] = hardDead;
     }
   }
-  return { currentDeadExports, deadExportDetails, localOnlyExports };
+  return { currentDeadExports, deadExportDetails, localOnlyExports, testOnlyExports };
+}
+
+function resolveCandidatePass(candidateByName, files, root, relPath, cache, testRefByKey = null) {
+  if (candidateByName.size === 0 || files.length === 0) return;
+  if (candidateByName.size <= 60) {
+    resolveCandidateRefsFast(candidateByName, files, root, relPath, cache, testRefByKey);
+  } else {
+    resolveCandidateRefsFull(candidateByName, files, root, relPath, cache, testRefByKey);
+  }
 }
 
 function scanDeadExportTargets(root, deadCfg, options, cache) {
@@ -392,15 +422,23 @@ function scanDeadExportTargets(root, deadCfg, options, cache) {
 
   const { exportsByFile, candidateByName } = collectExportCandidates(targetFiles, root, deadCfg, relPath, cache);
   if (candidateByName.size === 0) {
-    return { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [] };
+    return { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [], testOnlyExports: [] };
   }
   const corpusFiles = walkReferenceCorpus(root, allRoots, ignore, relPath);
-  if (candidateByName.size <= 60) {
-    resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPath, cache);
+  const testRefByKey = new Map();
+  if (deadCfg.testOnlyMode === 'off') {
+    resolveCandidatePass(candidateByName, corpusFiles, root, relPath, cache);
   } else {
-    resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPath, cache);
+    const prodCorpus = [];
+    const testCorpus = [];
+    for (const file of corpusFiles) {
+      if (isTestFilePath(relPath(root, file))) testCorpus.push(file);
+      else prodCorpus.push(file);
+    }
+    resolveCandidatePass(candidateByName, prodCorpus, root, relPath, cache);
+    resolveCandidatePass(candidateByName, testCorpus, root, relPath, cache, testRefByKey);
   }
-  return classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache);
+  return classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache, testRefByKey);
 }
 
 export function measureDeadExportsAndShims(root, config, options) {
@@ -413,7 +451,7 @@ export function measureDeadExportsAndShims(root, config, options) {
 
   const deadRes = deadCfg.enabled
     ? scanDeadExportTargets(root, deadCfg, { ...options, allRoots, ignore, sizeExclude }, cache)
-    : { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [] };
+    : { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [], testOnlyExports: [] };
 
   const thinShims = [];
   const currentThinShims = {};
@@ -443,11 +481,15 @@ function evaluateDeadExportBudget(m, deadCfg, deadExportFilterSet, errors, tight
   const baseline = deadCfg.baseline;
   for (const [file, details] of Object.entries(m.deadExportDetails ?? {})) {
     const allowed = new Set(baseline[file] ?? []);
-    for (const { name, line, localOnly } of details) {
+    for (const { name, line, localOnly, testFile } of details) {
       if (allowed.has(name)) continue;
-      const fix = localOnly
-        ? "has 0 external references (used only locally) — FIX: drop 'export' to keep it private"
-        : 'has 0 references anywhere — FIX: delete this dead export instead of leaving unused code';
+      let fix = 'has 0 references anywhere — FIX: delete this dead export instead of leaving unused code';
+      if (testFile) {
+        fix = `has 0 non-test references (only referenced in ${testFile}) — ` +
+          'FIX: remove dead compatibility export + obsolete test, or move helper into tests';
+      } else if (localOnly) {
+        fix = "has 0 external references (used only locally) — FIX: drop 'export' to keep it private";
+      }
       errors.push(`[dead-exports] ${file}:${line} '${name}' ${fix}`);
     }
   }
@@ -490,6 +532,14 @@ export function formatDeadExportAndShimWarnings(m, config) {
     warnings.push(
       `[yellow-zone] [dead-exports] ${item.file}:${item.line} '${item.name}' has 0 external references ` +
         "(used only locally) — FIX: drop 'export' to keep it private"
+    );
+  }
+  const deadBaseline = config.deadExports?.baseline ?? {};
+  for (const item of m.testOnlyExports ?? []) {
+    if (deadBaseline[item.file]?.includes(item.name)) continue;
+    warnings.push(
+      `[yellow-zone] [test-only-export] ${item.file}:${item.line} '${item.name}' has 0 non-test references ` +
+        `(only referenced in ${item.testFile}) — FIX: remove obsolete compat export + test, or move test helper into tests`
     );
   }
   const shimCfg = resolveThinShimConfig(config.thinShim);

@@ -2513,3 +2513,165 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
     assert.match(newHugeRes.reason, /surgical split hint: extract \[alphaOne, alphaTwo\]/);
   });
 });
+
+test('Contract 18: test-only-export P0 detection, placeholder & custom pattern scanning in tests/, and proactive boyScout step-down', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c18-'));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+  try {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+
+    const mkBody = (prefix, count) =>
+      Array.from({ length: count }, (_, i) => `  const ${prefix}${i} = n + ${i};`).join('\n');
+    const mkFn = (name, count) =>
+      `export function ${name}(n: number) {\n${mkBody('v', count)}\n  return v0;\n}`;
+    const mkComplex = (name, branches) => {
+      const blocks = Array.from({ length: branches }, (_, i) => `  if (n === ${i}) {\n    if (n > -1) { total += ${i}; }\n  }`).join('\n');
+      return `export function ${name}(n: number) {\n  let total = 0;\n${blocks}\n  return total;\n}`;
+    };
+
+    fs.writeFileSync(path.join(repo, 'src', 'prod.ts'), [
+      'export function prodUsedFn(x: number) { return x + 1; }',
+      'export function testOnlyCompatFn(x: number) { return x * 2; }',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), [
+      "import { prodUsedFn } from './prod';",
+      'export const activeUse = prodUsedFn(1);',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), [
+      mkFn('legacyMonolith', 202),
+      mkComplex('legacyBranchy', 18),
+      'export function tinyHelper(x: number) { return x + 1; }',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export function untouchedClean(x: number) { return x; }\n');
+    fs.writeFileSync(path.join(repo, 'tests', 'prod.test.ts'), [
+      "import { testOnlyCompatFn } from '../src/prod';",
+      "const fixtureLiteral = '// ... existing code in fixture string';",
+      'export function runTestFixture() { return fixtureLiteral.length + testOnlyCompatFn(3); }',
+    ].join('\n'));
+
+    git('init');
+    git('config', 'user.email', 't@t.local');
+    git('config', 'user.name', 'T');
+    git('add', '.');
+    git('commit', '-m', 'init');
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = initConfig(repo).config;
+    cfg.roots = ['src'];
+    cfg.patterns.push({
+      id: 'no-legacy-regular-open-shim',
+      pattern: '\\bregularOpenShim\\b',
+      roots: ['src', 'tests'],
+      budget: {},
+    });
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    // 1. test-only-export flagged in [yellow-zone] + P0 debt while production export passes; string fixture in tests/ is clean
+    const warnCheck = runCheck(repo, { readonly: true });
+    assert.equal(warnCheck.ok, true);
+    assert.ok(warnCheck.warnings.some(w => /\[yellow-zone\] \[test-only-export\] src\/prod\.ts:.*'testOnlyCompatFn'/.test(w)));
+    assert.ok(!warnCheck.warnings.some(w => w.includes('prodUsedFn')));
+    const debt = analyzeDebt(repo);
+    assert.ok(debt.tiers.P0.items.some(i => i.kind === 'test-only-export' && i.symbol === 'testOnlyCompatFn'));
+
+    // Switching deadExports.testOnlyMode = 'error' turns test-only-export into a hard failure
+    cfg.deadExports.testOnlyMode = 'error';
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const errCheck = runCheck(repo, { readonly: true });
+    assert.equal(errCheck.ok, false);
+    assert.ok(errCheck.errors.some(e => /\[dead-exports\] src\/prod\.ts:.*'testOnlyCompatFn'.*only referenced in tests\/prod\.test\.ts/.test(e)));
+    cfg.deadExports.testOnlyMode = 'warn';
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    // 2 & 3. tests/ is enforced on PreToolUse & Stop for both built-in placeholder and custom no-legacy-* pattern with roots: ['src', 'tests']
+    const runPreEdit = (relFile, target, replacement) => JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: path.join(repo, relFile), Target: target, Replacement: replacement } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    const testPlaceholderPre = runPreEdit(
+      'tests/prod.test.ts',
+      'export function runTestFixture() { return fixtureLiteral.length + testOnlyCompatFn(3); }',
+      "export function runTestFixture() { throw new Error('TODO implement check'); }"
+    );
+    assert.equal(testPlaceholderPre.decision, 'deny');
+    assert.match(testPlaceholderPre.reason, /\[pre-edit:placeholder\] tests\/prod\.test\.ts/);
+
+    const testShimPre = runPreEdit(
+      'tests/prod.test.ts',
+      'export function runTestFixture() { return fixtureLiteral.length + testOnlyCompatFn(3); }',
+      'declare function regularOpenShim(): void;\nexport function runTestFixture() { regularOpenShim(); return 1; }'
+    );
+    assert.equal(testShimPre.decision, 'deny');
+    assert.match(testShimPre.reason, /\[pre-edit:no-legacy-regular-open-shim\] tests\/prod\.test\.ts/);
+
+    fs.appendFileSync(path.join(repo, 'tests', 'prod.test.ts'), "\n// ... existing test body ...\nexport function shimCall() { return regularOpenShim(); }\n");
+    const testStopRes = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(JSON.parse(testStopRes.stdout).decision, 'block');
+    assert.match(JSON.parse(testStopRes.stdout).reason, /\[placeholder\] tests\/prod\.test\.ts/);
+    assert.match(JSON.parse(testStopRes.stdout).reason, /\[no-legacy-regular-open-shim\] tests\/prod\.test\.ts/);
+    git('checkout', '--', 'tests/prod.test.ts');
+
+    // 4. Default boyScout ('warn') surfaces [boy-scout] on changed legacy file (not unrelated clean file); opt-in 'step-down' blocks non-shrunk inner edits
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      fs.readFileSync(path.join(repo, 'src', 'legacy.ts'), 'utf8').replace('return v0;', 'return v0 + 1;')
+    );
+    const warnHook = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(warnHook.stdout, '');
+    assert.match(warnHook.stderr, /\[boy-scout\] fn src\/legacy\.ts::legacyMonolith/);
+    assert.match(warnHook.stderr, /\[boy-scout\] complexity src\/legacy\.ts::legacyBranchy/);
+    git('checkout', '--', 'src/legacy.ts');
+
+    cfg.boyScout = { mode: 'step-down', stepDownLines: 10, stepDownComplexity: 2 };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    // Editing another function (tinyHelper) in the same file remains allowed
+    const untouchedFnOk = runPreEdit(
+      'src/legacy.ts',
+      'export function tinyHelper(x: number) { return x + 1; }',
+      'export function tinyHelper(x: number) { return x + 2; }'
+    );
+    assert.equal(untouchedFnOk.decision, 'allow');
+
+    // Editing inside legacyMonolith without shrinking >= 10L is blocked upfront and on Stop hook
+    const noShrinkPre = runPreEdit('src/legacy.ts', '  return v0;', '  return v0 + 1;');
+    assert.equal(noShrinkPre.decision, 'deny');
+    assert.match(noShrinkPre.reason, /\[pre-edit:boy-scout\] src\/legacy\.ts::legacyMonolith:.*shrink by >=10L/);
+
+    const oldLegacy = fs.readFileSync(path.join(repo, 'src', 'legacy.ts'), 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), oldLegacy.replace('  return v0;', '  return v0 + 1;'));
+    const noShrinkStop = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(JSON.parse(noShrinkStop.stdout).decision, 'block');
+    assert.match(JSON.parse(noShrinkStop.stdout).reason, /\[boy-scout:function-size\] src\/legacy\.ts::legacyMonolith/);
+
+    // Shrinking legacyMonolith by >= 10L passes PreToolUse & Stop hook
+    git('checkout', '--', 'src/legacy.ts');
+    const shrunkMonolith = mkFn('legacyMonolith', 190);
+    const shrinkPreOk = runPreEdit('src/legacy.ts', mkFn('legacyMonolith', 202), shrunkMonolith);
+    assert.equal(shrinkPreOk.decision, 'allow');
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), oldLegacy.replace(mkFn('legacyMonolith', 202), shrunkMonolith));
+    const shrinkStopOk = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(shrinkStopOk.stdout, '');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

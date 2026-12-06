@@ -149,6 +149,9 @@ function validateDeadExportsSection(deadExports, prefix) {
   assertPlainObject(deadExports, label);
   assertOptionalBool(deadExports.enabled, `${label}.enabled`);
   if (deadExports.mode !== undefined) assertModeEnum(deadExports.mode, `${label}.mode`, ['dead-only', 'strict']);
+  if (deadExports.testOnlyMode !== undefined) {
+    assertModeEnum(deadExports.testOnlyMode, `${label}.testOnlyMode`, ['off', 'warn', 'error']);
+  }
   if (deadExports.roots !== undefined) assertStringArray(deadExports.roots, `${label}.roots`, { nonEmpty: true });
   if (deadExports.exclude !== undefined) assertStringArray(deadExports.exclude, `${label}.exclude`);
   if (deadExports.ignore !== undefined) assertStringArray(deadExports.ignore, `${label}.ignore`);
@@ -178,6 +181,7 @@ function validatePlaceholderSection(placeholder, prefix) {
   const label = `${prefix}.placeholder`;
   assertPlainObject(placeholder, label);
   assertOptionalBool(placeholder.enabled, `${label}.enabled`);
+  if (placeholder.roots !== undefined) assertStringArray(placeholder.roots, `${label}.roots`, { nonEmpty: true });
   if (placeholder.exclude !== undefined) assertStringArray(placeholder.exclude, `${label}.exclude`);
   if (placeholder.baseline !== undefined) assertIntMap(placeholder.baseline, `${label}.baseline`, true);
 }
@@ -225,6 +229,18 @@ function validateFragmentationSection(frag, prefix) {
   if (frag.baseline !== undefined) assertIntMap(frag.baseline, `${label}.baseline`, false);
 }
 
+function validateBoyScoutSection(boyScout, prefix) {
+  const label = `${prefix}.boyScout`;
+  const validModes = ['off', 'warn', 'step-down'];
+  if (typeof boyScout === 'string') return assertModeEnum(boyScout, label, validModes);
+  assertPlainObject(boyScout, label);
+  if (boyScout.mode !== undefined) assertModeEnum(boyScout.mode, `${label}.mode`, validModes);
+  if (boyScout.stepDownLines !== undefined) assertPositiveInt(boyScout.stepDownLines, `${label}.stepDownLines`);
+  if (boyScout.stepDownComplexity !== undefined) {
+    assertPositiveInt(boyScout.stepDownComplexity, `${label}.stepDownComplexity`);
+  }
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -264,6 +280,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['placeholder', validatePlaceholderSection],
     ['duplicateCode', validateDuplicateCodeSection],
     ['fragmentation', validateFragmentationSection],
+    ['boyScout', validateBoyScoutSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {
     if (raw[key] !== undefined) validator(raw[key], sourceLabel);

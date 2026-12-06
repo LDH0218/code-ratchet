@@ -25,15 +25,24 @@ export const DEFAULT_TIER_MAX_COMPLEXITY = {
   '.tsx': 65, '.jsx': 65,
 };
 
-// Tests, pure DTO/contract/schema definitions, migrations, and generated code/dirs are exempt from line/function caps
-export const DEFAULT_SIZE_EXCLUDES = [
+const TEST_PATH_EXCLUDES = [
   '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.',
   '/tests/', '/Tests/', '/__tests__/',
+];
+
+const NON_TEST_SIZE_EXCLUDES = [
   'dto.rs', 'dto.ts', 'dto.mts', 'dto.cts', 'dto.py', 'dto.go',
   'contracts.ts', 'contracts.mts', 'contracts.cts', 'schema.ts', 'schema.mts', 'schema.cts',
   'schema.rs', 'types.ts', 'types.mts', 'types.cts',
   ...TS_DECL_EXCLUDES, '.gen.', '.pb.', '_generated.', '/generated*/', '/migrations/',
 ];
+
+const DEFAULT_TEST_ROOTS = ['tests', 'Tests', 'test', '__tests__', 'e2e'];
+
+// Tests, pure DTO/contract/schema definitions, migrations, and generated code/dirs are exempt from line/function caps
+export const DEFAULT_SIZE_EXCLUDES = [...TEST_PATH_EXCLUDES, ...NON_TEST_SIZE_EXCLUDES];
+
+const TEST_PATH_SET = new Set(TEST_PATH_EXCLUDES);
 
 const globRegexCache = new Map();
 
@@ -85,6 +94,29 @@ export function matchesPathPattern(rel, pattern) {
 
 export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
   return excludeList.some(ex => matchesPathPattern(rel, ex));
+}
+
+export function isInRoots(rel, roots) {
+  return roots.some(r => {
+    const clean = r.replace(/\\/g, '/').replace(/\/$/, '');
+    return clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
+  });
+}
+
+export function isTestFilePath(rel) {
+  return isSizeExemptPath(rel, TEST_PATH_EXCLUDES) || matchesPathPattern(rel, '/test/') || matchesPathPattern(rel, '/e2e/');
+}
+
+export function placeholderSizeExcludes(sizeExclude = DEFAULT_SIZE_EXCLUDES) {
+  return sizeExclude.filter(ex => !TEST_PATH_SET.has(ex));
+}
+
+export function resolvePlaceholderRoots(config) {
+  if (Array.isArray(config.placeholder?.roots) && config.placeholder.roots.length > 0) {
+    return config.placeholder.roots;
+  }
+  const base = config.roots ?? ['.'];
+  return base.includes('.') ? base : [...new Set([...base, ...DEFAULT_TEST_ROOTS])];
 }
 
 export function defaultCapForFile(rel, fileSizeCfg = {}) {

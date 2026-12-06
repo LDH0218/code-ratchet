@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { scanLinesLex } from './lexer.mjs';
-import { JS_TS_EXTS, matchesPathPattern } from './rules.mjs';
+import { JS_TS_EXTS, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from './rules.mjs';
 import { resolveGitDir } from './stats.mjs';
 
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
@@ -404,11 +404,11 @@ export function measureSlopAndDuplicates(root, config, options) {
   if (placeholderCfg.enabled) {
     const { walkSourceFiles, relPath, isSizeExemptPath, scanFunctions, filterRelSet, changedFilterSet } = options;
     const scopeSet = filterRelSet ?? changedFilterSet;
-    const sizeExclude = config.fileSize?.exclude ?? [];
-    const files = walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? [], scopeSet).filter(
+    const phExcludes = placeholderSizeExcludes(config.fileSize?.exclude ?? []);
+    const files = walkSourceFiles(root, resolvePlaceholderRoots(config), config.extensions ?? [], config.ignore ?? [], scopeSet).filter(
       file => {
         const rel = relPath(root, file);
-        if (isSizeExemptPath(rel, sizeExclude)) return false;
+        if (isSizeExemptPath(rel, phExcludes)) return false;
         return !placeholderCfg.exclude.some(ex => matchesPathPattern(rel, ex));
       }
     );

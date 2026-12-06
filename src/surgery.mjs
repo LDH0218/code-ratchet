@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { resolveBoyScoutConfig } from './boy-scout.mjs';
 import { parseFileDirectives } from './contracts.mjs';
 import { formatDeadExportAndShimWarnings } from './dead-exports.mjs';
 import { formatFragmentationWarnings } from './fragmentation.mjs';
 import { stripCodeByLine } from './lexer.mjs';
+import { defaultComplexityCapForFile } from './rules.mjs';
 import { formatDuplicateWarnings } from './slop.mjs';
 
 const JS_STOPWORDS = new Set([
@@ -273,8 +275,45 @@ export function suggestFunctionSplit(content, fn) {
   return `surgical fn hint: extract largest internal phase block(s) at ${top} into focused helper(s)`;
 }
 
+function collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, changedRelSet, boyCfg, warnings) {
+  if (config.functionSize && config.functionSize.enabled !== false) {
+    for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
+      const [file] = fnKey.split('::');
+      const isWatermarked = Boolean(config.functionSize.maxLines?.[fnKey] || m.customFnCaps?.[fnKey]);
+      if (isWatermarked && !changedRelSet?.has(file)) continue;
+      const defaultCap = defaultFnCapForFileFn(file, config.functionSize);
+      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? defaultCap;
+      if (boyCfg.mode !== 'off' && config.functionSize.maxLines?.[fnKey] && !m.customFnCaps?.[fnKey] && lines > defaultCap && lines <= cap) {
+        const pct = Math.round((lines / cap) * 100);
+        warnings.push(
+          `[yellow-zone] [boy-scout] fn ${fnKey}: ${lines}L vs default ${defaultCap}L (watermark ${cap}L, ${pct}%) — extract a phase while touching this file`
+        );
+        continue;
+      }
+      const threshold = isWatermarked ? Math.max(1, cap - 10) : Math.ceil(cap * 0.9);
+      if (lines >= threshold && lines <= cap) {
+        const pct = Math.round((lines / cap) * 100);
+        warnings.push(`[yellow-zone] fn ${fnKey}: ${lines}/${cap} lines (${pct}%) — approaching function-size ceiling`);
+      }
+    }
+  }
+  if (boyCfg.mode === 'off' || !config.complexity || config.complexity.enabled === false) return;
+  for (const [fnKey, watermark] of Object.entries(config.complexity.maxScores ?? {})) {
+    const [file] = fnKey.split('::');
+    if (!changedRelSet?.has(file) || m.customComplexityCaps?.[fnKey]) continue;
+    const score = m.allComplexity?.[fnKey];
+    const defaultComp = defaultComplexityCapForFile(file, config.complexity);
+    if (score && score > defaultComp && score <= watermark) {
+      warnings.push(
+        `[yellow-zone] [boy-scout] complexity ${fnKey}: score=${score} vs default ${defaultComp} (watermark ${watermark}) — flatten nesting while touching this file`
+      );
+    }
+  }
+}
+
 export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaultFnCapForFileFn, changedRelSet) {
   const warnings = [];
+  const boyCfg = resolveBoyScoutConfig(config.boyScout);
   for (const [file, lines] of Object.entries(m.allLineCounts)) {
     const isWatermarked = Boolean(config.fileSize?.maxLines?.[file] || m.customLineCaps?.[file]);
     if (isWatermarked && !changedRelSet?.has(file)) continue;
@@ -285,20 +324,7 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
       warnings.push(`[yellow-zone] ${file}: ${lines}/${cap} lines (${pct}%) — extract new logic before hitting cap`);
     }
   }
-
-  if (config.functionSize && config.functionSize.enabled !== false) {
-    for (const [fnKey, lines] of Object.entries(m.allFnLengths)) {
-      const [file] = fnKey.split('::');
-      const isWatermarked = Boolean(config.functionSize.maxLines?.[fnKey] || m.customFnCaps?.[fnKey]);
-      if (isWatermarked && !changedRelSet?.has(file)) continue;
-      const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? defaultFnCapForFileFn(file, config.functionSize);
-      const threshold = isWatermarked ? Math.max(1, cap - 10) : Math.ceil(cap * 0.9);
-      if (lines >= threshold && lines <= cap) {
-        const pct = Math.round((lines / cap) * 100);
-        warnings.push(`[yellow-zone] fn ${fnKey}: ${lines}/${cap} lines (${pct}%) — approaching function-size ceiling`);
-      }
-    }
-  }
+  collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, changedRelSet, boyCfg, warnings);
   warnings.push(
     ...formatDeadExportAndShimWarnings(m, config),
     ...formatDuplicateWarnings(m, config),

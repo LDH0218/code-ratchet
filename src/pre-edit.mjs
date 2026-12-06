@@ -5,7 +5,10 @@ import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
 import { parseFileDirectives } from './contracts.mjs';
 import { DEFAULT_SOURCE_EXTS, relPath, scanFunctions } from './core.mjs';
 import { checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
-import { defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isSizeExemptPath, matchesPathPattern } from './rules.mjs';
+import {
+  defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, matchesPathPattern,
+  placeholderSizeExcludes, resolvePlaceholderRoots,
+} from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
 import { extractSessionId, recordSessionTouch } from './sessions.mjs';
 import { recordRunStats } from './stats.mjs';
@@ -278,13 +281,6 @@ function findRatchetRootForFile(absFilePath) {
   }
 }
 
-function isInRoots(rel, roots) {
-  return roots.some(r => {
-    const clean = r.replace(/\\/g, '/').replace(/\/$/, '');
-    return clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
-  });
-}
-
 function isIgnoredByConfig(rel, ignorePaths = []) {
   return ignorePaths.some(p => (p.includes('*') ? matchesPathPattern(rel, p) : rel === p.replace(/\/$/, '') || rel.startsWith(`${p.replace(/\/$/, '')}/`)));
 }
@@ -296,9 +292,9 @@ function checkAddedTextHygiene(target, addedLines, config, denyErrors, askReason
   const inPlaceholderScope =
     checkPlaceholders &&
     config.placeholder?.enabled !== false &&
-    isInRoots(rel, config.roots ?? ['.']) &&
+    isInRoots(rel, resolvePlaceholderRoots(config)) &&
     (config.extensions ?? DEFAULT_SOURCE_EXTS).includes(ext) &&
-    !isSizeExemptPath(rel, sizeExclude) &&
+    !isSizeExemptPath(rel, placeholderSizeExcludes(sizeExclude)) &&
     !(config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex));
 
   if (inPlaceholderScope) {
