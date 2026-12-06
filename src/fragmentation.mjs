@@ -10,7 +10,7 @@ export const DEFAULT_MAX_PROPS = 12;
 const COMPANION_SPLIT_RE = /(?:[_-](?:helpers?|parts?|sections?|fragments?|extra|part\d+))(?=\.[^.]+$)/i;
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
 const UI_COMPONENT_EXT_SET = new Set(['.tsx', '.jsx', '.vue', '.svelte']);
-const SKIP_PARAM_FN_NAMES = new Set(['constructor', 'new']);
+const SKIP_PARAM_FN_NAMES = new Set(['constructor', 'new', '__init__', '__new__']);
 
 export function resolveFragmentationConfig(raw) {
   if (raw === undefined || raw === null) {
@@ -154,7 +154,7 @@ function inspectFunctionSignature(strippedLines, fn, ext) {
   }
 
   if (SKIP_PARAM_FN_NAMES.has(fn.name)) return { kind: 'params', count: 0 };
-  const effective = rawParams.filter((p, idx) => !(idx === 0 && isReceiverParam(p, ext)));
+  const effective = rawParams.filter((p, idx) => !(idx === 0 && isReceiverParam(p, ext)) && !(ext === '.py' && (p === '*' || p === '/')));
   return { kind: 'params', count: effective.length };
 }
 

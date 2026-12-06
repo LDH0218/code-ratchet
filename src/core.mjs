@@ -68,6 +68,8 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
   const lines = content.split('\n');
   const rustTestStop = ext === '.rs' ? /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/ : null;
 
+  const stripped = precomputedStripped ?? stripCodeByLine(content, ext);
+
   if (ext === '.py') {
     const fns = [];
     for (let i = 0; i < lines.length; i++) {
@@ -86,9 +88,8 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
       const customCap = getFnDirectiveCap(directives, lineNum);
       let lastCodeLine = i;
       for (let j = i + 1; j < lines.length; j++) {
-        const sub = lines[j];
-        const trimmed = sub.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
+        const sub = stripped[j] ?? '';
+        if (!sub.trim()) continue;
         const subIndent = sub.match(/^(\s*)/)[1].length;
         if (subIndent <= indent) break;
         lastCodeLine = j;
@@ -100,7 +101,6 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
 
   if (!BRACE_FN_EXTS.has(ext)) return [];
 
-  const stripped = precomputedStripped ?? stripCodeByLine(content, ext);
   const fns = [];
   let braceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -120,7 +120,7 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
     ) {
       let openLine = -1;
       let sigDepth = braceDepth;
-      for (let k = i; k < Math.min(lines.length, i + 7); k++) {
+      for (let k = i; k < Math.min(lines.length, i + 20); k++) {
         const seg = stripped[k] ?? '';
         if (seg.includes('{')) {
           openLine = k;

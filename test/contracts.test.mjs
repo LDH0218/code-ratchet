@@ -2228,4 +2228,53 @@ test('Contract 15: code-only pattern stripping, Next.js 15/16 convention stems, 
     assert.deepEqual(up.config.patterns.find(p => p.id === 'long-line').budget, {});
     assert.equal(runCheck(repo).ok, true);
   });
+
+  // 4. Polyglot edge cases: Python unindented docstring + __init__ + */*, Go raw backtick ending with `\`, and _test.go/_test.py long-line exempt
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'worker.py'),
+      [
+        'class Worker:',
+        '    def __init__(self, a, b, c, d, e, f, g, h, i):',
+        '        self.a = a',
+        '    def build(self, a, b, c, d, e, *, f, g):',
+        '        doc = """line 1',
+        'unindented line inside docstring',
+        '"""',
+        '        return doc',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'worker_test.py'),
+      `def test_ok():\n    return "${'x'.repeat(175)}"\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'paths.go'),
+      [
+        'package main',
+        'func getWinPath() string {',
+        '    p := `C:\\foo\\`',
+        '    return p',
+        '}',
+        'func cleanAfter() int { return 1 }',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'paths_test.go'),
+      `package main\nfunc TestPath() string { return "${'x'.repeat(175)}" }\n`
+    );
+    initConfig(repo);
+    assert.equal(runCheck(repo).ok, true, 'Python __init__/*, Go raw string `\\`, and _test.py/_test.go long-line must pass');
+
+    // Python huge fn with unindented docstring inside MUST still measure full line count (>180L)
+    const pyLines = Array.from({ length: 185 }, (_, i) => `    x_${i} = ${i}`);
+    fs.writeFileSync(
+      path.join(repo, 'src', 'worker.py'),
+      ['def huge_with_doc():', '    """', 'unindented docstring', '    """', ...pyLines, '    return x_0'].join('\n') + '\n'
+    );
+    const pyHuge = runCheck(repo);
+    assert.equal(pyHuge.ok, false);
+    assert.ok(pyHuge.errors.some(e => e.includes('[function-size]') && e.includes('src/worker.py::huge_with_doc')));
+  });
 });

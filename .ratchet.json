@@ -194,7 +194,7 @@
     "enabled": true,
     "defaultMaxScore": 40,
     "maxScores": {
-      "src/core.mjs::scanFunctions": 61,
+      "src/core.mjs::scanFunctions": 60,
       "src/core.mjs::measureSizeAndFunctions": 55,
       "src/surgery.mjs::suggestFileSplit": 47
     },

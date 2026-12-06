@@ -9,7 +9,7 @@ function findQuoteEnd(line, start, quote) {
   return -1;
 }
 
-function consumeOpenState(line, i, state) {
+function consumeOpenState(line, i, state, opts) {
   if (state.inBlock) {
     const end = line.indexOf('*/', i);
     if (end === -1) return { nextI: line.length, code: '', comment: line.slice(i) };
@@ -36,7 +36,7 @@ function consumeOpenState(line, i, state) {
     return { nextI: end + closeLen, code: ' ', comment: '' };
   }
   if (state.inTick) {
-    if (line[i] === '\\') return { nextI: i + 2, code: ' ', comment: '' };
+    if (opts.tickEscapes && line[i] === '\\') return { nextI: i + 2, code: ' ', comment: '' };
     if (line[i] === '`') state.inTick = false;
     return { nextI: i + 1, code: ' ', comment: '' };
   }
@@ -119,7 +119,7 @@ function lexLine(line, state, opts) {
   let comment = '';
   let i = 0;
   while (i < line.length) {
-    const step = consumeOpenState(line, i, state) ?? consumeCodeChar(line, i, state, opts);
+    const step = consumeOpenState(line, i, state, opts) ?? consumeCodeChar(line, i, state, opts);
     code += step.code;
     comment += step.comment;
     i = step.nextI;
@@ -136,6 +136,7 @@ export function scanLinesLex(linesOrContent, options = {}) {
   const opts = {
     includeHtml: Boolean(options.includeHtml),
     includeSql: Boolean(options.includeSql),
+    tickEscapes: ext !== '.go',
     rustRawStrings,
     allowZeroHashRaw,
     fullText: rustRawStrings && !allowZeroHashRaw ? lines.join('\n') : '',

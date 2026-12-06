@@ -155,7 +155,7 @@ function buildBackendPatterns(ctx, maxLineChars) {
     description: `Disallow overly long lines (> ${maxLineChars} chars) in logic files (excludes JSX/TSX templates)`,
     roots: effectiveSizeRoots,
     extensions: [...JS_TS_LOGIC_EXTS, '.rs', '.go', '.py'],
-    exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '.test.', '.spec.', ...TS_DECL_EXCLUDES, '.gen.'],
+    exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.', ...TS_DECL_EXCLUDES, '.gen.'],
     stopAtPattern: '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)',
     skipCommentLines: true,
     pattern: `^.{${maxLineChars + 1},}$`,
