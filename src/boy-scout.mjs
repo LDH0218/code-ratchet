@@ -8,14 +8,14 @@ const DEFAULT_STEP_DOWN_LINES = 10;
 const DEFAULT_STEP_DOWN_COMPLEXITY = 2;
 
 export function resolveBoyScoutConfig(raw) {
-  if (!raw) {
-    return { mode: 'warn', stepDownLines: DEFAULT_STEP_DOWN_LINES, stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY };
+  if (raw === undefined || raw === null) {
+    return { enabled: true, stepDownLines: DEFAULT_STEP_DOWN_LINES, stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY };
   }
-  if (typeof raw === 'string') {
-    return { mode: raw, stepDownLines: DEFAULT_STEP_DOWN_LINES, stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY };
+  if (typeof raw === 'boolean') {
+    return { enabled: raw, stepDownLines: DEFAULT_STEP_DOWN_LINES, stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY };
   }
   return {
-    mode: raw.mode ?? 'warn',
+    enabled: raw.enabled !== false,
     stepDownLines: raw.stepDownLines ?? DEFAULT_STEP_DOWN_LINES,
     stepDownComplexity: raw.stepDownComplexity ?? DEFAULT_STEP_DOWN_COMPLEXITY,
   };

@@ -2387,7 +2387,10 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
       '}',
     ].join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'app.ts'), `${fn179}\nexport const helper = (x: number) => x;\n`);
-    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), `${legacy186}\nexport const legacyAny = (x: any) => x;\n`);
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      `${legacy186}\nexport const legacyAny = (x: any) => x;\nexport const legacyClean = (n: number) => n;\n`
+    );
     fs.writeFileSync(path.join(repo, 'src', 'target.ts'), 'export function newTarget(x: number) { return x * 2; }\n');
     fs.writeFileSync(path.join(repo, 'src', 'View.tsx'), 'export function View() { return <button>ok</button>; }\n');
     fs.writeFileSync(
@@ -2421,9 +2424,14 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
     assert.equal(fnRes.decision, 'deny');
     assert.match(fnRes.reason, /\[pre-edit:function-size\] src\/app\.ts::bigFn/);
 
-    // 1b. Delete-First: shrinking an oversized watermarked function (186 -> 184) MUST still be allowed
-    const shrinkLegacy = runPreEdit('src/legacy.ts', '  const l0 = 0;\n  const l1 = 1;\n  const l2 = 2;', '  const l0 = 0;');
-    assert.equal(shrinkLegacy.decision, 'allow');
+    // 1b. Delete-First + default boyScout step-down: tiny -2L edit in 187L fn is blocked, full step-down to <=180L is allowed
+    const tinyShrinkDenied = runPreEdit('src/legacy.ts', '  const l0 = 0;\n  const l1 = 1;\n  const l2 = 2;', '  const l0 = 0;');
+    assert.equal(tinyShrinkDenied.decision, 'deny');
+    assert.match(tinyShrinkDenied.reason, /\[pre-edit:boy-scout\] src\/legacy\.ts::legacyBig/);
+
+    const clearCapTarget = Array.from({ length: 8 }, (_, i) => `  const l${i} = ${i};`).join('\n');
+    const shrinkLegacyOk = runPreEdit('src/legacy.ts', clearCapTarget, '  const l0 = 0;');
+    assert.equal(shrinkLegacyOk.decision, 'allow');
 
     // 2. complexity blocked upfront
     const deepBody = [
@@ -2466,8 +2474,12 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
     assert.match(patRes.reason, /\[pre-edit:ts-empty-catch\]/);
     assert.match(patRes.reason, /\[pre-edit:long-line\]/);
 
-    // Editing another line in legacy.ts without increasing legacy `any` (baseline=1) must remain allowed
-    const legacyOk = runPreEdit('src/legacy.ts', '  return l0 + a;', '  return l0 + a + 1;');
+    // Editing an unrelated clean helper in legacy.ts without increasing legacy `any` (baseline=1) must remain allowed
+    const legacyOk = runPreEdit(
+      'src/legacy.ts',
+      'export const legacyClean = (n: number) => n;',
+      'export const legacyClean = (n: number) => n + 1;'
+    );
     assert.equal(legacyOk.decision, 'allow');
 
     const nestedRes = runPreEdit('src/View.tsx', '<button>ok</button>', '<button>\n  <button>bad</button>\n</button>');
@@ -2621,24 +2633,8 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     assert.match(JSON.parse(testStopRes.stdout).reason, /\[no-legacy-regular-open-shim\] tests\/prod\.test\.ts/);
     git('checkout', '--', 'tests/prod.test.ts');
 
-    // 4. Default boyScout ('warn') surfaces [boy-scout] on changed legacy file (not unrelated clean file); opt-in 'step-down' blocks non-shrunk inner edits
-    fs.writeFileSync(
-      path.join(repo, 'src', 'legacy.ts'),
-      fs.readFileSync(path.join(repo, 'src', 'legacy.ts'), 'utf8').replace('return v0;', 'return v0 + 1;')
-    );
-    const warnHook = evaluateHookResult(
-      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
-      { harness: 'claude', disableAutoEvolve: true }
-    );
-    assert.equal(warnHook.stdout, '');
-    assert.match(warnHook.stderr, /\[boy-scout\] fn src\/legacy\.ts::legacyMonolith/);
-    assert.match(warnHook.stderr, /\[boy-scout\] complexity src\/legacy\.ts::legacyBranchy/);
-    git('checkout', '--', 'src/legacy.ts');
-
-    cfg.boyScout = { mode: 'step-down', stepDownLines: 10, stepDownComplexity: 2 };
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-
-    // Editing another function (tinyHelper) in the same file remains allowed
+    // 4. Default intrusive boyScout (no config needed):
+    // 4a. Touching an unrelated helper (tinyHelper) in the same file is allowed and surfaces [boy-scout] stderr hints on Stop
     const untouchedFnOk = runPreEdit(
       'src/legacy.ts',
       'export function tinyHelper(x: number) { return x + 1; }',
@@ -2646,12 +2642,25 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     );
     assert.equal(untouchedFnOk.decision, 'allow');
 
-    // Editing inside legacyMonolith without shrinking >= 10L is blocked upfront and on Stop hook
+    const oldLegacy = fs.readFileSync(path.join(repo, 'src', 'legacy.ts'), 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      oldLegacy.replace('export function tinyHelper(x: number) { return x + 1; }', 'export function tinyHelper(x: number) { return x + 2; }')
+    );
+    const peerStop = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(peerStop.stdout, '');
+    assert.match(peerStop.stderr, /\[boy-scout\] fn src\/legacy\.ts::legacyMonolith/);
+    assert.match(peerStop.stderr, /\[boy-scout\] complexity src\/legacy\.ts::legacyBranchy/);
+    git('checkout', '--', 'src/legacy.ts');
+
+    // 4b. Editing inside legacyMonolith without shrinking >= 10L is blocked upfront and on Stop hook by default
     const noShrinkPre = runPreEdit('src/legacy.ts', '  return v0;', '  return v0 + 1;');
     assert.equal(noShrinkPre.decision, 'deny');
     assert.match(noShrinkPre.reason, /\[pre-edit:boy-scout\] src\/legacy\.ts::legacyMonolith:.*shrink by >=10L/);
 
-    const oldLegacy = fs.readFileSync(path.join(repo, 'src', 'legacy.ts'), 'utf8');
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), oldLegacy.replace('  return v0;', '  return v0 + 1;'));
     const noShrinkStop = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
@@ -2660,7 +2669,7 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     assert.equal(JSON.parse(noShrinkStop.stdout).decision, 'block');
     assert.match(JSON.parse(noShrinkStop.stdout).reason, /\[boy-scout:function-size\] src\/legacy\.ts::legacyMonolith/);
 
-    // Shrinking legacyMonolith by >= 10L passes PreToolUse & Stop hook
+    // 4c. Shrinking legacyMonolith by >= 10L passes PreToolUse & Stop hook
     git('checkout', '--', 'src/legacy.ts');
     const shrunkMonolith = mkFn('legacyMonolith', 190);
     const shrinkPreOk = runPreEdit('src/legacy.ts', mkFn('legacyMonolith', 202), shrunkMonolith);

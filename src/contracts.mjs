@@ -231,10 +231,9 @@ function validateFragmentationSection(frag, prefix) {
 
 function validateBoyScoutSection(boyScout, prefix) {
   const label = `${prefix}.boyScout`;
-  const validModes = ['off', 'warn', 'step-down'];
-  if (typeof boyScout === 'string') return assertModeEnum(boyScout, label, validModes);
+  if (typeof boyScout === 'boolean') return;
   assertPlainObject(boyScout, label);
-  if (boyScout.mode !== undefined) assertModeEnum(boyScout.mode, `${label}.mode`, validModes);
+  assertOptionalBool(boyScout.enabled, `${label}.enabled`);
   if (boyScout.stepDownLines !== undefined) assertPositiveInt(boyScout.stepDownLines, `${label}.stepDownLines`);
   if (boyScout.stepDownComplexity !== undefined) {
     assertPositiveInt(boyScout.stepDownComplexity, `${label}.stepDownComplexity`);

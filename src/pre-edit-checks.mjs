@@ -43,7 +43,7 @@ function checkProjectedSingleFnSize(fn, state) {
     );
     return;
   }
-  if (boyCfg.mode !== 'step-down' || !watermark || fn.customCap || !state.oldContent) return;
+  if (!boyCfg.enabled || !watermark || fn.customCap || !state.oldContent) return;
   const snap = getSnap();
   const req = computeStepDownRequirement({
     metric: fn.lines, defaultCap: fnDefault, baselineCap: watermark,
@@ -75,7 +75,7 @@ function checkProjectedSingleComplexity(fn, state) {
     );
     return;
   }
-  if (boyCfg.mode !== 'step-down' || !watermark || customCap || !state.oldContent) return;
+  if (!boyCfg.enabled || !watermark || customCap || !state.oldContent) return;
   const snap = getSnap();
   const req = computeStepDownRequirement({
     metric: comp.score, defaultCap: compDefault, baselineCap: watermark,
@@ -103,7 +103,7 @@ function checkProjectedFnAndComplexity(ctx) {
     snapCache = {
       oldFnMax: maxByFnName(old.fns, fn => fn.lines),
       oldCompMax: compEnabled ? maxByFnName(old.fns, fn => measureFunctionComplexity(old.stripped, fn, ext).score) : new Map(),
-      editedFns: boyCfg.mode === 'step-down' && oldContent ? findEditedLegacyFns(oldContent, old.fns, projectedContent, newFns) : null,
+      editedFns: boyCfg.enabled && oldContent ? findEditedLegacyFns(oldContent, old.fns, projectedContent, newFns) : null,
     };
     return snapCache;
   };

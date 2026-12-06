@@ -283,7 +283,7 @@ function collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, change
       if (isWatermarked && !changedRelSet?.has(file)) continue;
       const defaultCap = defaultFnCapForFileFn(file, config.functionSize);
       const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? defaultCap;
-      if (boyCfg.mode !== 'off' && config.functionSize.maxLines?.[fnKey] && !m.customFnCaps?.[fnKey] && lines > defaultCap && lines <= cap) {
+      if (boyCfg.enabled && config.functionSize.maxLines?.[fnKey] && !m.customFnCaps?.[fnKey] && lines > defaultCap && lines <= cap) {
         const pct = Math.round((lines / cap) * 100);
         warnings.push(
           `[yellow-zone] [boy-scout] fn ${fnKey}: ${lines}L vs default ${defaultCap}L (watermark ${cap}L, ${pct}%) — extract a phase while touching this file`
@@ -297,7 +297,7 @@ function collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, change
       }
     }
   }
-  if (boyCfg.mode === 'off' || !config.complexity || config.complexity.enabled === false) return;
+  if (!boyCfg.enabled || !config.complexity || config.complexity.enabled === false) return;
   for (const [fnKey, watermark] of Object.entries(config.complexity.maxScores ?? {})) {
     const [file] = fnKey.split('::');
     if (!changedRelSet?.has(file) || m.customComplexityCaps?.[fnKey]) continue;

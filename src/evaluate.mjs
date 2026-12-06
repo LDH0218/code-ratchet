@@ -24,7 +24,7 @@ export function fileMatchesRule(rel, rule) {
 
 function checkLegacyFnStepDown(item, stepCtx) {
   const { root, boyCfg, changedRelSet, scanFunctions, headCache } = stepCtx;
-  if (boyCfg?.mode !== 'step-down' || !changedRelSet?.has(item.relFile) || !item.watermark || item.customCap) return null;
+  if (!boyCfg?.enabled || !changedRelSet?.has(item.relFile) || !item.watermark || item.customCap) return null;
   if (!scanFunctions || !headCache) return null;
   const touched = getTouchedFnMapForFile(root, item.relFile, scanFunctions, null, item.fnsInFile, headCache);
   return touched && computeStepDownRequirement({
