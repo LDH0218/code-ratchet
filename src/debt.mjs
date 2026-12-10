@@ -10,12 +10,11 @@ import { resolveTestIntegrityConfig } from './test-integrity.mjs';
 import { resolveThinShimConfig } from './thin-shim.mjs';
 
 const STYLESHEET_EXTS = new Set(['.css', '.scss', '.sass', '.less']);
-const DEBT_TIER_ORDER = ['P0', 'P1', 'P2', 'P3'];
 
-export const DEBT_TIER_META = {
+const DEBT_TIER_META = {
   P0: {
     id: 'P0', roi: 'highest', roiLabel: 'Highest ROI',
-    title: 'Dead exports, test-only exports, local-only exports, 1-line shims, placeholders & duplicates',
+    title: 'Dead exports, local-only exports, 1-line shims, placeholders, skipped tests & duplicates',
     complexity: 'low', risk: 'zero', effortLabel: 'low complexity · zero risk',
   },
   P1: {
@@ -30,8 +29,8 @@ export const DEBT_TIER_META = {
   },
   P3: {
     id: 'P3', roi: 'low', roiLabel: 'Low ROI / Review',
-    title: 'Oversized modules (HOT churn first; keep COLD cohesive files exempt) & large stylesheets',
-    complexity: 'high', risk: 'medium-high', effortLabel: 'high complexity · split HOT only or approve',
+    title: 'Oversized modules (HOT churn first; keep COLD cohesive files exempt), stylesheets & test-only exports',
+    complexity: 'high', risk: 'medium-high', effortLabel: 'high complexity · review, split HOT or approve',
   },
 };
 
@@ -52,37 +51,46 @@ function findFnObj(fns, fnName, targetLines) {
   return fns.find(f => f.name === fnName && f.lines === targetLines) ?? fns.find(f => f.name === fnName) ?? null;
 }
 
-function collectP0DeadExports(config, m, items) {
+function testOnlyAction(testFile, localOnly) {
+  return localOnly
+    ? `used locally & tested in ${testFile} — verify if public boundary test can replace 'export'`
+    : `no prod refs (tested in ${testFile}) — verify if unwired domain API, contract fixture, or obsolete test-only export`;
+}
+
+function collectP0DeadExports(config, m, p0Items, p3Items) {
   const baseline = config.deadExports?.baseline ?? {};
+  const testOnlyByKey = new Map((m.testOnlyExports ?? []).map(t => [`${t.file}::${t.name}`, t]));
   for (const [file, syms] of Object.entries(baseline)) {
     const detailByName = new Map((m.deadExportDetails?.[file] ?? []).map(d => [d.name, d]));
     const liveSet = new Set(m.currentDeadExports?.[file] ?? []);
     for (const sym of syms) {
       const detail = detailByName.get(sym);
+      const testFallback = detail ? null : testOnlyByKey.get(`${file}::${sym}`);
       const present = liveSet.has(sym);
-      const localOnly = Boolean(detail?.localOnly);
-      const testFile = detail?.testFile ?? null;
-      let kind = 'dead-export';
-      let action = 'delete unused export';
+      const localOnly = Boolean((detail ?? testFallback)?.localOnly);
+      const testFile = (detail ?? testFallback)?.testFile ?? null;
+      const resolvedLine = (detail ?? testFallback)?.line ?? null;
+      const target = `${file}${resolvedLine ? `:${resolvedLine}` : ''}::${sym}`;
       if (testFile) {
-        kind = 'test-only-export';
-        action = `remove obsolete compat export + test (${testFile}) or inline into tests`;
-      } else if (localOnly) {
-        kind = 'local-only-export';
-        action = "drop 'export' to keep private";
+        p3Items.push({
+          tier: 'P3', source: present ? 'frozen' : 'yellow-zone', kind: 'test-only-export',
+          file, symbol: sym, line: resolvedLine, testFile, localOnly,
+          target, current: 1, baseline: present ? 1 : 0, cap: 0, reducible: 1, stale: !present,
+          action: testOnlyAction(testFile, localOnly),
+        });
+        continue;
       }
-      items.push({
-        tier: 'P0', source: 'frozen', kind,
-        file, symbol: sym, line: detail?.line ?? null, testFile,
-        target: `${file}${detail?.line ? `:${detail.line}` : ''}::${sym}`,
-        current: present ? 1 : 0, baseline: 1, cap: 0, reducible: present ? 1 : 0, stale: !present,
-        action,
+      p0Items.push({
+        tier: 'P0', source: 'frozen', kind: localOnly ? 'local-only-export' : 'dead-export',
+        file, symbol: sym, line: resolvedLine, testFile: null,
+        target, current: present ? 1 : 0, baseline: 1, cap: 0, reducible: present ? 1 : 0, stale: !present,
+        action: localOnly ? "drop 'export' to keep private" : 'delete unused export',
       });
     }
   }
   for (const item of m.localOnlyExports ?? []) {
     if (baseline[item.file]?.includes(item.name)) continue;
-    items.push({
+    p0Items.push({
       tier: 'P0', source: 'yellow-zone', kind: 'local-only-export',
       file: item.file, symbol: item.name, line: item.line,
       target: `${item.file}:${item.line}::${item.name}`,
@@ -92,12 +100,13 @@ function collectP0DeadExports(config, m, items) {
   }
   for (const item of m.testOnlyExports ?? []) {
     if (baseline[item.file]?.includes(item.name)) continue;
-    items.push({
-      tier: 'P0', source: 'yellow-zone', kind: 'test-only-export',
-      file: item.file, symbol: item.name, line: item.line, testFile: item.testFile,
+    const localOnly = Boolean(item.localOnly);
+    p3Items.push({
+      tier: 'P3', source: 'yellow-zone', kind: 'test-only-export',
+      file: item.file, symbol: item.name, line: item.line, testFile: item.testFile, localOnly,
       target: `${item.file}:${item.line}::${item.name}`,
       current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
-      action: `remove obsolete compat export + test (${item.testFile}) or inline into tests`,
+      action: testOnlyAction(item.testFile, localOnly),
     });
   }
 }
@@ -136,6 +145,7 @@ function collectP0PlaceholdersAndDuplicates(config, m, items) {
     const hits = m.placeholderDetails?.[file] ?? [];
     items.push({
       tier: 'P0', source: 'frozen', kind: 'placeholder', file, target: file,
+      line: hits[0]?.line ?? null,
       current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
       examples: hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`),
       action: 'replace placeholder/stub with real implementation',
@@ -177,6 +187,7 @@ function collectP0TestIntegrity(config, m, items) {
     const hits = (m.testIntegrityDetails?.[file] ?? []).filter(h => h.category === 'disabled');
     items.push({
       tier: 'P0', source: 'frozen', kind: 'test-skip', file, target: file,
+      line: hits[0]?.line ?? null,
       current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
       examples: hits.slice(0, 3).map(h => `L${h.line} ${h.detail}`),
       action: 'fix and re-enable skipped test(s)',
@@ -189,6 +200,7 @@ function collectP0TestIntegrity(config, m, items) {
     if (disabled.length <= baseline) continue;
     items.push({
       tier: 'P0', source: 'yellow-zone', kind: 'test-skip', file, target: file,
+      line: disabled[0]?.line ?? null,
       current: disabled.length, baseline, cap: 0, reducible: disabled.length - baseline, stale: false,
       examples: disabled.slice(0, 3).map(h => `L${h.line} ${h.detail}`),
       action: 'fix and re-enable skipped test(s)',
@@ -240,7 +252,7 @@ function collectP1Items(config, m) {
       items.push({
         tier: 'P1', source: 'frozen', kind: 'pattern',
         ruleId: rule.id, description: rule.description ?? rule.id,
-        file, target: `${rule.id} · ${file}`,
+        file, line: pr?.details?.[file]?.[0]?.line ?? null, target: `${rule.id} · ${file}`,
         current, baseline, cap: 0, reducible: current, stale: current === 0, examples,
         action: current > 0 ? `eliminate ${current} '${rule.id}' occurrence(s) -> 0` : 'already cleaned (auto-tightenable)',
       });
@@ -387,15 +399,31 @@ function collectP3Items(root, config, m, ctx) {
   );
 }
 
+const P0_KIND_RANK = {
+  'dead-export': 0,
+  'thin-shim': 1,
+  placeholder: 2,
+  'test-skip': 3,
+  'duplicate-code': 4,
+  'local-only-export': 5,
+};
+
+function sortP0Items(items) {
+  return [...items].sort((a, b) => {
+    const rankDiff = (P0_KIND_RANK[a.kind] ?? 99) - (P0_KIND_RANK[b.kind] ?? 99);
+    if (rankDiff !== 0) return rankDiff;
+    return (a.source === 'frozen' ? 0 : 1) - (b.source === 'frozen' ? 0 : 1) || a.target.localeCompare(b.target);
+  });
+}
+
 function summarizeP0(items) {
   const counts = {
-    deadExports: 0, localOnlyExports: 0, testOnlyExports: 0,
+    deadExports: 0, localOnlyExports: 0,
     thinShims: 0, placeholders: 0, testSkips: 0, duplicatePairs: 0,
   };
   for (const item of items) {
     if (item.kind === 'dead-export') counts.deadExports += item.reducible;
     else if (item.kind === 'local-only-export') counts.localOnlyExports += item.reducible;
-    else if (item.kind === 'test-only-export') counts.testOnlyExports += item.reducible;
     else if (item.kind === 'thin-shim') counts.thinShims += item.reducible;
     else if (item.kind === 'placeholder') counts.placeholders += item.reducible;
     else if (item.kind === 'test-skip') counts.testSkips += item.reducible;
@@ -404,7 +432,6 @@ function summarizeP0(items) {
   const parts = [
     counts.deadExports && `${counts.deadExports} dead export(s)`,
     counts.localOnlyExports && `${counts.localOnlyExports} local-only export(s)`,
-    counts.testOnlyExports && `${counts.testOnlyExports} test-only export(s)`,
     counts.thinShims && `${counts.thinShims} thin shim(s)`,
     counts.placeholders && `${counts.placeholders} placeholder hit(s)`,
     counts.testSkips && `${counts.testSkips} skipped test(s)`,
@@ -459,19 +486,29 @@ function summarizeP3(items) {
   let stylesheetLineReduction = 0;
   let stylesheetFiles = 0;
   let yellowZoneFiles = 0;
+  let testOnlyExports = 0;
+  let testOnlyNoProdRef = 0;
+  let testOnlyInternal = 0;
   for (const item of items) {
     if (item.kind === 'file-size') { codeLineReduction += item.reducible; codeFiles++; }
     else if (item.kind === 'stylesheet-size') { stylesheetLineReduction += item.reducible; stylesheetFiles++; }
     else if (item.kind === 'yellow-zone-file') yellowZoneFiles++;
+    else if (item.kind === 'test-only-export') {
+      testOnlyExports += item.reducible;
+      if (item.localOnly) testOnlyInternal += item.reducible;
+      else testOnlyNoProdRef += item.reducible;
+    }
   }
   const parts = [
     codeFiles && `-${codeLineReduction} lines across ${codeFiles} code file(s)`,
     stylesheetFiles && `${stylesheetFiles} stylesheet(s) for review/approve (${stylesheetLineReduction}L over cap)`,
     yellowZoneFiles && `${yellowZoneFiles} approaching cap`,
+    testOnlyExports && `${testOnlyExports} test-only export(s) for review (${testOnlyNoProdRef} no-prod-ref, ${testOnlyInternal} internal-tested)`,
   ].filter(Boolean);
   return {
     summary: parts.length > 0 ? parts.join('; ') : 'none',
     codeLineReduction, codeFiles, stylesheetLineReduction, stylesheetFiles, yellowZoneFiles,
+    testOnlyExports, testOnlyNoProdRef, testOnlyInternal,
   };
 }
 
@@ -504,88 +541,30 @@ export function analyzeDebt(root, options = {}) {
   const churn = options.churn ?? measureGitChurn(resolvedRoot);
   const ctx = { fileCache: new Map(), churn };
   const p0Items = [];
-  collectP0DeadExports(config, m, p0Items);
+  const p3TestOnlyItems = [];
+  collectP0DeadExports(config, m, p0Items, p3TestOnlyItems);
   collectP0ThinShims(config, m, p0Items);
   collectP0PlaceholdersAndDuplicates(config, m, p0Items);
   collectP0TestIntegrity(config, m, p0Items);
+  const sortedP0Items = sortP0Items(p0Items);
   const p1Items = collectP1Items(config, m);
   const p2Items = collectP2Items(resolvedRoot, config, m, ctx);
-  const p3Items = collectP3Items(resolvedRoot, config, m, ctx);
+  p3TestOnlyItems.sort((a, b) => (a.localOnly ? 1 : 0) - (b.localOnly ? 1 : 0) || a.target.localeCompare(b.target));
+  const p3Items = [...collectP3Items(resolvedRoot, config, m, ctx), ...p3TestOnlyItems];
   const tiers = {
-    P0: buildTierRecord('P0', p0Items, summarizeP0(p0Items)),
+    P0: buildTierRecord('P0', sortedP0Items, summarizeP0(sortedP0Items)),
     P1: buildTierRecord('P1', p1Items, summarizeP1(p1Items)),
     P2: buildTierRecord('P2', p2Items, summarizeP2(p2Items)),
     P3: buildTierRecord('P3', p3Items, summarizeP3(p3Items)),
   };
-  const allItems = [...p0Items, ...p1Items, ...p2Items, ...p3Items];
+  const allItems = [...sortedP0Items, ...p1Items, ...p2Items, ...p3Items];
   return {
     enabled: true, root: resolvedRoot, totalItems: allItems.length,
     frozenTotal: allItems.filter(i => i.source === 'frozen').length,
     yellowZoneTotal: allItems.filter(i => i.source === 'yellow-zone').length,
     staleCount: allItems.filter(i => i.stale).length,
     churn: { available: churn.available, windowDays: churn.windowDays },
-    summary: `total=${allItems.length} (P0=${p0Items.length}, P1=${p1Items.length}, P2=${p2Items.length}, P3=${p3Items.length})`,
+    summary: `total=${allItems.length} (P0=${sortedP0Items.length}, P1=${p1Items.length}, P2=${p2Items.length}, P3=${p3Items.length})`,
     tiers,
   };
-}
-
-function formatChurnTag(churn) {
-  if (!churn) return '';
-  if (churn.heat === 'COLD') return ` [COLD ${churn.commits}c/${churn.windowDays}d · keep exempt?]`;
-  return ` [${churn.heat} ${churn.commits}c/${churn.windowDays}d]`;
-}
-
-function formatDebtItemLine(item) {
-  const tag = item.source === 'yellow-zone' ? '[yellow-zone] ' : '';
-  if (item.tier === 'P0') {
-    const extra = item.kind === 'placeholder' ? ` (${item.current}/${item.baseline})` : '';
-    return `    - ${tag}[${item.kind}] ${item.target}${extra} — ${item.action}`;
-  }
-  if (item.tier === 'P1') {
-    if (item.kind === 'companion-split') {
-      return `    - ${tag}[companion-split] ${item.file} — ${item.action}`;
-    }
-    if (item.kind === 'fragmentation-signature') {
-      return `    - [fragmentation] ${item.target}: ${item.current} ${item.unit} > cap ${item.cap} — ${item.action}`;
-    }
-    const ex = item.examples?.length ? ` (${item.examples.join(', ')})` : '';
-    return `    - [${item.ruleId}] ${item.file}: ${item.current} (baseline ${item.baseline} -> 0)${ex}`;
-  }
-  const churnTag = formatChurnTag(item.churn);
-  if (item.source === 'yellow-zone') {
-    return `    - ${tag}[${item.kind}] ${item.target}: ${item.current}/${item.cap} ${item.unit} (${item.pct}%)${churnTag}`;
-  }
-  const metric = item.kind === 'complexity'
-    ? `score=${item.current} > cap ${item.cap} (-${item.reducible} pts)`
-    : `${item.current}L > cap ${item.cap}L (-${item.reducible}L)`;
-  return `    - [${item.kind}] ${item.target}: ${metric}${churnTag}`;
-}
-
-export function formatDebtReport(report, options = {}) {
-  if (!report?.enabled) return ['[code-ratchet] Debt report: disabled (no .ratchet.json)'];
-  const lines = [
-    `[code-ratchet] ROI Debt Report (P0 highest -> P3 review): ${report.summary} [frozen=${report.frozenTotal}, yellow-zone=${report.yellowZoneTotal}]`,
-  ];
-  if (report.totalItems === 0) {
-    lines.push('  All clear! Zero frozen baselines or yellow-zone items remain.');
-    return lines;
-  }
-  for (const id of DEBT_TIER_ORDER) {
-    const t = report.tiers[id];
-    lines.push(`  ${t.id} [${t.roiLabel} | ${t.effortLabel}] : ${t.count} item(s) | expected: ${t.expectedReduction.summary}`);
-  }
-  const limit = options.verbose ? Infinity : (options.limitPerTier ?? 10);
-  for (const id of DEBT_TIER_ORDER) {
-    const t = report.tiers[id];
-    if (t.count === 0) continue;
-    lines.push(`\n  ── ${t.id} (${t.count}) · ${t.roiLabel} · ${t.effortLabel} ──`);
-    for (const item of t.items.slice(0, limit)) {
-      lines.push(formatDebtItemLine(item));
-      if (item.hint) lines.push(`        ${item.hint}`);
-    }
-    if (t.items.length > limit) {
-      lines.push(`    ... and ${t.items.length - limit} more ${t.id} item(s) omitted (pass --verbose or --out <file>)`);
-    }
-  }
-  return lines;
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import {
   CONFIG_NAME,
@@ -12,9 +13,11 @@ import {
   tightenConfig,
 } from '../src/core.mjs';
 import { makeContractError } from '../src/contracts.mjs';
-import { analyzeDebt, formatDebtReport } from '../src/debt.mjs';
+import { analyzeDebt } from '../src/debt.mjs';
+import { formatDebtReport } from '../src/debt-format.mjs';
+import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
 import { HARNESS_NAMES } from '../src/hook-proto.mjs';
-import { formatRepoStatsLines, readRepoStats, recordRunStats } from '../src/stats.mjs';
+import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
 
 const VALUE_FLAGS = new Set(['harness', 'out', 'event']);
 const DEFAULT_CLI_LIMIT = 15;
@@ -34,7 +37,7 @@ const COMMAND_FLAGS = {
   check: new Set(['help', 'changed', 'readonly', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   init: new Set(['help', 'json', 'out']),
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
-  status: new Set(['help', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
+  status: new Set(['help', 'all', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   hook: new Set(['help', 'harness', 'event']),
@@ -112,8 +115,8 @@ Usage:
                              and auto-tightens improved baselines unless --readonly or CI=true)
   code-ratchet approve [dir] [--dry-run] [--verbose] [--json] [--out <file>]
                              Human sign-off: bless added ratchet-* directives & re-sample baselines
-  code-ratchet status [dir] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
-                             Show repo ratchet status, ROI debt tiers (--debt), & detected AI harnesses
+  code-ratchet status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
+                             Show repo ratchet status, cross-repo fleet audit (--all), ROI debt tiers (--debt), & harnesses
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
@@ -260,15 +263,19 @@ function handleCheck(root, flags) {
   }
 
   const evolve = canMutate ? maybeAutoEvolveRepo(root) : null;
+  const t0 = performance.now();
   const res = runCheck(root, { changedOnly, skipExtraChecks: Boolean(flags['skip-extra']), readOnly: isReadOnly });
+  const scanMs = Math.round(performance.now() - t0);
   const shouldTighten = res.ok && canMutate && Boolean(evolve?.autoTighten) && res.tightenHints.length > 0;
   const autoTightened = shouldTighten ? tightenConfig(root).changes.length : 0;
 
   if (!isReadOnly && !res.skipped) {
     recordRunStats(root, {
-      source: 'cli', blocked: !res.ok, errors: res.errors,
+      source: 'cli', blocked: !res.ok, errors: res.errors, scanMs,
       autoUpgraded: Boolean(evolve?.autoUpgraded), baselinesTightened: autoTightened,
     });
+  } else if (isReadOnly && !res.skipped) {
+    registerKnownRepo(root);
   }
 
   const debt = flags.debt ? analyzeDebt(root) : null;
@@ -289,7 +296,12 @@ function handleApprove(root, flags) {
   const dryRun = Boolean(flags['dry-run']);
   const { cfgPath, changes } = approveConfig(root, { dryRun });
   if (!dryRun && changes.length > 0) {
-    recordRunStats(root, { source: 'cli', approved: changes.length });
+    recordRunStats(root, {
+      source: 'cli',
+      approved: changes.length,
+      kinds: [...new Set(changes.map(c => c.kind).filter(Boolean))],
+      samples: changes.slice(0, 5).map(c => `${c.kind}:${c.key} (${c.from ?? 'null'} -> ${c.to ?? 'null'})`),
+    });
   }
   if (flags.json || flags.out) {
     const status = runCheck(root, { skipExtraChecks: true });
@@ -344,9 +356,17 @@ async function emitStatusJson(root, flags, stats, debt) {
 }
 
 async function handleStatus(positional, flags) {
+  if (flags.all) {
+    const fleet = collectFleetDiagnostics({ skipExtraChecks: flags['skip-extra'] !== false });
+    const extra = { repoCount: fleet.repoCount, failCount: fleet.failCount, anomalyCount: fleet.anomalyCount };
+    if (emitJsonOrOut(flags, { ok: fleet.failCount === 0, ...fleet }, extra)) return;
+    for (const line of formatFleetDiagnosticsReport(fleet)) console.log(line);
+    return;
+  }
   const root = path.resolve(positional[1] ?? process.cwd());
   const skipExtraChecks = Boolean(flags['skip-extra']);
   const hasConfig = fs.existsSync(path.join(root, CONFIG_NAME));
+  if (hasConfig) registerKnownRepo(root);
   const stats = hasConfig ? readRepoStats(root) : null;
   const debt = flags.debt ? analyzeDebt(root) : null;
   if ((flags.json || flags.out) && (await emitStatusJson(root, flags, stats, debt))) return;

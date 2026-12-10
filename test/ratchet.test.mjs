@@ -8,16 +8,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   CURRENT_ENGINE_GEN,
   LOCK_NAME,
+  approveConfig,
   defaultCapForFile,
   initConfig,
   isSizeExemptPath,
+  maybeAutoEvolveRepo,
   runCheck,
-  scanFunctions,
   tightenConfig,
-  updateConfig,
-  upgradeConfig,
   withConfigLock,
 } from '../src/core.mjs';
+import { scanFunctions } from '../src/scanner.mjs';
 import { parseArgs } from '../bin/code-ratchet.mjs';
 import { detectHarness, evaluateHookResult } from '../src/hook.mjs';
 import {
@@ -523,10 +523,12 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
     );
 
 
-    // 1. upgradeConfig dryRun touches nothing on disk
+    // 1. Readonly CLI check touches nothing on disk while reporting auto-upgrade is not applied
     const beforeA = fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8');
-    const dryRes = upgradeConfig(projA, { dryRun: true });
-    assert.equal(dryRes.dryRun, true);
+    const roRes = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'check', projA, '--readonly', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(roRes.autoUpgraded, false);
     assert.equal(fs.readFileSync(path.join(projA, '.ratchet.json'), 'utf8'), beforeA);
 
     // 2. Running standard `code-ratchet check` auto-upgrades both legacy projects non-destructively
@@ -559,10 +561,9 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
     assert.equal(cfgB.patterns.find(p => p.id === 'ts-empty-catch').budget['src/View.tsx'], 1);
     assert.equal(runCheck(projB).ok, true);
 
-    // Confirm upgradeConfig direct API also stays idempotent on second run
-    const secondRun = upgradeConfig(projA);
-    assert.deepEqual(secondRun.addedRules, []);
-    assert.deepEqual(secondRun.changes, []);
+    // Confirm maybeAutoEvolveRepo stays idempotent on second run
+    const secondRun = maybeAutoEvolveRepo(projA);
+    assert.equal(secondRun.autoUpgraded, false);
   });
 });
 
@@ -783,9 +784,9 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     );
     assert.equal(runCheck(repo).ok, true);
 
-    // Explicit human blessing via updateConfig authorizes directive
+    // Explicit human blessing via approveConfig authorizes directive
     fs.writeFileSync(path.join(repo, 'src', 'billing.ts'), 'export const approved: any = 1; // ratchet-ignore\n');
-    updateConfig(repo);
+    approveConfig(repo);
     const blessedHook = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude' }

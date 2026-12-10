@@ -1,7 +1,10 @@
 import { computeStepDownRequirement, findEditedLegacyFns, getFnTouchEntry, resolveBoyScoutConfig } from './boy-scout.mjs';
 import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
-import { DEFAULT_SOURCE_EXTS, measureFunctionComplexity, scanFunctions, scanNestedButton, scanPattern } from './core.mjs';
-import { isIgnoredByList, isThinShimExemptPath } from './dead-exports.mjs';
+import { DEFAULT_SOURCE_EXTS, measureFunctionComplexity } from './core.mjs';
+import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
+import {
+  extractNamedExports, isDeadExportExemptPath, isIgnoredByList, isThinShimExemptPath, resolveDeadExportsConfig,
+} from './dead-exports.mjs';
 import { fileMatchesRule } from './evaluate.mjs';
 import { isFragmentationExempt, resolveFragmentationConfig, scanFileSignatureBloat } from './fragmentation.mjs';
 import { stripCodeByLine } from './lexer.mjs';
@@ -244,6 +247,31 @@ function checkProjectedTestIntegrity(ctx) {
   });
 }
 
+function checkProjectedTestBackdoorExports(ctx) {
+  const { rel, ext, oldContent, projectedContent, newDirectives, newStripped, config, inConfigRoots, sizeExclude, getOldCtx, denyErrors } = ctx;
+  const deadCfg = resolveDeadExportsConfig(config.deadExports);
+  if (!inConfigRoots || !deadCfg.enabled || deadCfg.testOnlyMode === 'off' || !JS_TS_EXT_SET.has(ext) || isTestFilePath(rel)) return;
+  if (isDeadExportExemptPath(rel, sizeExclude, isSizeExemptPath, deadCfg.exclude)) return;
+
+  const backdoorExps = extractNamedExports(projectedContent, newDirectives, newStripped).filter(
+    e => /ForTests?$/.test(e.name) && !isIgnoredByList(rel, e.name, deadCfg.ignore)
+  );
+  if (backdoorExps.length === 0) return;
+
+  const allowedSet = new Set(deadCfg.baseline?.[rel] ?? []);
+  if (oldContent) {
+    const old = getOldCtx();
+    for (const e of extractNamedExports(oldContent, old.directives, old.stripped)) allowedSet.add(e.name);
+  }
+  for (const exp of backdoorExps) {
+    if (allowedSet.has(exp.name)) continue;
+    denyErrors.push(
+      `[pre-edit:dead-exports] ${rel}:${exp.line} '${exp.name}' exports a test-only backdoor (*ForTest(s)) from production code — ` +
+        'test via public boundary or inject dependencies instead of exporting test helpers'
+    );
+  }
+}
+
 export function checkProjectedFileGuardrails(params) {
   const { rel, ext, oldContent, projectedContent, oldDirectives, config, inSizeScope, inConfigRoots, sizeExclude, denyErrors, askReasons } = params;
   const newDirectives = parseFileDirectives(projectedContent);
@@ -277,4 +305,5 @@ export function checkProjectedFileGuardrails(params) {
   checkProjectedTestIntegrity(ctx);
   checkProjectedPatternsAndMarkup(ctx);
   checkProjectedThinShim(ctx);
+  checkProjectedTestBackdoorExports(ctx);
 }

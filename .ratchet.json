@@ -189,14 +189,11 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 12,
+  "engineGen": 13,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
-    "maxScores": {
-      "src/core.mjs::measureSizeAndFunctions": 55,
-      "src/surgery.mjs::suggestFileSplit": 47
-    },
+    "maxScores": {},
     "tierMaxScores": {
       ".tsx": 65,
       ".jsx": 65
@@ -206,25 +203,7 @@
     "enabled": true,
     "mode": "strict",
     "ignore": [],
-    "baseline": {
-      "src/core.mjs": [
-        "IGNORED_DIRS",
-        "toPosix"
-      ],
-      "src/dead-exports.mjs": [
-        "extractNamedExports"
-      ],
-      "src/installer.mjs": [
-        "buildHookCommand",
-        "ensureManagedRuntime"
-      ],
-      "src/stats.mjs": [
-        "STATS_FILENAME"
-      ],
-      "src/surgery.mjs": [
-        "extractDirectives"
-      ]
-    }
+    "baseline": {}
   },
   "thinShim": "warn",
   "placeholder": {

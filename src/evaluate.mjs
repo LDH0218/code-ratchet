@@ -93,36 +93,43 @@ export function evaluateComplexityBudgets(m, config, filterRelSet, errors, tight
   }
 }
 
+function formatPatternExamples(hits, ruleHints) {
+  return (hits ?? [])
+    .slice(0, 6)
+    .map(({ line, match }) => {
+      const hint = ruleHints?.[match];
+      const preview = match.length > 48 ? `${match.slice(0, 45)}... (${match.length} chars)` : match;
+      return `L${line} ${preview}${hint ? ` (prefer ${hint})` : ''}`;
+    })
+    .join(', ');
+}
+
+function evaluatePatternEntry(root, entry, filterRelSet, errors, tightenHints) {
+  const { rule, files, counts, details } = entry;
+  const visitedKeys = new Set();
+  for (const file of files) {
+    const key = relPosix(root, file);
+    if (!fileMatchesRule(key, rule)) continue;
+    visitedKeys.add(key);
+    const current = counts[key] ?? 0;
+    const allowed = rule.budget?.[key] ?? 0;
+    if (current > allowed) {
+      errors.push(`[${rule.id}] ${key}: ${current} > baseline ${allowed}\n    examples: ${formatPatternExamples(details[key], rule.hints)}`);
+    } else if (current < allowed) {
+      tightenHints.push(`${rule.id} · ${key} reduced to ${current} (baseline ${allowed})`);
+    }
+  }
+  if (filterRelSet) return;
+  for (const [key, allowed] of Object.entries(rule.budget ?? {})) {
+    if (allowed > 0 && !visitedKeys.has(key)) {
+      tightenHints.push(`${rule.id} · ${key} removed (baseline ${allowed})`);
+    }
+  }
+}
+
 export function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHints) {
-  for (const { rule, files, counts, details } of m.patternResults) {
-    const visitedKeys = new Set();
-    for (const file of files) {
-      const key = relPosix(root, file);
-      if (!fileMatchesRule(key, rule)) continue;
-      visitedKeys.add(key);
-      const current = counts[key] ?? 0;
-      const allowed = rule.budget?.[key] ?? 0;
-      if (current > allowed) {
-        const examples = (details[key] ?? [])
-          .slice(0, 6)
-          .map(({ line, match }) => {
-            const hint = rule.hints?.[match];
-            const preview = match.length > 48 ? `${match.slice(0, 45)}... (${match.length} chars)` : match;
-            return `L${line} ${preview}${hint ? ` (prefer ${hint})` : ''}`;
-          })
-          .join(', ');
-        errors.push(`[${rule.id}] ${key}: ${current} > baseline ${allowed}\n    examples: ${examples}`);
-      } else if (current < allowed) {
-        tightenHints.push(`${rule.id} · ${key} reduced to ${current} (baseline ${allowed})`);
-      }
-    }
-    if (!filterRelSet) {
-      for (const [key, allowed] of Object.entries(rule.budget ?? {})) {
-        if (allowed > 0 && !visitedKeys.has(key)) {
-          tightenHints.push(`${rule.id} · ${key} removed (baseline ${allowed})`);
-        }
-      }
-    }
+  for (const entry of m.patternResults) {
+    evaluatePatternEntry(root, entry, filterRelSet, errors, tightenHints);
   }
 }
 

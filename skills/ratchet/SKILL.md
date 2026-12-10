@@ -1,13 +1,13 @@
 ---
 name: ratchet
-description: Run .ratchet.json quality checks and active ROI-tiered (P0-P3) debt clearing via /ratchet (check, status --debt, approve, install, uninstall).
+description: Run .ratchet.json quality checks, active Hard Cutover garbage collection, and ROI-tiered (P0-P3) debt clearing via /ratchet (check, status --debt, approve, install, uninstall).
 argument-hint: "[check [--debt] | status [--debt] | approve]"
 license: MIT
 ---
 
-# /ratchet — Code Ratchet Guardrails & ROI Debt Clearer
+# /ratchet — Code Ratchet Guardrails & Hard Cutover Debt Clearer
 
-Manage `.ratchet.json` baselines to freeze legacy technical debt during daily passive Stop-Hook checks, and actively clear frozen + `[yellow-zone]` technical debt by ROI tier (P0–P3) when invoked via `/ratchet`.
+Manage `.ratchet.json` baselines during daily passive Hook checks, and when invoked via `/ratchet`, execute **pure-subtraction Hard Cutover cleanup** across frozen debt, `[yellow-zone]` items (P0–P3), and dual-track legacy paths.
 
 ## Resolve CLI Runner
 
@@ -17,26 +17,30 @@ Locate the zero-dependency runner in this order (fast & offline-ready):
 3. `"$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs"` (Antigravity plugin)
 4. Fallback: `npx code-ratchet`
 
-## Active `/ratchet` Workflow (ROI-Tiered Debt Clearing)
+## Active `/ratchet` Workflow (Hard Cutover & ROI Debt Clearing)
 
-Passive hooks stay restrained: `PreToolUse` blocks oversized net additions (`> 5L` over file cap with `surgical split hint`) and projected regressions (`function-size`, `complexity`, `fragmentation`, `patterns`, `nested-button`, `thin-shim`, `placeholder`, and `boyScout` step-down) before disk write while isolating touched files per session, and `Stop Hook` blocks remaining regressions on modified files without clearing untouched legacy debt on pass-by. When the user actively invokes `/ratchet`:
+Passive hooks guard daily edits automatically (`PreToolUse` blocks oversized additions, projected regressions, and `boyScout` step-down regressions before disk write; `Stop Hook` blocks regressions on modified files). When the user actively invokes `/ratchet`:
+
+**Cleanup Discipline**: Act strictly in subtraction/hardening mode — do **not** sneak in new product features during cleanup, and remove any one-off scratch scripts/reports before finishing.
 
 1. **Fix new red regressions first**: Run `check` (auto-initializes empty repos, auto-upgrades outdated rules, blocks regressions, and auto-tightens improved baselines unless `--readonly` or `CI=true`). Resolve any blocking errors until `check` passes.
-2. **Audit remaining debt by ROI (P0 → P3)**: Run `status --debt --repo-only` (or `check --debt`; use `--json` or `--out <file>` for large repos). If frozen baselines or live `[yellow-zone]` items remain, present the P0–P3 ROI debt board—item counts, ROI, complexity/risk, expected reduction, and `surgical split hint` / `surgical fn hint`—and ask the user which tier(s) to clear:
-   - **P0 (Highest ROI · low complexity · zero risk)**: dead exports, test-only legacy exports (0 prod callers), local-only extra `export`, 1-line forwarding shims, placeholder stubs (including `tests/`), skipped/disabled tests (`testIntegrity`), duplicate functions.
+2. **Audit remaining debt by ROI (P0 → P3) & dual-track residue**: Run `status --debt --repo-only` (or `check --debt`; use `--json` or `--out <file>` for large repos). Present the P0–P3 ROI debt board—item counts, ROI, expected reduction, `surgical split hint` / `surgical fn hint`—plus any spotted dual-track / `*_v1` / `legacy_*` business paths still wired across modules, and confirm scope with the user:
+   - **P0 (Highest ROI · low complexity · zero risk)**: dead exports (0 refs anywhere), 1-line forwarding shims, placeholder stubs (including `tests/`), skipped/disabled tests (`testIntegrity`), duplicate functions, local-only extra `export`.
    - **P1 (High ROI · low–medium complexity · local cleanup)**: anti-fragmentation items (prop/param bloat `> 12` props / `> 7` params, single-caller `*_helpers` / `*-sections` companion splits to merge back) and pattern debt (`rust-silent-discard`, `ts-explicit-any`, `ts-empty-catch`, `long-line`, etc.).
    - **P2 (Medium ROI · prioritize `HOT` churn)**: high-complexity functions (`> 40` logic / `> 65` `.tsx/.jsx`) & oversized functions (`> 180` lines logic / `> 300` `.tsx/.jsx`), ranked by 30-day git churn (`HOT` first; skip `COLD` stable files).
-   - **P3 (Low ROI / Review · split `HOT` only or approve)**: oversized source files (cliff caps: `.tsx 750L`, `.ts/.js 700L`, `.rs/.go/.py 1100L`, `.css 800L`; ranked by 30-day git churn) & large stylesheets. **Exempting a cohesive `COLD` file is NOT shameful — fragmenting cohesive code just to chase zero watermarks IS.**
-3. **Clear chosen tier(s) end-to-end in verified batches**: Prioritize P0/P1; on P2/P3 touch `HOT` churn files only and skip or approve `COLD` cohesive files (never chase zero watermarks by fragmenting cohesive code). Once the user confirms the selected tier(s), execute them in small cohesive batches:
-   - Refactor in small cohesive batches (or merge back suspect single-caller companion splits!).
-   - Run the repository's test/build checks after **every batch** to verify zero behavior regression.
+   - **P3 (Low ROI / Review · split `HOT` only, review or approve)**: oversized source files (cliff caps: `.tsx 750L`, `.ts/.js 700L`, `.rs/.go/.py 1100L`, `.css 800L`; ranked by 30-day git churn), large stylesheets, and `test-only-export` review items (`[no-prod-ref]` / `[internal-tested]` — verify whether unwired domain API, contract fixture, or obsolete test-only legacy before deleting). **Exempting a cohesive `COLD` file is NOT shameful — fragmenting cohesive code just to chase zero watermarks IS.**
+3. **Clear via Hard Cutover in verified batches & seal recurring drift**:
+   - **Hard Cutover by default**: Migrate remaining callers to the single canonical path and physically delete legacy modules, `*_v1` / `legacy_*` wrappers, `tmp_*`/`debug_*` files, and obsolete fallback branches—never leave compatibility shims or silent `catch` fallbacks behind.
+   - Refactor/delete in small cohesive batches (or merge back suspect single-caller companion splits).
+   - Run the repository's build / typecheck / test suite after **every batch** (exit code 0).
    - Run `code-ratchet check` after every batch so improved baselines auto-tighten and lock into `.ratchet.json`.
+   - **Seal recurring drift (`>= 2` occurrences)**: If cleanup uncovers a repeated bad pattern or forbidden cross-layer import, encode it permanently in `.ratchet.json` `patterns[]` (with a clear `FIX:` message) or project lint/architecture tests so it cannot grow back.
    - Keep cohesive `COLD` files intact and resolve via user-approved exemption instead of forced slicing.
 
 ## CLI Commands
 
 - `check [dir] [--changed] [--readonly] [--debt] [--json]` — Daily gate: check regressions, auto-tighten baselines, and optionally emit the P0–P3 ROI debt report.
-- `status [dir] [--repo-only] [--debt] [--verbose] [--json]` — Inspect repo ratchet health, P0–P3 ROI debt tiers (`--debt`), and local AI harness hook installation.
+- `status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json]` — Inspect repo ratchet health, cross-repo fleet self-audit (`--all`), P0–P3 ROI debt tiers (`--debt`), and local AI harness hook installation.
 - `approve [dir] [--dry-run]` — Human sign-off: bless explicitly added `ratchet-*` directives and re-sample baselines after manual rule edits.
 - `install [--link] [options]` / `uninstall [options]` — Install, live-link, or cleanly remove local AI harness hooks.
 - **Output hygiene**: CLI caps terminal lists by default; pass `--out <file>` to write full JSON reports to disk without flooding context, or `--verbose` when needed.

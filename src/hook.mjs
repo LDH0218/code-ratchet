@@ -11,6 +11,7 @@ import {
   HARNESS_NAMES,
   HARNESS_PROTOCOLS,
   collectCandidateDirs,
+  collectUnlinkedImportTargets,
   detectHarness,
   formatAllowResult,
   formatBlockResult,
@@ -34,7 +35,8 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
   const evolve = disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
   let res;
   try {
-    res = runCheck(dir, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
+    const deadExportFilterSet = collectUnlinkedImportTargets(dir, changed);
+    res = runCheck(dir, { changedOnly: true, changedRelSet: changed, deadExportFilterSet, isHook: true, skipWarnings: true });
   } catch (err) {
     if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
       return {
@@ -78,6 +80,18 @@ export function evaluateHookResult(rawStdin, options = {}) {
 
   const harness = detectHarness(payload, options.harness);
   if (shouldBypassHook(harness, payload)) {
+    const reason = harness === 'antigravity' ? 'loop_count >= 2' : 'stop_hook_active / retry cap';
+    for (const dir of collectCandidateDirs(payload, options.cwd)) {
+      if (!fs.existsSync(path.join(dir, CONFIG_NAME))) continue;
+      const changed = listGitChangedRelFiles(dir);
+      if (changed !== null && changed.size === 0) continue;
+      recordRunStats(dir, {
+        source: 'hook',
+        bypassed: true,
+        detail: reason,
+        ...(changed ? { files: [...changed].slice(0, 6) } : {}),
+      });
+    }
     return formatAllowResult(harness);
   }
 

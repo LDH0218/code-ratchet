@@ -10,18 +10,18 @@ import {
   DEFAULT_MAX_FN_LINES,
   defaultComplexityCapForFile,
   defaultFnCapForFile,
+  approveConfig,
   initConfig,
   matchesPathPattern,
+  maybeAutoEvolveRepo,
   measureFunctionComplexity,
   parseFileDirectives,
   parseRatchetConfig,
   reconcileBudgets,
   runCheck,
-  scanFunctions,
   tightenConfig,
-  updateConfig,
-  upgradeConfig,
 } from '../src/core.mjs';
+import { scanFunctions } from '../src/scanner.mjs';
 import {
   HARNESS_NAMES,
   HARNESS_PROTOCOLS,
@@ -33,12 +33,20 @@ import {
   shouldBypassHook,
 } from '../src/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
-import { DEBT_TIER_META, analyzeDebt, formatDebtReport } from '../src/debt.mjs';
-import { PRE_EDIT_DELTA_BUFFER, evaluatePreEditResult, extractPreEditOperations } from '../src/pre-edit.mjs';
-import { readRepoStats } from '../src/stats.mjs';
+import { analyzeDebt } from '../src/debt.mjs';
+import { formatDebtReport } from '../src/debt-format.mjs';
+import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
+import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+import { readKnownRepos, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
 const PRE_EDIT_HOOK_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'pre-edit-hook.mjs');
+
+function evolveRepoConfig(repo) {
+  const evolved = maybeAutoEvolveRepo(repo);
+  assert.equal(evolved.autoUpgraded, true);
+  return JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+}
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-contract-'));
@@ -248,7 +256,7 @@ test('Contract 2: single-source directive parser blocks string/template spoofing
   });
 });
 
-test('Contract 3: reconcileBudgets unified policy & tightenConfig vs updateConfig separation', () => {
+test('Contract 3: reconcileBudgets unified policy & tightenConfig vs approveConfig separation', () => {
   const baseCfg = parseRatchetConfig({
     version: 1,
     roots: ['src'],
@@ -283,7 +291,7 @@ test('Contract 3: reconcileBudgets unified policy & tightenConfig vs updateConfi
     err => err?.code === 'INVALID_ARGUMENT'
   );
 
-  // Public tightenConfig vs updateConfig must be distinct and non-boolean
+  // Public tightenConfig vs approveConfig must be distinct and non-boolean
   withTempDir(root => {
     fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
@@ -292,8 +300,8 @@ test('Contract 3: reconcileBudgets unified policy & tightenConfig vs updateConfi
     fs.writeFileSync(path.join(root, 'src', 'x.ts'), 'export const x: any = 1;\n');
     tightenConfig(root);
     assert.equal(runCheck(root).ok, false, 'tightenConfig must never raise baseline');
-    updateConfig(root);
-    assert.equal(runCheck(root).ok, true, 'updateConfig explicitly re-measures baseline');
+    approveConfig(root);
+    assert.equal(runCheck(root).ok, true, 'approveConfig explicitly re-measures baseline');
   });
 });
 
@@ -634,8 +642,8 @@ test('Contract 6: cognitive complexity scoring, anti-fragmentation, anti-gaming,
     assert.equal(cheat.ok, false);
     assert.ok(cheat.errors.some(e => e.includes('[anti-gaming]') && e.includes('ratchet-max-complexity')));
 
-    // Human blessing via updateConfig authorizes the directive
-    updateConfig(root);
+    // Human blessing via approveConfig authorizes the directive
+    approveConfig(root);
     assert.equal(runCheck(root).ok, true);
   });
 });
@@ -687,12 +695,13 @@ test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline
       expectBlock: false,
     },
     {
-      name: 'export referenced only by tests/ (outside config.roots) passes',
+      name: 'test-only export referenced only by tests/ (outside config.roots) warns without blocking by default',
       files: {
         'src/math.ts': 'export function calcBonus(x: number) { return x * 2; }\n',
         'tests/math.test.ts': "import { calcBonus } from '../src/math';\nconsole.log(calcBonus(2));\n",
       },
       expectBlock: false,
+      expectWarning: /\[yellow-zone\] \[test-only-export\] src\/math\.ts:1 'calcBonus'/,
     },
     {
       name: 'export referenced only by bin/ CLI entry passes (not skipped by IGNORED_DIRS)',
@@ -801,7 +810,7 @@ test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline
       JSON.stringify({ version: 1, engineGen: 3, roots: ['src'], fileSize: { defaultMaxLines: 600, maxLines: {} }, patterns: [] }, null, 2)
     );
 
-    const up = upgradeConfig(repo);
+    const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['ancientDeadFn']);
     assert.equal(up.config.thinShim.mode, 'error');
@@ -1022,7 +1031,7 @@ test('Contract 8: placeholder stub blocking & Type-2 duplicateCode clone detecti
       path.join(repo, '.ratchet.json'),
       JSON.stringify({ version: 1, engineGen: 4, roots: ['src'], fileSize: { defaultMaxLines: 600, maxLines: {} }, patterns: [] }, null, 2)
     );
-    const up = upgradeConfig(repo);
+    const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.placeholder.baseline['src/legacy.ts'], 1);
     assert.equal(runCheck(repo).ok, true);
@@ -1188,25 +1197,42 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
     assert.ok(afterTighten.baselinesTightened >= 1);
     assert.equal(afterTighten.recent[0].kind, 'tightened');
 
+    // Retry cap / stop_hook_active bypass records hookBypassed without counting as pass or block
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function stillDirty() { return 3; }\n');
+    const bypassed = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: true }),
+      { harness: 'claude' }
+    );
+    assert.equal(bypassed.stdout, '');
+
+    const afterBypass = readRepoStats(repo);
+    assert.equal(afterBypass.runs.hook, 3);
+    assert.equal(afterBypass.hookPass, 1);
+    assert.equal(afterBypass.hookBlocked, 1);
+    assert.equal(afterBypass.hookBypassed, 1);
+    assert.equal(afterBypass.recent[0].kind, 'bypassed');
+
     // status --repo-only --json and text output both surface local activity & auto-guardrails
     const statusJson = JSON.parse(
       execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only', '--json'], { encoding: 'utf8' })
     );
     assert.equal(statusJson.stats.hookBlocked, 1);
+    assert.equal(statusJson.stats.hookBypassed, 1);
     assert.equal(statusJson.stats.autoTightens, 1);
 
     const statusText = execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only'], { encoding: 'utf8' });
     assert.match(statusText, /Auto-guardrails : autoUpgrade=on .* autoTighten=on/);
     assert.match(statusText, /Local activity/);
-    assert.match(statusText, /1 blocked/);
+    assert.match(statusText, /1 blocked, 1 bypassed/);
     assert.match(statusText, /1 auto-tighten/);
   });
 });
 
 test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff caps (180L/strict), gen-6/9 upgrade, and restrained Stop hook', () => {
   assert.equal(DEFAULT_MAX_FN_LINES, 180);
-  assert.equal(DEBT_TIER_META.P0.roi, 'highest');
-  assert.equal(DEBT_TIER_META.P3.roi, 'low');
+  const emptyDebt = analyzeDebt(os.tmpdir());
+  assert.equal(emptyDebt.tiers.P0.roi, 'highest');
+  assert.equal(emptyDebt.tiers.P3.roi, 'low');
 
   const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
 
@@ -1233,7 +1259,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff ca
       }, null, 2)
     );
 
-    const up = upgradeConfig(repo);
+    const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.deadExports.mode, 'strict');
     assert.equal(up.config.functionSize.defaultMaxLines, 180);
@@ -1565,7 +1591,7 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
       }, null, 2)
     );
 
-    const up = upgradeConfig(repo);
+    const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 750);
     assert.equal(up.config.fileSize.tierMaxLines['.ts'], 700);
@@ -1609,8 +1635,7 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
 });
 
 test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_patch), delete-first pass, 5-line deadlock buffer, placeholder deny, anti-gaming ask, and fail-open', () => {
-  assert.equal(PRE_EDIT_DELTA_BUFFER, 5);
-  assert.deepEqual(extractPreEditOperations({ toolCall: { name: 'read_file', args: {} } }), []);
+  assert.equal(JSON.parse(evaluatePreEditResult(JSON.stringify({ toolCall: { name: 'read_file', args: {} } }), { harness: 'antigravity' }).stdout).decision, 'allow');
 
   // Malformed JSON always fails open
   assert.equal(JSON.parse(evaluatePreEditResult('{not-json', { harness: 'antigravity' }).stdout).decision, 'allow');
@@ -1805,7 +1830,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
     }), { harness: 'codex' });
     assert.equal(JSON.parse(codexDelProtected.stdout).hookSpecificOutput.permissionDecision, 'deny');
 
-    // 9. Pre-edit telemetry: deny/ask recorded in .git stats, allow does not write noise, approve recorded
+    // 9. Pre-edit telemetry: deny/ask/allow recorded in .git stats without writing allow noise to recent
     execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
     evaluatePreEditResult(JSON.stringify({
       cwd: repo,
@@ -1818,7 +1843,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
       tool_name: 'Edit',
       tool_input: { file_path: path.join(repo, 'src', 'small.ts'), old_string: 'export const x = 1;', new_string: '// ratchet-ignore:long-line\nexport const x = 1;' },
     }), { harness: 'claude' });
-    // Normal allow edit must not increment preEdit stats
+    // Normal allow edit increments preEditAllow denominator without adding recent event noise
     evaluatePreEditResult(JSON.stringify({
       cwd: repo,
       hookEventName: 'PreToolUse',
@@ -1826,15 +1851,17 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
     }), { harness: 'antigravity' });
 
     const preStats = readRepoStats(repo);
+    assert.equal(preStats.preEditAllow, 1);
     assert.equal(preStats.preEditBlocked, 1);
     assert.equal(preStats.preEditAsked, 1);
-    assert.equal(preStats.runs.preEdit, 2);
+    assert.equal(preStats.runs.preEdit, 3);
+    assert.equal(preStats.recent.length, 2);
     assert.equal(preStats.byRule['pre-edit:file-size'], 1);
     assert.equal(preStats.byRule['pre-edit:anti-gaming'], 1);
     assert.ok(preStats.surgicalHints >= 1);
 
     const statusOut = execFileSync(process.execPath, [CLI_PATH, 'status', repo, '--repo-only'], { encoding: 'utf8' });
-    assert.match(statusOut, /2 Pre-edit \(1 blocked, 1 ask\)/);
+    assert.match(statusOut, /3 Pre-edit \(1 allow, 1 blocked, 1 ask\)/);
   });
 });
 
@@ -2035,7 +2062,7 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
       )
     );
 
-    const up = upgradeConfig(repo);
+    const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.ok(up.config.extensions.includes('.mts') && up.config.extensions.includes('.cts'));
     assert.equal(up.config.fileSize.tierMaxLines['.mts'], 700);
@@ -2096,7 +2123,7 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
     );
     fs.writeFileSync(
       path.join(repo, 'src', 'render-stack-queue.mts'),
-      `export function renderSvg() {\n  return \`<path d="M 0 0 ${'L 10 10 '.repeat(25)}"/>\`;\n}\n`
+      `export function renderSvg(color = '#000') {\n  return \`<path stroke="\${color}" d="M 0 0 ${'L 10 10 '.repeat(25)}"/>\`;\n}\n`
     );
     fs.writeFileSync(
       path.join(repo, 'src', 'index.ts'),
@@ -2221,7 +2248,7 @@ test('Contract 15: code-only pattern stripping, Next.js 15/16 convention stems, 
       )
     );
 
-    const up = upgradeConfig(repo);
+    const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.deepEqual(up.config.fragmentation.baseline, {});
     assert.deepEqual(up.config.patterns.find(p => p.id === 'ts-explicit-any').budget, {});
@@ -2474,6 +2501,27 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
     assert.match(patRes.reason, /\[pre-edit:ts-empty-catch\]/);
     assert.match(patRes.reason, /\[pre-edit:long-line\]/);
 
+    // Explanatory block comments inside catch/.catch must be exempt, while empty comments (/**/) still block
+    const explainedCatchOk = runPreEdit(
+      'src/app.ts',
+      'export const helper = (x: number) => x;',
+      [
+        'export async function helper(p: Promise<void>) {',
+        '  await p.catch(() => { /* active task error already recorded */ });',
+        '  try { return 1; } catch { /* fallback intentionally silent */ }',
+        '}',
+      ].join('\n')
+    );
+    assert.equal(explainedCatchOk.decision, 'allow');
+
+    const trivialCommentCatchBlocked = runPreEdit(
+      'src/app.ts',
+      'export const helper = (x: number) => x;',
+      'export function helper() { try { return 1; } catch { /**/ } }'
+    );
+    assert.equal(trivialCommentCatchBlocked.decision, 'deny');
+    assert.match(trivialCommentCatchBlocked.reason, /\[pre-edit:ts-empty-catch\]/);
+
     // Editing an unrelated clean helper in legacy.ts without increasing legacy `any` (baseline=1) must remain allowed
     const legacyOk = runPreEdit(
       'src/legacy.ts',
@@ -2542,24 +2590,32 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
       return `export function ${name}(n: number) {\n  let total = 0;\n${blocks}\n  return total;\n}`;
     };
 
+    const extraTestExports = Array.from({ length: 12 }, (_, i) => `export function extraCompat_${i}() { return ${i}; }`).join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'prod.ts'), [
-      'export function prodUsedFn(x: number) { return x + 1; }',
+      "export const TEMPLATE_LOCAL_NOTE = 'note';",
+      "export const TEMPLATE_PROD_NOTE = 'prod';",
+      'export function internalTestedFn(x: number) { return x + 10; }',
+      'export function prodUsedFn(x: number) { return `${internalTestedFn(x) + 1}:${TEMPLATE_LOCAL_NOTE}`; }',
       'export function testOnlyCompatFn(x: number) { return x * 2; }',
+      extraTestExports,
     ].join('\n'));
     fs.writeFileSync(path.join(repo, 'src', 'index.ts'), [
-      "import { prodUsedFn } from './prod';",
-      'export const activeUse = prodUsedFn(1);',
+      "import { prodUsedFn, TEMPLATE_PROD_NOTE } from './prod';",
+      'export const activeUse = `${prodUsedFn(1)}:${TEMPLATE_PROD_NOTE}`;',
     ].join('\n'));
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), [
       mkFn('legacyMonolith', 202),
       mkComplex('legacyBranchy', 18),
       'export function tinyHelper(x: number) { return x + 1; }',
+      'export function coreDeadExport(x: number) { return x - 1; }',
     ].join('\n'));
     fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export function untouchedClean(x: number) { return x; }\n');
+    const extraTestRefs = Array.from({ length: 12 }, (_, i) => `extraCompat_${i}()`).join(' + ');
     fs.writeFileSync(path.join(repo, 'tests', 'prod.test.ts'), [
-      "import { testOnlyCompatFn } from '../src/prod';",
+      "import { testOnlyCompatFn, internalTestedFn, TEMPLATE_LOCAL_NOTE } from '../src/prod';",
       "const fixtureLiteral = '// ... existing code in fixture string';",
       'export function runTestFixture() { return fixtureLiteral.length + testOnlyCompatFn(3); }',
+      `export function runExtraCompatFixture() { return internalTestedFn(1) + TEMPLATE_LOCAL_NOTE.length + ${extraTestRefs}; }`,
     ].join('\n'));
 
     git('init');
@@ -2579,20 +2635,34 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     });
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
 
-    // 1. test-only-export flagged in [yellow-zone] + P0 debt while production export passes; string fixture in tests/ is clean
+    // 1. test-only-export stays in P3 Review (not P0 zero-risk) and template ${...} refs are accurately preserved
     const warnCheck = runCheck(repo, { readonly: true });
     assert.equal(warnCheck.ok, true);
     assert.ok(warnCheck.warnings.some(w => /\[yellow-zone\] \[test-only-export\] src\/prod\.ts:.*'testOnlyCompatFn'/.test(w)));
-    assert.ok(!warnCheck.warnings.some(w => w.includes('prodUsedFn')));
+    assert.ok(warnCheck.warnings.some(w => /\[yellow-zone\] \[test-only-export\] src\/prod\.ts:.*'internalTestedFn'.*used locally/.test(w)));
+    assert.ok(warnCheck.warnings.some(w => /\[yellow-zone\] \[test-only-export\] src\/prod\.ts:.*'TEMPLATE_LOCAL_NOTE'.*used locally/.test(w)));
+    assert.ok(!warnCheck.warnings.some(w => w.includes('prodUsedFn') || w.includes('TEMPLATE_PROD_NOTE')));
     const debt = analyzeDebt(repo);
-    assert.ok(debt.tiers.P0.items.some(i => i.kind === 'test-only-export' && i.symbol === 'testOnlyCompatFn'));
+    assert.ok(!debt.tiers.P0.items.some(i => i.kind === 'test-only-export'));
+    const compatItem = debt.tiers.P3.items.find(i => i.kind === 'test-only-export' && i.symbol === 'testOnlyCompatFn');
+    const internalItem = debt.tiers.P3.items.find(i => i.kind === 'test-only-export' && i.symbol === 'internalTestedFn');
+    const templateLocalItem = debt.tiers.P3.items.find(i => i.kind === 'test-only-export' && i.symbol === 'TEMPLATE_LOCAL_NOTE');
+    assert.ok(compatItem && compatItem.localOnly === false && compatItem.source === 'yellow-zone');
+    assert.ok(internalItem && internalItem.localOnly === true && internalItem.source === 'yellow-zone');
+    assert.ok(templateLocalItem && templateLocalItem.localOnly === true);
+    assert.equal(debt.tiers.P3.expectedReduction.testOnlyNoProdRef, 13);
+    assert.equal(debt.tiers.P3.expectedReduction.testOnlyInternal, 2);
+    const formattedDebt = formatDebtReport(debt).join('\n');
+    assert.match(formattedDebt, /coreDeadExport/);
+    assert.match(formattedDebt, /15 test-only export\(s\) for review \(13 no-prod-ref, 2 internal-tested\)/);
 
-    // Switching deadExports.testOnlyMode = 'error' turns test-only-export into a hard failure
+    // Switching deadExports.testOnlyMode = 'error' turns test-only-export into hard failures
     cfg.deadExports.testOnlyMode = 'error';
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
     const errCheck = runCheck(repo, { readonly: true });
     assert.equal(errCheck.ok, false);
     assert.ok(errCheck.errors.some(e => /\[dead-exports\] src\/prod\.ts:.*'testOnlyCompatFn'.*only referenced in tests\/prod\.test\.ts/.test(e)));
+    assert.ok(errCheck.errors.some(e => /\[dead-exports\] src\/prod\.ts:.*'internalTestedFn'.*only referenced in tests\/prod\.test\.ts/.test(e)));
     cfg.deadExports.testOnlyMode = 'warn';
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
 
@@ -2680,6 +2750,26 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
       { harness: 'claude', disableAutoEvolve: true }
     );
     assert.equal(shrinkStopOk.stdout, '');
+
+    // 5. PreToolUse blocks *ForTest(s) backdoor exports from production code
+    const backdoorPre = runPreEdit(
+      'src/prod.ts',
+      'export function testOnlyCompatFn(x: number) { return x * 2; }',
+      'export function testOnlyCompatFn(x: number) { return x * 2; }\nexport function resetCacheForTests() { return 0; }'
+    );
+    assert.equal(backdoorPre.decision, 'deny');
+    assert.match(backdoorPre.reason, /\[pre-edit:dead-exports\] src\/prod\.ts:.*resetCacheForTests/);
+
+    // 6. Stop hook unlinked-import reverse lookup catches dead export in untouched src/prod.ts when src/index.ts drops its import
+    git('checkout', '--', 'src/legacy.ts');
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const activeUse = 99;\n');
+    const brokenRefStop = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    const brokenRefJson = JSON.parse(brokenRefStop.stdout);
+    assert.equal(brokenRefJson.decision, 'block');
+    assert.match(brokenRefJson.reason, /\[dead-exports\] src\/prod\.ts:.*'prodUsedFn'/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -2919,7 +3009,7 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
     delete legacyCfg.testIntegrity;
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(legacyCfg, null, 2)}\n`);
 
-    const up = upgradeConfig(repo);
+    const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.testIntegrity.baseline['tests/calc.test.ts'], 1);
     assert.equal(up.config.testIntegrity.baseline['tests/test_calc.py'], 1);
@@ -3021,5 +3111,107 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
     assert.equal(afterCfg.testIntegrity.baseline['tests/calc.test.ts'], undefined);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('Contract 21: fleet self-audit radar (known-repos registry isolation, daily buckets, anomaly signals & status --all)', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c21-'));
+  const tmpHome = path.join(sandbox, 'home');
+  const repoA = path.join(sandbox, 'repo-a');
+  const repoB = path.join(sandbox, 'repo-b');
+  const staleRepo = path.join(sandbox, 'gone-repo');
+  const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+
+  try {
+    // 1. Ephemeral temp paths must never pollute real user ~/.code-ratchet when CODE_RATCHET_HOME is unset
+    assert.equal(registerKnownRepo(repoA), false);
+
+    fs.mkdirSync(path.join(repoA, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repoB, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(staleRepo, 'src'), { recursive: true });
+
+    for (const dir of [repoA, repoB, staleRepo]) {
+      fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export function main(x: number) { return x + 1; }\n');
+      git(dir, 'init');
+      git(dir, 'config', 'user.email', 't@t.local');
+      git(dir, 'config', 'user.name', 'T');
+      initConfig(dir);
+      git(dir, 'add', '.');
+      git(dir, 'commit', '-m', 'init');
+    }
+
+    // Create CLEAN_REPO_RED on repoA (clean git tree, unrecorded ts-empty-catch introduced without updating baseline)
+    fs.writeFileSync(path.join(repoA, 'src', 'index.ts'), 'export function main() { try { return 1; } catch {} }\n');
+    git(repoA, 'add', '.');
+    git(repoA, 'commit', '-m', 'clean red state');
+
+    // Add a frozen P0 test-skip + deadExports.ignore on repoB to verify P0 calibration samples include line + snippet
+    fs.mkdirSync(path.join(repoB, 'tests'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoB, 'tests', 'env.test.ts'),
+      'import { it } from "vitest";\nconst run = process.env.PY ? it : it.skip;\nrun("ok", () => {});\n'
+    );
+    const cfgB = JSON.parse(fs.readFileSync(path.join(repoB, '.ratchet.json'), 'utf8'));
+    cfgB.testIntegrity.baseline = { 'tests/env.test.ts': 1 };
+    cfgB.deadExports = { ...(cfgB.deadExports ?? {}), ignore: ['keepContract'] };
+    fs.writeFileSync(path.join(repoB, '.ratchet.json'), `${JSON.stringify(cfgB, null, 2)}\n`);
+    git(repoB, 'add', '.');
+    git(repoB, 'commit', '-m', 'add P0 test-skip sample');
+
+    // Record high-signal friction, bypass, approval, and repeated blocks in isolated tmpHome
+    recordRunStats(repoA, {
+      source: 'hook', bypassed: true, detail: 'stop_hook_active',
+      errors: ['[ts-empty-catch] src/index.ts: 1 > baseline 0'], homeDir: tmpHome,
+    });
+    recordRunStats(repoA, {
+      source: 'cli', approved: 1, kinds: ['pattern'], homeDir: tmpHome,
+    });
+    recordRunStats(repoB, {
+      source: 'pre-edit', blocked: true, errors: ['[pre-edit:complexity] src/index.ts::main: score=45'], homeDir: tmpHome,
+    });
+    recordRunStats(repoB, {
+      source: 'pre-edit', blocked: true, errors: ['[pre-edit:complexity] src/index.ts::main: score=45'], homeDir: tmpHome,
+    });
+    registerKnownRepo(staleRepo, new Date().toISOString(), { homeDir: tmpHome });
+    fs.rmSync(staleRepo, { recursive: true, force: true });
+
+    const statsA = readRepoStats(repoA);
+    const todayKey = new Date().toISOString().slice(0, 10);
+    assert.equal(statsA.daily[todayKey].hookBypassed, 1);
+    assert.equal(statsA.daily[todayKey].approvals, 1);
+    assert.equal(statsA.recent[0].kinds[0], 'pattern');
+
+    // 2. CLI status --all --json scans active repos, prunes deleted repo, and surfaces anomalies
+    const cliOut = execFileSync(process.execPath, [CLI_PATH, 'status', '--all', '--json'], {
+      encoding: 'utf8',
+      env: { ...process.env, CODE_RATCHET_HOME: tmpHome },
+    });
+    const fleetJson = JSON.parse(cliOut);
+    assert.equal(fleetJson.repoCount, 2);
+    assert.equal(fleetJson.failCount, 1);
+    assert.equal(fleetJson.passCount, 1);
+    const cleanRed = fleetJson.anomalies.find(a => a.kind === 'CLEAN_REPO_RED' && a.repo === 'repo-a');
+    const bypassSig = fleetJson.anomalies.find(a => a.kind === 'HOOK_BYPASS_FRICTION' && a.repo === 'repo-a');
+    const exemptSig = fleetJson.anomalies.find(a => a.kind === 'RECENT_EXEMPTION_SIGNAL' && a.repo === 'repo-a');
+    const repeatedSig = fleetJson.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK' && a.repo === 'repo-b');
+    const debtSampleB = fleetJson.anomalies.find(a => a.kind === 'DEBT_CALIBRATION_SAMPLE' && a.repo === 'repo-b');
+    const p0Sample = debtSampleB?.evidence?.find(e => e.tier === 'P0' && e.kind === 'test-skip');
+    assert.ok(cleanRed && cleanRed.evidence?.[0]?.snippet?.includes('catch {}'));
+    assert.ok(bypassSig && bypassSig.evidence?.[0]?.samples?.[0]?.includes('ts-empty-catch'));
+    assert.ok(exemptSig);
+    assert.ok(repeatedSig && repeatedSig.evidence?.[0]?.sample?.includes('score=45'));
+    assert.equal(p0Sample?.line, 2);
+    assert.match(p0Sample?.snippet ?? '', /L2: const run = process\.env\.PY \? it : it\.skip;/);
+    assert.equal(readKnownRepos({ homeDir: tmpHome }).some(r => r.path === staleRepo), false);
+
+    const formatted = formatFleetDiagnosticsReport(collectFleetDiagnostics({ homeDir: tmpHome })).join('\n');
+    assert.match(formatted, /Fleet Self-Audit \(2 repo\(s\): 1 PASS, 1 FAIL/);
+    assert.match(formatted, /\[CLEAN_REPO_RED\] repo-a/);
+    assert.match(formatted, /\| L1: export function main\(\) \{ try \{ return 1; \} catch \{\} \}/);
+    assert.match(formatted, /\[P0\] tests\/env\.test\.ts:2/);
+    assert.match(formatted, /\[REPEATED_RULE_BLOCK\] repo-b/);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });

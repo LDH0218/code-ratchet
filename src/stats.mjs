@@ -1,9 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-export const STATS_FILENAME = 'code-ratchet.stats.json';
+const STATS_FILENAME = 'code-ratchet.stats.json';
+const KNOWN_REPOS_FILENAME = 'known-repos.json';
 const STATS_VERSION = 1;
-const MAX_RECENT_EVENTS = 8;
+const MAX_RECENT_EVENTS = 30;
+const MAX_DAILY_DAYS = 14;
+const REGISTRY_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 
 export function resolveGitDir(root) {
   const dotGit = path.join(root, '.git');
@@ -33,6 +37,8 @@ function createEmptyStats(nowIso) {
     runs: { hook: 0, preEdit: 0, cli: 0 },
     hookPass: 0,
     hookBlocked: 0,
+    hookBypassed: 0,
+    preEditAllow: 0,
     preEditBlocked: 0,
     preEditAsked: 0,
     approvals: 0,
@@ -42,13 +48,100 @@ function createEmptyStats(nowIso) {
     baselinesTightened: 0,
     autoUpgrades: 0,
     surgicalHints: 0,
+    lastScanMs: null,
+    lastRegistryAt: null,
+    daily: {},
     recent: [],
   };
+}
+
+function isEphemeralTmpRepo(root) {
+  const norm = path.resolve(root);
+  const tmp = path.resolve(os.tmpdir());
+  return norm === tmp || norm.startsWith(`${tmp}${path.sep}`) ||
+    norm.startsWith('/tmp/') || norm.startsWith('/private/tmp/') || norm.startsWith('/private/var/folders/');
+}
+
+/**
+ * Resolve the path to the global known-repos registry under ~/.code-ratchet/known-repos.json.
+ */
+function resolveKnownReposPath(homeDir) {
+  const baseHome = homeDir || process.env.CODE_RATCHET_HOME || os.homedir();
+  return path.join(baseHome, '.code-ratchet', KNOWN_REPOS_FILENAME);
+}
+
+/**
+ * Read active repository entries from the global known-repos registry.
+ */
+export function readKnownRepos(options = {}) {
+  const regPath = resolveKnownReposPath(options.homeDir);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+    if (Array.isArray(parsed?.repos)) {
+      return parsed.repos.filter(r => typeof r?.path === 'string' && r.path.length > 0);
+    }
+  } catch {
+    /* fail-open when registry is missing or corrupt */
+  }
+  return [];
+}
+
+/**
+ * Persist sanitized repository entries atomically to the global known-repos registry.
+ */
+export function writeKnownRepos(repos, options = {}) {
+  const regPath = resolveKnownReposPath(options.homeDir);
+  try {
+    fs.mkdirSync(path.dirname(regPath), { recursive: true });
+    const tmp = `${regPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ v: STATS_VERSION, repos }, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, regPath);
+  } catch {
+    /* fail-open on read-only home dir */
+  }
+}
+
+/**
+ * Register a repository path in the global known-repos index (skips unisolated ephemeral temp dirs).
+ */
+export function registerKnownRepo(root, nowIso = new Date().toISOString(), options = {}) {
+  if (!root) return false;
+  if (!options.homeDir && !process.env.CODE_RATCHET_HOME && isEphemeralTmpRepo(root)) return false;
+  const absRoot = path.resolve(root);
+  const existing = readKnownRepos(options);
+  const byPath = new Map(existing.map(r => [r.path, r]));
+  const prev = byPath.get(absRoot);
+  byPath.set(absRoot, { path: absRoot, firstSeenAt: prev?.firstSeenAt ?? nowIso, lastSeenAt: nowIso });
+  const next = [...byPath.values()].sort((a, b) => String(b.lastSeenAt).localeCompare(String(a.lastSeenAt)));
+  writeKnownRepos(next, options);
+  return true;
 }
 
 function extractRuleTag(errLine) {
   const match = String(errLine ?? '').match(/^\[([^\]]+)\]/);
   return match ? match[1] : 'other';
+}
+
+function extractFilesFromErrors(errors) {
+  const files = new Set();
+  for (const err of errors) {
+    const m = String(err ?? '').match(/(?:^|\]\s+)([A-Za-z0-9_.\-\/]+\.[A-Za-z0-9]{1,8})(?=:|::|\s|$)/);
+    if (m) files.add(m[1]);
+    if (files.size >= 6) break;
+  }
+  return [...files];
+}
+
+function bumpDailyBucket(stats, nowIso, field, delta = 1) {
+  const day = nowIso.slice(0, 10);
+  if (!stats.daily || typeof stats.daily !== 'object') stats.daily = {};
+  const bucket = stats.daily[day] ?? {};
+  bucket[field] = (bucket[field] ?? 0) + delta;
+  stats.daily[day] = bucket;
+  const days = Object.keys(stats.daily).sort();
+  if (days.length > MAX_DAILY_DAYS) {
+    for (const oldDay of days.slice(0, days.length - MAX_DAILY_DAYS)) delete stats.daily[oldDay];
+  }
 }
 
 export function readRepoStats(root) {
@@ -80,55 +173,96 @@ function tallyErrorsByRule(stats, errors, countHints) {
       stats.surgicalHints = (stats.surgicalHints ?? 0) + 1;
     }
   }
-  return [...ruleSet].slice(0, 4).join(', ');
+  return [...ruleSet];
+}
+
+function summarizeErrorSamples(errors) {
+  return errors.slice(0, 3).map(err => String(err ?? '').split('\n')[0].slice(0, 180));
+}
+
+function recordBypassOutcome(stats, source, nowIso, event, errors) {
+  if (source === 'hook') {
+    stats.hookBypassed = (stats.hookBypassed ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'hookBypassed');
+  }
+  const rules = errors.length > 0 ? [...new Set(errors.map(extractRuleTag))] : [];
+  const files = Array.isArray(event.files) && event.files.length > 0
+    ? event.files.slice(0, 6)
+    : extractFilesFromErrors(errors);
+  const samples = summarizeErrorSamples(errors);
+  appendRecent(stats, {
+    at: nowIso,
+    source,
+    kind: 'bypassed',
+    detail: event.detail || 'retry cap / active guard bypassed',
+    ...(rules.length > 0 ? { rules } : {}),
+    ...(files.length > 0 ? { files } : {}),
+    ...(samples.length > 0 ? { samples } : {}),
+  });
 }
 
 function applyOutcome(stats, source, nowIso, event) {
   const errors = Array.isArray(event.errors) ? event.errors : [];
+  if (event.bypassed) return recordBypassOutcome(stats, source, nowIso, event, errors);
+
   if (event.blocked) {
-    if (source === 'hook') stats.hookBlocked = (stats.hookBlocked ?? 0) + 1;
-    else if (source === 'pre-edit') stats.preEditBlocked = (stats.preEditBlocked ?? 0) + 1;
+    if (source === 'hook') { stats.hookBlocked = (stats.hookBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookBlocked'); }
+    else if (source === 'pre-edit') { stats.preEditBlocked = (stats.preEditBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditBlocked'); }
     stats.lastBlockedAt = nowIso;
     stats.totalViolationsCaught = (stats.totalViolationsCaught ?? 0) + errors.length;
-    const rulesPreview = tallyErrorsByRule(stats, errors, true);
+    bumpDailyBucket(stats, nowIso, 'violations', errors.length);
+    const rules = tallyErrorsByRule(stats, errors, true);
+    const files = extractFilesFromErrors(errors);
+    const samples = summarizeErrorSamples(errors);
+    const preview = rules.slice(0, 4).join(', ');
     appendRecent(stats, {
-      at: nowIso,
-      source,
-      kind: 'blocked',
-      detail: `${errors.length} violation(s)${rulesPreview ? `: ${rulesPreview}` : ''}`,
+      at: nowIso, source, kind: 'blocked',
+      detail: `${errors.length} violation(s)${preview ? `: ${preview}` : ''}`,
+      ...(rules.length > 0 ? { rules } : {}),
+      ...(files.length > 0 ? { files } : {}),
+      ...(samples.length > 0 ? { samples } : {}),
     });
     return;
   }
   if (event.asked) {
     stats.preEditAsked = (stats.preEditAsked ?? 0) + 1;
-    const rulesPreview = tallyErrorsByRule(stats, errors, false);
+    bumpDailyBucket(stats, nowIso, 'preEditAsked');
+    const rules = tallyErrorsByRule(stats, errors, false);
+    const files = extractFilesFromErrors(errors);
+    const samples = summarizeErrorSamples(errors);
+    const preview = rules.slice(0, 4).join(', ');
     appendRecent(stats, {
-      at: nowIso,
-      source,
-      kind: 'asked',
-      detail: `${errors.length} confirmation(s)${rulesPreview ? `: ${rulesPreview}` : ''}`,
+      at: nowIso, source, kind: 'asked',
+      detail: `${errors.length} confirmation(s)${preview ? `: ${preview}` : ''}`,
+      ...(rules.length > 0 ? { rules } : {}),
+      ...(files.length > 0 ? { files } : {}),
+      ...(samples.length > 0 ? { samples } : {}),
     });
     return;
   }
   if (event.approved) {
     stats.approvals = (stats.approvals ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'approvals');
+    const kinds = Array.isArray(event.kinds) ? event.kinds.slice(0, 6) : [];
+    const samples = Array.isArray(event.samples) ? event.samples.slice(0, 5) : [];
+    const kindsNote = kinds.length > 0 ? ` (${kinds.join(', ')})` : '';
     appendRecent(stats, {
-      at: nowIso,
-      source,
-      kind: 'approved',
-      detail: `approved ${event.approved} baseline change(s)`,
+      at: nowIso, source, kind: 'approved',
+      detail: `approved ${event.approved} baseline change(s)${kindsNote}`,
+      ...(kinds.length > 0 ? { kinds } : {}),
+      ...(samples.length > 0 ? { samples } : {}),
     });
     return;
   }
-  if (source === 'hook') stats.hookPass = (stats.hookPass ?? 0) + 1;
+  if (source === 'hook') { stats.hookPass = (stats.hookPass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookPass'); }
+  else if (source === 'pre-edit') { stats.preEditAllow = (stats.preEditAllow ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditAllow'); }
   const tightened = Number(event.baselinesTightened ?? 0);
   if (tightened > 0) {
     stats.autoTightens = (stats.autoTightens ?? 0) + 1;
     stats.baselinesTightened = (stats.baselinesTightened ?? 0) + tightened;
+    bumpDailyBucket(stats, nowIso, 'autoTightens');
     appendRecent(stats, {
-      at: nowIso,
-      source,
-      kind: 'tightened',
+      at: nowIso, source, kind: 'tightened',
       detail: `auto-tightened ${tightened} baseline(s)`,
     });
   }
@@ -150,7 +284,15 @@ export function recordRunStats(root, event = {}) {
     stats.autoUpgrades = (stats.autoUpgrades ?? 0) + 1;
     appendRecent(stats, { at: nowIso, source, kind: 'upgraded', detail: 'auto-upgraded .ratchet.json rules' });
   }
+  if (event.scanMs !== undefined) stats.lastScanMs = Math.round(Number(event.scanMs));
   applyOutcome(stats, source, nowIso, event);
+
+  const lastRegMs = stats.lastRegistryAt ? Date.parse(stats.lastRegistryAt) : 0;
+  const needsRegSync = !lastRegMs || (Date.now() - lastRegMs > REGISTRY_SYNC_INTERVAL_MS) ||
+    (source !== 'pre-edit' && Boolean(event.blocked || event.approved || event.autoUpgraded || event.bypassed));
+  if (needsRegSync && registerKnownRepo(root, nowIso, { homeDir: event.homeDir })) {
+    stats.lastRegistryAt = nowIso;
+  }
 
   try {
     const tmp = `${statsPath}.${process.pid}.tmp`;
@@ -167,10 +309,14 @@ export function formatRepoStatsLines(stats) {
     return ['  Local activity  : no runs recorded yet (tracking starts on next Stop-hook or check run)'];
   }
   const since = String(stats.since ?? '').slice(0, 10) || 'unknown';
+  const preAllow = stats.preEditAllow ?? 0;
   const preBlocked = stats.preEditBlocked ?? 0;
   const preAsked = stats.preEditAsked ?? 0;
-  const preNote = preBlocked || preAsked ? ` · ${preBlocked + preAsked} Pre-edit (${preBlocked} blocked, ${preAsked} ask)` : '';
-  const hookPart = `${stats.runs.hook ?? 0} Stop-hook (${stats.hookPass ?? 0} pass, ${stats.hookBlocked ?? 0} blocked)`;
+  const preTotal = Math.max(stats.runs?.preEdit ?? 0, preAllow + preBlocked + preAsked);
+  const preNote = preTotal > 0 ? ` · ${preTotal} Pre-edit (${preAllow} allow, ${preBlocked} blocked, ${preAsked} ask)` : '';
+  const hookBypassed = stats.hookBypassed ?? 0;
+  const bypassPart = hookBypassed > 0 ? `, ${hookBypassed} bypassed` : '';
+  const hookPart = `${stats.runs.hook ?? 0} Stop-hook (${stats.hookPass ?? 0} pass, ${stats.hookBlocked ?? 0} blocked${bypassPart})`;
   const lines = [
     `[code-ratchet] Local activity (since ${since}):`,
     `  Runs            : ${hookPart}${preNote} · ${stats.runs.cli ?? 0} CLI`,

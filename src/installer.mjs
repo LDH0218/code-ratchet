@@ -24,7 +24,7 @@ function quoteCmdPath(p) {
   return `"${p.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
-export function buildHookCommand(harness, binPath = BIN_PATH, event = null) {
+function buildHookCommand(harness, binPath = BIN_PATH, event = null) {
   const ev = event ? ` --event ${event}` : '';
   return `node ${quoteCmdPath(binPath)} hook${ev} --harness ${harness}`;
 }
@@ -99,6 +99,7 @@ function linkDirectoryAtomic(srcDir, destDir) {
 
 function buildOpenCodePluginSource(corePath) {
   const coreUrl = pathToFileURL(corePath).href;
+  const hookProtoUrl = pathToFileURL(path.join(path.dirname(corePath), 'hook-proto.mjs')).href;
   const statsUrl = pathToFileURL(path.join(path.dirname(corePath), 'stats.mjs')).href;
   return `// Managed by code-ratchet — zero-dependency OpenCode Stop/Idle guardrail plugin
 import fs from 'node:fs';
@@ -110,6 +111,7 @@ import {
   maybeAutoTightenAfterPass,
   runCheck,
 } from ${JSON.stringify(coreUrl)};
+import { collectUnlinkedImportTargets } from ${JSON.stringify(hookProtoUrl)};
 import { recordRunStats } from ${JSON.stringify(statsUrl)};
 
 export const CodeRatchetPlugin = async ({ client, directory }) => {
@@ -131,7 +133,8 @@ export const CodeRatchetPlugin = async ({ client, directory }) => {
       const evolve = maybeAutoEvolveRepo(root);
       let res;
       try {
-        res = runCheck(root, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
+        const deadExportFilterSet = collectUnlinkedImportTargets(root, changed);
+        res = runCheck(root, { changedOnly: true, changedRelSet: changed, deadExportFilterSet, isHook: true, skipWarnings: true });
       } catch (err) {
         if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
           console.error('[code-ratchet] skipped: invalid .ratchet.json (' + err.message + ')');
@@ -147,13 +150,13 @@ export const CodeRatchetPlugin = async ({ client, directory }) => {
         retries.delete(sessionID);
         return;
       }
-      recordRunStats(root, { source: 'hook', blocked: true, errors: res.errors, autoUpgraded: Boolean(evolve?.autoUpgraded) });
-
       const count = retries.get(sessionID) ?? 0;
       if (count >= 2) {
+        recordRunStats(root, { source: 'hook', bypassed: true, detail: 'opencode retries >= 2', errors: res.errors });
         retries.delete(sessionID);
         return;
       }
+      recordRunStats(root, { source: 'hook', blocked: true, errors: res.errors, autoUpgraded: Boolean(evolve?.autoUpgraded) });
       retries.set(sessionID, count + 1);
 
       const details = res.errors.slice(0, 10).map(e => '- ' + e).join('\\n');
@@ -201,7 +204,7 @@ export function buildCodexSkillMarkdown(binPath) {
   return template.replace(/## Resolve CLI Runner[\s\S]*?(?=\n## )/, `${directRunner}\n`);
 }
 
-export function ensureManagedRuntime(homeDir, options = {}) {
+function ensureManagedRuntime(homeDir, options = {}) {
   if (options.binPath && options.corePath) {
     return { binPath: options.binPath, corePath: options.corePath, mode: 'custom' };
   }

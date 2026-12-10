@@ -22,7 +22,7 @@ const JS_STOPWORDS = new Set([
 ]);
 
 
-export function extractDirectives(content) {
+function extractDirectives(content) {
   const d = parseFileDirectives(content);
   return {
     ignoreFile: d.ignoreFile,
@@ -174,16 +174,13 @@ function suggestModuleName(fnNames, ext) {
   return `${sep}${ext}`;
 }
 
-export function suggestFileSplit(relFile, content, ext, fns, cap) {
-  if (!fns || fns.length < 2) return null;
-  const allLines = content.split('\n');
+function buildCallGraphNodes(fns, content, ext) {
   const strippedLines = stripCodeByLine(content, ext);
   const nodes = fns.map(fn => {
     const endLine = fn.startLine + fn.lines - 1;
     const body = strippedLines.slice(fn.startLine - 1, endLine).join('\n');
     return { ...fn, endLine, body, callees: new Set(), callers: new Set() };
   });
-
   const byName = new Map(nodes.map(n => [n.name, n]));
   for (const node of nodes) {
     for (const m of node.body.matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) {
@@ -194,48 +191,51 @@ export function suggestFileSplit(relFile, content, ext, fns, cap) {
       }
     }
   }
-
   // Exclude ubiquitous low-level micro-utilities (called by >=3 functions and <=15 lines) from gluing unrelated clusters
-  const sharedUtils = new Set(
-    nodes.filter(n => n.callers.size >= 3 && n.lines <= 15).map(n => n.name)
-  );
+  const sharedUtils = new Set(nodes.filter(n => n.callers.size >= 3 && n.lines <= 15).map(n => n.name));
+  return { nodes, byName, sharedUtils };
+}
 
-  const candidates = [];
-  for (const seed of nodes) {
-    if (sharedUtils.has(seed.name)) continue;
-    const cluster = new Set([seed.name]);
-    const queue = [seed.name];
-    while (queue.length > 0) {
-      const cur = byName.get(queue.shift());
-      for (const calleeName of cur.callees) {
-        if (sharedUtils.has(calleeName) || cluster.has(calleeName)) continue;
-        const callee = byName.get(calleeName);
-        // Pull in callees whose callers are predominantly inside this cluster (cohesive downward subtree)
-        const outsideCallers = [...callee.callers].filter(c => !cluster.has(c));
-        if (outsideCallers.length <= 1) {
-          cluster.add(calleeName);
-          queue.push(calleeName);
-        }
+function scoreClusterCandidate(seed, graph, totalLines, cap) {
+  const { nodes, byName, sharedUtils } = graph;
+  const cluster = new Set([seed.name]);
+  const queue = [seed.name];
+  while (queue.length > 0) {
+    const cur = byName.get(queue.shift());
+    for (const calleeName of cur.callees) {
+      if (sharedUtils.has(calleeName) || cluster.has(calleeName)) continue;
+      const outsideCallers = [...byName.get(calleeName).callers].filter(c => !cluster.has(c));
+      if (outsideCallers.length <= 1) {
+        cluster.add(calleeName);
+        queue.push(calleeName);
       }
     }
-
-    const members = nodes.filter(n => cluster.has(n.name)).sort((a, b) => a.startLine - b.startLine);
-    const clusterLines = members.reduce((sum, m) => sum + m.lines, 0);
-    if (clusterLines < 20 || clusterLines > allLines.length * 0.75) continue;
-
-    let externalRefs = 0;
-    for (const m of members) {
-      for (const caller of m.callers) {
-        if (!cluster.has(caller)) externalRefs++;
-      }
-    }
-    const excess = Math.max(1, allLines.length - cap);
-    const solvesExcess = clusterLines >= excess ? 25 : 0;
-    const multiBonus = members.length >= 2 ? 18 : 0;
-    const score = solvesExcess + multiBonus + Math.min(40, clusterLines / 4) - externalRefs * 10;
-    candidates.push({ members, clusterLines, externalRefs, score });
   }
+  const members = nodes.filter(n => cluster.has(n.name)).sort((a, b) => a.startLine - b.startLine);
+  const clusterLines = members.reduce((sum, m) => sum + m.lines, 0);
+  if (clusterLines < 20 || clusterLines > totalLines * 0.75) return null;
 
+  let externalRefs = 0;
+  for (const m of members) {
+    for (const caller of m.callers) {
+      if (!cluster.has(caller)) externalRefs++;
+    }
+  }
+  const excess = Math.max(1, totalLines - cap);
+  const score = (clusterLines >= excess ? 25 : 0) + (members.length >= 2 ? 18 : 0) + Math.min(40, clusterLines / 4) - externalRefs * 10;
+  return { members, clusterLines, externalRefs, score };
+}
+
+export function suggestFileSplit(relFile, content, ext, fns, cap) {
+  if (!fns || fns.length < 2) return null;
+  const totalLines = content.split('\n').length;
+  const graph = buildCallGraphNodes(fns, content, ext);
+  const candidates = [];
+  for (const seed of graph.nodes) {
+    if (graph.sharedUtils.has(seed.name)) continue;
+    const candidate = scoreClusterCandidate(seed, graph, totalLines, cap);
+    if (candidate) candidates.push(candidate);
+  }
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => b.score - a.score || b.clusterLines - a.clusterLines);
   const best = candidates[0];
@@ -306,7 +306,8 @@ function collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, change
     const defaultComp = defaultComplexityCapForFile(file, config.complexity);
     if (score && score > defaultComp && score <= watermark) {
       warnings.push(
-        `[yellow-zone] [boy-scout] complexity ${fnKey}: score=${score} vs default ${defaultComp} (watermark ${watermark}) — flatten nesting while touching this file`
+        `[yellow-zone] [boy-scout] complexity ${fnKey}: score=${score} vs default ${defaultComp} ` +
+          `(watermark ${watermark}) — flatten nesting while touching this file`
       );
     }
   }

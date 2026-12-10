@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -205,4 +206,62 @@ export async function runHookCliFast(explicitHarness) {
       process.stderr.write(`[code-ratchet] skipped: ${err.message}\n`);
     }
   }
+}
+
+const JS_TS_EXT_SET = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
+const TS_IMPORT_EXT_CANDIDATES = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+
+function resolveRelativeImportRel(root, fromDir, spec) {
+  const cleanSpec = spec.split(/[?#]/)[0];
+  const baseRel = path.posix.normalize(fromDir === '.' ? cleanSpec : path.posix.join(fromDir, cleanSpec));
+  if (!baseRel || baseRel.startsWith('..')) return null;
+  const ext = path.posix.extname(baseRel);
+  const candidates = [baseRel];
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+    const stem = baseRel.slice(0, -ext.length);
+    for (const tsExt of ['.ts', '.tsx', '.mts', '.cts']) candidates.push(`${stem}${tsExt}`);
+  } else if (!ext) {
+    for (const e of TS_IMPORT_EXT_CANDIDATES) candidates.push(`${baseRel}${e}`);
+    for (const e of ['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs']) candidates.push(`${baseRel}/index${e}`);
+  }
+  for (const cand of candidates) {
+    try {
+      if (fs.statSync(path.join(root, cand)).isFile()) return cand;
+    } catch {
+      /* ignore missing candidate */
+    }
+  }
+  return null;
+}
+
+/**
+ * Expand changed JS/TS files with targets of relative imports removed since HEAD so dead-export checks catch broken links.
+ */
+export function collectUnlinkedImportTargets(root, changedRelSet) {
+  if (!changedRelSet || changedRelSet.size === 0) return changedRelSet;
+  const jsFiles = [...changedRelSet].filter(f => JS_TS_EXT_SET.has(path.extname(f)));
+  if (jsFiles.length === 0 || !fs.existsSync(path.join(root, '.git'))) return changedRelSet;
+  let diffOut = '';
+  try {
+    diffOut = execFileSync('git', ['diff', '-U0', 'HEAD', '--', ...jsFiles], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000,
+    });
+  } catch {
+    return changedRelSet;
+  }
+  const expanded = new Set(changedRelSet);
+  let curDir = '.';
+  const relImportRe = /(?:\bfrom\s+|import\s+|require\s*\(\s*|import\s*\(\s*)['"](\.[^'"]+)['"]/g;
+  for (const line of diffOut.split('\n')) {
+    if (line.startsWith('--- a/')) {
+      curDir = path.posix.dirname(line.slice(6).trim());
+      continue;
+    }
+    if (!line.startsWith('-') || line.startsWith('---')) continue;
+    for (const m of line.slice(1).matchAll(relImportRe)) {
+      const target = resolveRelativeImportRel(root, curDir, m[1]);
+      if (target) expanded.add(target);
+    }
+  }
+  return expanded;
 }

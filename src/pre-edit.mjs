@@ -3,7 +3,8 @@ import path from 'node:path';
 import process from 'node:process';
 import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
 import { parseFileDirectives } from './contracts.mjs';
-import { DEFAULT_SOURCE_EXTS, relPath, scanFunctions } from './core.mjs';
+import { DEFAULT_SOURCE_EXTS, relPath } from './core.mjs';
+import { scanFunctions } from './scanner.mjs';
 import { checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import {
   defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, matchesPathPattern,
@@ -17,7 +18,7 @@ import {
   evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
 } from './test-integrity.mjs';
 
-export const PRE_EDIT_DELTA_BUFFER = 5;
+const PRE_EDIT_DELTA_BUFFER = 5;
 
 const EDIT_TOOLS = new Set([
   'Edit', 'Write', 'MultiEdit', 'apply_patch',
@@ -265,7 +266,7 @@ function extractClaudeOrCodexOps(toolName, toolInput, cwd) {
   return [];
 }
 
-export function extractPreEditOperations(payload, fallbackCwd = process.cwd()) {
+function extractPreEditOperations(payload, fallbackCwd = process.cwd()) {
   if (!payload || typeof payload !== 'object') return [];
   const cwd = payload.cwd ?? payload.workspacePaths?.[0] ?? payload.workspace_roots?.[0] ?? fallbackCwd;
   if (payload.toolCall && typeof payload.toolCall === 'object') {
@@ -500,6 +501,9 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     if (harness === 'antigravity' || harness === 'claude') recordPreEditStatsByRoot(askByRoot, 'ask');
     const reason = `[code-ratchet] Human confirmation required:\n${askReasons.map(r => `- ${r}`).join('\n')}`;
     return formatPreEditResponse(harness, 'ask', reason);
+  }
+  for (const root of touchedByRoot.keys()) {
+    recordRunStats(root, { source: 'pre-edit', blocked: false });
   }
   return formatPreEditResponse(harness, 'allow');
 }

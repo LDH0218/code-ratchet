@@ -37,20 +37,27 @@ function consumeOpenState(line, i, state, opts) {
   }
   if (state.inTick) {
     if (opts.tickEscapes && line[i] === '\\') return { nextI: i + 2, code: ' ', comment: '' };
+    if (opts.templateInterpolation && line[i] === '$' && line[i + 1] === '{') {
+      state.inTick = false;
+      state.tickExprDepths.push(1);
+      return { nextI: i + 2, code: '  ', comment: '' };
+    }
     if (line[i] === '`') state.inTick = false;
     return { nextI: i + 1, code: ' ', comment: '' };
   }
   return null;
 }
 
-function consumeDelimitedComment(line, i, closeSeq, state, stateKey) {
+function consumeDelimitedComment(line, i, closeSeq, state, stateKey, opts) {
   const openLen = closeSeq === '*/' ? 2 : 4;
   const end = line.indexOf(closeSeq, i + openLen);
   if (end === -1) {
     state[stateKey] = true;
     return { nextI: line.length, code: ' ', comment: line.slice(i) };
   }
-  return { nextI: end + closeSeq.length, code: ' ', comment: line.slice(i, end + closeSeq.length) };
+  const inner = closeSeq === '*/' && opts?.keepBlockCommentMarker ? line.slice(i + 2, end) : '';
+  const code = inner && /[^\s*]/.test(inner) ? '/*_*/' : ' ';
+  return { nextI: end + closeSeq.length, code, comment: line.slice(i, end + closeSeq.length) };
 }
 
 function isLineCommentStart(line, i, includeSql) {
@@ -103,13 +110,24 @@ function consumeCodeChar(line, i, state, opts) {
     if (close !== -1) return { nextI: close + 1, code: ' ', comment: '' };
   }
   if (ch === '/' && next === '*') {
-    return consumeDelimitedComment(line, i, '*/', state, 'inBlock');
+    return consumeDelimitedComment(line, i, '*/', state, 'inBlock', opts);
   }
   if (opts.includeHtml && ch === '<' && line.slice(i, i + 4) === '<!--') {
     return consumeDelimitedComment(line, i, '-->', state, 'inHtml');
   }
   if (isLineCommentStart(line, i, opts.includeSql)) {
     return { nextI: line.length, code: '', comment: line.slice(i) };
+  }
+  if (state.tickExprDepths.length > 0) {
+    if (ch === '{') state.tickExprDepths[state.tickExprDepths.length - 1] += 1;
+    else if (ch === '}') {
+      state.tickExprDepths[state.tickExprDepths.length - 1] -= 1;
+      if (state.tickExprDepths[state.tickExprDepths.length - 1] === 0) {
+        state.tickExprDepths.pop();
+        state.inTick = true;
+        return { nextI: i + 1, code: ' ', comment: '' };
+      }
+    }
   }
   return { nextI: i + 1, code: ch, comment: '' };
 }
@@ -137,11 +155,13 @@ export function scanLinesLex(linesOrContent, options = {}) {
     includeHtml: Boolean(options.includeHtml),
     includeSql: Boolean(options.includeSql),
     tickEscapes: ext !== '.go',
+    templateInterpolation: Boolean(options.keepTemplateInterpolation) && ext !== '.go' && ext !== '.rs' && ext !== '.py',
+    keepBlockCommentMarker: Boolean(options.keepBlockCommentMarker),
     rustRawStrings,
     allowZeroHashRaw,
     fullText: rustRawStrings && !allowZeroHashRaw ? lines.join('\n') : '',
   };
-  const state = { inBlock: false, inHtml: false, inTick: false, tripleQuote: null, rustRawClose: null };
+  const state = { inBlock: false, inHtml: false, inTick: false, tickExprDepths: [], tripleQuote: null, rustRawClose: null };
   const codeLines = new Array(lines.length);
   const commentLines = new Array(lines.length);
   for (let idx = 0; idx < lines.length; idx++) {
@@ -156,6 +176,6 @@ export function scanCommentSlicesByLine(lines) {
   return scanLinesLex(lines, { includeHtml: true, includeSql: true }).commentLines;
 }
 
-export function stripCodeByLine(content, ext) {
-  return scanLinesLex(content, ext ? { ext } : undefined).codeLines;
+export function stripCodeByLine(content, ext, options = {}) {
+  return scanLinesLex(content, ext ? { ...options, ext } : options).codeLines;
 }
