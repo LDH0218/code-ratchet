@@ -3215,3 +3215,101 @@ test('Contract 21: fleet self-audit radar (known-repos registry isolation, daily
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('Contract 22: fleet radar resolves Next.js dynamic route paths, symbol lines, P0 duplicate snippets & rule-level block evidence', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c22-'));
+  const tmpHome = path.join(sandbox, 'home');
+  const repo = path.join(sandbox, 'next-app');
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+
+  try {
+    fs.mkdirSync(path.join(repo, 'app', 'api', 'users', '[id]'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    // Create a flat oversized function (>180 lines, no empty-line split points) inside a dynamic route path
+    const bodyLines = Array.from({ length: 185 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const routePath = path.join(repo, 'app', 'api', 'users', '[id]', 'route.ts');
+    fs.writeFileSync(
+      routePath,
+      `import { calcA } from '../../../dupA';\nimport { calcB } from '../../../dupB';\n` +
+        `export async function handleUserRoute() {\n${bodyLines}\n  return v0 + calcA(1) + calcB(2);\n}\n`
+    );
+
+    // Create 2 identical functions in separate files to trigger duplicate-code (P0 frozen baseline)
+    const dupBody = Array.from({ length: 10 }, (_, i) => `  const step${i} = (x * ${i + 2}) + ${i};`).join('\n');
+    fs.writeFileSync(path.join(repo, 'app', 'dupA.ts'), `export function calcA(x: number) {\n${dupBody}\n  return step0 + step9;\n}\n`);
+    fs.writeFileSync(path.join(repo, 'app', 'dupB.ts'), `export function calcB(x: number) {\n${dupBody}\n  return step0 + step9;\n}\n`);
+
+    git('init');
+    git('config', 'user.email', 't@t.local');
+    git('config', 'user.name', 'T');
+    initConfig(repo);
+
+    // Clear functionSize watermark so handleUserRoute fails cleanly on a clean git tree (CLEAN_REPO_RED),
+    // and freeze duplicateCode + add 5 test-only exports? No, add P0 duplicate baseline so DEBT_CALIBRATION_SAMPLE triggers (P0 >= 3 or test-only >= 5).
+    const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    cfg.roots = ['app'];
+    cfg.functionSize.maxLines = {};
+    cfg.duplicateCode = { mode: 'warn', baseline: ['app/dupA.ts::calcA<==>app/dupB.ts::calcB'] };
+    // Add 3 placeholders baseline? No, duplicate-code is P0; let's add 5 deadExports.ignore? No, manualIgnores triggers DEBT_CALIBRATION_SAMPLE!
+    cfg.deadExports = { ...(cfg.deadExports ?? {}), ignore: ['keepRoute'] };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+
+    git('add', '.');
+    git('commit', '-m', 'init');
+
+    // Record 3 blocked events across 3 DIFFERENT files (including [id] dynamic route) so hotPairs is empty and hotRules triggers
+    for (const f of ['app/api/users/[id]/route.ts', 'app/a.ts', 'app/b.ts']) {
+      recordRunStats(repo, {
+        source: 'pre-edit',
+        blocked: true,
+        errors: [`[pre-edit:complexity] ${f}::fn: score=45`],
+        homeDir: tmpHome,
+      });
+    }
+    const stats = readRepoStats(repo);
+    assert.equal(stats.recent[2].files[0], 'app/api/users/[id]/route.ts');
+
+    const fleet = collectFleetDiagnostics({ homeDir: tmpHome });
+    const cleanRed = fleet.anomalies.find(a => a.kind === 'CLEAN_REPO_RED');
+    assert.ok(cleanRed, 'expected CLEAN_REPO_RED');
+    assert.equal(cleanRed.evidence[0].file, 'app/api/users/[id]/route.ts');
+    assert.equal(cleanRed.evidence[0].line, 4);
+    assert.match(cleanRed.evidence[0].snippet ?? '', /L3: export async function handleUserRoute/);
+
+    // Verify symbol-line fallback end-to-end via boy-scout:complexity (emits no L<n> in error text)
+    const complexFile = path.join(repo, 'app', 'complex.ts');
+    const branches = Array.from({ length: 44 }, (_, i) => `  if (x === ${i}) return ${i};`).join('\n');
+    fs.writeFileSync(complexFile, `export function complexGate(x: number) {\n${branches}\n  return -1;\n}\n`);
+    const cfgComplex = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    cfgComplex.complexity.maxScores = { 'app/complex.ts::complexGate': 46 };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgComplex, null, 2)}\n`);
+    git('add', '.');
+    git('commit', '-m', 'add complexGate watermark');
+    fs.writeFileSync(complexFile, `export function complexGate(x: number) {\n${branches}\n  if (x === 99) return 99;\n  return -1;\n}\n`);
+
+    const dirtyFleet = collectFleetDiagnostics({ homeDir: tmpHome });
+    const dirtyRed = dirtyFleet.anomalies.find(a => a.kind === 'DIRTY_REPO_RED');
+    const boyEv = dirtyRed?.evidence?.find(e => e.error.includes('[boy-scout:complexity]'));
+    assert.ok(boyEv, 'expected DIRTY_REPO_RED evidence for [boy-scout:complexity]');
+    assert.equal(boyEv.file, 'app/complex.ts');
+    assert.equal(boyEv.line, 1);
+    assert.match(boyEv.snippet ?? '', /L1: export function complexGate/);
+
+    const repeated = fleet.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
+    assert.ok(repeated, 'expected REPEATED_RULE_BLOCK');
+    assert.ok(repeated.evidence.length > 0, 'REPEATED_RULE_BLOCK must include rule-level evidence when hotPairs is empty');
+    assert.equal(repeated.evidence[0].target, 'pre-edit:complexity');
+    assert.equal(repeated.evidence[0].count, 3);
+    assert.match(repeated.evidence[0].sample ?? '', /score=45/);
+
+    const debtSample = fleet.anomalies.find(a => a.kind === 'DEBT_CALIBRATION_SAMPLE');
+    const dupEv = debtSample?.evidence?.find(e => e.kind === 'duplicate-code');
+    assert.ok(dupEv, 'expected duplicate-code P0 evidence in DEBT_CALIBRATION_SAMPLE');
+    assert.equal(dupEv.file, 'app/dupA.ts');
+    assert.equal(dupEv.line, 1);
+    assert.match(dupEv.snippet ?? '', /L1: export function calcA/);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

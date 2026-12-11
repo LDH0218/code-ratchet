@@ -162,6 +162,7 @@ function collectP0PlaceholdersAndDuplicates(config, m, items) {
     items.push({
       tier: 'P0', source: 'frozen', kind: 'duplicate-code',
       file: live?.a.file ?? key.split('::')[0], target: key,
+      line: live?.a.line ?? null,
       lines: live?.a.lines ?? null, tokens: live?.a.tokens ?? null,
       current: live ? 1 : 0, baseline: 1, cap: 0, reducible: live ? 1 : 0, stale: !live,
       action: 'extract single shared helper',
@@ -172,7 +173,7 @@ function collectP0PlaceholdersAndDuplicates(config, m, items) {
     if (dupBaseSet.has(pair.key)) continue;
     items.push({
       tier: 'P0', source: 'yellow-zone', kind: 'duplicate-code',
-      file: pair.a.file, target: pair.key, lines: pair.a.lines, tokens: pair.a.tokens,
+      file: pair.a.file, target: pair.key, line: pair.a.line, lines: pair.a.lines, tokens: pair.a.tokens,
       current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
       action: 'extract single shared helper',
     });

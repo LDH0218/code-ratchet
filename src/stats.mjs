@@ -122,11 +122,31 @@ function extractRuleTag(errLine) {
   return match ? match[1] : 'other';
 }
 
+const ERROR_LOC_RE =
+  /(?:^|\]\s+)([A-Za-z0-9_.\-\/\[\]()@]+\.[A-Za-z0-9]{1,8})(?::(\d+)|::([A-Za-z_$][\w$]*)|::|:|\s|$)/;
+
+/**
+ * Parse relative file path, optional line number, and optional symbol name from a ratchet error message.
+ */
+export function parseErrorLocation(errText) {
+  const text = String(errText ?? '');
+  const fileMatch = text.match(ERROR_LOC_RE);
+  if (!fileMatch) return { file: null, line: null, symbol: null };
+  const file = fileMatch[1];
+  let line = fileMatch[2] ? Number(fileMatch[2]) : null;
+  const symbol = fileMatch[3] ?? null;
+  if (!line) {
+    const exMatch = text.match(/\bL(\d+)\b/);
+    if (exMatch) line = Number(exMatch[1]);
+  }
+  return { file, line, symbol };
+}
+
 function extractFilesFromErrors(errors) {
   const files = new Set();
   for (const err of errors) {
-    const m = String(err ?? '').match(/(?:^|\]\s+)([A-Za-z0-9_.\-\/]+\.[A-Za-z0-9]{1,8})(?=:|::|\s|$)/);
-    if (m) files.add(m[1]);
+    const { file } = parseErrorLocation(err);
+    if (file) files.add(file);
     if (files.size >= 6) break;
   }
   return [...files];

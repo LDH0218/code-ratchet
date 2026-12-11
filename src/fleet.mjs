@@ -3,7 +3,8 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { CONFIG_NAME, listGitChangedRelFiles, runCheck } from './core.mjs';
 import { analyzeDebt } from './debt.mjs';
-import { readKnownRepos, readRepoStats, writeKnownRepos } from './stats.mjs';
+import { scanFunctions } from './scanner.mjs';
+import { parseErrorLocation, readKnownRepos, readRepoStats, writeKnownRepos } from './stats.mjs';
 
 const SLOW_SCAN_MS = 3000;
 
@@ -12,8 +13,8 @@ function extractErrorRuleTag(errLine) {
   return m ? m[1] : 'other';
 }
 
-function readCodeSnippet(repoPath, relFile, lineNum, fileCache) {
-  if (!relFile || !lineNum || lineNum < 1) return null;
+function readCachedFileLines(repoPath, relFile, fileCache) {
+  if (!relFile) return null;
   let lines = fileCache.get(relFile);
   if (lines === undefined) {
     try {
@@ -23,6 +24,12 @@ function readCodeSnippet(repoPath, relFile, lineNum, fileCache) {
     }
     fileCache.set(relFile, lines);
   }
+  return lines;
+}
+
+function readCodeSnippet(repoPath, relFile, lineNum, fileCache) {
+  if (!relFile || !lineNum || lineNum < 1) return null;
+  const lines = readCachedFileLines(repoPath, relFile, fileCache);
   if (!lines || lineNum > lines.length) return null;
   const from = Math.max(1, lineNum - 1);
   const to = Math.min(lines.length, lineNum + 1);
@@ -35,17 +42,12 @@ function readCodeSnippet(repoPath, relFile, lineNum, fileCache) {
   return out.join('\n');
 }
 
-function parseErrorLocation(errText) {
-  const text = String(errText ?? '');
-  const fileMatch = text.match(/(?:^|\]\s+)([A-Za-z0-9_.\-\/]+\.[A-Za-z0-9]{1,8})(?::(\d+)|::|:|\s|$)/);
-  if (!fileMatch) return { file: null, line: null };
-  const file = fileMatch[1];
-  let line = fileMatch[2] ? Number(fileMatch[2]) : null;
-  if (!line) {
-    const exMatch = text.match(/\bL(\d+)\b/);
-    if (exMatch) line = Number(exMatch[1]);
-  }
-  return { file, line };
+function resolveSymbolLine(repoPath, relFile, symbol, fileCache) {
+  if (!relFile || !symbol) return null;
+  const lines = readCachedFileLines(repoPath, relFile, fileCache);
+  if (!lines) return null;
+  const fn = scanFunctions(lines.join('\n'), path.extname(relFile)).find(f => f.name === symbol);
+  return fn?.startLine ?? null;
 }
 
 function summarizeRecentDaily(stats, todayIso) {
@@ -94,10 +96,12 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies) {
   const pairCounts = new Map();
   const ruleCounts = new Map();
   const pairSamples = new Map();
+  const ruleSamples = new Map();
   for (const ev of recent) {
     if (ev.kind !== 'blocked') continue;
     for (const r of ev.rules ?? []) {
       ruleCounts.set(r, (ruleCounts.get(r) ?? 0) + 1);
+      if (!ruleSamples.has(r) && ev.samples?.length) ruleSamples.set(r, ev.samples[0]);
       for (const f of ev.files ?? []) {
         const key = `${r} @ ${f}`;
         pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
@@ -108,7 +112,9 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies) {
   const hotPairs = [...pairCounts.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]);
   const hotRules = [...ruleCounts.entries()].filter(([, n]) => n >= 3).sort((a, b) => b[1] - a[1]);
   if (hotPairs.length > 0 || hotRules.length > 0) {
-    const sourceList = hotPairs.length > 0 ? hotPairs : hotRules;
+    const usePairs = hotPairs.length > 0;
+    const sourceList = usePairs ? hotPairs : hotRules;
+    const sampleMap = usePairs ? pairSamples : ruleSamples;
     const items = sourceList.slice(0, 4).map(([k, n]) => `${k} (${n}x)`);
     anomalies.push({
       kind: 'REPEATED_RULE_BLOCK',
@@ -116,7 +122,7 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies) {
       repo: repoName,
       path: repoPath,
       detail: `repeated blocks in recent window: ${items.join(', ')}`,
-      evidence: hotPairs.slice(0, 4).map(([k, n]) => ({ target: k, count: n, sample: pairSamples.get(k) ?? null })),
+      evidence: sourceList.slice(0, 4).map(([k, n]) => ({ target: k, count: n, sample: sampleMap.get(k) ?? null })),
     });
   }
 
@@ -148,8 +154,9 @@ function collectCheckAnomalies(repoName, repoPath, checkRes, dirtyFiles, scanMs,
     const cleanNote = dirtyFiles === 0 ? ' with clean git tree (suspect rule drift/parser regression)' : '';
     const evidence = checkRes.errors.slice(0, 5).map(err => {
       const loc = parseErrorLocation(err);
-      const snippet = readCodeSnippet(repoPath, loc.file, loc.line, fileCache);
-      return { error: String(err).split('\n')[0].slice(0, 200), file: loc.file, line: loc.line, snippet };
+      const line = loc.line ?? resolveSymbolLine(repoPath, loc.file, loc.symbol, fileCache);
+      const snippet = readCodeSnippet(repoPath, loc.file, line, fileCache);
+      return { error: String(err).split('\n')[0].slice(0, 200), file: loc.file, line, snippet };
     });
     anomalies.push({
       kind: dirtyFiles === 0 ? 'CLEAN_REPO_RED' : 'DIRTY_REPO_RED',
@@ -187,6 +194,7 @@ function sampleDebtItemEvidence(repoPath, item, fileCache) {
   return {
     tier: item.tier,
     kind: item.kind,
+    ...(item.file ? { file: item.file } : {}),
     target: item.target,
     ...(line ? { line } : {}),
     ...(item.examples?.length ? { examples: item.examples.slice(0, 3) } : {}),
