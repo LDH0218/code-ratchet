@@ -123,7 +123,7 @@ function extractRuleTag(errLine) {
 }
 
 const ERROR_LOC_RE =
-  /(?:^|\]\s+)([A-Za-z0-9_.\-\/\[\]()@]+\.[A-Za-z0-9]{1,8})(?::(\d+)|::([A-Za-z_$][\w$]*)|::|:|\s|$)/;
+  /(?:^|\]\s+(?:(?:complexity|function-size)\s+)?)([A-Za-z0-9_.\-\/\[\]()@]+\.[A-Za-z0-9]{1,8})(?::(\d+)|::([A-Za-z_$][\w$]*)|::|:|\s|$)/;
 
 /**
  * Parse relative file path, optional line number, and optional symbol name from a ratchet error message.

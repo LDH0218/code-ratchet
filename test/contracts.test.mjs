@@ -3313,3 +3313,61 @@ test('Contract 22: fleet radar resolves Next.js dynamic route paths, symbol line
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('Contract 23: fleet REPEATED_RULE_BLOCK avoids Cartesian pairs, matches exact rule@file samples & extracts pre-edit:boy-scout paths', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c23-'));
+  const tmpHome = path.join(sandbox, 'home');
+  const repo = path.join(sandbox, 'multi-rule-repo');
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+
+  try {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export function fnA() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export function fnB() { return 2; }\n');
+    git('init');
+    git('config', 'user.email', 't@t.local');
+    git('config', 'user.name', 'T');
+    initConfig(repo);
+    git('add', '.');
+    git('commit', '-m', 'init');
+
+    // 1. Multi-rule + multi-file blocked events: must NOT fabricate Cartesian pairs or pick wrong sample[0]
+    for (let i = 0; i < 2; i++) {
+      recordRunStats(repo, {
+        source: 'pre-edit',
+        blocked: true,
+        errors: [
+          '[pre-edit:ts-empty-catch] src/a.ts: projected 1 > allowed 0 (L1 catch {})',
+          '[pre-edit:complexity] src/b.ts::fnB: projected score=57 (maxNesting=2 at L10) > cap 40',
+        ],
+        homeDir: tmpHome,
+      });
+    }
+    // 2. [pre-edit:boy-scout] complexity prefix must still record files & feed REPEATED_RULE_BLOCK
+    for (let i = 0; i < 2; i++) {
+      recordRunStats(repo, {
+        source: 'pre-edit',
+        blocked: true,
+        errors: ['[pre-edit:boy-scout] complexity src/a.ts::fnA: edited inside legacy complex fn (score=43 > cap 41)'],
+        homeDir: tmpHome,
+      });
+    }
+
+    const stats = readRepoStats(repo);
+    assert.deepEqual(stats.recent[0].files, ['src/a.ts']);
+
+    const fleet = collectFleetDiagnostics({ homeDir: tmpHome });
+    const repeated = fleet.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
+    assert.ok(repeated, 'expected REPEATED_RULE_BLOCK');
+    assert.doesNotMatch(repeated.detail, /pre-edit:ts-empty-catch @ src\/b\.ts/);
+    assert.doesNotMatch(repeated.detail, /pre-edit:complexity @ src\/a\.ts/);
+    assert.match(repeated.detail, /pre-edit:boy-scout @ src\/a\.ts \(2x\)/);
+
+    const compEv = repeated.evidence.find(e => e.target === 'pre-edit:complexity @ src/b.ts');
+    assert.ok(compEv, 'expected exact pair pre-edit:complexity @ src/b.ts');
+    assert.match(compEv.sample ?? '', /^\[pre-edit:complexity\] src\/b\.ts::fnB/);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

@@ -77,6 +77,44 @@ function formatBypassDetail(latest, totalBypassed) {
   return `${latest.detail}${rulesNote}${filesNote}`;
 }
 
+function collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairSamples) {
+  const sampleRecords = [];
+  for (const raw of ev.samples ?? []) {
+    const rule = extractErrorRuleTag(raw);
+    const { file } = parseErrorLocation(raw);
+    sampleRecords.push({ rule, file, raw });
+  }
+  for (const r of ev.rules ?? []) {
+    ruleCounts.set(r, (ruleCounts.get(r) ?? 0) + 1);
+    if (!ruleSamples.has(r)) {
+      const hit = sampleRecords.find(s => s.rule === r)?.raw ?? ev.samples?.[0] ?? null;
+      if (hit) ruleSamples.set(r, hit);
+    }
+  }
+  const exactPairs = sampleRecords.filter(s => s.rule !== 'other' && s.file);
+  if (exactPairs.length > 0) {
+    const seen = new Set();
+    for (const s of exactPairs) {
+      const key = `${s.rule} @ ${s.file}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+      if (!pairSamples.has(key)) pairSamples.set(key, s.raw);
+    }
+    return;
+  }
+  const rules = ev.rules ?? [];
+  const files = ev.files ?? [];
+  if (rules.length !== 1 && files.length !== 1) return;
+  for (const r of rules) {
+    for (const f of files) {
+      const key = `${r} @ ${f}`;
+      pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+      if (!pairSamples.has(key) && ev.samples?.length) pairSamples.set(key, ev.samples[0]);
+    }
+  }
+}
+
 function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies) {
   if (!stats) return;
   const recent = Array.isArray(stats.recent) ? stats.recent : [];
@@ -98,15 +136,8 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies) {
   const pairSamples = new Map();
   const ruleSamples = new Map();
   for (const ev of recent) {
-    if (ev.kind !== 'blocked') continue;
-    for (const r of ev.rules ?? []) {
-      ruleCounts.set(r, (ruleCounts.get(r) ?? 0) + 1);
-      if (!ruleSamples.has(r) && ev.samples?.length) ruleSamples.set(r, ev.samples[0]);
-      for (const f of ev.files ?? []) {
-        const key = `${r} @ ${f}`;
-        pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
-        if (!pairSamples.has(key) && ev.samples?.length) pairSamples.set(key, ev.samples[0]);
-      }
+    if (ev.kind === 'blocked') {
+      collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairSamples);
     }
   }
   const hotPairs = [...pairCounts.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]);
