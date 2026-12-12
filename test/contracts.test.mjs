@@ -3371,3 +3371,82 @@ test('Contract 23: fleet REPEATED_RULE_BLOCK avoids Cartesian pairs, matches exa
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('Contract 24: fleet diagnostics caches unchanged/dormant git repos, invalidates on edits, and supports --fresh', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c24-'));
+  const tmpHome = path.join(sandbox, 'home');
+  const activeRepo = path.join(sandbox, 'active-repo');
+  const dormantRepo = path.join(sandbox, 'dormant-repo');
+  const git = (dir, args, envExtra = {}) =>
+    execFileSync('git', args, { cwd: dir, stdio: 'pipe', env: { ...process.env, ...envExtra } });
+
+  try {
+    for (const dir of [activeRepo, dormantRepo]) {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export function main(x: number) { return x + 1; }\n');
+      git(dir, ['init']);
+      git(dir, ['config', 'user.email', 't@t.local']);
+      git(dir, ['config', 'user.name', 'T']);
+      initConfig(dir);
+    }
+
+    git(activeRepo, ['add', '.']);
+    git(activeRepo, ['commit', '-m', 'active init']);
+
+    const oldDate = new Date(Date.now() - 10 * 86400_000).toISOString();
+    git(dormantRepo, ['add', '.']);
+    git(dormantRepo, ['commit', '-m', 'dormant init'], {
+      GIT_AUTHOR_DATE: oldDate,
+      GIT_COMMITTER_DATE: oldDate,
+    });
+
+    registerKnownRepo(activeRepo, new Date().toISOString(), { homeDir: tmpHome });
+    registerKnownRepo(dormantRepo, new Date().toISOString(), { homeDir: tmpHome });
+
+    // 1. Cold scan: neither repo is cached
+    const cold = collectFleetDiagnostics({ homeDir: tmpHome });
+    assert.equal(cold.repoCount, 2);
+    assert.equal(cold.repos.every(r => !r.cached), true);
+
+    // 2. Immediate repeat scan: both hit git-unchanged cache, while fresh stats still surface live
+    recordRunStats(activeRepo, {
+      source: 'hook', bypassed: true, detail: 'stop_hook_active',
+      errors: ['[ts-empty-catch] src/index.ts: 1 > baseline 0'], homeDir: tmpHome,
+    });
+    const warm = collectFleetDiagnostics({ homeDir: tmpHome });
+    assert.equal(warm.repos.every(r => r.cached === true && r.cacheReason === 'git-unchanged'), true);
+    assert.ok(warm.anomalies.some(a => a.kind === 'HOOK_BYPASS_FRICTION' && a.repo === 'active-repo'));
+
+    // 3. Modify activeRepo dirty file -> activeRepo invalidates & re-scans; dormantRepo stays cached
+    fs.writeFileSync(path.join(activeRepo, 'src', 'index.ts'), 'export function main() { try { return 1; } catch {} }\n');
+    const afterEdit = collectFleetDiagnostics({ homeDir: tmpHome });
+    const actRec = afterEdit.repos.find(r => r.name === 'active-repo');
+    const dorRec = afterEdit.repos.find(r => r.name === 'dormant-repo');
+    assert.equal(actRec.cached, false);
+    assert.equal(actRec.ok, false);
+    assert.equal(dorRec.cached, true);
+
+    // 4. Simulate engineSig drift: activeRepo (recent commit, dirty) must re-scan; dormantRepo (>7d clean) stays cached as git-dormant
+    const cachePath = path.join(tmpHome, '.code-ratchet', 'fleet-cache.json');
+    const cacheData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    for (const entry of Object.values(cacheData.entries)) entry.engineSig = 'stale-engine-sig';
+    fs.writeFileSync(cachePath, `${JSON.stringify(cacheData, null, 2)}\n`);
+
+    const afterEngineBump = collectFleetDiagnostics({ homeDir: tmpHome });
+    assert.equal(afterEngineBump.repos.find(r => r.name === 'active-repo').cached, false);
+    const dorAfterBump = afterEngineBump.repos.find(r => r.name === 'dormant-repo');
+    assert.equal(dorAfterBump.cached, true);
+    assert.equal(dorAfterBump.cacheReason, 'git-dormant');
+
+    // 5. CLI status --all --fresh --json forces full re-scan of all repos
+    const freshOut = execFileSync(process.execPath, [CLI_PATH, 'status', '--all', '--fresh', '--json'], {
+      encoding: 'utf8',
+      env: { ...process.env, CODE_RATCHET_HOME: tmpHome },
+    });
+    const freshJson = JSON.parse(freshOut);
+    assert.equal(freshJson.repos.every(r => r.cached === false), true);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

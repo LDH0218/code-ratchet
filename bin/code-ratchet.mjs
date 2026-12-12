@@ -37,7 +37,7 @@ const COMMAND_FLAGS = {
   check: new Set(['help', 'changed', 'readonly', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   init: new Set(['help', 'json', 'out']),
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
-  status: new Set(['help', 'all', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
+  status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   hook: new Set(['help', 'harness', 'event']),
@@ -115,7 +115,7 @@ Usage:
                              and auto-tightens improved baselines unless --readonly or CI=true)
   code-ratchet approve [dir] [--dry-run] [--verbose] [--json] [--out <file>]
                              Human sign-off: bless added ratchet-* directives & re-sample baselines
-  code-ratchet status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
+  code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
                              Show repo ratchet status, cross-repo fleet audit (--all), ROI debt tiers (--debt), & harnesses
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
@@ -357,7 +357,10 @@ async function emitStatusJson(root, flags, stats, debt) {
 
 async function handleStatus(positional, flags) {
   if (flags.all) {
-    const fleet = collectFleetDiagnostics({ skipExtraChecks: flags['skip-extra'] !== false });
+    const fleet = collectFleetDiagnostics({
+      skipExtraChecks: flags['skip-extra'] !== false,
+      fresh: Boolean(flags.fresh),
+    });
     const extra = { repoCount: fleet.repoCount, failCount: fleet.failCount, anomalyCount: fleet.anomalyCount };
     if (emitJsonOrOut(flags, { ok: fleet.failCount === 0, ...fleet }, extra)) return;
     for (const line of formatFleetDiagnosticsReport(fleet)) console.log(line);

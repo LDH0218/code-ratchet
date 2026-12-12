@@ -63,11 +63,18 @@ function isEphemeralTmpRepo(root) {
 }
 
 /**
+ * Resolve the ~/.code-ratchet directory, honoring explicit homeDir or CODE_RATCHET_HOME overrides.
+ */
+export function resolveCodeRatchetHomeDir(homeDir) {
+  const baseHome = homeDir || process.env.CODE_RATCHET_HOME || os.homedir();
+  return path.join(baseHome, '.code-ratchet');
+}
+
+/**
  * Resolve the path to the global known-repos registry under ~/.code-ratchet/known-repos.json.
  */
 function resolveKnownReposPath(homeDir) {
-  const baseHome = homeDir || process.env.CODE_RATCHET_HOME || os.homedir();
-  return path.join(baseHome, '.code-ratchet', KNOWN_REPOS_FILENAME);
+  return path.join(resolveCodeRatchetHomeDir(homeDir), KNOWN_REPOS_FILENAME);
 }
 
 /**

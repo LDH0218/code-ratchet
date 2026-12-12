@@ -1,12 +1,22 @@
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { CONFIG_NAME, listGitChangedRelFiles, runCheck } from './core.mjs';
+import { fileURLToPath } from 'node:url';
+import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFiles, runCheck } from './core.mjs';
 import { analyzeDebt } from './debt.mjs';
 import { scanFunctions } from './scanner.mjs';
-import { parseErrorLocation, readKnownRepos, readRepoStats, writeKnownRepos } from './stats.mjs';
+import {
+  parseErrorLocation, readKnownRepos, readRepoStats, resolveCodeRatchetHomeDir, writeKnownRepos,
+} from './stats.mjs';
 
-const SLOW_SCAN_MS = 3000;
+const SLOW_SCAN_MS = 5000;
+const DORMANT_REPO_DAYS = 7;
+const FLEET_CACHE_FILENAME = 'fleet-cache.json';
+const FLEET_CACHE_VERSION = 1;
+const MAX_HASHED_FILE_BYTES = 512 * 1024;
+const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 function extractErrorRuleTag(errLine) {
   const m = String(errLine ?? '').match(/^\[([^\]]+)\]/);
@@ -265,28 +275,180 @@ function collectDebtCalibrationSamples(repoName, repoPath, checkRes, debt, cfg, 
   });
 }
 
-function inspectSingleRepo(repoPath, nowIso, options) {
+function readFleetCache(homeDir) {
+  const cachePath = path.join(resolveCodeRatchetHomeDir(homeDir), FLEET_CACHE_FILENAME);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (parsed?.v === FLEET_CACHE_VERSION && parsed.entries && typeof parsed.entries === 'object') {
+      return parsed.entries;
+    }
+  } catch {
+    /* fail-open when cache is missing or corrupt */
+  }
+  return {};
+}
+
+function writeFleetCache(entries, homeDir) {
+  const cachePath = path.join(resolveCodeRatchetHomeDir(homeDir), FLEET_CACHE_FILENAME);
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const tmp = `${cachePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ v: FLEET_CACHE_VERSION, entries }, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, cachePath);
+  } catch {
+    /* fail-open on read-only home dir */
+  }
+}
+
+function computeEngineSignature() {
+  let maxMtime = 0;
+  try {
+    for (const entry of fs.readdirSync(SRC_DIR, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.mjs')) continue;
+      const mtime = fs.statSync(path.join(SRC_DIR, entry.name)).mtimeMs;
+      if (mtime > maxMtime) maxMtime = mtime;
+    }
+  } catch {
+    /* ignore */
+  }
+  return `gen${CURRENT_ENGINE_GEN}:${Math.round(maxMtime)}`;
+}
+
+function runGitQuery(repoPath, args) {
+  try {
+    return execFileSync('git', ['-C', repoPath, ...args], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2500,
+      encoding: 'utf8',
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function readConfigStamp(repoPath) {
+  try {
+    const st = fs.statSync(path.join(repoPath, CONFIG_NAME));
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+function computeWorktreeHash(repoPath, changedSet) {
+  if (!changedSet) return null;
+  if (changedSet.size === 0) return '';
+  const hash = crypto.createHash('sha1');
+  for (const rel of [...changedSet].sort()) {
+    hash.update(rel);
+    hash.update('\0');
+    try {
+      const full = path.join(repoPath, rel);
+      const st = fs.statSync(full);
+      if (st.isFile() && st.size <= MAX_HASHED_FILE_BYTES) {
+        hash.update(fs.readFileSync(full));
+      } else {
+        hash.update(`${st.mtimeMs}:${st.size}`);
+      }
+    } catch {
+      hash.update('missing');
+    }
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+function computeRepoGitState(repoPath) {
+  const changed = listGitChangedRelFiles(repoPath);
+  const cfgStamp = readConfigStamp(repoPath);
+  if (changed === null) {
+    return { hasGit: false, headSha: null, lastCommitTs: null, dirtyFiles: null, worktreeHash: null, cfgStamp };
+  }
+  const headSha = runGitQuery(repoPath, ['rev-parse', 'HEAD']);
+  const tsRaw = runGitQuery(repoPath, ['log', '-1', '--format=%ct']);
+  const lastCommitTs = tsRaw && /^\d+$/.test(tsRaw) ? Number(tsRaw) : null;
+  const worktreeHash = computeWorktreeHash(repoPath, changed);
+  return { hasGit: true, headSha, lastCommitTs, dirtyFiles: changed.size, worktreeHash, cfgStamp };
+}
+
+function resolveCacheHitKind(cached, gitState, stats, engineSig, options) {
+  if (options.fresh || options.skipExtraChecks === false || !cached?.repo) return null;
+  if (!gitState.hasGit || cached.cfgStamp !== gitState.cfgStamp) return null;
+  if (cached.headSha !== gitState.headSha || cached.worktreeHash !== gitState.worktreeHash) return null;
+  if (cached.engineSig === engineSig) return 'git-unchanged';
+  if (!cached.repo.ok || gitState.dirtyFiles !== 0 || !gitState.headSha || !gitState.lastCommitTs) return null;
+  const dormantMs = DORMANT_REPO_DAYS * 86400_000;
+  const nowMs = Date.now();
+  const commitAgeMs = nowMs - gitState.lastCommitTs * 1000;
+  const statsAgeMs = stats?.lastRunAt ? nowMs - Date.parse(stats.lastRunAt) : Infinity;
+  return commitAgeMs > dormantMs && statsAgeMs > dormantMs ? 'git-dormant' : null;
+}
+
+function readRepoConfigSafe(repoPath) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(repoPath, CONFIG_NAME), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
+  const statAnomalies = [];
+  collectStatAnomalies(repoName, repoPath, stats, cfg, statAnomalies);
+  const statsSummary = stats ? {
+    since: String(stats.since ?? '').slice(0, 10),
+    lastRunAt: stats.lastRunAt,
+    runs: stats.runs,
+    hookPass: stats.hookPass ?? 0,
+    hookBlocked: stats.hookBlocked ?? 0,
+    hookBypassed: stats.hookBypassed ?? 0,
+    preEditAllow: stats.preEditAllow ?? 0,
+    preEditBlocked: stats.preEditBlocked ?? 0,
+    preEditAsked: stats.preEditAsked ?? 0,
+    approvals: stats.approvals ?? 0,
+    autoTightens: stats.autoTightens ?? 0,
+    baselinesTightened: stats.baselinesTightened ?? 0,
+    byRule: stats.byRule ?? {},
+  } : null;
+  return { recent2d: summarizeRecentDaily(stats, nowIso), statsSummary, statAnomalies };
+}
+
+function buildRepoFromCache(cached, repoPath, gitState, cacheReason, nowIso) {
+  const name = path.basename(repoPath);
+  const stats = readRepoStats(repoPath);
+  const cfg = readRepoConfigSafe(repoPath);
+  const { recent2d, statsSummary, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
+  const anomalies = [...(cached.scanAnomalies ?? []), ...statAnomalies];
+  const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
+  return {
+    ...cached.repo,
+    dirtyFiles: gitState.dirtyFiles,
+    scanMs: 0,
+    cached: true,
+    cacheReason,
+    lastCommitAt,
+    recent2d,
+    statsSummary,
+    anomalies,
+  };
+}
+
+function inspectSingleRepo(repoPath, nowIso, options, gitState) {
   const name = path.basename(repoPath);
   const t0 = performance.now();
   const checkRes = runCheck(repoPath, { readOnly: true, skipExtraChecks: options.skipExtraChecks !== false });
   const scanMs = Math.round(performance.now() - t0);
   const stats = readRepoStats(repoPath);
   const debt = analyzeDebt(repoPath);
-  const changed = listGitChangedRelFiles(repoPath);
-  const dirtyFiles = changed ? changed.size : null;
-  let cfg = null;
-  try {
-    cfg = JSON.parse(fs.readFileSync(path.join(repoPath, CONFIG_NAME), 'utf8'));
-  } catch {
-    /* ignore */
-  }
+  const cfg = readRepoConfigSafe(repoPath);
   const fileCache = new Map();
-  const anomalies = [];
-  collectCheckAnomalies(name, repoPath, checkRes, dirtyFiles, scanMs, fileCache, anomalies);
-  collectStatAnomalies(name, repoPath, stats, cfg, anomalies);
-  collectDebtCalibrationSamples(name, repoPath, checkRes, debt, cfg, fileCache, anomalies);
+  const scanAnomalies = [];
+  collectCheckAnomalies(name, repoPath, checkRes, gitState.dirtyFiles, scanMs, fileCache, scanAnomalies);
+  collectDebtCalibrationSamples(name, repoPath, checkRes, debt, cfg, fileCache, scanAnomalies);
+  const { recent2d, statsSummary, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
+  const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
 
-  return {
+  const repo = {
     name,
     path: repoPath,
     ok: checkRes.ok,
@@ -295,8 +457,11 @@ function inspectSingleRepo(repoPath, nowIso, options) {
     ruleCount: checkRes.ruleCount,
     errorCount: checkRes.errors.length,
     tightenHintsCount: checkRes.tightenHints.length,
-    dirtyFiles,
+    dirtyFiles: gitState.dirtyFiles,
     scanMs,
+    cached: false,
+    cacheReason: null,
+    lastCommitAt,
     debt: {
       totalItems: debt.totalItems,
       frozenTotal: debt.frozenTotal,
@@ -306,24 +471,11 @@ function inspectSingleRepo(repoPath, nowIso, options) {
         P2: debt.tiers.P2.count, P3: debt.tiers.P3.count,
       },
     },
-    recent2d: summarizeRecentDaily(stats, nowIso),
-    statsSummary: stats ? {
-      since: String(stats.since ?? '').slice(0, 10),
-      lastRunAt: stats.lastRunAt,
-      runs: stats.runs,
-      hookPass: stats.hookPass ?? 0,
-      hookBlocked: stats.hookBlocked ?? 0,
-      hookBypassed: stats.hookBypassed ?? 0,
-      preEditAllow: stats.preEditAllow ?? 0,
-      preEditBlocked: stats.preEditBlocked ?? 0,
-      preEditAsked: stats.preEditAsked ?? 0,
-      approvals: stats.approvals ?? 0,
-      autoTightens: stats.autoTightens ?? 0,
-      baselinesTightened: stats.baselinesTightened ?? 0,
-      byRule: stats.byRule ?? {},
-    } : null,
-    anomalies,
+    recent2d,
+    statsSummary,
+    anomalies: [...scanAnomalies, ...statAnomalies],
   };
+  return { repo, scanAnomalies };
 }
 
 /**
@@ -345,13 +497,42 @@ export function collectFleetDiagnostics(options = {}) {
     writeKnownRepos(activeEntries, { homeDir: options.homeDir });
   }
 
+  const canUseCache = Boolean(options.homeDir || process.env.CODE_RATCHET_HOME || !explicitRepos);
+  const cacheEntries = canUseCache ? readFleetCache(options.homeDir) : {};
+  const nextCacheEntries = {};
+  const engineSig = computeEngineSignature();
+  let cacheDirty = stalePaths.length > 0;
+
   const repos = [];
   const anomalies = [];
   for (const entry of activeEntries) {
     try {
-      const rec = inspectSingleRepo(entry.path, nowIso, options);
-      repos.push(rec);
-      anomalies.push(...rec.anomalies);
+      const gitState = computeRepoGitState(entry.path);
+      const stats = readRepoStats(entry.path);
+      const prevCached = cacheEntries[entry.path];
+      const hitKind = canUseCache ? resolveCacheHitKind(prevCached, gitState, stats, engineSig, options) : null;
+      if (hitKind) {
+        const rec = buildRepoFromCache(prevCached, entry.path, gitState, hitKind, nowIso);
+        repos.push(rec);
+        anomalies.push(...rec.anomalies);
+        nextCacheEntries[entry.path] = prevCached;
+        continue;
+      }
+      const { repo, scanAnomalies } = inspectSingleRepo(entry.path, nowIso, options, gitState);
+      repos.push(repo);
+      anomalies.push(...repo.anomalies);
+      if (gitState.hasGit && canUseCache && options.skipExtraChecks !== false) {
+        nextCacheEntries[entry.path] = {
+          headSha: gitState.headSha,
+          lastCommitTs: gitState.lastCommitTs,
+          worktreeHash: gitState.worktreeHash,
+          cfgStamp: gitState.cfgStamp,
+          engineSig,
+          scanAnomalies,
+          repo,
+        };
+        cacheDirty = true;
+      }
     } catch (err) {
       anomalies.push({
         kind: 'REPO_SCAN_ERROR',
@@ -362,6 +543,7 @@ export function collectFleetDiagnostics(options = {}) {
       });
     }
   }
+  if (canUseCache && cacheDirty) writeFleetCache(nextCacheEntries, options.homeDir);
 
   return {
     generatedAt: nowIso,
@@ -416,7 +598,8 @@ export function formatFleetDiagnosticsReport(fleet) {
     const cleanTag = r.dirtyFiles === 0 ? 'clean' : r.dirtyFiles === null ? 'no-git' : `${r.dirtyFiles} dirty`;
     const r2d = formatRecent2dSuffix(r.recent2d);
     const d = r.debt.counts;
-    const meta = `[gen=${r.engineGen} · ${r.scannedFiles}f · ${r.scanMs}ms · ${cleanTag}]`;
+    const timingTag = r.cached ? `cached:${r.cacheReason === 'git-dormant' ? 'dormant' : 'unchanged'}` : `${r.scanMs}ms`;
+    const meta = `[gen=${r.engineGen} · ${r.scannedFiles}f · ${timingTag} · ${cleanTag}]`;
     lines.push(`  - ${r.name.padEnd(22)} ${statusTag.padEnd(9)} ${meta} debt(P0=${d.P0},P1=${d.P1},P2=${d.P2},P3=${d.P3})${r2d}`);
   }
   lines.push('\n  Tool Self-Diagnosis Signals (for code-ratchet iteration):');
