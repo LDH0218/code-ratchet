@@ -12,7 +12,13 @@ const TEST_INTEGRITY_EXT_SET = new Set([...JS_TS_EXTS, '.py', '.rs', '.go']);
 const RUST_TEST_START_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
 
 const JS_FOCUSED_RE = /\b(?:test|it|describe|suite)\s*\.\s*only\b/;
+const JS_CONST_SKIP_RE =
+  /\b(?:test|it|describe|suite)\s*\.\s*(?:skipIf\s*\(\s*(?:true|1|!\s*false|!\s*0)\s*\)|runIf\s*\(\s*(?:false|0|!\s*true|!\s*1|null|undefined)\s*\))/;
 const JS_DISABLED_RE = /\b(?:(?:test|it|describe|suite)\s*\.\s*(?:skip|todo)\b|(?:xtest|xit|xdescribe)\b)/;
+const PY_CONST_SKIP_RE = new RegExp(
+  '^\\s*@(?:pytest\\.mark\\.skipif|unittest\\.skipIf)\\s*\\(\\s*(?:True|1|not\\s+False|not\\s+0)\\s*(?:,|\\))' +
+    '|^\\s*@unittest\\.skipUnless\\s*\\(\\s*(?:False|0|None|not\\s+True|not\\s+1)\\s*(?:,|\\))'
+);
 const PY_DISABLED_RE = /(?:^\s*@(?:pytest\.mark\.(?:skip|skipif|xfail)|unittest\.skip)\b|\b(?:pytest\.skip|self\.skipTest)\s*\()/;
 const RUST_DISABLED_RE = /#\[ignore(?:\s*=|\s*\])/;
 const GO_DISABLED_RE = /\bt\.Skip(?:f|Now)?\s*\(/;
@@ -92,13 +98,25 @@ function isIgnoredLine(directives, lineNum) {
 function detectDisabledOnLine(line, ext) {
   if (JS_TS_EXT_SET.has(ext)) {
     if (JS_FOCUSED_RE.test(line)) return { category: 'focused', kind: 'focused-test' };
+    if (JS_CONST_SKIP_RE.test(line)) return { category: 'const-skip', kind: 'constant-skip' };
     if (JS_DISABLED_RE.test(line)) return { category: 'disabled', kind: 'disabled-test' };
     return null;
   }
-  if (ext === '.py' && PY_DISABLED_RE.test(line)) return { category: 'disabled', kind: 'disabled-test' };
+  if (ext === '.py') {
+    if (PY_CONST_SKIP_RE.test(line)) return { category: 'const-skip', kind: 'constant-skip' };
+    if (PY_DISABLED_RE.test(line)) return { category: 'disabled', kind: 'disabled-test' };
+    return null;
+  }
   if (ext === '.rs' && RUST_DISABLED_RE.test(line)) return { category: 'disabled', kind: 'disabled-test' };
   if (ext === '.go' && GO_DISABLED_RE.test(line)) return { category: 'disabled', kind: 'disabled-test' };
   return null;
+}
+
+export function formatTestSkipAction(file) {
+  if (JS_TS_EXT_SET.has(path.extname(file))) {
+    return 'fix and re-enable skipped test(s) (or use dynamic it.runIf(cond)/it.skipIf(!cond) for real env gates)';
+  }
+  return 'fix and re-enable skipped test(s)';
 }
 
 function detectTautologyOnLine(line, ext) {
@@ -237,7 +255,7 @@ export function scanTestIntegrityInFile(content, ext, precomputedDirectives, pre
       if (mode !== 'off') {
         hits.push({ line: lineNum, ...dis, detail: rawLines[i].trim().slice(0, 72) });
       }
-      if (dis.category === 'disabled') continue;
+      if (dis.category === 'disabled' || dis.category === 'const-skip') continue;
     }
 
     if (tiCfg.tautology !== 'off' && detectTautologyOnLine(code, ext)) {
@@ -305,10 +323,11 @@ export function evaluateTestIntegrity(m, config, scopeSet, errors, tightenHints)
     const allowed = tiCfg.baseline[file] ?? 0;
     if (disabled.length > allowed && tiCfg.disabledMode === 'error') {
       const ex = disabled.slice(0, 3).map(h => `L${h.line} ${h.detail}`).join('; ');
-      errors.push(
-        `[test-integrity] ${file}: ${disabled.length} skipped test(s) > baseline ${allowed} (${ex}) — ` +
-          "FIX: fix failing test instead of skipping (or run 'code-ratchet approve' if user-approved)"
-      );
+      const fix = JS_TS_EXT_SET.has(path.extname(file))
+        ? "FIX: fix failing test and remove skip (for real env/binary gates use dynamic 'it.runIf(cond)' / 'it.skipIf(!cond)', " +
+          "never constant true/false; or run 'code-ratchet approve' if user-approved)"
+        : "FIX: fix failing test instead of skipping (or run 'code-ratchet approve' if user-approved)";
+      errors.push(`[test-integrity] ${file}: ${disabled.length} skipped test(s) > baseline ${allowed} (${ex}) — ${fix}`);
     } else if (disabled.length < allowed) {
       tightenHints.push(`test-integrity · ${file} reduced to ${disabled.length} skip(s) (baseline ${allowed})`);
     }
@@ -316,6 +335,11 @@ export function evaluateTestIntegrity(m, config, scopeSet, errors, tightenHints)
     for (const h of hits) {
       if (h.category === 'focused') {
         errors.push(`[test-integrity] ${file}:${h.line} focused test '${h.detail}' — FIX: remove .only before finishing`);
+      } else if (h.category === 'const-skip') {
+        errors.push(
+          `[test-integrity] ${file}:${h.line} constant-disabled test '${h.detail}' — ` +
+            'FIX: remove constant skip condition; fix the test or gate on a real runtime/env check'
+        );
       } else if (h.category === 'tautology' && tiCfg.tautology === 'error') {
         errors.push(`[test-integrity] ${file}:${h.line} tautological assertion '${h.detail}' — FIX: assert real behavior`);
       } else if (h.category === 'empty' && tiCfg.emptyTest === 'error') {
@@ -362,7 +386,8 @@ export function evaluateTestIntegrityDelta({ hits, oldHits = [], baselineCount =
   if (newHard.length > oldHard.length) {
     const preview = newHard.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
     denyErrors.push(
-      `[pre-edit:test-integrity] ${rel}: ${preview} — write real assertions instead of empty/tautological/focused tests`
+      `[pre-edit:test-integrity] ${rel}: ${preview} — ` +
+        'write real active assertions instead of empty/tautological/focused/constant-skipped tests'
     );
   }
   const newDisabled = hits.filter(h => h.category === 'disabled');
@@ -370,9 +395,12 @@ export function evaluateTestIntegrityDelta({ hits, oldHits = [], baselineCount =
   const allowed = Math.max(baselineCount, oldDisabled.length);
   if (newDisabled.length > allowed && tiCfg.disabledMode === 'error') {
     const preview = newDisabled.slice(0, 3).map(h => `L${h.line} ${h.detail}`).join('; ');
+    const envHint = JS_TS_EXT_SET.has(path.extname(rel))
+      ? "for real env/binary gates use dynamic 'it.runIf(cond)' / 'it.skipIf(!cond)' (no constant true/false); "
+      : '';
     askReasons.push(
       `[pre-edit:test-integrity] ${rel}: adding skipped/disabled test(s) (${preview}) — ` +
-        "confirm human approval (or fix failing test instead; run 'code-ratchet approve' if approved)"
+        `confirm human approval (${envHint}or fix failing test; run 'code-ratchet approve' if approved)`
     );
   }
 }

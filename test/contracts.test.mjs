@@ -3024,7 +3024,23 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
       "test.skip('active js test', () => { expect(add(1, 2)).toBe(3); });"
     );
     assert.equal(skipAsk.decision, 'ask');
-    assert.match(skipAsk.reason, /\[pre-edit:test-integrity\] tests\/calc\.test\.ts/);
+    assert.match(skipAsk.reason, /\[pre-edit:test-integrity\] tests\/calc\.test\.ts.*it\.runIf\(cond\)/);
+
+    // Ternary `cond ? it : it.skip` stays caught (not relaxed), while dynamic it.runIf/it.skipIf is allowed
+    const ternarySkipAsk = runPreEdit(
+      'tests/calc.test.ts',
+      "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });",
+      "const run = Boolean(process.env.HAS_PY) ? test : test.skip;\nrun('env test', () => { expect(add(1, 2)).toBe(3); });"
+    );
+    assert.equal(ternarySkipAsk.decision, 'ask');
+    assert.match(ternarySkipAsk.reason, /it\.runIf\(cond\)/);
+
+    const dynamicRunIfAllow = runPreEdit(
+      'tests/calc.test.ts',
+      "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });",
+      "const itFull = test.skipIf(!process.env.FULL);\nconst run = test.runIf(Boolean(process.env.HAS_PY));\nrun('env test', () => { expect(add(1, 2)).toBe(3); });\nvoid itFull;"
+    );
+    assert.equal(dynamicRunIfAllow.decision, 'allow');
 
     const rustIgnoreAsk = runPreEdit(
       'src/lib.rs',
@@ -3035,8 +3051,14 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
 
     for (const [rel, target, repl] of [
       ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "it.only('focused', () => { expect(1).toBe(2); });"],
+      ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "it.skipIf(true)('const skip', () => { expect(1).toBe(2); });"],
+      ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "test.runIf(false)('const runIf', () => { expect(1).toBe(2); });"],
+      ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "describe.skipIf(!0)('const bang0', () => { expect(1).toBe(2); });"],
       ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "test('taut', () => { expect(true).toBe(true); });"],
       ['tests/calc.test.ts', "test('active js test', () => { expect(add(1, 2) + fixtureText.length * 0).toBe(3); });", "test('empty', () => {});"],
+      ['tests/test_calc.py', 'def test_active():\n    assert 2 + 2 == 4', '@pytest.mark.skipif(True, reason="lazy")\ndef test_active():\n    assert 2 + 2 == 4'],
+      ['tests/test_calc.py', 'def test_active():\n    assert 2 + 2 == 4', '@unittest.skipIf(True, "lazy")\ndef test_active():\n    assert 2 + 2 == 4'],
+      ['tests/test_calc.py', 'def test_active():\n    assert 2 + 2 == 4', '@unittest.skipUnless(False, "lazy")\ndef test_active():\n    assert 2 + 2 == 4'],
       ['tests/test_calc.py', '    assert 2 + 2 == 4', '    assert True'],
       ['tests/test_calc.py', 'def test_active():\n    assert 2 + 2 == 4', 'def test_active():\n    pass'],
       ['src/lib.rs', '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }', '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }\n    #[test]\n    fn bad_rs() { assert_eq!(1, 1); }'],
@@ -3067,15 +3089,20 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
     );
     assert.equal(JSON.parse(codexPatchDeny.stdout).hookSpecificOutput.permissionDecision, 'deny');
 
-    // 3. Stop hook blocks new skip / tautology / empty test on disk, while table-driven test & helper-only test stay allowed
+    // 3. Stop hook blocks new skip / constant-skip / tautology / empty test on disk, while table-driven test & helper-only test stay allowed
     const origTs = fs.readFileSync(path.join(repo, 'tests', 'calc.test.ts'), 'utf8');
-    fs.writeFileSync(path.join(repo, 'tests', 'calc.test.ts'), `${origTs}\ntest.skip('sneaky', () => { expect(1).toBe(1); });\n`);
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'calc.test.ts'),
+      `${origTs}\ntest.skip('sneaky', () => { expect(1).toBe(1); });\nit.skipIf(true)('bypass', () => { expect(add(1, 2)).toBe(3); });\n`
+    );
     const stopBlocked = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude', disableAutoEvolve: true }
     );
-    assert.equal(JSON.parse(stopBlocked.stdout).decision, 'block');
-    assert.match(JSON.parse(stopBlocked.stdout).reason, /\[test-integrity\] tests\/calc\.test\.ts/);
+    const stopBlockedJson = JSON.parse(stopBlocked.stdout);
+    assert.equal(stopBlockedJson.decision, 'block');
+    assert.match(stopBlockedJson.reason, /\[test-integrity\] tests\/calc\.test\.ts.*it\.runIf\(cond\)/);
+    assert.match(stopBlockedJson.reason, /constant-disabled test/);
 
     // Refactoring to table-driven test (and cleaning legacy skip) passes & auto-tightens baseline 1 -> 0
     fs.writeFileSync(

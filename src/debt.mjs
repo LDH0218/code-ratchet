@@ -7,7 +7,7 @@ import { resolveFragmentationConfig } from './fragmentation.mjs';
 import { formatHardcodingSpreadGuidance, resolveHardcodingConfig } from './hardcoding.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
-import { resolveTestIntegrityConfig } from './test-integrity.mjs';
+import { formatTestSkipAction, resolveTestIntegrityConfig } from './test-integrity.mjs';
 import { resolveThinShimConfig } from './thin-shim.mjs';
 
 const STYLESHEET_EXTS = new Set(['.css', '.scss', '.sass', '.less']);
@@ -192,7 +192,7 @@ function collectP0TestIntegrity(config, m, items) {
       line: hits[0]?.line ?? null,
       current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
       examples: hits.slice(0, 3).map(h => `L${h.line} ${h.detail}`),
-      action: 'fix and re-enable skipped test(s)',
+      action: formatTestSkipAction(file),
     });
   }
   if (tiCfg.disabledMode !== 'warn') return;
@@ -205,7 +205,7 @@ function collectP0TestIntegrity(config, m, items) {
       line: disabled[0]?.line ?? null,
       current: disabled.length, baseline, cap: 0, reducible: disabled.length - baseline, stale: false,
       examples: disabled.slice(0, 3).map(h => `L${h.line} ${h.detail}`),
-      action: 'fix and re-enable skipped test(s)',
+      action: formatTestSkipAction(file),
     });
   }
 }
