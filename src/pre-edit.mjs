@@ -345,7 +345,16 @@ function checkAddedTextHygiene(target, addedLines, config, denyErrors, askReason
 
 function checkSingleOperation(op, root, config, denyErrors, askReasons) {
   const rel = relPath(root, op.absPath);
-  if (rel.startsWith('..') || rel === CONFIG_NAME) return;
+  if (rel.startsWith('..')) return;
+  if (rel === CONFIG_NAME) {
+    if (config.antiGaming?.enabled !== false) {
+      askReasons.push(
+        `[pre-edit:anti-gaming] ${CONFIG_NAME}: direct edit to ratchet config — ` +
+          "confirm human approval (use 'code-ratchet check' or 'code-ratchet approve' instead of hand-editing baselines)"
+      );
+    }
+    return;
+  }
 
   if (Array.isArray(config.protectedPaths) && config.protectedPaths.some(p => matchesPathPattern(rel, p))) {
     denyErrors.push(

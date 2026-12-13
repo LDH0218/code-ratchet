@@ -37,6 +37,7 @@ import { analyzeDebt } from '../src/debt.mjs';
 import { formatDebtReport } from '../src/debt-format.mjs';
 import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
 import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+import { scanFileLex, scanLinesLex, stripCodeByLine, stripCommentsByLine } from '../src/lexer.mjs';
 import { readKnownRepos, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
@@ -2621,12 +2622,12 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     });
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
 
-    // 1. test-only-export stays in P3 Review (not P0 zero-risk) and template ${...} refs are accurately preserved
+    // 1. test-only-export stays in P3 Review (not P0 zero-risk), >5 warnings roll up cleanly, and template ${...} refs are accurately preserved
     const warnCheck = runCheck(repo, { readonly: true });
     assert.equal(warnCheck.ok, true);
-    assert.ok(warnCheck.warnings.some(w => /\[yellow-zone\] \[test-only-export\] src\/prod\.ts:.*'testOnlyCompatFn'/.test(w)));
-    assert.ok(warnCheck.warnings.some(w => /\[yellow-zone\] \[test-only-export\] src\/prod\.ts:.*'internalTestedFn'.*used locally/.test(w)));
-    assert.ok(warnCheck.warnings.some(w => /\[yellow-zone\] \[test-only-export\] src\/prod\.ts:.*'TEMPLATE_LOCAL_NOTE'.*used locally/.test(w)));
+    const testOnlyWarns = warnCheck.warnings.filter(w => w.includes('[test-only-export]'));
+    assert.equal(testOnlyWarns.length, 1);
+    assert.match(testOnlyWarns[0], /\[yellow-zone\] \[test-only-export\] 15 export\(s\) have 0 non-test references \(13 no-prod-ref, 2 internal-tested;.*src\/prod\.ts::testOnlyCompatFn/);
     assert.ok(!warnCheck.warnings.some(w => w.includes('prodUsedFn') || w.includes('TEMPLATE_PROD_NOTE')));
     const debt = analyzeDebt(repo);
     assert.ok(!debt.tiers.P0.items.some(i => i.kind === 'test-only-export'));
@@ -3749,6 +3750,115 @@ test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcodin
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 4;\n");
     assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('Contract 27: .ratchet.json PreToolUse anti-gaming ask, test-only-export warning rollup, and unified single-pass lexer parity', () => {
+  // 1. Unified single-pass scanFileLex must match standalone channels across comments, URLs, and template ${...} interpolations
+  const tricky = [
+    "const url = 'https://api.example.com/v1'; // trailing /Users/alice/comment",
+    '/* block comment with http://localhost:3000 */ const msg = `hi ${localRef} from "ok"`;',
+    'export function demo() { return url + msg; }',
+  ].join('\n');
+  const unified = scanFileLex(tricky, '.ts');
+  assert.deepEqual(unified.codeLines, stripCodeByLine(tricky, '.ts'));
+  assert.deepEqual(unified.commentLines, scanLinesLex(tricky, { includeHtml: true, ext: '.ts' }).commentLines);
+  assert.deepEqual(unified.codeWithStringsLines, stripCommentsByLine(tricky, '.ts'));
+  assert.deepEqual(unified.refCodeLines, stripCodeByLine(tricky, '.ts', { keepTemplateInterpolation: true }));
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c27-'));
+  try {
+    const repo = path.join(sandbox, 'app');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    // Create 7 test-only exports (4 no-prod-ref + 3 internal-tested) to verify warning rollup (>5 -> 1 summary line)
+    fs.writeFileSync(
+      path.join(repo, 'src', 'api.ts'),
+      [
+        'export const A1 = 1;',
+        'export const A2 = 2;',
+        'export const A3 = 3;',
+        'export const A4 = 4;',
+        'export function internal1() { return 1; }',
+        'export function internal2() { return 2; }',
+        'export function internal3() { return 3; }',
+        'export function publicEntry() { return internal1() + internal2() + internal3(); }',
+        '',
+      ].join('\n')
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "import { publicEntry } from './api';\nconsole.log(publicEntry());\n");
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'api.test.ts'),
+      "import { A1, A2, A3, A4, internal1, internal2, internal3 } from '../src/api';\nvoid [A1, A2, A3, A4, internal1(), internal2(), internal3()];\n"
+    );
+    initConfig(repo);
+
+    // 2. Direct AI edit to .ratchet.json triggers PreToolUse human approval 'ask' (and respects antiGaming.enabled = false)
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const agAsk = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: cfgPath, Target: '"mode": "error"', Replacement: '"mode": "off"' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(agAsk.decision, 'ask', `expected ask on direct .ratchet.json edit, got ${JSON.stringify(agAsk)}`);
+    assert.match(agAsk.reason, /\[pre-edit:anti-gaming\] \.ratchet\.json/);
+
+    const claudeAsk = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Edit',
+          tool_input: { file_path: cfgPath, old_string: '"mode": "error"', new_string: '"mode": "off"' },
+        }),
+        { harness: 'claude' }
+      ).stdout
+    );
+    assert.equal(claudeAsk.hookSpecificOutput.permissionDecision, 'ask');
+
+    // 3. >5 test-only-export warnings collapse to 1 compact summary line while P3 debt preserves all 7 items
+    const chk = runCheck(repo);
+    assert.equal(chk.ok, true);
+    const testOnlyWarns = chk.warnings.filter(w => w.includes('[test-only-export]'));
+    assert.equal(testOnlyWarns.length, 1, `expected 1 rolled-up summary warning, got ${testOnlyWarns.length}: ${testOnlyWarns.join('\n')}`);
+    assert.match(testOnlyWarns[0], /7 export\(s\).*4 no-prod-ref.*3 internal-tested.*status --debt/);
+
+    const debt = analyzeDebt(repo);
+    assert.equal(debt.tiers.P3.items.filter(i => i.kind === 'test-only-export').length, 7);
+
+    // <=5 unbaselined test-only exports still render individually with inline remediation
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.deadExports.baseline = { 'src/api.ts': ['A2', 'A3', 'A4', 'internal2', 'internal3'] };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const inlineChk = runCheck(repo, { readonly: true });
+    const inlineWarns = inlineChk.warnings.filter(w => w.includes('[test-only-export]'));
+    assert.equal(inlineWarns.length, 2);
+    assert.ok(inlineWarns.some(w => /src\/api\.ts:.*'A1'.*referenced only in tests\/api\.test\.ts/.test(w)));
+    assert.ok(inlineWarns.some(w => /src\/api\.ts:.*'internal1'.*used locally & tested in tests\/api\.test\.ts/.test(w)));
+
+    // antiGaming.enabled = false disables the .ratchet.json ask gate
+    cfg.antiGaming = { enabled: false };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const optOut = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: cfgPath, Target: '"mode": "error"', Replacement: '"mode": "off"' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(optOut.decision, 'allow');
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

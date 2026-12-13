@@ -14,7 +14,7 @@ import {
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
 import { evaluateFragmentation, measureFragmentation } from './fragmentation.mjs';
 import { evaluateHardcoding, measureHardcoding } from './hardcoding.mjs';
-import { stripCodeByLine } from './lexer.mjs';
+import { scanFileLex } from './lexer.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { reconcileBudgets } from './reconcile.mjs';
 import {
@@ -202,9 +202,19 @@ function measureFileMetrics(file, root, config, state) {
   }
   if (!state.fnEnabled && !state.complexityEnabled) return;
   const ext = path.extname(key);
-  const strippedLines = stripCodeByLine(content, ext);
+  const lex = scanFileLex(content, ext);
+  const strippedLines = lex.codeLines;
   const fns = scanFunctions(content, ext, directives, strippedLines);
-  state.lexCache?.set(key, { content, directives, strippedLines, strippedText: strippedLines.join('\n'), fns });
+  state.lexCache?.set(key, {
+    content,
+    directives,
+    lex,
+    strippedLines,
+    strippedText: strippedLines.join('\n'),
+    refText: lex.refCodeLines.join('\n'),
+    codeWithStringsLines: lex.codeWithStringsLines,
+    fns,
+  });
   state.fnsByFile[key] = fns;
   const fileCtx = {
     key, ext, directives, strippedLines,

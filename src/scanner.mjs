@@ -146,13 +146,17 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   if (directives.ignoreFile) return [];
   const re = new RegExp(rule.pattern, rule.flags ?? 'g');
   const stopRe = rule.stopAtPattern ? new RegExp(rule.stopAtPattern) : null;
-  const hits = [];
-  const lines = content.split('\n');
-  let stripped = precomputedStripped ?? null;
-  let commentMarked = null;
   const skipProse = rule.id === 'long-line';
   const isEmptyCatch = rule.id === 'ts-empty-catch';
   const codeOnly = Boolean(rule.codeOnly || CODE_ONLY_PATTERN_IDS.has(rule.id));
+  let stripped = precomputedStripped ?? null;
+  if (!stopRe && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
+    const quickRe = new RegExp(rule.pattern, (rule.flags ?? 'g').replace(/g/g, ''));
+    if (!quickRe.test(content)) return [];
+  }
+  const hits = [];
+  const lines = content.split('\n');
+  let commentMarked = null;
   if (codeOnly) stripped ??= stripCodeByLine(content, ext);
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];

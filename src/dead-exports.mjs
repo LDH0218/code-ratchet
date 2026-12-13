@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { stripCodeByLine } from './lexer.mjs';
+import { scanFileLex, stripCodeByLine } from './lexer.mjs';
 import { JS_TS_EXTS, isTestFilePath, matchesPathPattern } from './rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
 
@@ -291,6 +291,7 @@ function markExternalHit(sym, rel, candidateByName, unresolved, testRefByKey = n
     if (ownerRel !== rel) owners.delete(ownerRel);
   }
   if (owners.size > 0) return false;
+  candidateByName.delete(sym);
   unresolved.delete(sym);
   return true;
 }
@@ -327,9 +328,11 @@ function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn,
     const rel = relPathFn(root, file);
     const cached = lexCache.get(rel);
     const strippedText = getRefStrippedText(file, rel, cached);
+    const tokens = strippedText.match(/[A-Za-z_$][\w$]*/g);
+    if (!tokens) continue;
     const seenInFile = new Set();
-    for (const m of strippedText.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
-      const sym = m[0];
+    for (let i = 0; i < tokens.length; i++) {
+      const sym = tokens[i];
       if (!unresolved.has(sym) || seenInFile.has(sym)) continue;
       seenInFile.add(sym);
       markExternalHit(sym, rel, candidateByName, unresolved, testRefByKey);
@@ -344,7 +347,14 @@ function getRefStrippedText(file, rel, cached, rawContent = null) {
   if (!content.includes('${') && cached?.strippedText !== undefined) {
     refText = cached.strippedText;
   } else {
-    refText = stripCodeByLine(content, path.extname(rel), { keepTemplateInterpolation: true }).join('\n');
+    const lex = scanFileLex(content, path.extname(rel));
+    refText = lex.refCodeLines.join('\n');
+    if (cached && !cached.lex) {
+      cached.lex = lex;
+      cached.strippedLines ??= lex.codeLines;
+      cached.strippedText ??= lex.codeLines.join('\n');
+      cached.codeWithStringsLines ??= lex.codeWithStringsLines;
+    }
   }
   if (cached) cached.refText = refText;
   return refText;
@@ -353,16 +363,31 @@ function getRefStrippedText(file, rel, cached, rawContent = null) {
 function getFileLexEntry(file, rel, lexCache) {
   let entry = lexCache.get(rel);
   if (entry) {
-    if (entry.refText === undefined) entry.refText = getRefStrippedText(file, rel, entry, entry.content);
+    if (!entry.directives) entry.directives = parseFileDirectives(entry.content);
+    if (!entry.lex) {
+      const lex = scanFileLex(entry.content, path.extname(rel));
+      entry.lex = lex;
+      entry.strippedLines ??= lex.codeLines;
+      entry.strippedText ??= lex.codeLines.join('\n');
+      entry.refText ??= lex.refCodeLines.join('\n');
+      entry.codeWithStringsLines ??= lex.codeWithStringsLines;
+    } else if (entry.refText === undefined) {
+      entry.refText = getRefStrippedText(file, rel, entry, entry.content);
+    }
     return entry;
   }
   const content = fs.readFileSync(file, 'utf8');
   const directives = parseFileDirectives(content);
-  const strippedLines = stripCodeByLine(content, path.extname(rel));
-  const refText = content.includes('${')
-    ? stripCodeByLine(content, path.extname(rel), { keepTemplateInterpolation: true }).join('\n')
-    : strippedLines.join('\n');
-  entry = { content, directives, strippedLines, strippedText: strippedLines.join('\n'), refText };
+  const lex = scanFileLex(content, path.extname(rel));
+  entry = {
+    content,
+    directives,
+    lex,
+    strippedLines: lex.codeLines,
+    strippedText: lex.codeLines.join('\n'),
+    refText: lex.refCodeLines.join('\n'),
+    codeWithStringsLines: lex.codeWithStringsLines,
+  };
   lexCache.set(rel, entry);
   return entry;
 }
@@ -546,6 +571,29 @@ export function evaluateDeadExportsAndShims(m, config, deadExportFilterSet, erro
   }
 }
 
+const TEST_ONLY_WARN_INLINE_CAP = 5;
+
+function appendTestOnlyExportWarnings(m, deadBaseline, warnings) {
+  const items = (m.testOnlyExports ?? []).filter(item => !deadBaseline[item.file]?.includes(item.name));
+  if (items.length === 0) return;
+  if (items.length <= TEST_ONLY_WARN_INLINE_CAP) {
+    for (const item of items) {
+      const fix = item.localOnly
+        ? `(used locally & tested in ${item.testFile}) — FIX: prefer testing via public boundary and drop 'export', or keep if intentional`
+        : `(referenced only in ${item.testFile}) — FIX: verify if obsolete test-only export to remove, or unwired production API`;
+      warnings.push(`[yellow-zone] [test-only-export] ${item.file}:${item.line} '${item.name}' has 0 non-test references ${fix}`);
+    }
+    return;
+  }
+  const noProd = items.filter(i => !i.localOnly);
+  const internalCount = items.length - noProd.length;
+  const samples = [...noProd, ...items.filter(i => i.localOnly)].slice(0, 3).map(i => `${i.file}::${i.name}`).join(', ');
+  warnings.push(
+    `[yellow-zone] [test-only-export] ${items.length} export(s) have 0 non-test references (${noProd.length} no-prod-ref, ` +
+      `${internalCount} internal-tested; e.g. ${samples}) — run 'code-ratchet status --debt' to review P3`
+  );
+}
+
 export function formatDeadExportAndShimWarnings(m, config) {
   const warnings = [];
   for (const item of m.localOnlyExports ?? []) {
@@ -554,16 +602,7 @@ export function formatDeadExportAndShimWarnings(m, config) {
         "(used only locally) — FIX: drop 'export' to keep it private"
     );
   }
-  const deadBaseline = config.deadExports?.baseline ?? {};
-  for (const item of m.testOnlyExports ?? []) {
-    if (deadBaseline[item.file]?.includes(item.name)) continue;
-    const fix = item.localOnly
-      ? `(used locally & tested in ${item.testFile}) — FIX: prefer testing via public boundary and drop 'export', or keep if intentional`
-      : `(referenced only in ${item.testFile}) — FIX: verify if obsolete test-only export to remove, or unwired production API`;
-    warnings.push(
-      `[yellow-zone] [test-only-export] ${item.file}:${item.line} '${item.name}' has 0 non-test references ${fix}`
-    );
-  }
+  appendTestOnlyExportWarnings(m, config.deadExports?.baseline ?? {}, warnings);
   const shimCfg = resolveThinShimConfig(config.thinShim);
   if (shimCfg.mode === 'warn') {
     const baseline = shimCfg.baseline;

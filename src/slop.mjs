@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { scanLinesLex } from './lexer.mjs';
+import { scanFileLex, scanLinesLex } from './lexer.mjs';
 import { JS_TS_EXTS, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from './rules.mjs';
 import { resolveGitDir } from './stats.mjs';
 
@@ -240,12 +240,27 @@ function getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn) {
   if (!entry) {
     const content = fs.readFileSync(file, 'utf8');
     const directives = parseFileDirectives(content);
-    const lex = scanLinesLex(content, { includeHtml: true, ext });
-    entry = { content, directives, strippedLines: lex.codeLines, strippedText: lex.codeLines.join('\n'), lex };
+    const lex = scanFileLex(content, ext);
+    entry = {
+      content,
+      directives,
+      lex,
+      strippedLines: lex.codeLines,
+      strippedText: lex.codeLines.join('\n'),
+      refText: lex.refCodeLines.join('\n'),
+      codeWithStringsLines: lex.codeWithStringsLines,
+    };
     cache.set(rel, entry);
   }
   if (!entry.directives) entry.directives = parseFileDirectives(entry.content);
-  if (!entry.lex) entry.lex = scanLinesLex(entry.content, { includeHtml: true, ext });
+  if (!entry.lex) {
+    const lex = scanFileLex(entry.content, ext);
+    entry.lex = lex;
+    entry.strippedLines ??= lex.codeLines;
+    entry.strippedText ??= lex.codeLines.join('\n');
+    entry.refText ??= lex.refCodeLines.join('\n');
+    entry.codeWithStringsLines ??= lex.codeWithStringsLines;
+  }
   if (!entry.strippedLines) {
     entry.strippedLines = entry.lex.codeLines;
     entry.strippedText = entry.strippedLines.join('\n');

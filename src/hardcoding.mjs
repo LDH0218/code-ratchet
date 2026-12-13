@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getHeadRatchetConfig, resolveBoyScoutConfig } from './boy-scout.mjs';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { stripCommentsByLine } from './lexer.mjs';
+import { scanFileLex, stripCommentsByLine } from './lexer.mjs';
 import {
   DEFAULT_SIZE_EXCLUDES, JS_TS_EXTS, isInRoots, isSizeExemptPath, isTestFilePath, matchesPathPattern,
 } from './rules.mjs';
@@ -241,7 +241,7 @@ function scanHardcodingInFile(content, ext, precomputedDirectives, options = {})
   if (directives.ignoreFile) return { singleHits: [], spreadRefs: new Map(), family };
 
   const rawLines = content.split('\n');
-  const codeWithStrings = stripCommentsByLine(rawLines, ext);
+  const codeWithStrings = options.codeWithStringsLines ?? stripCommentsByLine(rawLines, ext);
   const singleHits = [];
   const spreadRefs = new Map();
 
@@ -252,9 +252,13 @@ function scanHardcodingInFile(content, ext, precomputedDirectives, options = {})
     const line = codeWithStrings[i] ?? '';
     if (!line.trim() || IMPORT_LINE_RE.test(line)) continue;
 
-    detectEnvFallbacksOnLine(line, ext, lineNum, rel, hcCfg, singleHits);
-    collectEnvReadsOnLine(line, ext, lineNum, rel, hcCfg.ignore, spreadRefs);
-    inspectLineLiterals(line, lineNum, rel, hcCfg, singleHits, spreadRefs);
+    if (line.includes('env') || line.includes('os.')) {
+      detectEnvFallbacksOnLine(line, ext, lineNum, rel, hcCfg, singleHits);
+      collectEnvReadsOnLine(line, ext, lineNum, rel, hcCfg.ignore, spreadRefs);
+    }
+    if (line.includes("'") || line.includes('"') || line.includes('`')) {
+      inspectLineLiterals(line, lineNum, rel, hcCfg, singleHits, spreadRefs);
+    }
   }
   return { singleHits, spreadRefs, family };
 }
@@ -263,12 +267,23 @@ function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache) {
   let entry = lexCache?.get(rel);
   if (!entry) {
     const content = fs.readFileSync(file, 'utf8');
-    entry = { content, directives: parseFileDirectives(content) };
+    const lex = scanFileLex(content, ext);
+    entry = {
+      content,
+      directives: parseFileDirectives(content),
+      lex,
+      strippedLines: lex.codeLines,
+      strippedText: lex.codeLines.join('\n'),
+      refText: lex.refCodeLines.join('\n'),
+      codeWithStringsLines: lex.codeWithStringsLines,
+    };
     lexCache?.set(rel, entry);
   }
   if (!entry.directives) entry.directives = parseFileDirectives(entry.content);
   if (!entry.hardcoding) {
-    entry.hardcoding = scanHardcodingInFile(entry.content, ext, entry.directives, { config: hcCfg, rel });
+    entry.hardcoding = scanHardcodingInFile(entry.content, ext, entry.directives, {
+      config: hcCfg, rel, codeWithStringsLines: entry.codeWithStringsLines ?? entry.lex?.codeWithStringsLines,
+    });
   }
   return entry.hardcoding;
 }
