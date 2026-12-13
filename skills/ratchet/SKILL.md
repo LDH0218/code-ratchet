@@ -19,7 +19,7 @@ Locate the zero-dependency runner in this order (fast & offline-ready):
 
 ## Active `/ratchet` Workflow (Hard Cutover & ROI Debt Clearing)
 
-Passive hooks guard daily edits automatically (`PreToolUse` blocks oversized additions, projected regressions, and `boyScout` step-down regressions before disk write; `Stop Hook` blocks regressions on modified files). When the user actively invokes `/ratchet`:
+Passive hooks guard daily edits automatically (`PreToolUse` blocks oversized additions, projected regressions, and `boyScout` step-down regressions—including legacy `hardcoding` files—before disk write; `Stop Hook` blocks regressions and unreduced legacy `hardcoding` debt on modified files). When the user actively invokes `/ratchet`:
 
 **Cleanup Discipline**: Act strictly in subtraction/hardening mode — do **not** sneak in new product features during cleanup, and remove any one-off scratch scripts/reports before finishing.
 

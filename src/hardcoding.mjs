@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getHeadRatchetConfig, resolveBoyScoutConfig } from './boy-scout.mjs';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { stripCommentsByLine } from './lexer.mjs';
 import {
@@ -73,31 +74,18 @@ function escapeRegExp(str) {
 
 export function resolveHardcodingConfig(raw) {
   const defaults = {
-    mode: 'off',
-    userPath: true,
-    localhost: true,
-    envFallback: true,
-    minEnvFiles: DEFAULT_MIN_ENV_FILES,
-    minLiteralFiles: DEFAULT_MIN_LITERAL_FILES,
-    exclude: [],
-    ignore: [],
-    baseline: { files: {}, spread: {} },
+    mode: 'off', userPath: true, localhost: true, envFallback: true,
+    minEnvFiles: DEFAULT_MIN_ENV_FILES, minLiteralFiles: DEFAULT_MIN_LITERAL_FILES,
+    exclude: [], ignore: [], baseline: { files: {}, spread: {} },
   };
   if (raw === undefined || raw === null) return defaults;
   if (typeof raw === 'string') return { ...defaults, mode: raw };
   return {
-    mode: raw.mode ?? 'error',
-    userPath: raw.userPath !== false,
-    localhost: raw.localhost !== false,
-    envFallback: raw.envFallback !== false,
-    minEnvFiles: raw.minEnvFiles ?? DEFAULT_MIN_ENV_FILES,
-    minLiteralFiles: raw.minLiteralFiles ?? DEFAULT_MIN_LITERAL_FILES,
-    exclude: raw.exclude ?? [],
-    ignore: raw.ignore ?? [],
-    baseline: {
-      files: raw.baseline?.files ?? {},
-      spread: raw.baseline?.spread ?? {},
-    },
+    mode: raw.mode ?? 'error', userPath: raw.userPath !== false,
+    localhost: raw.localhost !== false, envFallback: raw.envFallback !== false,
+    minEnvFiles: raw.minEnvFiles ?? DEFAULT_MIN_ENV_FILES, minLiteralFiles: raw.minLiteralFiles ?? DEFAULT_MIN_LITERAL_FILES,
+    exclude: raw.exclude ?? [], ignore: raw.ignore ?? [],
+    baseline: { files: raw.baseline?.files ?? {}, spread: raw.baseline?.spread ?? {} },
   };
 }
 
@@ -117,27 +105,11 @@ function isIgnoredKey(key, rel, ignoreList) {
 }
 
 function isIgnoredLine(directives, lineNum) {
-  return (
-    isLineIgnoredByDirective(directives, lineNum, 'hardcoding') ||
-    isLineIgnoredByDirective(directives, lineNum - 1, 'hardcoding')
-  );
+  return isLineIgnoredByDirective(directives, lineNum, 'hardcoding') || isLineIgnoredByDirective(directives, lineNum - 1, 'hardcoding');
 }
 
 function unescapeSimple(raw) {
-  let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch === '\\' && i + 1 < raw.length) {
-      const next = raw[i + 1];
-      if (next === '\\' || next === "'" || next === '"' || next === '`') {
-        out += next;
-        i++;
-        continue;
-      }
-    }
-    out += ch;
-  }
-  return out;
+  return raw.replace(/\\([\\'"`])/g, '$1');
 }
 
 function extractLineStringLiterals(line) {
@@ -148,15 +120,9 @@ function extractLineStringLiterals(line) {
     let end = -1;
     let hasInterpolation = false;
     for (let j = i + 1; j < line.length; j++) {
-      if (line[j] === '\\') {
-        j++;
-        continue;
-      }
+      if (line[j] === '\\') { j++; continue; }
       if (ch === '`' && line[j] === '$' && line[j + 1] === '{') hasInterpolation = true;
-      if (line[j] === ch) {
-        end = j;
-        break;
-      }
+      if (line[j] === ch) { end = j; break; }
     }
     if (end === -1) continue;
     out.push({ value: unescapeSimple(line.slice(i + 1, end)), quote: ch, start: i, end, hasInterpolation });
@@ -245,28 +211,18 @@ function detectRegexEnvFallbacks(re, line, seenKeys, hits, ctx) {
 function detectEnvFallbacksOnLine(line, ext, lineNum, rel, hcCfg, hits) {
   if (!hcCfg.envFallback) return;
   const seenKeys = new Set();
-  if (JS_FAMILY_EXTS.has(ext)) {
-    detectJsEnvFallbacks(line, seenKeys, hits, lineNum, rel, hcCfg.ignore);
-    return;
-  }
+  if (JS_FAMILY_EXTS.has(ext)) return detectJsEnvFallbacks(line, seenKeys, hits, lineNum, rel, hcCfg.ignore);
   if (ext === '.py') {
-    detectRegexEnvFallbacks(PY_ENV_FALLBACK_RE, line, seenKeys, hits, {
-      lineNum, rel, ignoreList: hcCfg.ignore, valueGroups: [2, 3, 4, 5, 6, 7],
-    });
+    detectRegexEnvFallbacks(PY_ENV_FALLBACK_RE, line, seenKeys, hits, { lineNum, rel, ignoreList: hcCfg.ignore, valueGroups: [2, 3, 4, 5, 6, 7] });
   } else if (ext === '.rs') {
-    detectRegexEnvFallbacks(RUST_ENV_FALLBACK_RE, line, seenKeys, hits, {
-      lineNum, rel, ignoreList: hcCfg.ignore, valueGroups: [2, 3],
-    });
+    detectRegexEnvFallbacks(RUST_ENV_FALLBACK_RE, line, seenKeys, hits, { lineNum, rel, ignoreList: hcCfg.ignore, valueGroups: [2, 3] });
   }
 }
 
+const ENV_READ_BY_EXT = { '.py': PY_ENV_READ_RE, '.rs': RUST_ENV_READ_RE, '.go': GO_ENV_READ_RE, '.swift': SWIFT_ENV_READ_RE };
+
 function collectEnvReadsOnLine(line, ext, lineNum, rel, ignoreList, spreadMap) {
-  const re = JS_FAMILY_EXTS.has(ext)
-    ? JS_ENV_ACCESS_RE
-    : ext === '.py' ? PY_ENV_READ_RE
-      : ext === '.rs' ? RUST_ENV_READ_RE
-        : ext === '.go' ? GO_ENV_READ_RE
-          : ext === '.swift' ? SWIFT_ENV_READ_RE : null;
+  const re = JS_FAMILY_EXTS.has(ext) ? JS_ENV_ACCESS_RE : ENV_READ_BY_EXT[ext];
   if (!re) return;
 
   re.lastIndex = 0;
@@ -344,15 +300,9 @@ function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache) {
 
 function addSpreadOccurrence(buckets, family, ref, rel) {
   let keyBucket = buckets.get(ref.key);
-  if (!keyBucket) {
-    keyBucket = { key: ref.key, kind: ref.kind, value: ref.value, byFamily: new Map() };
-    buckets.set(ref.key, keyBucket);
-  }
+  if (!keyBucket) buckets.set(ref.key, (keyBucket = { key: ref.key, kind: ref.kind, value: ref.value, byFamily: new Map() }));
   let famMap = keyBucket.byFamily.get(family);
-  if (!famMap) {
-    famMap = new Map();
-    keyBucket.byFamily.set(family, famMap);
-  }
+  if (!famMap) keyBucket.byFamily.set(family, (famMap = new Map()));
   if (!famMap.has(rel)) famMap.set(rel, ref.line);
 }
 
@@ -362,23 +312,22 @@ function buildSpreadSummary(buckets, hcCfg) {
   for (const [key, bucket] of buckets) {
     const minFiles = bucket.kind === 'env' ? hcCfg.minEnvFiles : hcCfg.minLiteralFiles;
     const violatingFiles = [];
+    const fileLines = {};
     let firstFile = null;
     let firstLine = null;
     for (const famMap of bucket.byFamily.values()) {
       if (famMap.size < minFiles) continue;
       for (const [file, line] of [...famMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
         violatingFiles.push(file);
-        if (firstFile === null) {
-          firstFile = file;
-          firstLine = line;
-        }
+        fileLines[file] = line;
+        if (firstFile === null) { firstFile = file; firstLine = line; }
       }
     }
     if (violatingFiles.length === 0) continue;
     currentHardcodingSpread[key] = violatingFiles.length;
     hardcodingSpreadDetails[key] = {
       key, kind: bucket.kind, value: bucket.value, count: violatingFiles.length,
-      minFiles, files: violatingFiles, firstFile, firstLine,
+      minFiles, files: violatingFiles, fileLines, firstFile, firstLine,
     };
   }
   return { currentHardcodingSpread, hardcodingSpreadDetails };
@@ -405,11 +354,8 @@ function scanPeerSpreadFiles(state) {
 export function measureHardcoding(root, config, options) {
   const hcCfg = resolveHardcodingConfig(config.hardcoding);
   const empty = {
-    currentHardcodingFiles: {},
-    hardcodingFileDetails: {},
-    currentHardcodingSpread: {},
-    hardcodingSpreadDetails: {},
-    measuredHardcodingSpreadKeys: null,
+    currentHardcodingFiles: {}, hardcodingFileDetails: {},
+    currentHardcodingSpread: {}, hardcodingSpreadDetails: {}, measuredHardcodingSpreadKeys: null,
   };
   if (hcCfg.mode === 'off' || (options.skipWarnings && hcCfg.mode === 'warn')) return empty;
 
@@ -450,11 +396,8 @@ export function measureHardcoding(root, config, options) {
 
   const { currentHardcodingSpread, hardcodingSpreadDetails } = buildSpreadSummary(buckets, hcCfg);
   return {
-    currentHardcodingFiles,
-    hardcodingFileDetails,
-    currentHardcodingSpread,
-    hardcodingSpreadDetails,
-    measuredHardcodingSpreadKeys: targetKeys,
+    currentHardcodingFiles, hardcodingFileDetails,
+    currentHardcodingSpread, hardcodingSpreadDetails, measuredHardcodingSpreadKeys: targetKeys,
   };
 }
 
@@ -470,20 +413,40 @@ function formatSingleHitRemediation(hits) {
   return "inject local endpoint via config/env (or ask user to approve '// ratchet-ignore:hardcoding' for an intentional local daemon default)";
 }
 
-export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints) {
-  const hcCfg = resolveHardcodingConfig(config.hardcoding);
-  if (hcCfg.mode !== 'error') return;
+function checkHardcodingStepDown(count, baseline, headBaseline, boyEnabled, touched) {
+  if (!boyEnabled || !touched || baseline <= 0 || count > baseline) return null;
+  const refBaseline = Math.max(baseline, headBaseline ?? 0);
+  const requiredCap = Math.max(0, refBaseline - 1);
+  return count > requiredCap ? { requiredCap, refBaseline } : null;
+}
 
+function formatHitsPreview(hits) {
+  return hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
+}
+
+function evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints) {
   for (const [file, hits] of Object.entries(m.hardcodingFileDetails ?? {})) {
     const allowed = hcCfg.baseline.files[file] ?? 0;
     if (hits.length > allowed) {
-      const preview = hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
       errors.push(
-        `[hardcoding] ${file}:${hits[0].line} ${hits.length} > baseline ${allowed} (${preview}) — ` +
+        `[hardcoding] ${file}:${hits[0].line} ${hits.length} > baseline ${allowed} (${formatHitsPreview(hits)}) — ` +
           `FIX: ${formatSingleHitRemediation(hits)}`
       );
-    } else if (hits.length < allowed) {
+      continue;
+    }
+    if (hits.length < allowed) {
       tightenHints.push(`hardcoding · ${file} reduced to ${hits.length} (baseline ${allowed})`);
+      continue;
+    }
+    const req = checkHardcodingStepDown(
+      hits.length, allowed, step.boyEnabled && step.changedRelSet?.has(file) ? step.getHeadCfg()?.hardcoding?.baseline?.files?.[file] : 0,
+      step.boyEnabled, Boolean(step.changedRelSet?.has(file))
+    );
+    if (req) {
+      errors.push(
+        `[boy-scout:hardcoding] ${file}:${hits[0].line} modified file with legacy hardcoding debt (${hits.length} > step-down cap ` +
+          `${req.requiredCap}, baseline ${req.refBaseline}: ${formatHitsPreview(hits)}) — clean at least ${hits.length - req.requiredCap} hit(s) here`
+      );
     }
   }
   for (const [file, allowed] of Object.entries(hcCfg.baseline.files)) {
@@ -492,18 +455,34 @@ export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints) {
       tightenHints.push(`hardcoding · ${file} cleaned (baseline ${allowed})`);
     }
   }
+}
 
+function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints) {
   for (const [key, detail] of Object.entries(m.hardcodingSpreadDetails ?? {})) {
     const allowed = hcCfg.baseline.spread[key] ?? 0;
+    const kindTag = detail.kind === 'env' ? 'env-spread' : 'literal-drift';
+    const peerList = detail.files.slice(0, 4).join(', ');
     if (detail.count > allowed) {
-      const kindTag = detail.kind === 'env' ? 'env-spread' : 'literal-drift';
-      const peerList = detail.files.slice(0, 4).join(', ');
       errors.push(
         `[hardcoding] ${detail.firstFile}:${detail.firstLine} [${kindTag}] '${detail.value}' duplicated across ${detail.count} files ` +
           `(${peerList}) > baseline ${allowed} — FIX: consolidate into a single config/constants module and import it`
       );
-    } else if (detail.count < allowed) {
+      continue;
+    }
+    if (detail.count < allowed) {
       tightenHints.push(`hardcoding-spread ${key} reduced to ${detail.count} files (baseline ${allowed})`);
+      continue;
+    }
+    const touchedFile = step.boyEnabled && step.changedRelSet ? detail.files.find(f => step.changedRelSet.has(f)) : null;
+    const req = checkHardcodingStepDown(
+      detail.count, allowed, touchedFile ? step.getHeadCfg()?.hardcoding?.baseline?.spread?.[key] : 0, step.boyEnabled, Boolean(touchedFile)
+    );
+    if (req) {
+      const line = detail.fileLines?.[touchedFile] ?? detail.firstLine;
+      errors.push(
+        `[boy-scout:hardcoding] ${touchedFile}:${line} [${kindTag}] touched file participating in legacy '${detail.value}' spread ` +
+          `(${detail.count} files > step-down cap ${req.requiredCap}, baseline ${req.refBaseline}: ${peerList}) — consolidate while editing here`
+      );
     }
   }
   const measuredKeys = m.measuredHardcodingSpreadKeys;
@@ -513,6 +492,19 @@ export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints) {
       tightenHints.push(`hardcoding-spread ${key} consolidated to single source (baseline ${allowed})`);
     }
   }
+}
+
+export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints, stepCtx = {}) {
+  const hcCfg = resolveHardcodingConfig(config.hardcoding);
+  if (hcCfg.mode !== 'error') return;
+  const boyCfg = stepCtx.boyCfg ?? resolveBoyScoutConfig(config.boyScout);
+  const step = {
+    boyEnabled: Boolean(boyCfg.enabled),
+    changedRelSet: stepCtx.changedRelSet ?? null,
+    getHeadCfg: () => (stepCtx.root && stepCtx.headCache ? getHeadRatchetConfig(stepCtx.root, stepCtx.headCache) : null),
+  };
+  evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints);
+  evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints);
 }
 
 export function formatHardcodingWarnings(m, config) {
@@ -556,11 +548,7 @@ function collectPreEditSpreadPeers(state) {
     const peerExt = path.extname(peerRel);
     if (langFamilyForExt(peerExt) !== family || !isHardcodingTarget(peerRel, peerExt, config, hcCfg)) continue;
     let raw;
-    try {
-      raw = fs.readFileSync(file, 'utf8');
-    } catch {
-      continue;
-    }
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
     if (!needleRe.test(raw)) continue;
     const peerScan = scanHardcodingInFile(raw, peerExt, null, { config: hcCfg, rel: peerRel });
     for (const ref of addedRefs) {
@@ -585,13 +573,24 @@ export function evaluatePreEditHardcoding(ctx) {
     ? scanHardcodingInFile(oldContent, ext, getOldCtx().directives, { config: hcCfg, rel })
     : { singleHits: [], spreadRefs: new Map(), family: newScan.family };
 
-  const allowedSingle = Math.max(hcCfg.baseline.files[rel] ?? 0, oldScan.singleHits.length);
+  const baselineSingle = hcCfg.baseline.files[rel] ?? 0;
+  const allowedSingle = Math.max(baselineSingle, oldScan.singleHits.length);
   if (newScan.singleHits.length > allowedSingle) {
-    const preview = newScan.singleHits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
     denyErrors.push(
-      `[pre-edit:hardcoding] ${rel}:${newScan.singleHits[0].line} ${newScan.singleHits.length} > allowed ${allowedSingle} (${preview}) — ` +
-        formatSingleHitRemediation(newScan.singleHits)
+      `[pre-edit:hardcoding] ${rel}:${newScan.singleHits[0].line} ${newScan.singleHits.length} > allowed ${allowedSingle} ` +
+        `(${formatHitsPreview(newScan.singleHits)}) — ${formatSingleHitRemediation(newScan.singleHits)}`
     );
+  } else if (oldContent && baselineSingle > 0 && newScan.singleHits.length >= baselineSingle) {
+    const boyCfg = resolveBoyScoutConfig(config.boyScout);
+    const headBase = boyCfg.enabled && root ? getHeadRatchetConfig(root, new Map())?.hardcoding?.baseline?.files?.[rel] : 0;
+    const req = checkHardcodingStepDown(newScan.singleHits.length, baselineSingle, headBase, boyCfg.enabled, true);
+    if (req) {
+      denyErrors.push(
+        `[pre-edit:boy-scout:hardcoding] ${rel}:${newScan.singleHits[0].line} edited file with legacy hardcoding debt ` +
+          `(${newScan.singleHits.length} > step-down cap ${req.requiredCap}, baseline ${req.refBaseline}: ${formatHitsPreview(newScan.singleHits)}) — ` +
+          'clean at least 1 hit in this edit (use multi-hunk Edits)'
+      );
+    }
   }
 
   const addedRefs = [...newScan.spreadRefs.values()].filter(ref => !oldScan.spreadRefs.has(ref.key));

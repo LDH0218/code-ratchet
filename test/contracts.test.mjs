@@ -3665,3 +3665,109 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcoding debt on touched files without multi-turn deadlocks', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c26-'));
+  const git = (dir, args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  const preEdit = (cwd, toolCall) =>
+    JSON.parse(evaluatePreEditResult(JSON.stringify({ cwd, hookEventName: 'PreToolUse', toolCall }), { harness: 'antigravity' }).stdout);
+
+  try {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      [
+        "export const u = 'http://localhost:4100';",
+        "export const m = process.env.LEGACY_MODEL || 'gpt-4o';",
+        'export const v = 1;',
+        '',
+      ].join('\n')
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = process.env.SHARED_TOKEN;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = process.env.SHARED_TOKEN;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'c.ts'), 'export const c = process.env.SHARED_TOKEN;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 1;\n');
+
+    git(repo, ['init']);
+    git(repo, ['config', 'user.email', 't@t.local']);
+    git(repo, ['config', 'user.name', 'T']);
+    initConfig(repo);
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'baseline with legacy hardcoding']);
+
+    // 1. Editing an unrelated clean file passes (no collateral harassment on untouched legacy files)
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 2;\n');
+    assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
+
+    // 2. Single-file legacy hardcoding: PreToolUse blocks editing src/legacy.ts unless >= 1 hit is removed
+    const untouchedDebtEdit = preEdit(repo, {
+      name: 'edit_file',
+      args: { Path: path.join(repo, 'src', 'legacy.ts'), Target: 'export const v = 1;', Replacement: 'export const v = 2;' },
+    });
+    assert.equal(untouchedDebtEdit.decision, 'deny', `expected boy-scout pre-edit deny, got ${JSON.stringify(untouchedDebtEdit)}`);
+    assert.match(untouchedDebtEdit.reason, /\[pre-edit:boy-scout:hardcoding\] src\/legacy\.ts:/);
+
+    // Writing without cleaning also fails runCheck (--changed / Stop-hook)
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      "export const u = 'http://localhost:4100';\nexport const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n"
+    );
+    const singleBlocked = runCheck(repo, { changedOnly: true });
+    assert.equal(singleBlocked.ok, false);
+    assert.ok(singleBlocked.errors.some(e => /\[boy-scout:hardcoding\] src\/legacy\.ts:/.test(e)));
+
+    // 3. Removing 1 of 2 hits satisfies step-down in PreToolUse AND runCheck, tightens 2 -> 1, and allows a 2nd edit in the same commit
+    const stepDownEdit = preEdit(repo, {
+      name: 'write_file',
+      args: {
+        Path: path.join(repo, 'src', 'legacy.ts'),
+        Content: "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n",
+      },
+    });
+    assert.equal(stepDownEdit.decision, 'allow', `expected step-down pass, got ${JSON.stringify(stepDownEdit)}`);
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n");
+    assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
+    tightenConfig(repo);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8')).hardcoding.baseline.files['src/legacy.ts'], 1);
+
+    // Multi-turn safety in same commit: HEAD baseline was 2, current is 1 -> 2nd edit must NOT deadlock
+    const secondTurnEdit = preEdit(repo, {
+      name: 'edit_file',
+      args: { Path: path.join(repo, 'src', 'legacy.ts'), Target: 'export const v = 2;', Replacement: 'export const v = 3;' },
+    });
+    assert.equal(secondTurnEdit.decision, 'allow', `multi-turn edit deadlocked: ${JSON.stringify(secondTurnEdit)}`);
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 3;\n");
+    assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
+
+    // 4. Cross-file spread legacy debt: touching src/b.ts without stepping down SHARED_TOKEN (3 -> <=2) blocks Stop-hook/check
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = process.env.SHARED_TOKEN;\nconst extra = 1;\nvoid extra;\n');
+    const spreadBlocked = runCheck(repo, { changedOnly: true });
+    assert.equal(spreadBlocked.ok, false);
+    assert.ok(spreadBlocked.errors.some(e => /\[boy-scout:hardcoding\] src\/b\.ts:.*SHARED_TOKEN/.test(e)));
+
+    // Consolidating src/b.ts to import from src/a.ts drops spread 3 -> 2 -> passes, tightens, and allows touching src/a.ts in same commit
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), "import { a } from './a.ts';\nexport const b = a;\nconst extra = 1;\nvoid extra;\n");
+    assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
+    tightenConfig(repo);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8')).hardcoding.baseline.spread['env:SHARED_TOKEN'], 2);
+
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = process.env.SHARED_TOKEN;\nconst a2 = 2;\nvoid a2;\n');
+    assert.equal(runCheck(repo, { changedOnly: true }).ok, true, 'multi-turn spread edit in same commit must honor HEAD baseline');
+
+    // 5. Opting out via boyScout: false disables hardcoding step-down
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'after step-down']);
+    const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    cfg.boyScout = false;
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    const optOutEdit = preEdit(repo, {
+      name: 'edit_file',
+      args: { Path: path.join(repo, 'src', 'legacy.ts'), Target: 'export const v = 3;', Replacement: 'export const v = 4;' },
+    });
+    assert.equal(optOutEdit.decision, 'allow');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

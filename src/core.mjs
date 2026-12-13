@@ -433,7 +433,7 @@ export function runCheck(root, options = {}) {
   evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateTestIntegrity(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
-  evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints);
+  evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints, stepCtx);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
 
   // 6. Optional Tauri bidirectional IPC sync
