@@ -76,7 +76,7 @@ export function resolveHardcodingConfig(raw) {
   const defaults = {
     mode: 'off', userPath: true, localhost: true, envFallback: true,
     minEnvFiles: DEFAULT_MIN_ENV_FILES, minLiteralFiles: DEFAULT_MIN_LITERAL_FILES,
-    exclude: [], ignore: [], baseline: { files: {}, spread: {} },
+    configEntry: null, exclude: [], ignore: [], baseline: { files: {}, spread: {} },
   };
   if (raw === undefined || raw === null) return defaults;
   if (typeof raw === 'string') return { ...defaults, mode: raw };
@@ -84,7 +84,7 @@ export function resolveHardcodingConfig(raw) {
     mode: raw.mode ?? 'error', userPath: raw.userPath !== false,
     localhost: raw.localhost !== false, envFallback: raw.envFallback !== false,
     minEnvFiles: raw.minEnvFiles ?? DEFAULT_MIN_ENV_FILES, minLiteralFiles: raw.minLiteralFiles ?? DEFAULT_MIN_LITERAL_FILES,
-    exclude: raw.exclude ?? [], ignore: raw.ignore ?? [],
+    configEntry: raw.configEntry ?? null, exclude: raw.exclude ?? [], ignore: raw.ignore ?? [],
     baseline: { files: raw.baseline?.files ?? {}, spread: raw.baseline?.spread ?? {} },
   };
 }
@@ -157,41 +157,28 @@ function classifyConfigLiteral(lit, line, hcCfg) {
   const urlMatch = val.match(URL_LITERAL_RE);
   if (urlMatch) {
     const host = urlMatch[1].toLowerCase();
-    if (EXEMPT_URL_HOSTS.has(host)) return null;
-    if (hcCfg.localhost && LOCAL_HOSTS.has(host)) return null;
+    if (EXEMPT_URL_HOSTS.has(host) || (hcCfg.localhost && LOCAL_HOSTS.has(host))) return null;
     return { kind: 'url', value: val, key: `url:${val}` };
   }
-  if (val.length <= 64 && MODEL_LITERAL_RE.test(val)) {
-    return { kind: 'model', value: val, key: `model:${val}` };
-  }
-  if (CONFIG_PATH_LITERAL_RE.test(val) && !val.startsWith('node_modules/')) {
-    return { kind: 'config-path', value: val, key: `config-path:${val}` };
-  }
+  if (val.length <= 64 && MODEL_LITERAL_RE.test(val)) return { kind: 'model', value: val, key: `model:${val}` };
+  if (CONFIG_PATH_LITERAL_RE.test(val) && !val.startsWith('node_modules/')) return { kind: 'config-path', value: val, key: `config-path:${val}` };
   return null;
 }
 
-function isStandardEnvVar(key) {
-  return STANDARD_ENV_VARS.has(String(key).toUpperCase());
-}
+const isStandardEnvVar = key => STANDARD_ENV_VARS.has(String(key).toUpperCase());
 
 function detectJsEnvFallbacks(line, seenKeys, hits, lineNum, rel, ignoreList) {
   JS_ENV_ACCESS_RE.lastIndex = 0;
   for (const m of line.matchAll(JS_ENV_ACCESS_RE)) {
     const envKey = m[1] || m[2] || m[3];
-    if (!envKey || isStandardEnvVar(envKey) || seenKeys.has(envKey)) continue;
-    if (isIgnoredKey(`env:${envKey}`, rel, ignoreList)) continue;
+    if (!envKey || isStandardEnvVar(envKey) || seenKeys.has(envKey) || isIgnoredKey(`env:${envKey}`, rel, ignoreList)) continue;
     const after = line.slice(m.index + m[0].length);
     const fb = after.match(JS_FALLBACK_TAIL_RE);
-    if (fb) {
-      seenKeys.add(envKey);
-      hits.push({ line: lineNum, kind: 'env-fallback', detail: `${envKey} -> ${fb[1] ?? fb[2] ?? fb[3] ?? fb[4]}` });
-      continue;
-    }
-    const tern = after.match(JS_TERNARY_TAIL_RE);
-    if (tern && tern[1].includes(envKey)) {
-      seenKeys.add(envKey);
-      hits.push({ line: lineNum, kind: 'env-fallback', detail: `${envKey} -> ${tern[2] ?? tern[3] ?? tern[4] ?? tern[5]}` });
-    }
+    const tern = fb ? null : after.match(JS_TERNARY_TAIL_RE);
+    const lit = fb ? (fb[1] ?? fb[2] ?? fb[3] ?? fb[4]) : (tern && tern[1].includes(envKey) ? (tern[2] ?? tern[3] ?? tern[4] ?? tern[5]) : null);
+    if (lit === null) continue;
+    seenKeys.add(envKey);
+    hits.push({ line: lineNum, kind: 'env-fallback', detail: `${envKey} -> ${lit}` });
   }
 }
 
@@ -200,11 +187,9 @@ function detectRegexEnvFallbacks(re, line, seenKeys, hits, ctx) {
   re.lastIndex = 0;
   for (const m of line.matchAll(re)) {
     const envKey = m[1];
-    if (!envKey || isStandardEnvVar(envKey) || seenKeys.has(envKey)) continue;
-    if (isIgnoredKey(`env:${envKey}`, rel, ignoreList)) continue;
-    const lit = valueGroups.map(idx => m[idx]).find(v => v !== undefined);
+    if (!envKey || isStandardEnvVar(envKey) || seenKeys.has(envKey) || isIgnoredKey(`env:${envKey}`, rel, ignoreList)) continue;
     seenKeys.add(envKey);
-    hits.push({ line: lineNum, kind: 'env-fallback', detail: `${envKey} -> ${lit}` });
+    hits.push({ line: lineNum, kind: 'env-fallback', detail: `${envKey} -> ${valueGroups.map(idx => m[idx]).find(v => v !== undefined)}` });
   }
 }
 
@@ -237,22 +222,12 @@ function collectEnvReadsOnLine(line, ext, lineNum, rel, ignoreList, spreadMap) {
 
 function inspectLineLiterals(line, lineNum, rel, hcCfg, singleHits, spreadRefs) {
   for (const lit of extractLineStringLiterals(line)) {
-    if (hcCfg.userPath) {
-      const up = detectUserPath(lit);
-      if (up && !isIgnoredKey(`user-path:${up}`, rel, hcCfg.ignore)) {
-        singleHits.push({ line: lineNum, kind: 'user-path', detail: up });
-      }
-    }
-    if (hcCfg.localhost) {
-      const lh = detectLocalhost(lit);
-      if (lh && !isIgnoredKey(`localhost:${lh}`, rel, hcCfg.ignore)) {
-        singleHits.push({ line: lineNum, kind: 'localhost', detail: lh });
-      }
-    }
+    const up = hcCfg.userPath ? detectUserPath(lit) : null;
+    if (up && !isIgnoredKey(`user-path:${up}`, rel, hcCfg.ignore)) singleHits.push({ line: lineNum, kind: 'user-path', detail: up });
+    const lh = hcCfg.localhost ? detectLocalhost(lit) : null;
+    if (lh && !isIgnoredKey(`localhost:${lh}`, rel, hcCfg.ignore)) singleHits.push({ line: lineNum, kind: 'localhost', detail: lh });
     const cls = classifyConfigLiteral(lit, line, hcCfg);
-    if (cls && !isIgnoredKey(cls.key, rel, hcCfg.ignore) && !spreadRefs.has(cls.key)) {
-      spreadRefs.set(cls.key, { ...cls, line: lineNum });
-    }
+    if (cls && !isIgnoredKey(cls.key, rel, hcCfg.ignore) && !spreadRefs.has(cls.key)) spreadRefs.set(cls.key, { ...cls, line: lineNum });
   }
 }
 
@@ -401,16 +376,35 @@ export function measureHardcoding(root, config, options) {
   };
 }
 
-function formatSingleHitRemediation(hits) {
+const USER_PATH_HINT = {
+  '.py': 'Path.home() / ..., os.environ[...]',
+  '.rs': 'std::env::var("HOME")',
+  '.go': 'os.UserHomeDir()',
+};
+const CRASH_IDIOM = { '.py': "os.environ['VAR']", '.rs': 'env::var("VAR")?' };
+
+function formatSingleHitRemediation(hits, ext = '', configEntry = null) {
   const kinds = new Set(hits.map(h => h.kind));
+  const target = configEntry ? `'${configEntry}'` : 'a single env/config module';
   if (kinds.has('env-fallback')) {
-    return (
-      'Crash Early on missing env or centralize in one config module ' +
-      "(do NOT work around with ternary/if fallbacks; ask user to approve '// ratchet-ignore:hardcoding' if a default is genuinely required)"
-    );
+    const idiom = CRASH_IDIOM[ext] ?? 'throw if missing';
+    return `read & validate in ${target} with Crash Early (${idiom}) — do NOT bypass via if/ternary/temp-var fallback; ` +
+      "ask user to approve '// ratchet-ignore:hardcoding' only if a fixed default is genuinely required";
   }
-  if (kinds.has('user-path')) return 'use os.homedir(), env var, or repo-relative path instead of hardcoded personal path';
-  return "inject local endpoint via config/env (or ask user to approve '// ratchet-ignore:hardcoding' for an intentional local daemon default)";
+  if (kinds.has('user-path')) {
+    return `replace personal path with ${USER_PATH_HINT[ext] ?? 'path.join(os.homedir(), ...), env var'}, or repo-relative path`;
+  }
+  return `use dynamic port ('127.0.0.1:0' + port var), inject endpoint from ${target}, ` +
+    "or ask user to approve '// ratchet-ignore:hardcoding' for an intentional fixed daemon default";
+}
+
+export function formatHardcodingSpreadGuidance(kind, configEntry = null) {
+  const target = configEntry ? `existing '${configEntry}'` : 'one shared env/config module';
+  if (kind === 'env') {
+    return `consolidate env reading & Crash-Early validation into ${target} and import parsed config (do NOT read env directly across business files)`;
+  }
+  return `if static across environments, export once from a single domain constants module (do NOT invent new env vars for static paths/URLs); ` +
+    `if env-dependent, centralize in ${target}`;
 }
 
 function checkHardcodingStepDown(count, baseline, headBaseline, boyEnabled, touched) {
@@ -430,7 +424,7 @@ function evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints)
     if (hits.length > allowed) {
       errors.push(
         `[hardcoding] ${file}:${hits[0].line} ${hits.length} > baseline ${allowed} (${formatHitsPreview(hits)}) — ` +
-          `FIX: ${formatSingleHitRemediation(hits)}`
+          `FIX: ${formatSingleHitRemediation(hits, path.extname(file), hcCfg.configEntry)}`
       );
       continue;
     }
@@ -445,7 +439,8 @@ function evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints)
     if (req) {
       errors.push(
         `[boy-scout:hardcoding] ${file}:${hits[0].line} modified file with legacy hardcoding debt (${hits.length} > step-down cap ` +
-          `${req.requiredCap}, baseline ${req.refBaseline}: ${formatHitsPreview(hits)}) — clean at least ${hits.length - req.requiredCap} hit(s) here`
+          `${req.requiredCap}, baseline ${req.refBaseline}: ${formatHitsPreview(hits)}) — clean at least ${hits.length - req.requiredCap} hit(s): ` +
+          formatSingleHitRemediation(hits, path.extname(file), hcCfg.configEntry)
       );
     }
   }
@@ -465,7 +460,7 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
     if (detail.count > allowed) {
       errors.push(
         `[hardcoding] ${detail.firstFile}:${detail.firstLine} [${kindTag}] '${detail.value}' duplicated across ${detail.count} files ` +
-          `(${peerList}) > baseline ${allowed} — FIX: consolidate into a single config/constants module and import it`
+          `(${peerList}) > baseline ${allowed} — FIX: ${formatHardcodingSpreadGuidance(detail.kind, hcCfg.configEntry)}`
       );
       continue;
     }
@@ -481,7 +476,8 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
       const line = detail.fileLines?.[touchedFile] ?? detail.firstLine;
       errors.push(
         `[boy-scout:hardcoding] ${touchedFile}:${line} [${kindTag}] touched file participating in legacy '${detail.value}' spread ` +
-          `(${detail.count} files > step-down cap ${req.requiredCap}, baseline ${req.refBaseline}: ${peerList}) — consolidate while editing here`
+          `(${detail.count} files > step-down cap ${req.requiredCap}, baseline ${req.refBaseline}: ${peerList}) — ` +
+          formatHardcodingSpreadGuidance(detail.kind, hcCfg.configEntry)
       );
     }
   }
@@ -514,18 +510,15 @@ export function formatHardcodingWarnings(m, config) {
   for (const [file, hits] of Object.entries(m.hardcodingFileDetails ?? {})) {
     const allowed = hcCfg.baseline.files[file] ?? 0;
     if (hits.length > allowed) {
-      const preview = hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
-      warnings.push(`[yellow-zone] [hardcoding] ${file}:${hits[0].line} ${hits.length} > baseline ${allowed} (${preview})`);
+      warnings.push(`[yellow-zone] [hardcoding] ${file}:${hits[0].line} ${hits.length} > baseline ${allowed} (${formatHitsPreview(hits)})`);
     }
   }
   for (const [key, detail] of Object.entries(m.hardcodingSpreadDetails ?? {})) {
     const allowed = hcCfg.baseline.spread[key] ?? 0;
     if (detail.count > allowed) {
       const kindTag = detail.kind === 'env' ? 'env-spread' : 'literal-drift';
-      warnings.push(
-        `[yellow-zone] [hardcoding] ${detail.firstFile}:${detail.firstLine} [${kindTag}] '${detail.value}' across ${detail.count} files ` +
-          `(${detail.files.slice(0, 4).join(', ')})`
-      );
+      const peers = detail.files.slice(0, 4).join(', ');
+      warnings.push(`[yellow-zone] [hardcoding] ${detail.firstFile}:${detail.firstLine} [${kindTag}] '${detail.value}' (${detail.count}f: ${peers})`);
     }
   }
   return warnings;
@@ -578,7 +571,7 @@ export function evaluatePreEditHardcoding(ctx) {
   if (newScan.singleHits.length > allowedSingle) {
     denyErrors.push(
       `[pre-edit:hardcoding] ${rel}:${newScan.singleHits[0].line} ${newScan.singleHits.length} > allowed ${allowedSingle} ` +
-        `(${formatHitsPreview(newScan.singleHits)}) — ${formatSingleHitRemediation(newScan.singleHits)}`
+        `(${formatHitsPreview(newScan.singleHits)}) — ${formatSingleHitRemediation(newScan.singleHits, ext, hcCfg.configEntry)}`
     );
   } else if (oldContent && baselineSingle > 0 && newScan.singleHits.length >= baselineSingle) {
     const boyCfg = resolveBoyScoutConfig(config.boyScout);
@@ -588,7 +581,7 @@ export function evaluatePreEditHardcoding(ctx) {
       denyErrors.push(
         `[pre-edit:boy-scout:hardcoding] ${rel}:${newScan.singleHits[0].line} edited file with legacy hardcoding debt ` +
           `(${newScan.singleHits.length} > step-down cap ${req.requiredCap}, baseline ${req.refBaseline}: ${formatHitsPreview(newScan.singleHits)}) — ` +
-          'clean at least 1 hit in this edit (use multi-hunk Edits)'
+          `clean >=1 hit in this edit: ${formatSingleHitRemediation(newScan.singleHits, ext, hcCfg.configEntry)}`
       );
     }
   }
@@ -609,7 +602,7 @@ export function evaluatePreEditHardcoding(ctx) {
     const capLabel = Math.max(minFiles - 1, allowedSpread);
     denyErrors.push(
       `[pre-edit:hardcoding] ${rel}:${ref.line} [${kindTag}] '${ref.value}' is already used in ${peers.slice(0, 3).join(', ')} ` +
-        `(${projectedCount} ${newScan.family} files > cap ${capLabel}) — consolidate into a single config/constants module and import it`
+        `(${projectedCount} ${newScan.family} files > cap ${capLabel}) — ${formatHardcodingSpreadGuidance(ref.kind, hcCfg.configEntry)}`
     );
   }
 }
@@ -622,6 +615,6 @@ export function evaluateAddedTextHardcoding({ rel, ext, addedText, config, denyE
   const preview = res.singleHits.slice(0, 3).map(h => `[${h.kind}] ${h.detail}`).join('; ');
   denyErrors.push(
     `[pre-edit:hardcoding] ${rel}: ${res.singleHits.length} hardcoded violation(s) in new code (${preview}) — ` +
-      formatSingleHitRemediation(res.singleHits)
+      formatSingleHitRemediation(res.singleHits, ext, hcCfg.configEntry)
   );
 }

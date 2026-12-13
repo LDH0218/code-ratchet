@@ -4,7 +4,7 @@ import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from './config-io.mjs';
 import { CONFIG_NAME, measureConfig } from './core.mjs';
 import { resolveFragmentationConfig } from './fragmentation.mjs';
-import { resolveHardcodingConfig } from './hardcoding.mjs';
+import { formatHardcodingSpreadGuidance, resolveHardcodingConfig } from './hardcoding.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 import { resolveTestIntegrityConfig } from './test-integrity.mjs';
@@ -261,7 +261,7 @@ function collectP1Hardcoding(config, m, items) {
       file: detail?.firstFile ?? null, line: detail?.firstLine ?? null, files: detail?.files ?? [],
       target: key, current, baseline, cap: 1, reducible: Math.max(0, current - 1), stale: current === 0,
       action: current > 0
-        ? `consolidate across ${current} files into single config/constants module`
+        ? `consolidate across ${current} files (${formatHardcodingSpreadGuidance(detail?.kind, hcCfg.configEntry)})`
         : 'already consolidated (auto-tightenable)',
     });
   }
@@ -284,7 +284,7 @@ function collectP1Hardcoding(config, m, items) {
       tier: 'P1', source: 'yellow-zone', kind: 'hardcoding-spread', ruleId: 'hardcoding-spread',
       file: detail.firstFile, line: detail.firstLine, files: detail.files,
       target: key, current: detail.count, baseline, cap: 1, reducible: Math.max(0, detail.count - 1), stale: false,
-      action: `consolidate across ${detail.count} files into single config/constants module`,
+      action: `consolidate across ${detail.count} files (${formatHardcodingSpreadGuidance(detail.kind, hcCfg.configEntry)})`,
     });
   }
 }

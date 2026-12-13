@@ -3461,6 +3461,8 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
     { hardcoding: { envFallback: 'no' } },
     { hardcoding: { minEnvFiles: 1 } },
     { hardcoding: { minLiteralFiles: 0 } },
+    { hardcoding: { configEntry: '' } },
+    { hardcoding: { configEntry: 123 } },
     { hardcoding: { baseline: { files: { 'src/a.ts': -1 } } } },
     { hardcoding: { baseline: { spread: { 'env:FOO': 0 } } } },
   ]) {
@@ -3519,7 +3521,7 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
         label: 'macOS user path',
         file: path.join(repo, 'src', 'bad.ts'),
         content: "export const p = '/Users/alice/project/data.json';\n",
-        expect: /\[pre-edit:hardcoding\].*user-path/,
+        expect: /\[pre-edit:hardcoding\].*user-path.*os\.homedir\(\)/,
       },
       {
         label: 'Windows user path',
@@ -3531,13 +3533,13 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
         label: 'standalone fixed localhost port',
         file: path.join(repo, 'src', 'bad.ts'),
         content: "export const u = 'http://localhost:3000/api';\n",
-        expect: /\[pre-edit:hardcoding\].*localhost/,
+        expect: /\[pre-edit:hardcoding\].*localhost.*127\.0\.0\.1:0/,
       },
       {
         label: 'JS env silent fallback',
         file: path.join(repo, 'src', 'bad.ts'),
         content: "export const m = process.env.LLM_MODEL || 'gpt-4o';\n",
-        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+        expect: /\[pre-edit:hardcoding\].*env-fallback.*Crash Early/,
       },
       {
         label: 'JS ternary env fallback bypass',
@@ -3549,19 +3551,20 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
         label: 'Python os.getenv non-empty fallback',
         file: path.join(repo, 'src', 'bad.py'),
         content: 'import os\nM = os.getenv("LLM_MODEL", "gpt-4o")\n',
-        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+        expect: /\[pre-edit:hardcoding\].*env-fallback.*os\.environ/,
       },
       {
         label: 'Rust env::var unwrap_or fallback',
         file: path.join(repo, 'src', 'bad.rs'),
         content: 'pub fn m() -> String { std::env::var("LLM_MODEL").unwrap_or("gpt-4o".into()) }\n',
-        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+        expect: /\[pre-edit:hardcoding\].*env-fallback.*env::var/,
       },
     ];
     for (const tc of singleFileCases) {
       const out = preEdit(repo, { name: 'write_file', args: { Path: tc.file, Content: tc.content } });
       assert.equal(out.decision, 'deny', `expected deny for ${tc.label}, got ${JSON.stringify(out)}`);
       assert.match(out.reason, tc.expect, `unexpected reason for ${tc.label}: ${out.reason}`);
+      assert.doesNotMatch(out.reason, /\|\|\s*['"]['"]/, `deny guidance must never suggest || '' bypass: ${out.reason}`);
     }
 
     // 4. Human-approval escape hatch: // ratchet-ignore:hardcoding clears hardcoding deny and triggers anti-gaming ask
@@ -3599,7 +3602,7 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
         label: '2nd TS file hardcoding config path',
         file: path.join(repo, 'src', 'service.ts'),
         content: "export const d = 'data/math1/syllabus.json';\n",
-        expect: /\[pre-edit:hardcoding\].*literal-drift.*data\/math1\/syllabus\.json.*src\/config\.ts/,
+        expect: /\[pre-edit:hardcoding\].*literal-drift.*data\/math1\/syllabus\.json.*src\/config\.ts.*do NOT invent new env vars/,
       },
     ];
     for (const tc of spreadCases) {
@@ -3639,21 +3642,28 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
     assert.equal(up.hardcoding.baseline.spread['env:LEGACY_API_KEY'], 2);
     assert.equal(runCheck(legacy).ok, true);
 
-    // P1 debt radar surfaces both single-file and spread hardcoding items
+    // Explicit configEntry points PreToolUse & P1 debt directly at declared canonical module
+    const legacyCfgPath = path.join(legacy, '.ratchet.json');
+    const legacyCfgObj = JSON.parse(fs.readFileSync(legacyCfgPath, 'utf8'));
+    legacyCfgObj.hardcoding.configEntry = 'src/env.ts';
+    fs.writeFileSync(legacyCfgPath, `${JSON.stringify(legacyCfgObj, null, 2)}\n`);
+
+    // P1 debt radar surfaces both single-file and spread hardcoding items with explicit configEntry hint
     const debt = analyzeDebt(legacy);
     assert.ok(debt.tiers.P1.items.some(i => i.kind === 'hardcoding-file' && i.file === 'src/a.ts'));
     assert.ok(debt.tiers.P1.items.some(i => i.kind === 'hardcoding-spread' && i.target === 'env:LEGACY_API_KEY'));
     const debtText = formatDebtReport(debt).join('\n');
     assert.match(debtText, /\[hardcoding\] src\/a\.ts/);
     assert.match(debtText, /\[hardcoding-spread\] env:LEGACY_API_KEY/);
+    assert.match(debtText, /src\/env\.ts/);
 
-    // Adding a 3rd file reading LEGACY_API_KEY must be DENIED upfront in PreToolUse (3 > frozen baseline 2)
+    // Adding a 3rd file reading LEGACY_API_KEY must be DENIED upfront in PreToolUse (3 > frozen baseline 2) naming src/env.ts
     const thirdFileDeny = preEdit(legacy, {
       name: 'write_file',
       args: { Path: path.join(legacy, 'src', 'c.ts'), Content: 'export const c = process.env.LEGACY_API_KEY;\n' },
     });
     assert.equal(thirdFileDeny.decision, 'deny');
-    assert.match(thirdFileDeny.reason, /\[pre-edit:hardcoding\].*LEGACY_API_KEY/);
+    assert.match(thirdFileDeny.reason, /\[pre-edit:hardcoding\].*LEGACY_API_KEY.*src\/env\.ts/);
 
     // Consolidating LEGACY_API_KEY down to 1 file & removing localhost tightens both baselines to empty
     fs.writeFileSync(path.join(legacy, 'src', 'a.ts'), 'export const a = process.env.LEGACY_API_KEY;\n');
