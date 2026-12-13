@@ -17,6 +17,14 @@ function formatDebtItemLine(item) {
     return `    - ${tag}[${item.kind}] ${subTag}${item.target} — ${item.action}`;
   }
   if (item.tier === 'P1') {
+    if (item.kind === 'hardcoding-spread') {
+      const peers = item.files?.length ? ` (${item.files.slice(0, 3).join(', ')})` : '';
+      return `    - ${tag}[hardcoding-spread] ${item.target}: ${item.current} files (baseline ${item.baseline} -> 1)${peers} — ${item.action}`;
+    }
+    if (item.kind === 'hardcoding-file') {
+      const ex = item.examples?.length ? ` (${item.examples.join(', ')})` : '';
+      return `    - ${tag}[hardcoding] ${item.file}: ${item.current} (baseline ${item.baseline} -> 0)${ex}`;
+    }
     if (item.kind === 'companion-split') {
       return `    - ${tag}[companion-split] ${item.file} — ${item.action}`;
     }

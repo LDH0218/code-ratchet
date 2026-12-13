@@ -1,12 +1,13 @@
 import { computeStepDownRequirement, findEditedLegacyFns, getFnTouchEntry, resolveBoyScoutConfig } from './boy-scout.mjs';
 import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
-import { DEFAULT_SOURCE_EXTS, measureFunctionComplexity } from './core.mjs';
+import { DEFAULT_SOURCE_EXTS, measureFunctionComplexity, relPath, walkSourceFiles } from './core.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
 import {
   extractNamedExports, isDeadExportExemptPath, isIgnoredByList, isThinShimExemptPath, resolveDeadExportsConfig,
 } from './dead-exports.mjs';
 import { fileMatchesRule } from './evaluate.mjs';
 import { isFragmentationExempt, resolveFragmentationConfig, scanFileSignatureBloat } from './fragmentation.mjs';
+import { evaluatePreEditHardcoding } from './hardcoding.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import {
   JS_TS_EXTS, defaultComplexityCapForFile, defaultFnCapForFile, isInRoots, isSizeExemptPath,
@@ -273,7 +274,7 @@ function checkProjectedTestBackdoorExports(ctx) {
 }
 
 export function checkProjectedFileGuardrails(params) {
-  const { rel, ext, oldContent, projectedContent, oldDirectives, config, inSizeScope, inConfigRoots, sizeExclude, denyErrors, askReasons } = params;
+  const { root, rel, ext, oldContent, projectedContent, oldDirectives, config, inSizeScope, inConfigRoots, sizeExclude, denyErrors, askReasons } = params;
   const newDirectives = parseFileDirectives(projectedContent);
   if (newDirectives.ignoreFile) return;
 
@@ -294,8 +295,8 @@ export function checkProjectedFileGuardrails(params) {
   };
 
   const ctx = {
-    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newFns,
-    config, inConfigRoots, sizeExclude, getOldCtx, denyErrors, askReasons,
+    root, rel, ext, oldContent, projectedContent, newDirectives, newStripped, newFns,
+    config, inConfigRoots, sizeExclude, getOldCtx, denyErrors, askReasons, walkSourceFiles, relPath,
   };
   if (inSizeScope) {
     checkProjectedFnAndComplexity(ctx);
@@ -303,6 +304,7 @@ export function checkProjectedFileGuardrails(params) {
   }
   checkProjectedPlaceholders(ctx);
   checkProjectedTestIntegrity(ctx);
+  evaluatePreEditHardcoding(ctx);
   checkProjectedPatternsAndMarkup(ctx);
   checkProjectedThinShim(ctx);
   checkProjectedTestBackdoorExports(ctx);

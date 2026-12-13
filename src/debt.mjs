@@ -4,6 +4,7 @@ import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from './config-io.mjs';
 import { CONFIG_NAME, measureConfig } from './core.mjs';
 import { resolveFragmentationConfig } from './fragmentation.mjs';
+import { resolveHardcodingConfig } from './hardcoding.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 import { resolveTestIntegrityConfig } from './test-integrity.mjs';
@@ -19,7 +20,7 @@ const DEBT_TIER_META = {
   },
   P1: {
     id: 'P1', roi: 'high', roiLabel: 'High ROI',
-    title: 'Anti-fragmentation (prop/param bloat, single-caller splits) & pattern debt (silent-discard, empty-catch, ...)',
+    title: 'Hardcoding/config drift, anti-fragmentation (prop/param bloat) & pattern debt (silent-discard, empty-catch, ...)',
     complexity: 'low-medium', risk: 'low', effortLabel: 'low-medium complexity · local cleanup',
   },
   P2: {
@@ -237,9 +238,61 @@ function collectP1Fragmentation(config, m, items) {
   }
 }
 
+function collectP1Hardcoding(config, m, items) {
+  const hcCfg = resolveHardcodingConfig(config.hardcoding);
+  if (hcCfg.mode === 'off') return;
+  for (const [file, baseline] of Object.entries(hcCfg.baseline.files ?? {})) {
+    if (baseline <= 0) continue;
+    const hits = m.hardcodingFileDetails?.[file] ?? [];
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'hardcoding-file', ruleId: 'hardcoding',
+      file, line: hits[0]?.line ?? null, target: file,
+      current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
+      examples: hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`),
+      action: hits.length > 0 ? 'remove hardcoded path/localhost/env-fallback -> 0' : 'already cleaned (auto-tightenable)',
+    });
+  }
+  for (const [key, baseline] of Object.entries(hcCfg.baseline.spread ?? {})) {
+    if (baseline <= 0) continue;
+    const detail = m.hardcodingSpreadDetails?.[key];
+    const current = detail?.count ?? 0;
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'hardcoding-spread', ruleId: 'hardcoding-spread',
+      file: detail?.firstFile ?? null, line: detail?.firstLine ?? null, files: detail?.files ?? [],
+      target: key, current, baseline, cap: 1, reducible: Math.max(0, current - 1), stale: current === 0,
+      action: current > 0
+        ? `consolidate across ${current} files into single config/constants module`
+        : 'already consolidated (auto-tightenable)',
+    });
+  }
+  if (hcCfg.mode !== 'warn') return;
+  for (const [file, hits] of Object.entries(m.hardcodingFileDetails ?? {})) {
+    const baseline = hcCfg.baseline.files?.[file] ?? 0;
+    if (hits.length <= baseline) continue;
+    items.push({
+      tier: 'P1', source: 'yellow-zone', kind: 'hardcoding-file', ruleId: 'hardcoding',
+      file, line: hits[0]?.line ?? null, target: file,
+      current: hits.length, baseline, cap: 0, reducible: hits.length - baseline, stale: false,
+      examples: hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`),
+      action: 'remove hardcoded path/localhost/env-fallback -> 0',
+    });
+  }
+  for (const [key, detail] of Object.entries(m.hardcodingSpreadDetails ?? {})) {
+    const baseline = hcCfg.baseline.spread?.[key] ?? 0;
+    if (detail.count <= baseline) continue;
+    items.push({
+      tier: 'P1', source: 'yellow-zone', kind: 'hardcoding-spread', ruleId: 'hardcoding-spread',
+      file: detail.firstFile, line: detail.firstLine, files: detail.files,
+      target: key, current: detail.count, baseline, cap: 1, reducible: Math.max(0, detail.count - 1), stale: false,
+      action: `consolidate across ${detail.count} files into single config/constants module`,
+    });
+  }
+}
+
 function collectP1Items(config, m) {
   const byRuleId = new Map((m.patternResults ?? []).map(pr => [pr.rule.id, pr]));
   const items = [];
+  collectP1Hardcoding(config, m, items);
   collectP1Fragmentation(config, m, items);
   for (const rule of config.patterns ?? []) {
     const pr = byRuleId.get(rule.id);

@@ -24,26 +24,28 @@ function consumeOpenState(line, i, state, opts) {
   }
   if (state.tripleQuote) {
     const end = line.indexOf(state.tripleQuote, i);
-    if (end === -1) return { nextI: line.length, code: '', comment: '' };
+    if (end === -1) return { nextI: line.length, code: opts.keepStrings ? line.slice(i) : '', comment: '' };
     state.tripleQuote = null;
-    return { nextI: end + 3, code: ' ', comment: '' };
+    return { nextI: end + 3, code: opts.keepStrings ? line.slice(i, end + 3) : ' ', comment: '' };
   }
   if (state.rustRawClose) {
     const end = line.indexOf(state.rustRawClose, i);
-    if (end === -1) return { nextI: line.length, code: '', comment: '' };
+    if (end === -1) return { nextI: line.length, code: opts.keepStrings ? line.slice(i) : '', comment: '' };
     const closeLen = state.rustRawClose.length;
     state.rustRawClose = null;
-    return { nextI: end + closeLen, code: ' ', comment: '' };
+    return { nextI: end + closeLen, code: opts.keepStrings ? line.slice(i, end + closeLen) : ' ', comment: '' };
   }
   if (state.inTick) {
-    if (opts.tickEscapes && line[i] === '\\') return { nextI: i + 2, code: ' ', comment: '' };
+    if (opts.tickEscapes && line[i] === '\\') {
+      return { nextI: i + 2, code: opts.keepStrings ? line.slice(i, i + 2) : ' ', comment: '' };
+    }
     if (opts.templateInterpolation && line[i] === '$' && line[i + 1] === '{') {
       state.inTick = false;
       state.tickExprDepths.push(1);
-      return { nextI: i + 2, code: '  ', comment: '' };
+      return { nextI: i + 2, code: opts.keepStrings ? '${' : '  ', comment: '' };
     }
     if (line[i] === '`') state.inTick = false;
-    return { nextI: i + 1, code: ' ', comment: '' };
+    return { nextI: i + 1, code: opts.keepStrings ? line[i] : ' ', comment: '' };
   }
   return null;
 }
@@ -93,21 +95,21 @@ function consumeCodeChar(line, i, state, opts) {
     const rawStart = matchRustRawStringStart(line, i, opts.allowZeroHashRaw, opts.fullText);
     if (rawStart) {
       state.rustRawClose = rawStart.closeSeq;
-      return { nextI: rawStart.nextI, code: ' ', comment: '' };
+      return { nextI: rawStart.nextI, code: opts.keepStrings ? line.slice(i, rawStart.nextI) : ' ', comment: '' };
     }
   }
 
   if ((ch === '"' || ch === "'") && line.slice(i, i + 3) === ch.repeat(3)) {
     state.tripleQuote = ch.repeat(3);
-    return { nextI: i + 3, code: ' ', comment: '' };
+    return { nextI: i + 3, code: opts.keepStrings ? line.slice(i, i + 3) : ' ', comment: '' };
   }
   if (ch === '`') {
     state.inTick = true;
-    return { nextI: i + 1, code: ' ', comment: '' };
+    return { nextI: i + 1, code: opts.keepStrings ? '`' : ' ', comment: '' };
   }
   if (ch === '"' || ch === "'") {
     const close = findQuoteEnd(line, i, ch);
-    if (close !== -1) return { nextI: close + 1, code: ' ', comment: '' };
+    if (close !== -1) return { nextI: close + 1, code: opts.keepStrings ? line.slice(i, close + 1) : ' ', comment: '' };
   }
   if (ch === '/' && next === '*') {
     return consumeDelimitedComment(line, i, '*/', state, 'inBlock', opts);
@@ -125,7 +127,7 @@ function consumeCodeChar(line, i, state, opts) {
       if (state.tickExprDepths[state.tickExprDepths.length - 1] === 0) {
         state.tickExprDepths.pop();
         state.inTick = true;
-        return { nextI: i + 1, code: ' ', comment: '' };
+        return { nextI: i + 1, code: opts.keepStrings ? '}' : ' ', comment: '' };
       }
     }
   }
@@ -157,6 +159,7 @@ export function scanLinesLex(linesOrContent, options = {}) {
     tickEscapes: ext !== '.go',
     templateInterpolation: Boolean(options.keepTemplateInterpolation) && ext !== '.go' && ext !== '.rs' && ext !== '.py',
     keepBlockCommentMarker: Boolean(options.keepBlockCommentMarker),
+    keepStrings: Boolean(options.keepStrings),
     rustRawStrings,
     allowZeroHashRaw,
     fullText: rustRawStrings && !allowZeroHashRaw ? lines.join('\n') : '',
@@ -178,4 +181,9 @@ export function scanCommentSlicesByLine(lines) {
 
 export function stripCodeByLine(content, ext, options = {}) {
   return scanLinesLex(content, ext ? { ...options, ext } : options).codeLines;
+}
+
+export function stripCommentsByLine(content, ext, options = {}) {
+  const opts = { includeHtml: true, ...options, keepStrings: true };
+  return scanLinesLex(content, ext ? { ...opts, ext } : opts).codeLines;
 }

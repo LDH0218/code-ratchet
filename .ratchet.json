@@ -189,7 +189,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 13,
+  "engineGen": 14,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
@@ -228,5 +228,19 @@
     "noAssertWarn": true,
     "exclude": [],
     "baseline": {}
+  },
+  "hardcoding": {
+    "mode": "error",
+    "userPath": true,
+    "localhost": true,
+    "envFallback": true,
+    "minEnvFiles": 2,
+    "minLiteralFiles": 2,
+    "exclude": [],
+    "ignore": [],
+    "baseline": {
+      "files": {},
+      "spread": {}
+    }
   }
 }

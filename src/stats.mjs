@@ -63,6 +63,13 @@ function isEphemeralTmpRepo(root) {
 }
 
 /**
+ * Return true when an explicit homeDir argument or CODE_RATCHET_HOME override is active.
+ */
+export function hasExplicitCodeRatchetHome(homeDir) {
+  return Boolean(homeDir || process.env.CODE_RATCHET_HOME);
+}
+
+/**
  * Resolve the ~/.code-ratchet directory, honoring explicit homeDir or CODE_RATCHET_HOME overrides.
  */
 export function resolveCodeRatchetHomeDir(homeDir) {
@@ -113,7 +120,7 @@ export function writeKnownRepos(repos, options = {}) {
  */
 export function registerKnownRepo(root, nowIso = new Date().toISOString(), options = {}) {
   if (!root) return false;
-  if (!options.homeDir && !process.env.CODE_RATCHET_HOME && isEphemeralTmpRepo(root)) return false;
+  if (!hasExplicitCodeRatchetHome(options.homeDir) && isEphemeralTmpRepo(root)) return false;
   const absRoot = path.resolve(root);
   const existing = readKnownRepos(options);
   const byPath = new Map(existing.map(r => [r.path, r]));

@@ -158,6 +158,19 @@ function reconcileFragmentationBaseline(next, measurement, policy, changes) {
   next.fragmentation = { ...next.fragmentation, baseline: nextBase };
 }
 
+function reconcileHardcodingBaseline(next, measurement, policy, changes) {
+  if (!next.hardcoding || typeof next.hardcoding !== 'object' || next.hardcoding.mode === 'off') return;
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedHardcoding));
+  const freezeNewIf = policy.mode === 'upgrade' && policy.freezeNewMtsCts ? (_, key) => isMtsCtsPath(key) : null;
+  const nextFiles = reconcileKeyedWatermarks(
+    next.hardcoding.baseline?.files ?? {}, measurement.currentHardcodingFiles ?? {}, 'hardcoding', { acceptAll, freezeNewIf }, changes
+  );
+  const nextSpread = reconcileKeyedWatermarks(
+    next.hardcoding.baseline?.spread ?? {}, measurement.currentHardcodingSpread ?? {}, 'hardcodingSpread', { acceptAll }, changes
+  );
+  next.hardcoding = { ...next.hardcoding, baseline: { files: nextFiles, spread: nextSpread } };
+}
+
 function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
   const freezeMts = isUpgrade && Boolean(policy.freezeNewMtsCts);
   const lowered = isUpgrade && Boolean(policy.loweredFnDefaultCap);
@@ -257,6 +270,7 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   reconcileTestIntegrityBaseline(next, measurement, policy, changes);
   reconcileDuplicateBaseline(next, measurement, policy, changes);
   reconcileFragmentationBaseline(next, measurement, policy, changes);
+  reconcileHardcodingBaseline(next, measurement, policy, changes);
 
   if (isUpdate) {
     if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;

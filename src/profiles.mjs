@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './fragmentation.mjs';
+import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './hardcoding.mjs';
 import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES,
   JS_TS_EXTS, JS_TS_LOGIC_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
@@ -277,6 +278,17 @@ export function detectProjectProfileWithDeps(root, deps) {
         companionWarn: true,
         exclude: [],
         baseline: {},
+      },
+      hardcoding: {
+        mode: 'error',
+        userPath: true,
+        localhost: true,
+        envFallback: true,
+        minEnvFiles: DEFAULT_MIN_ENV_FILES,
+        minLiteralFiles: DEFAULT_MIN_LITERAL_FILES,
+        exclude: [],
+        ignore: [],
+        baseline: { files: {}, spread: {} },
       },
       nestedButton: hasMarkup,
       ...(hasTauri

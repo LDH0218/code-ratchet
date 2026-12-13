@@ -5,6 +5,7 @@ import { resolveBoyScoutConfig } from './boy-scout.mjs';
 import { parseFileDirectives } from './contracts.mjs';
 import { formatDeadExportAndShimWarnings } from './dead-exports.mjs';
 import { formatFragmentationWarnings } from './fragmentation.mjs';
+import { formatHardcodingWarnings } from './hardcoding.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { defaultComplexityCapForFile } from './rules.mjs';
 import { formatDuplicateWarnings } from './slop.mjs';
@@ -331,7 +332,8 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
     ...formatDeadExportAndShimWarnings(m, config),
     ...formatDuplicateWarnings(m, config),
     ...formatTestIntegrityWarnings(m, config),
-    ...formatFragmentationWarnings(m, config)
+    ...formatFragmentationWarnings(m, config),
+    ...formatHardcodingWarnings(m, config)
   );
   return warnings;
 }

@@ -3450,3 +3450,218 @@ test('Contract 24: fleet diagnostics caches unchanged/dormant git repos, invalid
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file deny, language isolation, Gen-14 evolve, P1 debt & tighten)', () => {
+  // 1. Crash Early config validation
+  for (const bad of [
+    { hardcoding: 'strict' },
+    { hardcoding: { mode: 'bogus' } },
+    { hardcoding: { userPath: 'yes' } },
+    { hardcoding: { localhost: 1 } },
+    { hardcoding: { envFallback: 'no' } },
+    { hardcoding: { minEnvFiles: 1 } },
+    { hardcoding: { minLiteralFiles: 0 } },
+    { hardcoding: { baseline: { files: { 'src/a.ts': -1 } } } },
+    { hardcoding: { baseline: { spread: { 'env:FOO': 0 } } } },
+  ]) {
+    assert.throws(() => parseRatchetConfig(bad), err => err.code === 'VALIDATION_ERROR');
+  }
+  assert.doesNotThrow(() => parseRatchetConfig({ hardcoding: 'error' }));
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c25-'));
+  const preEdit = (cwd, toolCall) =>
+    JSON.parse(evaluatePreEditResult(JSON.stringify({ cwd, hookEventName: 'PreToolUse', toolCall }), { harness: 'antigravity' }).stdout);
+
+  try {
+    const repo = path.join(sandbox, 'app');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'config.ts'),
+      [
+        "export const API_URL = 'https://api.hyperliquid.xyz';",
+        "export const MODEL_ID = 'gpt-5.4';",
+        "export const DATA_PATH = 'data/math1/syllabus.json';",
+        "export const SVG_NS = 'http://www.w3.org/2000/svg';",
+        "export const BREW_BIN = '/home/linuxbrew/.linuxbrew/bin/brew';",
+        "export const DOC_PLACEHOLDER = '/Users/<user>/project';",
+        'export const LOCAL_BIND = (port: number) => `http://localhost:${port}`;',
+        "export const EPHEMERAL_ADDR = '127.0.0.1:0';",
+        "export const HELP_MSG = 'Usage: goto http://localhost:5173';",
+        "export const OPTIONAL_PROXY = process.env.BINANCE_PROXY_URL || '';",
+        "export const SYS_PATH = process.env.PATH || '/usr/bin';",
+        "export const WIN_DRIVE = process.env.SystemDrive || 'C:';",
+        "export const HDR_NAME = 'ChatGPT-Account-ID';",
+        "export const FLAG_MODE = process.env.MY_FEATURE_FLAG ? 'on' : 'off';",
+        '// comment with /Users/alice/secret and http://localhost:3000',
+        'export const CUSTOM_SECRET = process.env.APP_API_SECRET;',
+        '',
+      ].join('\n')
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'worker.py'),
+      [
+        'import os',
+        'API_URL = "https://api.hyperliquid.xyz"',
+        'SECRET = os.getenv("APP_API_SECRET")',
+        '',
+      ].join('\n')
+    );
+    initConfig(repo);
+
+    // 2. Single-source constants, exemptions, comments, and cross-language mirror all pass cleanly
+    const cleanRes = runCheck(repo);
+    assert.equal(cleanRes.ok, true, `unexpected errors: ${cleanRes.errors.join('\n')}`);
+
+    // 3. PreToolUse single-file hardcoding deny matrix (userPath, localhost, envFallback + ternary bypass + py/rs)
+    const singleFileCases = [
+      {
+        label: 'macOS user path',
+        file: path.join(repo, 'src', 'bad.ts'),
+        content: "export const p = '/Users/alice/project/data.json';\n",
+        expect: /\[pre-edit:hardcoding\].*user-path/,
+      },
+      {
+        label: 'Windows user path',
+        file: path.join(repo, 'src', 'bad.ts'),
+        content: 'export const p = "C:\\\\Users\\\\alice\\\\file.txt";\n',
+        expect: /\[pre-edit:hardcoding\].*user-path/,
+      },
+      {
+        label: 'standalone fixed localhost port',
+        file: path.join(repo, 'src', 'bad.ts'),
+        content: "export const u = 'http://localhost:3000/api';\n",
+        expect: /\[pre-edit:hardcoding\].*localhost/,
+      },
+      {
+        label: 'JS env silent fallback',
+        file: path.join(repo, 'src', 'bad.ts'),
+        content: "export const m = process.env.LLM_MODEL || 'gpt-4o';\n",
+        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+      },
+      {
+        label: 'JS ternary env fallback bypass',
+        file: path.join(repo, 'src', 'bad.ts'),
+        content: "export const m = process.env.LLM_MODEL ? process.env.LLM_MODEL : 'gpt-4o';\n",
+        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+      },
+      {
+        label: 'Python os.getenv non-empty fallback',
+        file: path.join(repo, 'src', 'bad.py'),
+        content: 'import os\nM = os.getenv("LLM_MODEL", "gpt-4o")\n',
+        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+      },
+      {
+        label: 'Rust env::var unwrap_or fallback',
+        file: path.join(repo, 'src', 'bad.rs'),
+        content: 'pub fn m() -> String { std::env::var("LLM_MODEL").unwrap_or("gpt-4o".into()) }\n',
+        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+      },
+    ];
+    for (const tc of singleFileCases) {
+      const out = preEdit(repo, { name: 'write_file', args: { Path: tc.file, Content: tc.content } });
+      assert.equal(out.decision, 'deny', `expected deny for ${tc.label}, got ${JSON.stringify(out)}`);
+      assert.match(out.reason, tc.expect, `unexpected reason for ${tc.label}: ${out.reason}`);
+    }
+
+    // 4. Human-approval escape hatch: // ratchet-ignore:hardcoding clears hardcoding deny and triggers anti-gaming ask
+    const escaped = preEdit(repo, {
+      name: 'write_file',
+      args: {
+        Path: path.join(repo, 'src', 'local-daemon.ts'),
+        Content: "// ratchet-ignore:hardcoding\nexport const DAEMON = 'http://127.0.0.1:18765/tts';\n",
+      },
+    });
+    assert.equal(escaped.decision, 'ask', `expected human approval ask, got ${JSON.stringify(escaped)}`);
+    assert.match(escaped.reason, /\[pre-edit:anti-gaming\]/);
+
+    // 5. PreToolUse LIVE cross-file deny for same-language envSpread & literalDrift (2nd file blocked upfront!)
+    const spreadCases = [
+      {
+        label: '2nd TS file reading APP_API_SECRET',
+        file: path.join(repo, 'src', 'service.ts'),
+        content: 'export const s = process.env.APP_API_SECRET;\n',
+        expect: /\[pre-edit:hardcoding\].*env-spread.*APP_API_SECRET.*src\/config\.ts/,
+      },
+      {
+        label: '2nd TS file hardcoding API URL',
+        file: path.join(repo, 'src', 'service.ts'),
+        content: "export const u = 'https://api.hyperliquid.xyz';\n",
+        expect: /\[pre-edit:hardcoding\].*literal-drift.*https:\/\/api\.hyperliquid\.xyz.*src\/config\.ts/,
+      },
+      {
+        label: '2nd TS file hardcoding AI model ID',
+        file: path.join(repo, 'src', 'service.ts'),
+        content: "export const m = 'gpt-5.4';\n",
+        expect: /\[pre-edit:hardcoding\].*literal-drift.*gpt-5\.4.*src\/config\.ts/,
+      },
+      {
+        label: '2nd TS file hardcoding config path',
+        file: path.join(repo, 'src', 'service.ts'),
+        content: "export const d = 'data/math1/syllabus.json';\n",
+        expect: /\[pre-edit:hardcoding\].*literal-drift.*data\/math1\/syllabus\.json.*src\/config\.ts/,
+      },
+    ];
+    for (const tc of spreadCases) {
+      const out = preEdit(repo, { name: 'write_file', args: { Path: tc.file, Content: tc.content } });
+      assert.equal(out.decision, 'deny', `expected cross-file deny for ${tc.label}, got ${JSON.stringify(out)}`);
+      assert.match(out.reason, tc.expect, `unexpected reason for ${tc.label}: ${out.reason}`);
+    }
+
+    // Standard XML namespace & relative dot-path in 2nd TS file must NOT trigger literal-drift
+    const allowedStd = preEdit(repo, {
+      name: 'write_file',
+      args: {
+        Path: path.join(repo, 'src', 'icon.ts'),
+        Content: "export const ns = 'http://www.w3.org/2000/svg';\nexport const p = '../../manifest.json';\nexport const h = 'ChatGPT-Account-ID';\n",
+      },
+    });
+    assert.equal(allowedStd.decision, 'allow', `unexpected block on exempt literals: ${JSON.stringify(allowedStd)}`);
+
+    // 6. Legacy Gen-13 -> Gen-14 auto-upgrade freezes baseline.files & baseline.spread, blocks 3rd spread file, reports P1 debt, and tightens
+    const legacy = path.join(sandbox, 'legacy');
+    fs.mkdirSync(path.join(legacy, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(legacy, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(legacy, 'src', 'a.ts'), "export const a = process.env.LEGACY_API_KEY;\nexport const u = 'http://localhost:4000';\n");
+    fs.writeFileSync(path.join(legacy, 'src', 'b.ts'), 'export const b = process.env.LEGACY_API_KEY;\n');
+    fs.writeFileSync(
+      path.join(legacy, '.ratchet.json'),
+      JSON.stringify({
+        version: 1, engineGen: 13, roots: ['src'],
+        fileSize: { defaultMaxLines: 800, maxLines: {} }, patterns: [],
+      }, null, 2)
+    );
+
+    const up = evolveRepoConfig(legacy);
+    assert.equal(up.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up.hardcoding.mode, 'error');
+    assert.equal(up.hardcoding.baseline.files['src/a.ts'], 1);
+    assert.equal(up.hardcoding.baseline.spread['env:LEGACY_API_KEY'], 2);
+    assert.equal(runCheck(legacy).ok, true);
+
+    // P1 debt radar surfaces both single-file and spread hardcoding items
+    const debt = analyzeDebt(legacy);
+    assert.ok(debt.tiers.P1.items.some(i => i.kind === 'hardcoding-file' && i.file === 'src/a.ts'));
+    assert.ok(debt.tiers.P1.items.some(i => i.kind === 'hardcoding-spread' && i.target === 'env:LEGACY_API_KEY'));
+    const debtText = formatDebtReport(debt).join('\n');
+    assert.match(debtText, /\[hardcoding\] src\/a\.ts/);
+    assert.match(debtText, /\[hardcoding-spread\] env:LEGACY_API_KEY/);
+
+    // Adding a 3rd file reading LEGACY_API_KEY must be DENIED upfront in PreToolUse (3 > frozen baseline 2)
+    const thirdFileDeny = preEdit(legacy, {
+      name: 'write_file',
+      args: { Path: path.join(legacy, 'src', 'c.ts'), Content: 'export const c = process.env.LEGACY_API_KEY;\n' },
+    });
+    assert.equal(thirdFileDeny.decision, 'deny');
+    assert.match(thirdFileDeny.reason, /\[pre-edit:hardcoding\].*LEGACY_API_KEY/);
+
+    // Consolidating LEGACY_API_KEY down to 1 file & removing localhost tightens both baselines to empty
+    fs.writeFileSync(path.join(legacy, 'src', 'a.ts'), 'export const a = process.env.LEGACY_API_KEY;\n');
+    fs.writeFileSync(path.join(legacy, 'src', 'b.ts'), "import { a } from './a.ts';\nexport const b = a;\n");
+    const tightened = tightenConfig(legacy);
+    assert.deepEqual(tightened.config.hardcoding.baseline.files, {});
+    assert.deepEqual(tightened.config.hardcoding.baseline.spread, {});
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

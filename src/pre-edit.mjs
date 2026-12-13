@@ -10,6 +10,7 @@ import {
   defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, matchesPathPattern,
   placeholderSizeExcludes, resolvePlaceholderRoots,
 } from './rules.mjs';
+import { evaluateAddedTextHardcoding } from './hardcoding.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
 import { extractSessionId, recordSessionTouch } from './sessions.mjs';
 import { recordRunStats } from './stats.mjs';
@@ -328,6 +329,7 @@ function checkAddedTextHygiene(target, addedLines, config, denyErrors, askReason
         });
       }
     }
+    evaluateAddedTextHardcoding({ rel, ext, addedText, config, denyErrors });
   }
 
   if (config.antiGaming?.enabled !== false && addedText.includes('ratchet-')) {
@@ -382,7 +384,7 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
   const hasProjected = typeof op.projectedContent === 'string';
   if (hasProjected) {
     checkProjectedFileGuardrails({
-      rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
+      root, rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
       config, inSizeScope, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), sizeExclude, denyErrors, askReasons,
     });
   }

@@ -255,6 +255,30 @@ function validateTestIntegritySection(ti, prefix) {
   if (ti.baseline !== undefined) assertIntMap(ti.baseline, `${label}.baseline`, true);
 }
 
+function assertMinSpreadFiles(val, label) {
+  if (!Number.isInteger(val) || val < 2) {
+    throw makeContractError('VALIDATION_ERROR', `${label} must be an integer >= 2`);
+  }
+}
+
+function validateHardcodingSection(hc, prefix) {
+  const label = `${prefix}.hardcoding`;
+  const validModes = ['off', 'warn', 'error'];
+  if (typeof hc === 'string') return assertModeEnum(hc, label, validModes);
+  assertPlainObject(hc, label);
+  if (hc.mode !== undefined) assertModeEnum(hc.mode, `${label}.mode`, validModes);
+  for (const k of ['userPath', 'localhost', 'envFallback']) assertOptionalBool(hc[k], `${label}.${k}`);
+  if (hc.minEnvFiles !== undefined) assertMinSpreadFiles(hc.minEnvFiles, `${label}.minEnvFiles`);
+  if (hc.minLiteralFiles !== undefined) assertMinSpreadFiles(hc.minLiteralFiles, `${label}.minLiteralFiles`);
+  if (hc.exclude !== undefined) assertStringArray(hc.exclude, `${label}.exclude`);
+  if (hc.ignore !== undefined) assertStringArray(hc.ignore, `${label}.ignore`);
+  if (hc.baseline !== undefined) {
+    assertPlainObject(hc.baseline, `${label}.baseline`);
+    if (hc.baseline.files !== undefined) assertIntMap(hc.baseline.files, `${label}.baseline.files`, true);
+    if (hc.baseline.spread !== undefined) assertIntMap(hc.baseline.spread, `${label}.baseline.spread`, false);
+  }
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -296,6 +320,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['fragmentation', validateFragmentationSection],
     ['boyScout', validateBoyScoutSection],
     ['testIntegrity', validateTestIntegritySection],
+    ['hardcoding', validateHardcodingSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {
     if (raw[key] !== undefined) validator(raw[key], sourceLabel);

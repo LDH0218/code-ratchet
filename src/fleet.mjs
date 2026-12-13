@@ -8,7 +8,8 @@ import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFiles, runCheck } fro
 import { analyzeDebt } from './debt.mjs';
 import { scanFunctions } from './scanner.mjs';
 import {
-  parseErrorLocation, readKnownRepos, readRepoStats, resolveCodeRatchetHomeDir, writeKnownRepos,
+  hasExplicitCodeRatchetHome, parseErrorLocation, readKnownRepos, readRepoStats,
+  resolveCodeRatchetHomeDir, writeKnownRepos,
 } from './stats.mjs';
 
 const SLOW_SCAN_MS = 5000;
@@ -497,7 +498,7 @@ export function collectFleetDiagnostics(options = {}) {
     writeKnownRepos(activeEntries, { homeDir: options.homeDir });
   }
 
-  const canUseCache = Boolean(options.homeDir || process.env.CODE_RATCHET_HOME || !explicitRepos);
+  const canUseCache = Boolean(hasExplicitCodeRatchetHome(options.homeDir) || !explicitRepos);
   const cacheEntries = canUseCache ? readFleetCache(options.homeDir) : {};
   const nextCacheEntries = {};
   const engineSig = computeEngineSignature();

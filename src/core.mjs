@@ -13,6 +13,7 @@ import {
 } from './evaluate.mjs';
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
 import { evaluateFragmentation, measureFragmentation } from './fragmentation.mjs';
+import { evaluateHardcoding, measureHardcoding } from './hardcoding.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { reconcileBudgets } from './reconcile.mjs';
@@ -34,7 +35,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 13;
+export const CURRENT_ENGINE_GEN = 14;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 const IGNORED_DIRS = new Set([
@@ -306,10 +307,14 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   const fragMetrics = measureFragmentation(root, config, rawSizeFiles, {
     walkSourceFiles, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
   });
+  const hardcodingMetrics = measureHardcoding(root, config, {
+    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
+  });
 
   return {
     sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
-    ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics, nestedIssues, patternResults,
+    ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics, ...hardcodingMetrics,
+    nestedIssues, patternResults,
   };
 }
 
@@ -331,6 +336,12 @@ export function initConfig(root) {
     }
     if (config.fragmentation && typeof config.fragmentation === 'object') {
       config.fragmentation.baseline = m.currentSignatureBloat;
+    }
+    if (config.hardcoding && typeof config.hardcoding === 'object') {
+      config.hardcoding.baseline = {
+        files: m.currentHardcodingFiles,
+        spread: m.currentHardcodingSpread,
+      };
     }
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
@@ -422,6 +433,7 @@ export function runCheck(root, options = {}) {
   evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateTestIntegrity(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
+  evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
 
   // 6. Optional Tauri bidirectional IPC sync

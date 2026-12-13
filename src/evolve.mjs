@@ -49,9 +49,14 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
     config.fragmentation = structuredClone(detected.fragmentation);
     upgradedFields.push('fragmentation');
   }
+  const addedHardcoding = Boolean(detected.hardcoding && config.hardcoding === undefined);
+  if (addedHardcoding) {
+    config.hardcoding = structuredClone(detected.hardcoding);
+    upgradedFields.push('hardcoding');
+  }
   return {
     addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder,
-    addedTestIntegrity, addedDuplicateCode, addedFragmentation,
+    addedTestIntegrity, addedDuplicateCode, addedFragmentation, addedHardcoding,
   };
 }
 
@@ -311,6 +316,7 @@ function computeUpgradedConfig(root, config, options, deps) {
       addedTestIntegrity: flags.addedTestIntegrity,
       addedDuplicateCode: flags.addedDuplicateCode,
       addedFragmentation: flags.addedFragmentation,
+      addedHardcoding: flags.addedHardcoding,
       freezeNewMtsCts: flags.freezeNewMtsCts,
       newlyAddedRuleIds,
       refreshDirectiveBudget,
