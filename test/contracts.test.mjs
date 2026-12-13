@@ -2396,7 +2396,7 @@ test('Contract 16: concurrent-session isolation (read-only Q&A unblocked, per-se
   });
 });
 
-test('Contract 17: PreToolUse projectedContent gate catches function-size, complexity, fragmentation, patterns, nested-button, thin-shim, empty-exported-fn, and huge-new split hints upfront', () => {
+test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations upfront and defers refactoring/step-down/cosmetic checks to Stop-hook', () => {
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
@@ -2442,25 +2442,17 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
         ).stdout
       );
 
-    // 1. function-size blocked upfront even in small file, with surgical fn hint
+    // 1. Mid-edit refactoring & boy-scout checks (function-size, boy-scout, complexity, fragmentation, thin-shim, long-line) are deferred to Stop-hook so multi-step edits never deadlock
     const fnRes = runPreEdit(
       'src/app.ts',
       '  return v0 + a;',
       `${Array.from({ length: 12 }, (_, i) => `  const extra_${i} = ${i};`).join('\n')}\n  return v0 + a;`
     );
-    assert.equal(fnRes.decision, 'deny');
-    assert.match(fnRes.reason, /\[pre-edit:function-size\] src\/app\.ts::bigFn/);
+    assert.equal(fnRes.decision, 'allow');
 
-    // 1b. Delete-First + default boyScout step-down: tiny -2L edit in 187L fn is blocked, full step-down to <=180L is allowed
-    const tinyShrinkDenied = runPreEdit('src/legacy.ts', '  const l0 = 0;\n  const l1 = 1;\n  const l2 = 2;', '  const l0 = 0;');
-    assert.equal(tinyShrinkDenied.decision, 'deny');
-    assert.match(tinyShrinkDenied.reason, /\[pre-edit:boy-scout\] src\/legacy\.ts::legacyBig/);
+    const tinyShrinkOk = runPreEdit('src/legacy.ts', '  const l0 = 0;\n  const l1 = 1;\n  const l2 = 2;', '  const l0 = 0;');
+    assert.equal(tinyShrinkOk.decision, 'allow');
 
-    const clearCapTarget = Array.from({ length: 8 }, (_, i) => `  const l${i} = ${i};`).join('\n');
-    const shrinkLegacyOk = runPreEdit('src/legacy.ts', clearCapTarget, '  const l0 = 0;');
-    assert.equal(shrinkLegacyOk.decision, 'allow');
-
-    // 2. complexity blocked upfront
     const deepBody = [
       'export function helper(x: number) {',
       ...Array.from({ length: 10 }, (_, i) => `${'  '.repeat(i + 1)}if (x > ${i}) {`),
@@ -2469,28 +2461,23 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
       '  return 0;',
       '}',
     ].join('\n');
-    const compRes = runPreEdit('src/app.ts', 'export const helper = (x: number) => x;', deepBody);
-    assert.equal(compRes.decision, 'deny');
-    assert.match(compRes.reason, /\[pre-edit:complexity\] src\/app\.ts::helper: projected score=55/);
+    assert.equal(runPreEdit('src/app.ts', 'export const helper = (x: number) => x;', deepBody).decision, 'allow');
 
-    // 3. fragmentation (>7 params & >12 PascalCase JSX props) blocked upfront, while 17-field TS options bag allowed
     const fragParams = runPreEdit(
       'src/app.ts',
       'export const helper = (x: number) => x;',
       'export function helper(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) { return a + h; }'
     );
-    assert.equal(fragParams.decision, 'deny');
-    assert.match(fragParams.reason, /\[pre-edit:fragmentation\] src\/app\.ts:.*'helper' takes 8 params > cap 7/);
+    assert.equal(fragParams.decision, 'allow');
 
-    const opts17 = Array.from({ length: 17 }, (_, i) => `opt${i}`).join(', ');
-    const tsOptionsOk = runPreEdit(
+    const longLineOnly = runPreEdit(
       'src/app.ts',
       'export const helper = (x: number) => x;',
-      `export function helper({\n  ${opts17},\n}: Record<string, unknown>) {\n  return opt0;\n}`
+      `export const packed = "${'z'.repeat(170)}";`
     );
-    assert.equal(tsOptionsOk.decision, 'allow');
+    assert.equal(longLineOnly.decision, 'allow');
 
-    // 4. patterns (ts-explicit-any, ts-empty-catch, long-line) & nested-button blocked upfront
+    // 2. Non-cosmetic patterns (ts-explicit-any, ts-empty-catch) & nested-button stay blocked upfront (excluding long-line)
     const patRes = runPreEdit(
       'src/app.ts',
       'export const helper = (x: number) => x;',
@@ -2499,7 +2486,7 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
     assert.equal(patRes.decision, 'deny');
     assert.match(patRes.reason, /\[pre-edit:ts-explicit-any\]/);
     assert.match(patRes.reason, /\[pre-edit:ts-empty-catch\]/);
-    assert.match(patRes.reason, /\[pre-edit:long-line\]/);
+    assert.doesNotMatch(patRes.reason, /\[pre-edit:long-line\]/);
 
     // Explanatory block comments inside catch/.catch must be exempt, while empty comments (/**/) still block
     const explainedCatchOk = runPreEdit(
@@ -2534,16 +2521,15 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
     assert.equal(nestedRes.decision, 'deny');
     assert.match(nestedRes.reason, /\[pre-edit:nested-button\]/);
 
-    // 5. thin-shim blocked upfront
+    // 3. thin-shim is deferred to Stop-hook/check (allowed mid-edit, still blocked on runCheck)
     const shimRes = runPreEdit(
       'src/app.ts',
       'export const helper = (x: number) => x;',
       "import { newTarget } from './target';\nexport function helper(x: number) { return newTarget(x); }"
     );
-    assert.equal(shimRes.decision, 'deny');
-    assert.match(shimRes.reason, /\[pre-edit:thin-shim\] src\/app\.ts:.*'helper' forwards directly to imported 'newTarget'/);
+    assert.equal(shimRes.decision, 'allow');
 
-    // 6. empty-exported-fn placeholder blocked upfront
+    // 4. empty-exported-fn placeholder stays blocked upfront
     const emptyStubRes = runPreEdit(
       'src/app.ts',
       'export const helper = (x: number) => x;',
@@ -2552,7 +2538,7 @@ test('Contract 17: PreToolUse projectedContent gate catches function-size, compl
     assert.equal(emptyStubRes.decision, 'deny');
     assert.match(emptyStubRes.reason, /\[pre-edit:placeholder\].*empty-exported-fn/);
 
-    // 7. write_file new huge file emits surgical split hint from projectedContent
+    // 5. write_file new huge file stays blocked upfront with surgical split hint from projectedContent
     const cluster = [
       'function alphaOne(n: number) {', ...Array.from({ length: 30 }, (_, i) => `  const a${i} = n + ${i};`), '  return a0;', '}',
       'function alphaTwo(n: number) {', ...Array.from({ length: 30 }, (_, i) => `  const b${i} = alphaOne(n) + ${i};`), '  return b0;', '}',
@@ -2726,10 +2712,9 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     assert.match(peerStop.stderr, /\[boy-scout\] complexity src\/legacy\.ts::legacyBranchy/);
     git('checkout', '--', 'src/legacy.ts');
 
-    // 4b. Editing inside legacyMonolith without shrinking >= 10L is blocked upfront and on Stop hook by default
+    // 4b. Editing inside legacyMonolith without shrinking >= 10L is allowed mid-edit (no deadlock) and blocked on Stop hook by default
     const noShrinkPre = runPreEdit('src/legacy.ts', '  return v0;', '  return v0 + 1;');
-    assert.equal(noShrinkPre.decision, 'deny');
-    assert.match(noShrinkPre.reason, /\[pre-edit:boy-scout\] src\/legacy\.ts::legacyMonolith:.*shrink by >=10L/);
+    assert.equal(noShrinkPre.decision, 'allow');
 
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), oldLegacy.replace('  return v0;', '  return v0 + 1;'));
     const noShrinkStop = evaluateHookResult(
@@ -2923,14 +2908,14 @@ test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isol
     assert.equal(pyFns.length, 1);
     assert.equal(pyFns[0].lines, 190);
 
-    // 5. Fragmentation: `<` comparison in default parameter must not mask subsequent parameter count
-    const cmpBloat = runPreEdit(
-      'src/clean.ts',
-      'export function cleanFn(x: number) { return x; }',
-      'export function cleanFn(a = 1 < 2, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8) { return b + h; }'
+    // 5. Fragmentation: `<` comparison in default parameter must not mask subsequent parameter count (enforced at Stop-hook/check)
+    fs.writeFileSync(
+      path.join(repo, 'src', 'clean.ts'),
+      'export function cleanFn(a = 1 < 2, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8) { return b + h; }\n'
     );
-    assert.equal(cmpBloat.decision, 'deny');
-    assert.match(cmpBloat.reason, /\[pre-edit:fragmentation\].*'cleanFn' takes 8 params > cap 7/);
+    const cmpCheck = runCheck(repo, { changedOnly: true });
+    assert.equal(cmpCheck.ok, false);
+    assert.ok(cmpCheck.errors.some(e => /\[fragmentation\].*'cleanFn' takes 8 params > cap 7/.test(e)));
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -3578,48 +3563,47 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
     assert.equal(escaped.decision, 'ask', `expected human approval ask, got ${JSON.stringify(escaped)}`);
     assert.match(escaped.reason, /\[pre-edit:anti-gaming\]/);
 
-    // 5. PreToolUse LIVE cross-file deny for same-language envSpread & literalDrift (2nd file blocked upfront!)
+    // 5. Cross-file envSpread & literalDrift: PreToolUse allows creating a new shared module (no chicken-and-egg refactoring deadlock),
+    //    while Stop-hook/runCheck blocks if duplication remains at turn end
+    const sharedFile = path.join(repo, 'src', 'service.ts');
     const spreadCases = [
       {
         label: '2nd TS file reading APP_API_SECRET',
-        file: path.join(repo, 'src', 'service.ts'),
         content: 'export const s = process.env.APP_API_SECRET;\n',
-        expect: /\[pre-edit:hardcoding\].*env-spread.*APP_API_SECRET.*src\/config\.ts/,
+        expect: /\[hardcoding\].*env-spread.*APP_API_SECRET.*src\/config\.ts/,
       },
       {
         label: '2nd TS file hardcoding API URL',
-        file: path.join(repo, 'src', 'service.ts'),
         content: "export const u = 'https://api.hyperliquid.xyz';\n",
-        expect: /\[pre-edit:hardcoding\].*literal-drift.*https:\/\/api\.hyperliquid\.xyz.*src\/config\.ts/,
+        expect: /\[hardcoding\].*literal-drift.*https:\/\/api\.hyperliquid\.xyz.*src\/config\.ts/,
       },
       {
         label: '2nd TS file hardcoding AI model ID',
-        file: path.join(repo, 'src', 'service.ts'),
         content: "export const m = 'gpt-5.4';\n",
-        expect: /\[pre-edit:hardcoding\].*literal-drift.*gpt-5\.4.*src\/config\.ts/,
+        expect: /\[hardcoding\].*literal-drift.*gpt-5\.4.*src\/config\.ts/,
       },
       {
         label: '2nd TS file hardcoding config path',
-        file: path.join(repo, 'src', 'service.ts'),
         content: "export const d = 'data/math1/syllabus.json';\n",
-        expect: /\[pre-edit:hardcoding\].*literal-drift.*data\/math1\/syllabus\.json.*src\/config\.ts.*do NOT invent new env vars/,
+        expect: /\[hardcoding\].*literal-drift.*data\/math1\/syllabus\.json.*src\/config\.ts.*do NOT invent new env vars/,
       },
     ];
     for (const tc of spreadCases) {
-      const out = preEdit(repo, { name: 'write_file', args: { Path: tc.file, Content: tc.content } });
-      assert.equal(out.decision, 'deny', `expected cross-file deny for ${tc.label}, got ${JSON.stringify(out)}`);
-      assert.match(out.reason, tc.expect, `unexpected reason for ${tc.label}: ${out.reason}`);
+      const preOut = preEdit(repo, { name: 'write_file', args: { Path: sharedFile, Content: tc.content } });
+      assert.equal(preOut.decision, 'allow', `PreToolUse must not deadlock creating shared module for ${tc.label}`);
+      fs.writeFileSync(sharedFile, tc.content);
+      const chk = runCheck(repo);
+      assert.equal(chk.ok, false, `expected runCheck failure for ${tc.label}`);
+      assert.ok(chk.errors.some(e => tc.expect.test(e)), `unexpected errors for ${tc.label}: ${chk.errors.join('\n')}`);
+      fs.rmSync(sharedFile, { force: true });
     }
 
     // Standard XML namespace & relative dot-path in 2nd TS file must NOT trigger literal-drift
-    const allowedStd = preEdit(repo, {
-      name: 'write_file',
-      args: {
-        Path: path.join(repo, 'src', 'icon.ts'),
-        Content: "export const ns = 'http://www.w3.org/2000/svg';\nexport const p = '../../manifest.json';\nexport const h = 'ChatGPT-Account-ID';\n",
-      },
-    });
-    assert.equal(allowedStd.decision, 'allow', `unexpected block on exempt literals: ${JSON.stringify(allowedStd)}`);
+    const iconFile = path.join(repo, 'src', 'icon.ts');
+    fs.writeFileSync(iconFile, "const ns = 'http://www.w3.org/2000/svg';\nconst p = '../../manifest.json';\nconst h = 'ChatGPT-Account-ID';\nvoid [ns, p, h];\n");
+    const stdChk = runCheck(repo);
+    assert.equal(stdChk.ok, true, `unexpected block on exempt literals: ${stdChk.errors.join('\n')}`);
+    fs.rmSync(iconFile, { force: true });
 
     // 6. Legacy Gen-13 -> Gen-14 auto-upgrade freezes baseline.files & baseline.spread, blocks 3rd spread file, reports P1 debt, and tightens
     const legacy = path.join(sandbox, 'legacy');
@@ -3657,13 +3641,18 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
     assert.match(debtText, /\[hardcoding-spread\] env:LEGACY_API_KEY/);
     assert.match(debtText, /src\/env\.ts/);
 
-    // Adding a 3rd file reading LEGACY_API_KEY must be DENIED upfront in PreToolUse (3 > frozen baseline 2) naming src/env.ts
-    const thirdFileDeny = preEdit(legacy, {
+    // Adding a 3rd file reading LEGACY_API_KEY is allowed mid-edit (no refactoring deadlock) and blocked at Stop-hook/runCheck naming src/env.ts
+    const thirdFilePath = path.join(legacy, 'src', 'c.ts');
+    const thirdPre = preEdit(legacy, {
       name: 'write_file',
-      args: { Path: path.join(legacy, 'src', 'c.ts'), Content: 'export const c = process.env.LEGACY_API_KEY;\n' },
+      args: { Path: thirdFilePath, Content: 'const c = process.env.LEGACY_API_KEY;\nvoid c;\n' },
     });
-    assert.equal(thirdFileDeny.decision, 'deny');
-    assert.match(thirdFileDeny.reason, /\[pre-edit:hardcoding\].*LEGACY_API_KEY.*src\/env\.ts/);
+    assert.equal(thirdPre.decision, 'allow');
+    fs.writeFileSync(thirdFilePath, 'const c = process.env.LEGACY_API_KEY;\nvoid c;\n');
+    const thirdCheck = runCheck(legacy);
+    assert.equal(thirdCheck.ok, false);
+    assert.ok(thirdCheck.errors.some(e => /\[hardcoding\].*LEGACY_API_KEY.*src\/env\.ts/.test(e)));
+    fs.rmSync(thirdFilePath, { force: true });
 
     // Consolidating LEGACY_API_KEY down to 1 file & removing localhost tightens both baselines to empty
     fs.writeFileSync(path.join(legacy, 'src', 'a.ts'), 'export const a = process.env.LEGACY_API_KEY;\n');
@@ -3711,15 +3700,14 @@ test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcodin
     fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 2;\n');
     assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
 
-    // 2. Single-file legacy hardcoding: PreToolUse blocks editing src/legacy.ts unless >= 1 hit is removed
+    // 2. Single-file legacy hardcoding: PreToolUse allows mid-edit (no multi-step deadlock), while Stop-hook/runCheck enforces boyScout step-down
     const untouchedDebtEdit = preEdit(repo, {
       name: 'edit_file',
       args: { Path: path.join(repo, 'src', 'legacy.ts'), Target: 'export const v = 1;', Replacement: 'export const v = 2;' },
     });
-    assert.equal(untouchedDebtEdit.decision, 'deny', `expected boy-scout pre-edit deny, got ${JSON.stringify(untouchedDebtEdit)}`);
-    assert.match(untouchedDebtEdit.reason, /\[pre-edit:boy-scout:hardcoding\] src\/legacy\.ts:/);
+    assert.equal(untouchedDebtEdit.decision, 'allow');
 
-    // Writing without cleaning also fails runCheck (--changed / Stop-hook)
+    // Finishing the turn without cleaning fails runCheck (--changed / Stop-hook)
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
       "export const u = 'http://localhost:4100';\nexport const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n"
@@ -3728,26 +3716,13 @@ test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcodin
     assert.equal(singleBlocked.ok, false);
     assert.ok(singleBlocked.errors.some(e => /\[boy-scout:hardcoding\] src\/legacy\.ts:/.test(e)));
 
-    // 3. Removing 1 of 2 hits satisfies step-down in PreToolUse AND runCheck, tightens 2 -> 1, and allows a 2nd edit in the same commit
-    const stepDownEdit = preEdit(repo, {
-      name: 'write_file',
-      args: {
-        Path: path.join(repo, 'src', 'legacy.ts'),
-        Content: "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n",
-      },
-    });
-    assert.equal(stepDownEdit.decision, 'allow', `expected step-down pass, got ${JSON.stringify(stepDownEdit)}`);
+    // 3. Removing 1 of 2 hits satisfies step-down in runCheck, tightens 2 -> 1, and allows a 2nd edit in the same commit
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n");
     assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
     tightenConfig(repo);
     assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8')).hardcoding.baseline.files['src/legacy.ts'], 1);
 
     // Multi-turn safety in same commit: HEAD baseline was 2, current is 1 -> 2nd edit must NOT deadlock
-    const secondTurnEdit = preEdit(repo, {
-      name: 'edit_file',
-      args: { Path: path.join(repo, 'src', 'legacy.ts'), Target: 'export const v = 2;', Replacement: 'export const v = 3;' },
-    });
-    assert.equal(secondTurnEdit.decision, 'allow', `multi-turn edit deadlocked: ${JSON.stringify(secondTurnEdit)}`);
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 3;\n");
     assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
 
@@ -3772,11 +3747,8 @@ test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcodin
     const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
     cfg.boyScout = false;
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
-    const optOutEdit = preEdit(repo, {
-      name: 'edit_file',
-      args: { Path: path.join(repo, 'src', 'legacy.ts'), Target: 'export const v = 3;', Replacement: 'export const v = 4;' },
-    });
-    assert.equal(optOutEdit.decision, 'allow');
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 4;\n");
+    assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

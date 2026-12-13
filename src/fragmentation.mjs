@@ -225,12 +225,12 @@ function countCompanionExternalCallers(root, rel, ext, fns, corpusFiles, relPath
   return callers;
 }
 
-export function isFragmentationExempt(rel, sizeExclude, extraExclude) {
+function isFragmentationExempt(rel, sizeExclude, extraExclude) {
   if (isSizeExemptPath(rel, sizeExclude)) return true;
   return extraExclude.some(ex => matchesPathPattern(rel, ex));
 }
 
-export function scanFileSignatureBloat(rel, ext, fns, directives, strippedLines, fragCfg) {
+function scanFileSignatureBloat(rel, ext, fns, directives, strippedLines, fragCfg) {
   if (!fns?.length || directives?.ignoreFile) return [];
   const hits = [];
   for (const fn of fns) {

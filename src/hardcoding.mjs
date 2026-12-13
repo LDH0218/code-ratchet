@@ -524,85 +524,21 @@ export function formatHardcodingWarnings(m, config) {
   return warnings;
 }
 
-function collectPreEditSpreadPeers(state) {
-  const { root, rel, family, addedRefs, config, hcCfg, walkSourceFiles, relPath } = state;
-  const needleRe = new RegExp(addedRefs.map(r => escapeRegExp(r.value)).join('|'));
-  const peersByKey = new Map(addedRefs.map(r => [r.key, []]));
-  const allEligible = walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? []);
-
-  const needCountByKey = new Map(
-    addedRefs.map(r => [r.key, Math.max((r.kind === 'env' ? hcCfg.minEnvFiles : hcCfg.minLiteralFiles) - 1, hcCfg.baseline.spread[r.key] ?? 0)])
-  );
-  let remaining = addedRefs.length;
-  for (const file of allEligible) {
-    if (remaining <= 0) break;
-    const peerRel = relPath(root, file);
-    if (peerRel === rel) continue;
-    const peerExt = path.extname(peerRel);
-    if (langFamilyForExt(peerExt) !== family || !isHardcodingTarget(peerRel, peerExt, config, hcCfg)) continue;
-    let raw;
-    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
-    if (!needleRe.test(raw)) continue;
-    const peerScan = scanHardcodingInFile(raw, peerExt, null, { config: hcCfg, rel: peerRel });
-    for (const ref of addedRefs) {
-      if (!peerScan.spreadRefs.has(ref.key)) continue;
-      const list = peersByKey.get(ref.key);
-      const prevLen = list.length;
-      list.push(peerRel);
-      const need = needCountByKey.get(ref.key);
-      if (prevLen < need && list.length >= need) remaining--;
-    }
-  }
-  return peersByKey;
-}
-
 export function evaluatePreEditHardcoding(ctx) {
-  const { root, rel, ext, oldContent, projectedContent, newDirectives, config, getOldCtx, denyErrors, walkSourceFiles, relPath } = ctx;
+  const { rel, ext, oldContent, projectedContent, newDirectives, config, getOldCtx, denyErrors } = ctx;
   const hcCfg = resolveHardcodingConfig(config.hardcoding);
   if (hcCfg.mode !== 'error' || !isHardcodingTarget(rel, ext, config, hcCfg)) return;
 
   const newScan = scanHardcodingInFile(projectedContent, ext, newDirectives, { config: hcCfg, rel });
   const oldScan = oldContent
     ? scanHardcodingInFile(oldContent, ext, getOldCtx().directives, { config: hcCfg, rel })
-    : { singleHits: [], spreadRefs: new Map(), family: newScan.family };
+    : { singleHits: [] };
 
-  const baselineSingle = hcCfg.baseline.files[rel] ?? 0;
-  const allowedSingle = Math.max(baselineSingle, oldScan.singleHits.length);
+  const allowedSingle = Math.max(hcCfg.baseline.files[rel] ?? 0, oldScan.singleHits.length);
   if (newScan.singleHits.length > allowedSingle) {
     denyErrors.push(
       `[pre-edit:hardcoding] ${rel}:${newScan.singleHits[0].line} ${newScan.singleHits.length} > allowed ${allowedSingle} ` +
         `(${formatHitsPreview(newScan.singleHits)}) — ${formatSingleHitRemediation(newScan.singleHits, ext, hcCfg.configEntry)}`
-    );
-  } else if (oldContent && baselineSingle > 0 && newScan.singleHits.length >= baselineSingle) {
-    const boyCfg = resolveBoyScoutConfig(config.boyScout);
-    const headBase = boyCfg.enabled && root ? getHeadRatchetConfig(root, new Map())?.hardcoding?.baseline?.files?.[rel] : 0;
-    const req = checkHardcodingStepDown(newScan.singleHits.length, baselineSingle, headBase, boyCfg.enabled, true);
-    if (req) {
-      denyErrors.push(
-        `[pre-edit:boy-scout:hardcoding] ${rel}:${newScan.singleHits[0].line} edited file with legacy hardcoding debt ` +
-          `(${newScan.singleHits.length} > step-down cap ${req.requiredCap}, baseline ${req.refBaseline}: ${formatHitsPreview(newScan.singleHits)}) — ` +
-          `clean >=1 hit in this edit: ${formatSingleHitRemediation(newScan.singleHits, ext, hcCfg.configEntry)}`
-      );
-    }
-  }
-
-  const addedRefs = [...newScan.spreadRefs.values()].filter(ref => !oldScan.spreadRefs.has(ref.key));
-  if (addedRefs.length === 0 || !root) return;
-
-  const peersByKey = collectPreEditSpreadPeers({
-    root, rel, family: newScan.family, addedRefs, config, hcCfg, walkSourceFiles, relPath,
-  });
-  for (const ref of addedRefs) {
-    const peers = peersByKey.get(ref.key);
-    const minFiles = ref.kind === 'env' ? hcCfg.minEnvFiles : hcCfg.minLiteralFiles;
-    const projectedCount = peers.length + 1;
-    const allowedSpread = hcCfg.baseline.spread[ref.key] ?? 0;
-    if (projectedCount < minFiles || projectedCount <= allowedSpread) continue;
-    const kindTag = ref.kind === 'env' ? 'env-spread' : 'literal-drift';
-    const capLabel = Math.max(minFiles - 1, allowedSpread);
-    denyErrors.push(
-      `[pre-edit:hardcoding] ${rel}:${ref.line} [${kindTag}] '${ref.value}' is already used in ${peers.slice(0, 3).join(', ')} ` +
-        `(${projectedCount} ${newScan.family} files > cap ${capLabel}) — ${formatHardcodingSpreadGuidance(ref.kind, hcCfg.configEntry)}`
     );
   }
 }

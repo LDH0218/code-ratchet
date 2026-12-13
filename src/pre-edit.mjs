@@ -384,8 +384,8 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
   const hasProjected = typeof op.projectedContent === 'string';
   if (hasProjected) {
     checkProjectedFileGuardrails({
-      root, rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
-      config, inSizeScope, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), sizeExclude, denyErrors, askReasons,
+      rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
+      config, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), sizeExclude, denyErrors, askReasons,
     });
   }
   checkAddedTextHygiene({ rel, ext, sizeExclude, checkPlaceholders: !hasProjected }, op.addedLines, config, denyErrors, askReasons);

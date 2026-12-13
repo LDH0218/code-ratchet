@@ -55,7 +55,7 @@ export function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, ex
   return hasPathStem(rel, DEFAULT_FRAMEWORK_ENTRY_STEMS);
 }
 
-export function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
+function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
   if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
   if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
   if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;

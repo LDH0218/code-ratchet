@@ -32,7 +32,7 @@ function sliceFnBody(lines, fn) {
  * Compares previous vs current parsed functions by body slice so edits to other
  * functions in the same file do not falsely mark untouched legacy functions.
  */
-export function findEditedLegacyFns(oldContent, oldFns, newContent, newFns) {
+function findEditedLegacyFns(oldContent, oldFns, newContent, newFns) {
   const result = new Map();
   const byStartLine = new Map();
   result.byStartLine = byStartLine;
