@@ -4,9 +4,11 @@ import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from './config-io.mjs';
 import { CONFIG_NAME, measureConfig } from './core.mjs';
 import { resolveFragmentationConfig } from './fragmentation.mjs';
-import { formatHardcodingSpreadGuidance, resolveHardcodingConfig } from './hardcoding.mjs';
+import { resolveHardcodingConfig, formatHardcodingSpreadGuidance } from './hardcoding.mjs';
+import { resolveNoUndefConfig } from './no-undef.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
+import { resolveSyncIoConfig } from './sync-io.mjs';
 import { formatTestSkipAction, resolveTestIntegrityConfig } from './test-integrity.mjs';
 import { resolveThinShimConfig } from './thin-shim.mjs';
 
@@ -289,11 +291,43 @@ function collectP1Hardcoding(config, m, items) {
   }
 }
 
+function collectP1SyncIoAndNoUndef(config, m, items) {
+  const syncCfg = resolveSyncIoConfig(config.syncIo);
+  if (syncCfg.mode !== 'off') {
+    for (const [file, baseline] of Object.entries(syncCfg.baseline ?? {})) {
+      if (baseline <= 0) continue;
+      const hits = m.syncIoDetails?.[file] ?? [];
+      items.push({
+        tier: 'P1', source: 'frozen', kind: 'sync-io', ruleId: 'sync-io',
+        file, line: hits[0]?.line ?? null, target: `sync-io · ${file}`,
+        current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
+        examples: hits.slice(0, 3).map(h => `L${h.line} ${h.api}()`),
+        action: hits.length > 0 ? 'switch to async fs/promises / child_process or cache outside async path' : 'already cleaned (auto-tightenable)',
+      });
+    }
+  }
+  const nuCfg = resolveNoUndefConfig(config.noUndef);
+  if (nuCfg.mode !== 'off') {
+    for (const [file, baseline] of Object.entries(nuCfg.baseline ?? {})) {
+      if (baseline <= 0) continue;
+      const hits = m.noUndefDetails?.[file] ?? [];
+      items.push({
+        tier: 'P1', source: 'frozen', kind: 'no-undef', ruleId: 'no-undef',
+        file, line: hits[0]?.line ?? null, target: `no-undef · ${file}`,
+        current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
+        examples: hits.slice(0, 3).map(h => `L${h.line} ${h.message}`),
+        action: hits.length > 0 ? 'import/declare missing identifier or delete dead reference' : 'already cleaned (auto-tightenable)',
+      });
+    }
+  }
+}
+
 function collectP1Items(config, m) {
   const byRuleId = new Map((m.patternResults ?? []).map(pr => [pr.rule.id, pr]));
   const items = [];
   collectP1Hardcoding(config, m, items);
   collectP1Fragmentation(config, m, items);
+  collectP1SyncIoAndNoUndef(config, m, items);
   for (const rule of config.patterns ?? []) {
     const pr = byRuleId.get(rule.id);
     for (const [file, baseline] of Object.entries(rule.budget ?? {})) {

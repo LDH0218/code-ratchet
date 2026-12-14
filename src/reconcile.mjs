@@ -171,6 +171,25 @@ function reconcileHardcodingBaseline(next, measurement, policy, changes) {
   next.hardcoding = { ...next.hardcoding, baseline: { files: nextFiles, spread: nextSpread } };
 }
 
+function reconcileSyncIoBaseline(next, measurement, policy, changes) {
+  if (!next.syncIo || typeof next.syncIo !== 'object' || next.syncIo.mode === 'off') return;
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedSyncIo));
+  const freezeNewIf = policy.mode === 'upgrade' && policy.freezeNewMtsCts ? (_, key) => isMtsCtsPath(key) : null;
+  const nextBase = reconcileKeyedWatermarks(
+    next.syncIo.baseline ?? {}, measurement.currentSyncIo ?? {}, 'syncIo', { acceptAll, freezeNewIf }, changes
+  );
+  next.syncIo = { ...next.syncIo, baseline: nextBase };
+}
+
+function reconcileNoUndefBaseline(next, measurement, policy, changes) {
+  if (!next.noUndef || typeof next.noUndef !== 'object' || next.noUndef.mode === 'off') return;
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedNoUndef));
+  const nextBase = reconcileKeyedWatermarks(
+    next.noUndef.baseline ?? {}, measurement.currentNoUndef ?? {}, 'noUndef', { acceptAll }, changes
+  );
+  next.noUndef = { ...next.noUndef, baseline: nextBase };
+}
+
 function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
   const freezeMts = isUpgrade && Boolean(policy.freezeNewMtsCts);
   const lowered = isUpgrade && Boolean(policy.loweredFnDefaultCap);
@@ -271,6 +290,8 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   reconcileDuplicateBaseline(next, measurement, policy, changes);
   reconcileFragmentationBaseline(next, measurement, policy, changes);
   reconcileHardcodingBaseline(next, measurement, policy, changes);
+  reconcileSyncIoBaseline(next, measurement, policy, changes);
+  reconcileNoUndefBaseline(next, measurement, policy, changes);
 
   if (isUpdate) {
     if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;

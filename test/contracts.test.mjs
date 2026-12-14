@@ -41,6 +41,7 @@ import { formatDebtReport } from '../src/debt-format.mjs';
 import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
 import { evaluatePreEditResult } from '../src/pre-edit.mjs';
 import { scanFileLex, scanLinesLex, stripCodeByLine, stripCommentsByLine } from '../src/lexer.mjs';
+import { evaluateNoUndef, measureNoUndef } from '../src/no-undef.mjs';
 import { readKnownRepos, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
@@ -4100,4 +4101,215 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
+});
+
+test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef, Stop hook seam-check & P1 debt', () => {
+  // Config schema rejects invalid syncIo / noUndef modes
+  assert.throws(
+    () => parseRatchetConfig({ maxLines: { '.mjs': 700 }, syncIo: { mode: 'bogus' } }),
+    /syncIo\.mode/
+  );
+  assert.throws(
+    () => parseRatchetConfig({ maxLines: { '.mjs': 700 }, noUndef: { mode: 'bogus' } }),
+    /noUndef\.mode/
+  );
+
+  // 1) syncIo ratchet: legacy freeze, comment/string/path exclusions, PreToolUse + Stop check, ignore & auto-tighten
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"sync-test","type":"module"}\n');
+    const legacyWorker = [
+      "import fs from 'node:fs';",
+      "import { execSync } from 'node:child_process';",
+      '// fs.readFileSync("comment-only.txt")',
+      'const HINT = "execSync(\'echo hi\')";',
+      'export function bootLoadSync() { return fs.readFileSync("boot.json", "utf8"); }',
+      'export async function readLegacy() { return fs.readFileSync("legacy.json", "utf8"); }',
+      'export { HINT, execSync };',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src/worker.mjs'), legacyWorker);
+    fs.writeFileSync(path.join(repo, 'src/cli.mjs'), 'import fs from "node:fs"; export async function main(){ return fs.readFileSync("a"); }\n');
+    fs.writeFileSync(path.join(repo, 'src/config.mjs'), 'import fs from "node:fs"; export async function cfg(){ return fs.existsSync("a"); }\n');
+    fs.writeFileSync(path.join(repo, 'scripts/seed.mjs'), 'import fs from "node:fs"; export async function seed(){ return fs.readFileSync("a"); }\n');
+    fs.writeFileSync(path.join(repo, 'test/worker.test.mjs'), 'import fs from "node:fs"; export async function t(){ return fs.readFileSync("a"); }\n');
+
+    const { config } = initConfig(repo);
+    assert.equal(config.engineGen, CURRENT_ENGINE_GEN);
+    assert.deepEqual(config.syncIo, {
+      mode: 'error',
+      scope: 'async',
+      exclude: [],
+      baseline: { 'src/worker.mjs': 1 },
+    });
+    assert.deepEqual(config.noUndef, { mode: 'auto', exclude: [], baseline: {} });
+    assert.equal(runCheck(repo).ok, true);
+
+    // PreToolUse denies new sync I/O inside async function
+    const oldSnippet = 'export { HINT, execSync };';
+    const newSnippet = 'async function hotTick() { return execSync("pwd", { encoding: "utf8" }); }\nvoid hotTick;\nexport { HINT, execSync };';
+    const nextBadWorker = legacyWorker.replace(oldSnippet, newSnippet);
+    const preDeny = evaluatePreEditResult(
+      JSON.stringify({
+        tool_name: 'Edit',
+        tool_input: { file_path: path.join(repo, 'src/worker.mjs'), old_string: oldSnippet, new_string: newSnippet },
+      }),
+      { cwd: repo }
+    );
+    const preParsed = JSON.parse(preDeny.stdout);
+    assert.equal(preParsed.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(preParsed.hookSpecificOutput?.permissionDecisionReason ?? '', /\[pre-edit:sync-io\].*FIX:/);
+
+    // Stop check fails on unapproved sync I/O regression in async body, allows ratchet-ignore:sync-io, and auto-tightens on fix
+    fs.writeFileSync(path.join(repo, 'src/worker.mjs'), nextBadWorker);
+    const badCheck = runCheck(repo, { readonly: true });
+    assert.equal(badCheck.ok, false);
+    assert.ok(badCheck.errors.some(e => e.includes('[sync-io]') && e.includes('FIX:')));
+
+    fs.writeFileSync(
+      path.join(repo, 'src/worker.mjs'),
+      legacyWorker.replace(
+        'export { HINT, execSync };',
+        'async function hotTick() { return execSync("pwd", { encoding: "utf8" }); } // ratchet-ignore:sync-io\nvoid hotTick;\nexport { HINT, execSync };'
+      )
+    );
+    assert.equal(runCheck(repo, { readonly: true }).ok, true);
+
+    // Removing legacy async readFileSync auto-tightens syncIo baseline
+    fs.writeFileSync(
+      path.join(repo, 'src/worker.mjs'),
+      "export async function readLegacy() { return 'ok'; }\nexport function bootLoadSync() { return 'ok'; }\n"
+    );
+    const checkAfterClean = runCheck(repo);
+    assert.equal(checkAfterClean.ok, true);
+    assert.ok(checkAfterClean.tightenHints.some(h => h.includes('syncIo · src/worker.mjs cleaned')));
+    tightenConfig(repo);
+    const tightenedCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(tightenedCfg.syncIo.baseline['src/worker.mjs'], undefined);
+
+    // scope: 'runtime' also catches sync calls in non-async runtime files while keeping excluded paths safe
+    fs.writeFileSync(path.join(repo, 'src/worker.mjs'), legacyWorker);
+    const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    cfg.syncIo = { mode: 'error', scope: 'runtime', exclude: [], baseline: {} };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    const runtimeCheck = runCheck(repo, { readonly: true });
+    assert.equal(runtimeCheck.ok, false);
+    assert.ok(runtimeCheck.errors.some(e => e.includes('src/worker.mjs: 2 > baseline 0')));
+  });
+
+  // 2) noUndef graceful skip without oxlint, plus real oxlint JS/ESM freeze/block/ignore & tsconfig checkJs bypass
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"noundef-test","type":"module"}\n');
+    fs.writeFileSync(path.join(repo, 'src/app.mjs'), 'export function f() { return legacyMissingGlobal(); }\n');
+    const cfg = parseRatchetConfig({ maxLines: { '.mjs': 700 }, noUndef: { mode: 'auto', exclude: [], baseline: {} } });
+    const fakeWalker = () => [path.join(repo, 'src/app.mjs')];
+    const skippedM = measureNoUndef(repo, cfg, { walkSourceFiles: fakeWalker, relPath: (r, p) => path.relative(r, p), detectOxlintBin: () => null });
+    assert.equal(skippedM.noUndefSkippedReason, 'oxlint-missing');
+
+    const cliWarnings = [];
+    const cliErrors = [];
+    evaluateNoUndef(skippedM, cfg, null, cliErrors, [], cliWarnings, { isHook: false });
+    assert.equal(cliErrors.length, 0);
+    assert.ok(cliWarnings.some(w => w.includes('[no-undef]') && w.includes('oxlint')));
+
+    const hookWarnings = [];
+    evaluateNoUndef(skippedM, cfg, null, [], [], hookWarnings, { isHook: true });
+    assert.equal(hookWarnings.length, 0);
+
+    const realProbe = measureNoUndef(repo, cfg, { walkSourceFiles: fakeWalker, relPath: (r, p) => path.relative(r, p) });
+    if (realProbe.noUndefSkippedReason === null) {
+      const { config } = initConfig(repo);
+      assert.equal(config.noUndef.baseline['src/app.mjs'], 1);
+      assert.equal(runCheck(repo).ok, true);
+
+      fs.writeFileSync(
+        path.join(repo, 'src/app.mjs'),
+        'export function f() { return legacyMissingGlobal() + freshMissingRef(); }\n'
+      );
+      const undefErr = runCheck(repo, { readonly: true });
+      assert.equal(undefErr.ok, false);
+      assert.ok(undefErr.errors.some(e => e.includes('[no-undef]') && e.includes('src/app.mjs: 2 > baseline 1')));
+
+      fs.writeFileSync(
+        path.join(repo, 'src/app.mjs'),
+        'export function f() {\n  return legacyMissingGlobal() +\n    freshMissingRef(); // ratchet-ignore:no-undef\n}\n'
+      );
+      assert.equal(runCheck(repo, { readonly: true }).ok, true);
+
+      // tsconfig compilerOptions.checkJs === true turns off redundant noUndef pass
+      fs.writeFileSync(
+        path.join(repo, 'src/app.mjs'),
+        'export function f() { return legacyMissingGlobal() + freshMissingRef(); }\n'
+      );
+      fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{"compilerOptions":{"allowJs":true,"checkJs":true,"noEmit":true}}\n');
+      assert.equal(runCheck(repo, { readonly: true }).ok, true);
+    }
+  });
+
+  // 3) Gen-15 auto-upgrade, P1 debt entry for syncIo/noUndef, and Stop Hook 1-line [seam-check] when >= 3 prod files change
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"seam-test","type":"module"}\n');
+    fs.writeFileSync(path.join(repo, 'src/a.mjs'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src/b.mjs'), 'export const b = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src/c.mjs'), 'export const c = 3;\n');
+    fs.writeFileSync(path.join(repo, 'test/a.test.mjs'), 'import "../src/a.mjs";\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Seam Test\n');
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      `${JSON.stringify({
+        engineGen: 15,
+        roots: ['src'],
+        maxLines: { '.mjs': 700 },
+        baseline: {},
+        ignore: ['node_modules/**', '.git/**', 'test/**'],
+        syncIo: { mode: 'error', scope: 'async', exclude: [], baseline: { 'src/a.mjs': 1 } },
+        noUndef: { mode: 'auto', exclude: [], baseline: { 'src/b.mjs': 2 } },
+      }, null, 2)}\n`
+    );
+
+    const debt = analyzeDebt(repo);
+    assert.ok(debt.tiers.P1.items.some(i => i.kind === 'sync-io' && i.file === 'src/a.mjs'));
+    assert.ok(debt.tiers.P1.items.some(i => i.kind === 'no-undef' && i.file === 'src/b.mjs'));
+
+    // Strip syncIo/noUndef baselines to simulate clean Gen-15 repo for git hook test
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      `${JSON.stringify({
+        engineGen: 15,
+        roots: ['src'],
+        maxLines: { '.mjs': 700 },
+        baseline: {},
+        ignore: ['node_modules/**', '.git/**', 'test/**'],
+      }, null, 2)}\n`
+    );
+    execSync('git init -q && git config user.name t && git config user.email t@t && git add -A && git commit -qm init', { cwd: repo });
+
+    const upgraded = evolveRepoConfig(repo);
+    assert.equal(upgraded.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(upgraded.syncIo?.mode, 'error');
+    assert.equal(upgraded.noUndef?.mode, 'auto');
+    execSync('git add .ratchet.json && git commit -qm evolve', { cwd: repo });
+
+    // Only 2 prod files + test + README modified -> NO [seam-check]
+    fs.writeFileSync(path.join(repo, 'src/a.mjs'), 'export const a = 10;\n');
+    fs.writeFileSync(path.join(repo, 'src/b.mjs'), 'export const b = 20;\n');
+    fs.writeFileSync(path.join(repo, 'test/a.test.mjs'), 'import { a } from "../src/a.mjs"; void a;\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Updated\n');
+    const twoProdHook = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
+    assert.equal(twoProdHook.exitCode, 0);
+    assert.equal((twoProdHook.stderr ?? '').includes('[seam-check]'), false);
+
+    // Touch 3rd prod file -> emits concise 1-line non-blocking [seam-check] in stderr
+    fs.writeFileSync(path.join(repo, 'src/c.mjs'), 'export const c = 30;\n');
+    const threeProdHook = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
+    assert.equal(threeProdHook.exitCode, 0);
+    const seamLines = (threeProdHook.stderr ?? '').split('\n').filter(l => l.includes('[seam-check]'));
+    assert.equal(seamLines.length, 1);
+    assert.match(seamLines[0], /3 prod files changed/);
+  });
 });

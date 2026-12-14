@@ -10,6 +10,7 @@ import {
   placeholderSizeExcludes, resolvePlaceholderRoots,
 } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
+import { evaluatePreEditSyncIo } from './sync-io.mjs';
 import {
   evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
 } from './test-integrity.mjs';
@@ -140,17 +141,18 @@ export function checkProjectedFileGuardrails(params) {
     const directives = oldDirectives ?? parseFileDirectives(oldContent);
     const stripped = stripCodeByLine(oldContent, ext);
     const fns = JS_TS_EXT_SET.has(ext) ? scanFunctions(oldContent, ext, directives, stripped) : [];
-    oldCache = { directives, stripped, fns };
+    oldCache = { directives, stripped, lex: { codeLines: stripped }, fns };
     return oldCache;
   };
 
   const ctx = {
-    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newFns,
+    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newLex: { codeLines: newStripped }, newFns,
     config, inConfigRoots, sizeExclude, getOldCtx, denyErrors, askReasons,
   };
   checkProjectedPlaceholders(ctx);
   checkProjectedTestIntegrity(ctx);
   evaluatePreEditHardcoding(ctx);
+  evaluatePreEditSyncIo(ctx);
   checkProjectedPatternsAndMarkup(ctx);
   checkProjectedTestBackdoorExports(ctx);
 }

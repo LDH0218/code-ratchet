@@ -20,6 +20,7 @@ import {
   shouldBypassHook,
 } from './hook-proto.mjs';
 import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
+import { isTestFilePath } from './rules.mjs';
 import { recordRunStats } from './stats.mjs';
 
 export {
@@ -31,6 +32,17 @@ export {
   formatBlockResult,
   shouldBypassHook,
 };
+
+function countModifiedProdFiles(dir, changed) {
+  if (!changed || changed.size === 0) return 0;
+  let count = 0;
+  for (const rel of changed) {
+    if (isTestFilePath(rel)) continue;
+    if (/^(?:docs\/|assets\/)|(?:\.md|\.ratchet\.json(?:\.lock)?|package-lock\.json|Cargo\.lock)$/i.test(rel)) continue;
+    if (fs.existsSync(path.join(dir, rel))) count++;
+  }
+  return count;
+}
 
 function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOtherActiveSessions = false) {
   const evolve = disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
@@ -56,9 +68,18 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
   if (!res.skipped) {
     const baselinesTightened = evolve && !hasOtherActiveSessions ? maybeAutoTightenAfterPass(dir, res, evolve) : 0;
     recordRunStats(dir, { source: 'hook', blocked: false, autoUpgraded, baselinesTightened });
+    const notes = [];
     const boyNotes = (res.warnings ?? []).filter(w => w.includes('[boy-scout]')).slice(0, 3);
-    if (boyNotes.length > 0) {
-      return { errors: [], diag: `[code-ratchet] ${boyNotes.join(' | ')}` };
+    if (boyNotes.length > 0) notes.push(`[code-ratchet] ${boyNotes.join(' | ')}`);
+    const prodCount = countModifiedProdFiles(dir, changed);
+    if (prodCount >= 3) {
+      notes.push(
+        `[code-ratchet] [seam-check] ${prodCount} prod files changed — verify cross-file helper impls ` +
+          '(sync I/O, hidden network/side-effects, unit/metric parity & guard order).'
+      );
+    }
+    if (notes.length > 0) {
+      return { errors: [], diag: notes.join('\n') };
     }
   }
   return { errors: [], diag: null };

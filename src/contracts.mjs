@@ -298,6 +298,30 @@ function validateCommitSection(commit, prefix) {
   }
 }
 
+function validateSyncIoSection(syncIo, prefix) {
+  const label = `${prefix}.syncIo`;
+  const validModes = ['off', 'warn', 'error'];
+  if (typeof syncIo === 'boolean') return;
+  if (typeof syncIo === 'string') return assertModeEnum(syncIo, label, validModes);
+  assertPlainObject(syncIo, label);
+  if (syncIo.mode !== undefined) assertModeEnum(syncIo.mode, `${label}.mode`, validModes);
+  if (syncIo.scope !== undefined) assertModeEnum(syncIo.scope, `${label}.scope`, ['async', 'runtime']);
+  if (syncIo.syncHelperMode !== undefined) assertModeEnum(syncIo.syncHelperMode, `${label}.syncHelperMode`, validModes);
+  if (syncIo.exclude !== undefined) assertStringArray(syncIo.exclude, `${label}.exclude`);
+  if (syncIo.baseline !== undefined) assertIntMap(syncIo.baseline, `${label}.baseline`, true);
+}
+
+function validateNoUndefSection(noUndef, prefix) {
+  const label = `${prefix}.noUndef`;
+  const validModes = ['auto', 'off', 'warn', 'error'];
+  if (typeof noUndef === 'boolean') return;
+  if (typeof noUndef === 'string') return assertModeEnum(noUndef, label, validModes);
+  assertPlainObject(noUndef, label);
+  if (noUndef.mode !== undefined) assertModeEnum(noUndef.mode, `${label}.mode`, validModes);
+  if (noUndef.exclude !== undefined) assertStringArray(noUndef.exclude, `${label}.exclude`);
+  if (noUndef.baseline !== undefined) assertIntMap(noUndef.baseline, `${label}.baseline`, true);
+}
+
 function validateHardcodingSection(hc, prefix) {
   const label = `${prefix}.hardcoding`;
   const validModes = ['off', 'warn', 'error'];
@@ -359,6 +383,8 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['boyScout', validateBoyScoutSection],
     ['testIntegrity', validateTestIntegritySection],
     ['hardcoding', validateHardcodingSection],
+    ['syncIo', validateSyncIoSection],
+    ['noUndef', validateNoUndefSection],
     ['commit', validateCommitSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {

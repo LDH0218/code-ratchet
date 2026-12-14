@@ -15,6 +15,7 @@ import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgrade
 import { evaluateFragmentation, measureFragmentation } from './fragmentation.mjs';
 import { evaluateHardcoding, measureHardcoding } from './hardcoding.mjs';
 import { scanFileLex } from './lexer.mjs';
+import { evaluateNoUndef, measureNoUndef } from './no-undef.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { reconcileBudgets } from './reconcile.mjs';
 import {
@@ -23,6 +24,7 @@ import {
   isSizeExemptPath, matchesPathPattern,
 } from './rules.mjs';
 import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './slop.mjs';
+import { evaluateSyncIo, measureSyncIo } from './sync-io.mjs';
 import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
 import { checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget } from './surgery.mjs';
@@ -35,7 +37,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 15;
+export const CURRENT_ENGINE_GEN = 16;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 const IGNORED_DIRS = new Set([
@@ -320,10 +322,20 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   const hardcodingMetrics = measureHardcoding(root, config, {
     walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
+  const readFileSafe = file => {
+    try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+  };
+  const syncIoMetrics = measureSyncIo(root, config, {
+    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe,
+  });
+  const noUndefMetrics = measureNoUndef(root, config, {
+    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe, ...measureOpts,
+  });
 
   return {
     sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
-    ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics, ...hardcodingMetrics,
+    ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics,
+    ...hardcodingMetrics, ...syncIoMetrics, ...noUndefMetrics,
     nestedIssues, patternResults,
   };
 }
@@ -352,6 +364,12 @@ export function initConfig(root) {
         files: m.currentHardcodingFiles,
         spread: m.currentHardcodingSpread,
       };
+    }
+    if (config.syncIo && typeof config.syncIo === 'object') {
+      config.syncIo.baseline = m.currentSyncIo;
+    }
+    if (config.noUndef && typeof config.noUndef === 'object') {
+      config.noUndef.baseline = m.currentNoUndef;
     }
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
@@ -445,6 +463,8 @@ export function runCheck(root, options = {}) {
   evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints, stepCtx);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
+  evaluateSyncIo(m, config, filterRelSet, errors, tightenHints, warnings);
+  evaluateNoUndef(m, config, filterRelSet, errors, tightenHints, warnings, options);
   const uncalibratedCommit =
     !options.isHook &&
     !options.skipWarnings &&

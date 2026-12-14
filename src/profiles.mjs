@@ -4,6 +4,7 @@ import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES, detectCommitModules
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './fragmentation.mjs';
 import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './hardcoding.mjs';
+import { hasRootTsCheckJs, JS_ESM_UNCHECKED_EXTS } from './no-undef.mjs';
 import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES,
   JS_TS_EXTS, JS_TS_LOGIC_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
@@ -195,6 +196,7 @@ export function detectProjectProfileWithDeps(root, deps) {
   const hasTs =
     fs.existsSync(path.join(root, 'tsconfig.json')) || Boolean(allDeps.typescript) || hasAnyExt(allFiles, TS_ONLY_EXTS);
   const hasJsOrTs = hasTs || hasAnyExt(allFiles, ['.js', '.jsx', '.mjs', '.cjs']);
+  const hasUncheckedJs = hasAnyExt(allFiles, JS_ESM_UNCHECKED_EXTS) && !hasRootTsCheckJs(root);
   const tauriLibPath = path.join(root, 'src-tauri', 'src', 'lib.rs');
   const hasTauri =
     fs.existsSync(tauriLibPath) && fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
@@ -264,7 +266,11 @@ export function detectProjectProfileWithDeps(root, deps) {
         ? {
             deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
             thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+            syncIo: { mode: 'error', scope: 'async', exclude: [], baseline: {} },
           }
+        : {}),
+      ...(hasUncheckedJs
+        ? { noUndef: { mode: 'auto', exclude: [], baseline: {} } }
         : {}),
       placeholder: { enabled: true, exclude: [], baseline: {} },
       testIntegrity: {

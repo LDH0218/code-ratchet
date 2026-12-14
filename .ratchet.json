@@ -189,7 +189,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 15,
+  "engineGen": 16,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
@@ -242,6 +242,19 @@
       "files": {},
       "spread": {}
     }
+  },
+  "syncIo": {
+    "mode": "error",
+    "scope": "async",
+    "exclude": [],
+    "baseline": {
+      "src/hook-proto.mjs": 2
+    }
+  },
+  "noUndef": {
+    "mode": "auto",
+    "exclude": [],
+    "baseline": {}
   },
   "commit": {
     "mode": "strict",
