@@ -2,7 +2,7 @@
   "code-ratchet": {
     "PreToolUse": [
       {
-        "matcher": "edit_file|write_file|call_mcp_tool",
+        "matcher": "edit_file|write_file|call_mcp_tool|run_command",
         "hooks": [
           {
             "type": "command",
