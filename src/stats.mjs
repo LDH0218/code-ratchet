@@ -231,17 +231,30 @@ function toCanonicalRule(rawKind) {
   return KIND_TO_CANONICAL_RULE[rawKind] ?? String(rawKind ?? 'other');
 }
 
+function computeTightenDelta(c) {
+  if (c.from === 'pending' || c.from === null || c.from === undefined) return 0;
+  if (c.from === 'baseline' && c.to === null) return 1;
+  if (typeof c.from === 'number') {
+    if (c.to === null) return c.from > 0 ? c.from : 0;
+    if (typeof c.to === 'number' && c.from > c.to) return c.from - c.to;
+  }
+  return 0;
+}
+
 function recordTightenDetails(stats, nowIso, source, event) {
   const tightenedList = Array.isArray(event.tightenedChanges) ? event.tightenedChanges : null;
-  const tightened = tightenedList ? tightenedList.length : Number(event.baselinesTightened ?? 0);
+  let effectiveCount = 0;
   if (tightenedList && tightenedList.length > 0) {
     if (!stats.tightenedByRule || typeof stats.tightenedByRule !== 'object') stats.tightenedByRule = {};
     for (const c of tightenedList) {
+      const delta = computeTightenDelta(c);
+      if (delta <= 0) continue;
+      effectiveCount++;
       const rule = toCanonicalRule(c.ruleId ?? c.kind);
-      const delta = typeof c.from === 'number' && typeof c.to === 'number' && c.from > c.to ? c.from - c.to : 1;
       stats.tightenedByRule[rule] = (stats.tightenedByRule[rule] ?? 0) + delta;
     }
   }
+  const tightened = tightenedList ? effectiveCount : Number(event.baselinesTightened ?? 0);
   if (tightened > 0) {
     stats.autoTightens = (stats.autoTightens ?? 0) + 1;
     stats.baselinesTightened = (stats.baselinesTightened ?? 0) + tightened;

@@ -2,11 +2,18 @@
   "env": {
     "node": true,
     "es2024": true,
-    "browser": true,
-    "jest": true,
-    "vitest": true,
-    "mocha": true
+    "browser": true
   },
+  "overrides": [
+    {
+      "files": ["**/*.test.*", "**/*.spec.*", "**/test/**", "**/tests/**", "**/__tests__/**"],
+      "env": {
+        "jest": true,
+        "vitest": true,
+        "mocha": true
+      }
+    }
+  ],
   "rules": {
     "no-undef": "error"
   }

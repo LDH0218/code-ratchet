@@ -211,6 +211,11 @@ function printDebtLines(debt, flags) {
 
 function handleInit(root, flags) {
   const { outPath, stackTags, config } = initConfig(root);
+  recordRunStats(root, {
+    source: 'cli',
+    blocked: false,
+    baselineSnapshot: extractBaselineCountsFromConfig(config),
+  });
   const debt = flags.debt ? analyzeDebt(root) : null;
   if (flags.json || flags.out) {
     const status = runCheck(root, { skipExtraChecks: true });
@@ -270,25 +275,27 @@ function handleCheck(root, flags) {
   }
 
   const evolve = canMutate ? maybeAutoEvolveRepo(root) : null;
+  let preTightenSnapshot;
+  try {
+    preTightenSnapshot = extractBaselineCountsFromConfig(JSON.parse(fs.readFileSync(path.join(root, CONFIG_NAME), 'utf8')));
+  } catch {
+    preTightenSnapshot = undefined;
+  }
   const t0 = performance.now();
   const res = runCheck(root, { changedOnly, skipExtraChecks: Boolean(flags['skip-extra']), readOnly: isReadOnly });
   const scanMs = Math.round(performance.now() - t0);
-  const shouldTighten = res.ok && canMutate && Boolean(evolve?.autoTighten) && res.tightenHints.length > 0;
+  const hasPendingNoUndef = res.tightenHints.some(h => h.startsWith('noUndef · froze initial baseline'));
+  const shouldTighten = res.ok && canMutate && (hasPendingNoUndef || (Boolean(evolve?.autoTighten) && res.tightenHints.length > 0));
   const tightenOut = shouldTighten ? tightenConfig(root) : null;
-  const autoTightened = tightenOut?.changes?.length ?? 0;
+  const effectiveChanges = (tightenOut?.changes ?? []).filter(c => c.from !== 'pending');
+  const autoTightened = effectiveChanges.length;
 
   if (!isReadOnly && !res.skipped) {
-    let baselineSnapshot;
-    try {
-      baselineSnapshot = extractBaselineCountsFromConfig(JSON.parse(fs.readFileSync(path.join(root, CONFIG_NAME), 'utf8')));
-    } catch {
-      baselineSnapshot = undefined;
-    }
     recordRunStats(root, {
       source: 'cli', blocked: !res.ok, errors: res.errors, scanMs,
       autoUpgraded: Boolean(evolve?.autoUpgraded), baselinesTightened: autoTightened,
       tightenedChanges: tightenOut?.changes, noUndefSkippedReason: res.noUndefSkippedReason ?? null,
-      baselineSnapshot,
+      baselineSnapshot: preTightenSnapshot,
     });
   } else if (isReadOnly && !res.skipped) {
     registerKnownRepo(root);
@@ -343,13 +350,22 @@ function handleApprove(root, flags) {
   const dryRun = Boolean(flags['dry-run']);
   const { cfgPath, changes } = approveConfig(root, { dryRun });
   if (!dryRun && changes.length > 0) {
-    recordRunStats(root, {
-      source: 'cli',
-      approved: changes.length,
-      kinds: [...new Set(changes.map(c => c.kind).filter(Boolean))],
-      approvedRules: changes.map(c => c.ruleId ?? c.kind).filter(Boolean),
-      samples: changes.slice(0, 5).map(c => `${c.kind}:${c.key} (${c.from ?? 'null'} -> ${c.to ?? 'null'})`),
-    });
+    const raisedChanges = changes.filter(
+      c => c.to === 'baseline' || (typeof c.to === 'number' && (c.from == null || c.to > c.from))
+    );
+    const tightenedChanges = changes.filter(c => !raisedChanges.includes(c));
+    if (raisedChanges.length > 0) {
+      recordRunStats(root, {
+        source: 'cli',
+        approved: raisedChanges.length,
+        kinds: [...new Set(raisedChanges.map(c => c.kind).filter(Boolean))],
+        approvedRules: raisedChanges.map(c => c.ruleId ?? c.kind).filter(Boolean),
+        samples: raisedChanges.slice(0, 5).map(c => `${c.kind}:${c.key} (${c.from ?? 'null'} -> ${c.to ?? 'null'})`),
+      });
+    }
+    if (tightenedChanges.length > 0) {
+      recordRunStats(root, { source: 'cli', blocked: false, tightenedChanges });
+    }
   }
   if (flags.json || flags.out) {
     const status = runCheck(root, { skipExtraChecks: true });

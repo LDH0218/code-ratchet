@@ -21,6 +21,7 @@ import {
   runHookCliFast,
   shouldBypassHook,
 } from './hook-proto.mjs';
+import { extractBaselineCountsFromConfig } from './fleet-scorecard.mjs';
 import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
 import {
   DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, TS_DECL_EXCLUDES,
@@ -86,6 +87,12 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
     return { errors: res.errors.map(e => `${prefix}${e}`), diag: null };
   }
   if (!res.skipped) {
+    let baselineSnapshot;
+    try {
+      baselineSnapshot = extractBaselineCountsFromConfig(readValidatedConfig(path.join(dir, CONFIG_NAME)));
+    } catch {
+      baselineSnapshot = undefined;
+    }
     const tightenedChanges = [];
     const baselinesTightened = evolve && !hasOtherActiveSessions ? maybeAutoTightenAfterPass(dir, res, evolve, tightenedChanges) : 0;
     const prodCount = countModifiedProdFiles(dir, changed);
@@ -96,6 +103,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
       autoUpgraded,
       baselinesTightened,
       tightenedChanges,
+      baselineSnapshot,
       seamCheck: hasSeamReminder,
       noUndefSkippedReason: res.noUndefSkippedReason ?? null,
     });

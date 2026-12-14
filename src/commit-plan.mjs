@@ -242,11 +242,12 @@ function bindCompanionTestByImports(root, rel, modules) {
     const [[name, info]] = [...domainHits.entries()];
     return { name, risk: info.risk };
   }
-  if (domainHits.size > 1) return null;
+  if (domainHits.size > 1) return { name: 'test', risk: 'test' };
   if (infraHits.size === 1) {
     const [[name, info]] = [...infraHits.entries()];
     return { name, risk: info.risk };
   }
+  if (infraHits.size > 1) return { name: 'test', risk: 'test' };
   return null;
 }
 

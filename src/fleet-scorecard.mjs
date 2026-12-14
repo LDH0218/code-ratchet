@@ -1,10 +1,15 @@
 const SCORECARD_RULE_GROUPS = [
-  { id: 'sync-io', label: 'sync-io', byRuleKeys: ['sync-io', 'pre-edit:sync-io'] },
-  { id: 'no-undef', label: 'no-undef', byRuleKeys: ['no-undef'] },
-  { id: 'commit:*', label: 'commit:*', prefix: 'commit:' },
-  { id: 'hardcoding', label: 'hardcoding', byRuleKeys: ['hardcoding', 'pre-edit:hardcoding', 'hardcoding-spread'] },
-  { id: 'dead-exports', label: 'dead-exports', byRuleKeys: ['dead-exports', 'pre-edit:dead-exports', 'test-only-export'] },
-  { id: 'test-integrity', label: 'test-integrity', byRuleKeys: ['test-integrity', 'pre-edit:test-integrity'] },
+  { id: 'sync-io', label: 'sync-io', byRuleKeys: ['sync-io', 'pre-edit:sync-io'], canonicalKeys: ['sync-io'] },
+  { id: 'no-undef', label: 'no-undef', byRuleKeys: ['no-undef'], canonicalKeys: ['no-undef'] },
+  { id: 'commit:*', label: 'commit:*', prefix: 'commit:', canonicalKeys: [] },
+  {
+    id: 'hardcoding',
+    label: 'hardcoding',
+    byRuleKeys: ['hardcoding', 'pre-edit:hardcoding', 'hardcoding-spread'],
+    canonicalKeys: ['hardcoding', 'hardcoding-spread'],
+  },
+  { id: 'dead-exports', label: 'dead-exports', byRuleKeys: ['dead-exports', 'pre-edit:dead-exports', 'test-only-export'], canonicalKeys: ['dead-exports'] },
+  { id: 'test-integrity', label: 'test-integrity', byRuleKeys: ['test-integrity', 'pre-edit:test-integrity'], canonicalKeys: ['test-integrity'] },
 ];
 
 function sumObjectCounts(obj) {
@@ -53,14 +58,19 @@ function aggregateRuleMetrics(repos, group) {
 
   for (const repo of repos) {
     const s = repo.statsSummary;
+    const keys = group.canonicalKeys ?? [group.id];
+    let repoTightened = 0;
     if (s) {
       caught += sumGroupCaught(s.byRule, group);
-      approvals += s.approvalsByRule?.[group.id] ?? 0;
-      tightened += s.tightenedByRule?.[group.id] ?? 0;
+      for (const k of keys) {
+        approvals += s.approvalsByRule?.[k] ?? 0;
+        repoTightened += s.tightenedByRule?.[k] ?? 0;
+      }
+      tightened += repoTightened;
     }
     const curVal = repo.baselineCounts?.[group.id] ?? 0;
     const recordedInit = s?.baselineInitial?.[group.id];
-    const initVal = Math.max(recordedInit ?? curVal, curVal + (s?.tightenedByRule?.[group.id] ?? 0));
+    const initVal = recordedInit !== undefined ? Math.max(recordedInit, curVal) : curVal + repoTightened;
     current += curVal;
     initial += initVal;
   }

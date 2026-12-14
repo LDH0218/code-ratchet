@@ -235,6 +235,11 @@ export function evaluateNoUndef(m, config, filterRelSet, errors, tightenHints, w
 
   if (nuCfg.baselinePending) {
     tightenHints.push('noUndef · froze initial baseline');
+    if (!options.isHook && !options.skipWarnings && (options.readOnly || config.autoTighten === false)) {
+      warnings.push(
+        "[no-undef] initial baseline is pending — run 'code-ratchet check' (writable) or 'code-ratchet approve' to freeze legacy baseline"
+      );
+    }
     return;
   }
 

@@ -26,7 +26,21 @@ const CMD_WRAPPERS = new Set(['env', 'command', 'sudo', 'time', 'nohup']);
 const GIT_TWO_ARG_OPTS = new Set([
   '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--exec-path', '--config-env',
 ]);
-const HEREDOC_RE = /^\$\(\s*cat\s+<<-?\s*(['"]?)([A-Za-z0-9_]+)\1[^\n]*\n([\s\S]*?)\n[ \t]*\2\s*\)/;
+const COMMIT_TWO_ARG_OPTS = new Set([
+  '--author', '--date', '--template', '--cleanup', '--untracked-files', '--trailer', '--fixup', '--squash',
+  '-C', '-c', '-t',
+]);
+const CORE_HOOKS_PATH_RE = /(?:^|[\s=:])core\.hooksPath(?:=|\s|$)/i;
+const HEREDOC_QUOTED_RE = /^\$\(\s*cat\s+<<-?\s*\\?(['"])([A-Za-z0-9_]+)\\?\1[^\n]*\n([\s\S]*?)\n[ \t]*\2\s*\)/;
+const HEREDOC_BARE_RE = /^\$\(\s*cat\s+<<-?\s*\\?([A-Za-z0-9_]+)[^\n]*\n([\s\S]*?)\n[ \t]*\1\s*\)/;
+
+function matchCatHeredoc(slice) {
+  const qm = slice.match(HEREDOC_QUOTED_RE);
+  if (qm) return { len: qm[0].length, body: qm[3] };
+  const bm = slice.match(HEREDOC_BARE_RE);
+  if (bm) return { len: bm[0].length, body: bm[2] };
+  return null;
+}
 
 function summarizeModules(stagedEntries, commitCfg, root = null) {
   const modules = new Map();
@@ -176,8 +190,8 @@ function readDoubleQuotedPart(cmd, startIdx) {
   while (i < cmd.length) {
     const ch = cmd[i];
     if (ch === '$' && cmd[i + 1] === '(') {
-      const hm = cmd.slice(i).match(HEREDOC_RE);
-      if (hm) { out += hm[3]; i += hm[0].length; continue; }
+      const hm = matchCatHeredoc(cmd.slice(i));
+      if (hm) { out += hm.body; i += hm.len; continue; }
     }
     if (ch === '\\' && cmd[i + 1] !== undefined) {
       const nxt = cmd[i + 1];
@@ -204,8 +218,8 @@ function splitShellSegments(cmd) {
   for (let i = 0; i < cmd.length; i++) {
     const ch = cmd[i];
     if (ch === '$' && cmd[i + 1] === '(') {
-      const hm = cmd.slice(i).match(HEREDOC_RE);
-      if (hm) { curTok += hm[3]; hasTok = true; i += hm[0].length - 1; continue; }
+      const hm = matchCatHeredoc(cmd.slice(i));
+      if (hm) { curTok += hm.body; hasTok = true; i += hm.len - 1; continue; }
     }
     if (ch === "'") {
       const end = cmd.indexOf("'", i + 1);
@@ -268,7 +282,8 @@ function extractCommitFlags(commitSeg) {
     else if (t.startsWith('--message=')) flags.msgParts.push(t.slice('--message='.length));
     else if (t === '--file' && commitSeg[idxRef.i + 1]) flags.msgFile = commitSeg[++idxRef.i];
     else if (t.startsWith('--file=')) flags.msgFile = t.slice('--file='.length);
-    else if (t.startsWith('-') && !t.startsWith('--') && t.length > 1) {
+    else if (COMMIT_TWO_ARG_OPTS.has(t) && commitSeg[idxRef.i + 1] !== undefined) idxRef.i++;
+    else if (/^-[A-Za-z]+$/.test(t) && !t.startsWith('-C') && !t.startsWith('-c') && !t.startsWith('-t')) {
       consumeCommitShortCluster(t, commitSeg, idxRef, flags);
     }
   }
@@ -287,40 +302,50 @@ function resolveShellDir(baseDir, rawTarget) {
 }
 
 function findGitCommandHead(tokens) {
+  let envHooksBypass = false;
   let i = 0;
   while (i < tokens.length) {
     const tok = tokens[i];
-    if (ENV_ASSIGN_RE.test(tok)) { i++; continue; }
+    if (ENV_ASSIGN_RE.test(tok)) {
+      if (CORE_HOOKS_PATH_RE.test(tok)) envHooksBypass = true;
+      i++;
+      continue;
+    }
     if (CMD_WRAPPERS.has(tok)) {
       i++;
       while (i < tokens.length && (tokens[i].startsWith('-') || ENV_ASSIGN_RE.test(tokens[i]))) {
+        if (CORE_HOOKS_PATH_RE.test(tokens[i])) envHooksBypass = true;
         if (tok === 'env' && (tokens[i] === '-u' || tokens[i] === '-C') && tokens[i + 1]) i += 2;
         else i++;
       }
       continue;
     }
     const base = path.posix.basename(tok.replace(/\\/g, '/'));
-    return base === 'git' ? i : -1;
+    return base === 'git' ? { gitIdx: i, envHooksBypass } : { gitIdx: -1, envHooksBypass: false };
   }
-  return -1;
+  return { gitIdx: -1, envHooksBypass: false };
 }
 
 function parseGitSubcommand(tokens, gitIdx, initialDir) {
   let cmdDir = initialDir;
+  let hookPathBypass = false;
   let i = gitIdx + 1;
   while (i < tokens.length && tokens[i].startsWith('-')) {
     const tok = tokens[i];
     if (tok === '--') { i++; break; }
     if (GIT_TWO_ARG_OPTS.has(tok) && tokens[i + 1] !== undefined) {
       if (tok === '-C' || tok === '--work-tree') cmdDir = resolveShellDir(cmdDir, tokens[i + 1]);
+      if (tok === '-c' && /^\s*core\.hooksPath\b/i.test(tokens[i + 1])) hookPathBypass = true;
       i += 2;
     } else {
       if (tok.startsWith('-C') && tok.length > 2) cmdDir = resolveShellDir(cmdDir, tok.slice(2));
+      else if (tok.startsWith('-c') && /^\s*core\.hooksPath\b/i.test(tok.slice(2))) hookPathBypass = true;
       else if (tok.startsWith('--work-tree=')) cmdDir = resolveShellDir(cmdDir, tok.slice('--work-tree='.length));
+      else if (tok.startsWith('--config-env=') && /\bcore\.hooksPath=/i.test(tok)) hookPathBypass = true;
       i++;
     }
   }
-  return { sub: tokens[i], rest: tokens.slice(i + 1), cmdDir };
+  return { sub: tokens[i], rest: tokens.slice(i + 1), cmdDir, hookPathBypass };
 }
 
 function parseGitTransactions(commandLine, baseCwd) {
@@ -340,9 +365,9 @@ function parseGitTransactions(commandLine, baseCwd) {
       cwdDir = resolveShellDir(cwdDir, tokens[1]);
       continue;
     }
-    const gitIdx = findGitCommandHead(tokens);
+    const { gitIdx, envHooksBypass } = findGitCommandHead(tokens);
     if (gitIdx === -1) continue;
-    const { sub, rest, cmdDir } = parseGitSubcommand(tokens, gitIdx, cwdDir);
+    const { sub, rest, cmdDir, hookPathBypass } = parseGitSubcommand(tokens, gitIdx, cwdDir);
     if (sub === 'reset') {
       sawReset = true;
       bulkAdd = false;
@@ -358,13 +383,15 @@ function parseGitTransactions(commandLine, baseCwd) {
         chainedAdds.push({ dir: cmdDir, target: arg });
       }
     } else if (sub === 'commit') {
+      const flags = extractCommitFlags(rest);
       txs.push({
         targetDir: cmdDir,
         sawReset,
         bulkAdd,
         updateTrackedAdd,
         chainedAdds,
-        ...extractCommitFlags(rest),
+        ...flags,
+        noVerify: flags.noVerify || envHooksBypass || hookPathBypass,
       });
       sawReset = false;
       bulkAdd = false;
@@ -418,9 +445,12 @@ function resolveTxStagedEntries(root, baseStaged, remainingWt, tx) {
     }
   }
 
-  const list = [...merged.values()];
-  if (list.length === 0 && tx.isAmend) return { entries: getHeadCommitFiles(root), isWholeTreeAdd };
-  return { entries: list, isWholeTreeAdd };
+  if (tx.isAmend) {
+    for (const h of getHeadCommitFiles(root)) {
+      if (!merged.has(h.file)) merged.set(h.file, h);
+    }
+  }
+  return { entries: [...merged.values()], isWholeTreeAdd };
 }
 
 function evaluateSingleTx(tx, state) {
@@ -429,7 +459,7 @@ function evaluateSingleTx(tx, state) {
 
   if (tx.noVerify && commitCfg.blockNoVerify) {
     reasons.push(
-      '[commit:anti-bypass] `--no-verify` / `-n` is blocked by code-ratchet strict commit policy' +
+      '[commit:anti-bypass] `--no-verify` / `-n` / `core.hooksPath` override is blocked by code-ratchet strict commit policy' +
       ' — FIX: resolve checks instead of bypassing'
     );
   }

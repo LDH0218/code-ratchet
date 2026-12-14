@@ -24,8 +24,14 @@ const MAX_HASHED_FILE_BYTES = 512 * 1024;
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 function extractErrorRuleTag(errLine) {
-  const m = String(errLine ?? '').match(/^\[([^\]]+)\]/);
-  return m ? m[1] : 'other';
+  const text = String(errLine ?? '');
+  const m = text.match(/^\[([^\]]+)\]/);
+  if (!m) return 'other';
+  if (m[1] === 'commit:quality') {
+    const inner = text.slice(m[0].length).trimStart().match(/^\[([^\]]+)\]/);
+    if (inner) return inner[1];
+  }
+  return m[1];
 }
 
 function readCachedFileLines(repoPath, relFile, fileCache) {
@@ -438,12 +444,15 @@ function buildRepoFromCache(cached, repoPath, gitState, cacheReason, nowIso) {
   const stats = readRepoStats(repoPath);
   const cfg = readRepoConfigSafe(repoPath);
   const { recent2d, statsSummary, baselineCounts, noUndefMode, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
-  const anomalies = [...(cached.scanAnomalies ?? []), ...statAnomalies];
-  const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
+  const noUndefSkippedReason = statsSummary && statsSummary.lastNoUndefSkippedReason !== undefined
+    ? statsSummary.lastNoUndefSkippedReason
+    : (cached.repo.noUndefSkippedReason ?? null);
   return {
     ...cached.repo,
-    dirtyFiles: gitState.dirtyFiles, scanMs: 0, cached: true, cacheReason, lastCommitAt,
-    recent2d, statsSummary, baselineCounts, noUndefMode, anomalies,
+    dirtyFiles: gitState.dirtyFiles, scanMs: 0, cached: true, cacheReason,
+    lastCommitAt: gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null,
+    noUndefSkippedReason, recent2d, statsSummary, baselineCounts, noUndefMode,
+    anomalies: [...(cached.scanAnomalies ?? []), ...statAnomalies],
   };
 }
 
@@ -463,34 +472,16 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
   const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
 
   const repo = {
-    name,
-    path: repoPath,
-    ok: checkRes.ok,
-    engineGen: cfg?.engineGen ?? 1,
-    scannedFiles: checkRes.scannedFiles,
-    ruleCount: checkRes.ruleCount,
-    errorCount: checkRes.errors.length,
-    tightenHintsCount: checkRes.tightenHints.length,
-    noUndefMode,
-    noUndefSkippedReason: checkRes.noUndefSkippedReason ?? null,
-    baselineCounts,
-    dirtyFiles: gitState.dirtyFiles,
-    scanMs,
-    cached: false,
-    cacheReason: null,
-    lastCommitAt,
+    name, path: repoPath, ok: checkRes.ok, engineGen: cfg?.engineGen ?? 1,
+    scannedFiles: checkRes.scannedFiles, ruleCount: checkRes.ruleCount, errorCount: checkRes.errors.length,
+    tightenHintsCount: checkRes.tightenHints.length, noUndefMode,
+    noUndefSkippedReason: checkRes.noUndefSkippedReason ?? null, baselineCounts,
+    dirtyFiles: gitState.dirtyFiles, scanMs, cached: false, cacheReason: null, lastCommitAt,
     debt: {
-      totalItems: debt.totalItems,
-      frozenTotal: debt.frozenTotal,
-      yellowZoneTotal: debt.yellowZoneTotal,
-      counts: {
-        P0: debt.tiers.P0.count, P1: debt.tiers.P1.count,
-        P2: debt.tiers.P2.count, P3: debt.tiers.P3.count,
-      },
+      totalItems: debt.totalItems, frozenTotal: debt.frozenTotal, yellowZoneTotal: debt.yellowZoneTotal,
+      counts: { P0: debt.tiers.P0.count, P1: debt.tiers.P1.count, P2: debt.tiers.P2.count, P3: debt.tiers.P3.count },
     },
-    recent2d,
-    statsSummary,
-    anomalies: [...scanAnomalies, ...statAnomalies],
+    recent2d, statsSummary, anomalies: [...scanAnomalies, ...statAnomalies],
   };
   return { repo, scanAnomalies };
 }

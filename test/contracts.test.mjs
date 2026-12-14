@@ -4107,6 +4107,9 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     const bypassCases = [
       'git add src/platform/config.mjs src/admin/auth.mjs\ngit commit --no-verify -m "wip"',
       'git -c core.hooksPath=/dev/null commit --no-verify -m "wip"',
+      'git -c core.hooksPath=/dev/null commit -m "fix(admin): hooksPath only" -m "Why: a\nChanges: b\nVerified: c"',
+      'GIT_CONFIG_PARAMETERS="core.hooksPath=/dev/null" git commit -m "fix(admin): env hooksPath" -m "Why: a\nChanges: b\nVerified: c"',
+      'git add src/admin/auth.mjs && git commit --amend -m "fix(admin): amend over platform HEAD" -m "Why: x\nChanges: y\nVerified: z"',
       'git commit -nm "wip"',
       'git commit -am "fix(platform): wrong dirty scope" -m "Why: x\nChanges: y\nVerified: z"',
       'git commit -anm "wip"',
@@ -4120,7 +4123,12 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
       assert.equal(res.decision, 'deny', `expected shell commit bypass denied: ${cmd}`);
     }
 
-    // Valid --message=, heredoc EOF, and non-git `echo git commit` must all pass cleanly
+    // Valid --date "-2 days" (value must not parse 'a' as -a), --message=, <<EOF & <<\EOF heredocs, and non-git `echo git commit`
+    const validDate = runShellPre(
+      'git add src/admin/auth.mjs && git commit --date "-2 days" -m "harden(admin): tighten auth guard"'
+    );
+    assert.equal(validDate.decision, 'allow', `expected --date "-2 days" allow, got ${JSON.stringify(validDate)}`);
+
     const validEq = runShellPre(
       'git add src/admin/auth.mjs && git commit --message="harden(admin): tighten auth guard"'
     );
@@ -4131,11 +4139,16 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     );
     assert.equal(validHeredoc.decision, 'allow', `expected heredoc EOF allow, got ${JSON.stringify(validHeredoc)}`);
 
+    const validBareHeredoc = runShellPre(
+      'git add src/admin/auth.mjs && git commit -m "$(cat <<\\EOF\nharden(admin): tighten auth guard\n\nWhy: clean boundary\nChanges: auth\nVerified: ratchet pass\nEOF\n)"'
+    );
+    assert.equal(validBareHeredoc.decision, 'allow', `expected <<\\EOF heredoc allow, got ${JSON.stringify(validBareHeredoc)}`);
+
     execSync('git add src/platform/config.mjs src/admin/auth.mjs', { cwd: repo, stdio: 'ignore' });
     assert.equal(runShellPre('echo git commit').decision, 'allow');
     execSync('git reset', { cwd: repo, stdio: 'ignore' });
 
-    // P1-2 Import-first binding beats naive substring filename hijack (`web` vs `webhook`)
+    // P1-2 Import-first binding beats filename hijack & multi-domain imports stay in 'test' without filename fallback
     fs.mkdirSync(path.join(repo, 'src/web'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'src/web/app.mjs'), 'export const web = 1;\n');
     cfgObj.commit.modules.web = { paths: ['src/web/**'], risk: 'ui' };
@@ -4149,6 +4162,20 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
       'git add src/platform/webhook.mjs test/webhook.test.mjs && git commit -m "fix(platform): verify webhook payload" -m "Why: ok\nChanges: hook+test\nVerified: ok"'
     );
     assert.equal(webhookRes.decision, 'allow', `expected webhook test bound by real import to platform, got ${JSON.stringify(webhookRes)}`);
+
+    fs.writeFileSync(
+      path.join(repo, 'test/admin-and-platform.test.mjs'),
+      "import { auth } from '../src/admin/auth.mjs';\nimport { X } from '../src/platform/config.mjs';\nvoid [auth, X];\n"
+    );
+    const multiDomainTestMixed = runShellPre(
+      'git add src/admin/auth.mjs test/admin-and-platform.test.mjs && git commit -m "fix(admin): mix multi test" -m "Why: a\nChanges: b\nVerified: c"'
+    );
+    assert.equal(multiDomainTestMixed.decision, 'deny');
+    assert.match(multiDomainTestMixed.reason, /\[commit:mixed-modules\]/);
+    const multiDomainTestAlone = runShellPre(
+      'git add test/admin-and-platform.test.mjs && git commit -m "test(test): verify admin platform seam" -m "Why: a\nChanges: b\nVerified: c"'
+    );
+    assert.equal(multiDomainTestAlone.decision, 'allow', `expected multi-domain test stayed in test scope, got ${JSON.stringify(multiDomainTestAlone)}`);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
@@ -4288,6 +4315,29 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
         ].join('\n'),
         expectedLine: 'L3 existsSync()',
       },
+      {
+        file: 'src/jsx-close.tsx',
+        code: [
+          "import fs from 'node:fs';",
+          'async function ViewAsync() {',
+          '  return <div><span>ok</span>{fs.readFileSync("a", "utf8")}</div>;',
+          '}',
+          'void ViewAsync;',
+        ].join('\n'),
+        expectedLine: 'L3 readFileSync()',
+      },
+      {
+        file: 'src/async-op.mjs',
+        code: [
+          "import fs from 'node:fs';",
+          'const isReady = () => true;',
+          'const flag = async && isReady()',
+          "function pureSyncBoot() { return fs.readFileSync('boot.json', 'utf8'); }",
+          "async function realAsync() { return fs.readFileSync('real.json', 'utf8'); }",
+          'void [flag, pureSyncBoot, realAsync];',
+        ].join('\n'),
+        expectedLine: 'L5 readFileSync()',
+      },
     ];
     for (const edge of edgeCases) {
       fs.writeFileSync(path.join(repo, edge.file), `${edge.code}\n`);
@@ -4360,8 +4410,80 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     );
     assert.equal(upgradeMissing.config.noUndef.baselinePending, true);
 
+    // Local mock oxlint returning valid JSON diagnostics (works even in CI without global oxlint)
+    const mockDir = path.join(repo, 'node_modules', '.bin');
+    fs.mkdirSync(mockDir, { recursive: true });
+    const mockOx = path.join(mockDir, 'oxlint');
+    fs.writeFileSync(
+      mockOx,
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("fs");',
+        'const files = process.argv.slice(2).filter(a => a.endsWith(".mjs") && fs.existsSync(a));',
+        'const diags = [];',
+        'for (const f of files) {',
+        '  const lines = fs.readFileSync(f, "utf8").split("\\n");',
+        '  lines.forEach((ln, idx) => {',
+        '    for (const m of ln.matchAll(/\\b(legacyMissingGlobal|freshMissingRef)\\b/g)) {',
+        '      diags.push({ filename: f, message: `\'${m[1]}\' is not defined.`, labels: [{ span: { line: idx + 1 } }] });',
+        '    }',
+        '  });',
+        '}',
+        'process.stdout.write(JSON.stringify({ diagnostics: diags }));',
+        'process.exit(diags.length > 0 ? 1 : 0);',
+      ].join('\n')
+    );
+    fs.chmodSync(mockOx, 0o755);
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      `${JSON.stringify({
+        roots: ['src'],
+        fileSize: { defaultMaxLines: 700, maxLines: {} },
+        noUndef: { mode: 'auto', baselinePending: true, exclude: [], baseline: {} },
+      }, null, 2)}\n`
+    );
+    const pendingWarn = runCheck(repo, { readOnly: true });
+    assert.equal(pendingWarn.ok, true);
+    assert.ok(pendingWarn.warnings.some(w => w.includes('initial baseline is pending')));
+    // Writable check auto-freezes pending baseline even when autoTighten: false
+    const noAutoCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    noAutoCfg.autoTighten = false;
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(noAutoCfg, null, 2)}\n`);
+    execFileSync(process.execPath, [CLI_PATH, 'check', repo], {
+      env: { ...process.env, CODE_RATCHET_HOME: path.join(repo, '.cli-home') },
+      stdio: 'ignore',
+    });
+    const frozenByCli = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(frozenByCli.noUndef.baselinePending, undefined);
+    assert.equal(frozenByCli.noUndef.baseline['src/app.mjs'], 1);
+
+    fs.writeFileSync(path.join(repo, 'src/app.mjs'), 'export function f() { return legacyMissingGlobal() + freshMissingRef(); }\n');
+    const mockFail = runCheck(repo, { readOnly: true });
+    assert.equal(mockFail.ok, false);
+    assert.ok(mockFail.errors.some(e => e.includes('[no-undef]') && e.includes('src/app.mjs: 2 > baseline 1')));
+    fs.writeFileSync(
+      path.join(repo, 'src/app.mjs'),
+      'export function f() {\n  return legacyMissingGlobal() +\n    freshMissingRef(); // ratchet-ignore:no-undef\n}\n'
+    );
+    assert.equal(runCheck(repo, { readOnly: true }).ok, true);
+    fs.rmSync(mockDir, { recursive: true, force: true });
+    fs.rmSync(path.join(repo, '.ratchet.json'), { force: true });
+    fs.writeFileSync(path.join(repo, 'src/app.mjs'), 'export function f() { return legacyMissingGlobal(); }\n');
+
     const realProbe = measureNoUndef(repo, cfgWithBase, { walkSourceFiles: fakeWalker, relPath: (r, p) => path.relative(r, p) });
     if (realProbe.noUndefSkippedReason === null) {
+      fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'src/prod-leak.mjs'), 'export function g() { return describe; }\n');
+      fs.writeFileSync(path.join(repo, 'tests/unit.test.mjs'), 'describe("suite", () => { it("ok", () => { expect(vi).toBeDefined(); }); });\n');
+      const prodScopeCheck = measureNoUndef(
+        repo,
+        parseRatchetConfig({ roots: ['src', 'tests'], fileSize: { defaultMaxLines: 700, maxLines: {} }, noUndef: { mode: 'auto' } }),
+        { walkSourceFiles: () => [path.join(repo, 'src/prod-leak.mjs'), path.join(repo, 'tests/unit.test.mjs')], relPath: (r, p) => path.relative(r, p) }
+      );
+      assert.equal(prodScopeCheck.currentNoUndef['src/prod-leak.mjs'], 1, 'prod code must still flag undeclared test globals like describe');
+      assert.equal(prodScopeCheck.currentNoUndef['tests/unit.test.mjs'], undefined, 'test files should have jest/vitest/mocha globals via overrides');
+      fs.rmSync(path.join(repo, 'src/prod-leak.mjs'), { force: true });
+      fs.rmSync(path.join(repo, 'tests'), { recursive: true, force: true });
       // Unpending upgrade freezes legacy ref without blocking
       const afterPendingFreeze = reconcileBudgets(upgradeMissing.config, realProbe, { mode: 'tighten' });
       assert.equal(afterPendingFreeze.config.noUndef.baseline['src/app.mjs'], 1);
@@ -4498,14 +4620,33 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     });
     const curCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
     curCfg.syncIo = { mode: 'error', scope: 'async', exclude: [], baseline: { 'src/a.mjs': 1 } };
+    curCfg.hardcoding = { mode: 'error', baseline: { files: { 'src/a.mjs': 1 }, spread: { 'env:API_KEY': 2 } } };
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(curCfg, null, 2)}\n`);
     recordRunStats(repo, {
       source: 'cli',
       blocked: false,
-      tightenedChanges: [{ kind: 'syncIo', key: 'src/a.mjs', from: 3, to: 1 }],
-      baselineSnapshot: { 'sync-io': 3 },
+      tightenedChanges: [
+        { kind: 'syncIo', key: 'src/a.mjs', from: 3, to: 1 },
+        { kind: 'syncIo', key: 'src/cleaned.mjs', from: 5, to: null },
+        { kind: 'noUndef', key: '<pending>', from: 'pending', to: 'frozen' },
+        { kind: 'hardcodingSpread', key: 'env:API_KEY', from: 3, to: 2 },
+      ],
+      baselineSnapshot: { 'sync-io': 8, hardcoding: 4 },
       noUndefSkippedReason: 'oxlint-missing',
       homeDir: isoHome,
+    });
+    recordRunStats(repo, {
+      source: 'cli',
+      approved: 1,
+      kinds: ['hardcodingSpread'],
+      approvedRules: ['hardcodingSpread'],
+      homeDir: isoHome,
+    });
+
+    // CLI approve cleans legacy stale syncIo ('src/a.mjs': 1 -> 0) as tightened (+1), never inflating approvalsByRule
+    execFileSync(process.execPath, [CLI_PATH, 'approve', repo], {
+      env: { ...process.env, CODE_RATCHET_HOME: isoHome },
+      stdio: 'ignore',
     });
 
     const fleet = collectFleetDiagnostics({ repos: [repo], homeDir: isoHome, fresh: true });
@@ -4513,21 +4654,22 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     assert.ok(fleet.scorecard.totals.seamChecks >= 1);
     const syncScore = fleet.scorecard.rulesById['sync-io'];
     assert.equal(syncScore.caught, 2);
-    assert.equal(syncScore.approvals, 1);
+    assert.equal(syncScore.approvals, 1, 'downward approve cleanup must not count as approvals');
     assert.equal(syncScore.precisionPct, 66.7);
-    assert.equal(syncScore.baseline.initial, 3);
-    assert.equal(syncScore.baseline.current, 1);
-    assert.equal(syncScore.baseline.reduced, 2);
+    assert.equal(syncScore.baseline.tightened, 8, '2 (3->1) + 5 (5->null) + 1 (approve 1->0)');
+    const noUndefScore = fleet.scorecard.rulesById['no-undef'];
+    assert.equal(noUndefScore.baseline.tightened, 0, 'pending -> frozen must never count as tightened debt');
+    const hcScore = fleet.scorecard.rulesById.hardcoding;
+    assert.equal(hcScore.approvals, 1, 'hardcoding-spread approval must aggregate under hardcoding');
+    assert.equal(hcScore.baseline.tightened, 4, '1 (spread 3->2) + 3 (approve cleanup 1 file + 2 spread)');
     const rendered = formatFleetDiagnosticsReport(fleet).join('\n');
     assert.match(rendered, /Guardrail Scorecard:/);
     assert.match(rendered, /sync-io\s+caught=2, approvals=1/);
-    assert.match(rendered, /debt 3->1 \(-2\)/);
 
     const stubOxlintGap = collectFleetDiagnostics({ repos: [], homeDir: isoHome });
     assert.equal(stubOxlintGap.scorecard.totals.oxlintMissingCount, 0);
     assert.equal(
-      fleet.scorecard.totals.oxlintMissingCount >= 0 &&
-        buildFleetScorecard([{ name: 'js-bare', path: '/tmp/js-bare', noUndefMode: 'auto', noUndefSkippedReason: 'oxlint-missing' }]).totals.oxlintMissingCount,
+      buildFleetScorecard([{ name: 'js-bare', path: '/tmp/js-bare', noUndefMode: 'auto', noUndefSkippedReason: 'oxlint-missing' }]).totals.oxlintMissingCount,
       1
     );
   });

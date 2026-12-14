@@ -14,7 +14,9 @@ const LINE_CONT_RE = /(?:=>|&&|\|\||\?\?|[+\-*/?:,(\[.{])\s*$/;
 const REGEX_PREV_KW = new Set([
   'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else',
 ]);
-const ASYNC_IGNORE_NEXT = new Set([':', '=', ',', ';', ')', '}', ']', '.']);
+const ASYNC_ALLOW_NEXT_RE = /[A-Za-z_$#([<*]/;
+const SIG_ABORT_RE = /[&|?+=,;~!%^-]/;
+const JSX_CLOSE_TAIL_RE = /^\/(?:[A-Za-z_$][\w$.:-]*\s*)?>/;
 
 function normalizeSubMode(val, fallback) {
   return val === 'off' || val === 'warn' || val === 'error' ? val : fallback;
@@ -105,7 +107,8 @@ function stripJsRegexLiterals(line) {
   for (let i = 0; i < line.length;) {
     const ch = line[i];
     if (ch === '/' && canStartRegex(prevKind, prevVal)) {
-      const end = scanRegexLiteralEnd(line, i);
+      const isJsxClose = prevKind === 'op' && prevVal === '<' && JSX_CLOSE_TAIL_RE.test(line.slice(i));
+      const end = isJsxClose ? -1 : scanRegexLiteralEnd(line, i);
       if (end !== -1) {
         out += ' '.repeat(end - i);
         prevKind = 'lit';
@@ -152,7 +155,7 @@ function maybePushAsyncCandidate(state, line, wordStart, wordEnd) {
     if (!/\s/.test(line[q])) { prevNonWs = line[q]; break; }
   }
   const nextNonWs = peekNextNonWsChar(line, wordEnd);
-  if (prevNonWs !== '.' && nextNonWs && !ASYNC_IGNORE_NEXT.has(nextNonWs)) {
+  if (prevNonWs !== '.' && ASYNC_ALLOW_NEXT_RE.test(nextNonWs)) {
     state.pending.push({
       state: 'sig',
       baseParen: state.parenDepth,
@@ -242,6 +245,9 @@ function stepAsyncScannerChar(state, line, j) {
     state.pending.pop();
   } else if (ch === ',' && top && top.state === 'arrowExpr' && state.parenDepth <= top.exprParen && state.braceDepth <= top.exprBrace) {
     state.pending.pop();
+  } else if (top && top.state === 'sig' && state.parenDepth === top.baseParen && state.braceDepth === top.baseBrace &&
+    top.angleDepth === 0 && !top.sawParens && !top.sawArrow && SIG_ABORT_RE.test(ch) && ch !== '[') {
+    state.pending.pop();
   }
   return { step: 1, enteredAsync: false };
 }
@@ -267,6 +273,12 @@ function scanSyncIoInFile(content, ext, directives = null, lexed = null, opts = 
       if (state.parenDepth === top.exprParen && state.braceDepth === top.exprBrace && (!LINE_CONT_RE.test(prevLineStr) || STMT_START_RE.test(line))) {
         state.pending.pop();
       } else break;
+    }
+
+    const abandonedSig = state.pending[state.pending.length - 1];
+    if (abandonedSig?.state === 'sig' && !abandonedSig.sawParens && !abandonedSig.sawArrow && abandonedSig.angleDepth === 0 &&
+      STMT_START_RE.test(line)) {
+      state.pending.pop();
     }
 
     let lineInAsync = state.asyncDepths.length > 0 || state.pending.some(p => p.state === 'arrowExpr');
