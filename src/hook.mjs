@@ -86,7 +86,8 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
     return { errors: res.errors.map(e => `${prefix}${e}`), diag: null };
   }
   if (!res.skipped) {
-    const baselinesTightened = evolve && !hasOtherActiveSessions ? maybeAutoTightenAfterPass(dir, res, evolve) : 0;
+    const tightenedChanges = [];
+    const baselinesTightened = evolve && !hasOtherActiveSessions ? maybeAutoTightenAfterPass(dir, res, evolve, tightenedChanges) : 0;
     const prodCount = countModifiedProdFiles(dir, changed);
     const hasSeamReminder = prodCount >= 3;
     recordRunStats(dir, {
@@ -94,6 +95,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
       blocked: false,
       autoUpgraded,
       baselinesTightened,
+      tightenedChanges,
       seamCheck: hasSeamReminder,
       noUndefSkippedReason: res.noUndefSkippedReason ?? null,
     });

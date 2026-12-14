@@ -18,6 +18,7 @@ import { makeContractError } from '../src/contracts.mjs';
 import { analyzeDebt } from '../src/debt.mjs';
 import { formatDebtReport } from '../src/debt-format.mjs';
 import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
+import { extractBaselineCountsFromConfig } from '../src/fleet-scorecard.mjs';
 import { HARNESS_NAMES } from '../src/hook-proto.mjs';
 import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
 
@@ -273,12 +274,21 @@ function handleCheck(root, flags) {
   const res = runCheck(root, { changedOnly, skipExtraChecks: Boolean(flags['skip-extra']), readOnly: isReadOnly });
   const scanMs = Math.round(performance.now() - t0);
   const shouldTighten = res.ok && canMutate && Boolean(evolve?.autoTighten) && res.tightenHints.length > 0;
-  const autoTightened = shouldTighten ? tightenConfig(root).changes.length : 0;
+  const tightenOut = shouldTighten ? tightenConfig(root) : null;
+  const autoTightened = tightenOut?.changes?.length ?? 0;
 
   if (!isReadOnly && !res.skipped) {
+    let baselineSnapshot;
+    try {
+      baselineSnapshot = extractBaselineCountsFromConfig(JSON.parse(fs.readFileSync(path.join(root, CONFIG_NAME), 'utf8')));
+    } catch {
+      baselineSnapshot = undefined;
+    }
     recordRunStats(root, {
       source: 'cli', blocked: !res.ok, errors: res.errors, scanMs,
       autoUpgraded: Boolean(evolve?.autoUpgraded), baselinesTightened: autoTightened,
+      tightenedChanges: tightenOut?.changes, noUndefSkippedReason: res.noUndefSkippedReason ?? null,
+      baselineSnapshot,
     });
   } else if (isReadOnly && !res.skipped) {
     registerKnownRepo(root);
@@ -337,6 +347,7 @@ function handleApprove(root, flags) {
       source: 'cli',
       approved: changes.length,
       kinds: [...new Set(changes.map(c => c.kind).filter(Boolean))],
+      approvedRules: changes.map(c => c.ruleId ?? c.kind).filter(Boolean),
       samples: changes.slice(0, 5).map(c => `${c.kind}:${c.key} (${c.from ?? 'null'} -> ${c.to ?? 'null'})`),
     });
   }

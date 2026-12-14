@@ -387,12 +387,13 @@ export function maybeAutoEvolveRepoWithDeps(dir, deps) {
   }
 }
 
-export function maybeAutoTightenAfterPassWithDeps(dir, res, evolveState, tightenFn) {
+export function maybeAutoTightenAfterPassWithDeps(dir, res, evolveState, tightenFn, outChanges = null) {
   if (!evolveState?.autoTighten || !res?.ok || (res.tightenHints?.length ?? 0) === 0) {
     return 0;
   }
   try {
     const out = tightenFn(dir);
+    if (Array.isArray(outChanges) && Array.isArray(out?.changes)) outChanges.push(...out.changes);
     return Number(out?.changes?.length ?? 1);
   } catch {
     return 0;

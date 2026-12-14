@@ -517,6 +517,6 @@ export function maybeAutoEvolveRepo(dir) {
   return maybeAutoEvolveRepoWithDeps(dir, evolveDeps());
 }
 
-export function maybeAutoTightenAfterPass(dir, res, evolveState) {
-  return maybeAutoTightenAfterPassWithDeps(dir, res, evolveState, tightenConfig);
+export function maybeAutoTightenAfterPass(dir, res, evolveState, outChanges = null) {
+  return maybeAutoTightenAfterPassWithDeps(dir, res, evolveState, tightenConfig, outChanges);
 }

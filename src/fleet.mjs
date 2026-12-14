@@ -6,6 +6,10 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFiles, runCheck } from './core.mjs';
 import { analyzeDebt } from './debt.mjs';
+import {
+  buildFleetScorecard, extractBaselineCountsFromConfig, formatFleetScorecardLines,
+} from './fleet-scorecard.mjs';
+import { resolveNoUndefConfig } from './no-undef.mjs';
 import { scanFunctions } from './scanner.mjs';
 import {
   hasExplicitCodeRatchetHome, parseErrorLocation, readKnownRepos, readRepoStats,
@@ -69,6 +73,7 @@ function summarizeRecentDaily(stats, todayIso) {
   const out = {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0,
     preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
+    commitGatePass: 0, commitGateBlocked: 0, seamChecks: 0,
     approvals: 0, autoTightens: 0, violations: 0,
   };
   let hasAny = false;
@@ -406,31 +411,39 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     preEditAllow: stats.preEditAllow ?? 0,
     preEditBlocked: stats.preEditBlocked ?? 0,
     preEditAsked: stats.preEditAsked ?? 0,
+    commitGatePass: stats.commitGatePass ?? 0,
+    commitGateBlocked: stats.commitGateBlocked ?? 0,
+    seamChecks: stats.seamChecks ?? 0,
+    lastNoUndefSkippedReason: stats.lastNoUndefSkippedReason ?? null,
     approvals: stats.approvals ?? 0,
+    approvalsByRule: stats.approvalsByRule ?? {},
+    tightenedByRule: stats.tightenedByRule ?? {},
+    baselineInitial: stats.baselineInitial ?? {},
     autoTightens: stats.autoTightens ?? 0,
     baselinesTightened: stats.baselinesTightened ?? 0,
     byRule: stats.byRule ?? {},
   } : null;
-  return { recent2d: summarizeRecentDaily(stats, nowIso), statsSummary, statAnomalies };
+  const nuCfg = resolveNoUndefConfig(cfg?.noUndef);
+  return {
+    recent2d: summarizeRecentDaily(stats, nowIso),
+    statsSummary,
+    baselineCounts: extractBaselineCountsFromConfig(cfg),
+    noUndefMode: nuCfg.mode,
+    statAnomalies,
+  };
 }
 
 function buildRepoFromCache(cached, repoPath, gitState, cacheReason, nowIso) {
   const name = path.basename(repoPath);
   const stats = readRepoStats(repoPath);
   const cfg = readRepoConfigSafe(repoPath);
-  const { recent2d, statsSummary, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
+  const { recent2d, statsSummary, baselineCounts, noUndefMode, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
   const anomalies = [...(cached.scanAnomalies ?? []), ...statAnomalies];
   const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
   return {
     ...cached.repo,
-    dirtyFiles: gitState.dirtyFiles,
-    scanMs: 0,
-    cached: true,
-    cacheReason,
-    lastCommitAt,
-    recent2d,
-    statsSummary,
-    anomalies,
+    dirtyFiles: gitState.dirtyFiles, scanMs: 0, cached: true, cacheReason, lastCommitAt,
+    recent2d, statsSummary, baselineCounts, noUndefMode, anomalies,
   };
 }
 
@@ -446,7 +459,7 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
   const scanAnomalies = [];
   collectCheckAnomalies(name, repoPath, checkRes, gitState.dirtyFiles, scanMs, fileCache, scanAnomalies);
   collectDebtCalibrationSamples(name, repoPath, checkRes, debt, cfg, fileCache, scanAnomalies);
-  const { recent2d, statsSummary, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
+  const { recent2d, statsSummary, baselineCounts, noUndefMode, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
   const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
 
   const repo = {
@@ -458,6 +471,9 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
     ruleCount: checkRes.ruleCount,
     errorCount: checkRes.errors.length,
     tightenHintsCount: checkRes.tightenHints.length,
+    noUndefMode,
+    noUndefSkippedReason: checkRes.noUndefSkippedReason ?? null,
+    baselineCounts,
     dirtyFiles: gitState.dirtyFiles,
     scanMs,
     cached: false,
@@ -552,6 +568,7 @@ export function collectFleetDiagnostics(options = {}) {
     passCount: repos.filter(r => r.ok).length,
     failCount: repos.filter(r => !r.ok).length,
     anomalyCount: anomalies.length,
+    scorecard: buildFleetScorecard(repos),
     repos,
     anomalies,
   };
@@ -614,5 +631,6 @@ export function formatFleetDiagnosticsReport(fleet) {
       lines.push(...formatEvidencePreviewLines(ev));
     }
   }
+  lines.push(...formatFleetScorecardLines(fleet.scorecard));
   return lines;
 }

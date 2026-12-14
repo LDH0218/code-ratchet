@@ -44,6 +44,12 @@ function createEmptyStats(nowIso) {
     preEditBlocked: 0,
     preEditAsked: 0,
     approvals: 0,
+    approvalsByRule: {},
+    tightenedByRule: {},
+    baselineInitial: {},
+    seamChecks: 0,
+    noUndefSkippedCount: 0,
+    lastNoUndefSkippedReason: null,
     totalViolationsCaught: 0,
     byRule: {},
     autoTightens: 0,
@@ -205,6 +211,57 @@ function appendRecent(stats, entry) {
   stats.recent = [entry, ...(Array.isArray(stats.recent) ? stats.recent : [])].slice(0, MAX_RECENT_EVENTS);
 }
 
+const KIND_TO_CANONICAL_RULE = {
+  syncIo: 'sync-io',
+  noUndef: 'no-undef',
+  deadExports: 'dead-exports',
+  thinShim: 'thin-shim',
+  placeholder: 'placeholder',
+  testIntegrity: 'test-integrity',
+  hardcoding: 'hardcoding',
+  hardcodingSpread: 'hardcoding-spread',
+  fragmentation: 'fragmentation',
+  duplicateCode: 'duplicate-code',
+  fileSize: 'file-size',
+  functionSize: 'function-size',
+  complexity: 'complexity',
+};
+
+function toCanonicalRule(rawKind) {
+  return KIND_TO_CANONICAL_RULE[rawKind] ?? String(rawKind ?? 'other');
+}
+
+function recordTightenDetails(stats, nowIso, source, event) {
+  const tightenedList = Array.isArray(event.tightenedChanges) ? event.tightenedChanges : null;
+  const tightened = tightenedList ? tightenedList.length : Number(event.baselinesTightened ?? 0);
+  if (tightenedList && tightenedList.length > 0) {
+    if (!stats.tightenedByRule || typeof stats.tightenedByRule !== 'object') stats.tightenedByRule = {};
+    for (const c of tightenedList) {
+      const rule = toCanonicalRule(c.ruleId ?? c.kind);
+      const delta = typeof c.from === 'number' && typeof c.to === 'number' && c.from > c.to ? c.from - c.to : 1;
+      stats.tightenedByRule[rule] = (stats.tightenedByRule[rule] ?? 0) + delta;
+    }
+  }
+  if (tightened > 0) {
+    stats.autoTightens = (stats.autoTightens ?? 0) + 1;
+    stats.baselinesTightened = (stats.baselinesTightened ?? 0) + tightened;
+    bumpDailyBucket(stats, nowIso, 'autoTightens');
+    appendRecent(stats, {
+      at: nowIso, source, kind: 'tightened',
+      detail: `auto-tightened ${tightened} baseline(s)`,
+    });
+  }
+}
+
+function applyApprovalRuleCounts(stats, event) {
+  if (!stats.approvalsByRule || typeof stats.approvalsByRule !== 'object') stats.approvalsByRule = {};
+  const list = Array.isArray(event.approvedRules) ? event.approvedRules : Array.isArray(event.kinds) ? event.kinds : [];
+  for (const item of list) {
+    const rule = toCanonicalRule(item);
+    stats.approvalsByRule[rule] = (stats.approvalsByRule[rule] ?? 0) + 1;
+  }
+}
+
 function tallyErrorsByRule(stats, errors, countHints) {
   const ruleSet = new Set();
   for (const err of errors) {
@@ -287,6 +344,7 @@ function applyOutcome(stats, source, nowIso, event) {
   if (event.approved) {
     stats.approvals = (stats.approvals ?? 0) + 1;
     bumpDailyBucket(stats, nowIso, 'approvals');
+    applyApprovalRuleCounts(stats, event);
     const kinds = Array.isArray(event.kinds) ? event.kinds.slice(0, 6) : [];
     const samples = Array.isArray(event.samples) ? event.samples.slice(0, 5) : [];
     const kindsNote = kinds.length > 0 ? ` (${kinds.join(', ')})` : '';
@@ -301,16 +359,7 @@ function applyOutcome(stats, source, nowIso, event) {
   if (source === 'hook') { stats.hookPass = (stats.hookPass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookPass'); }
   else if (source === 'pre-edit') { stats.preEditAllow = (stats.preEditAllow ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditAllow'); }
   else if (source === 'commit-gate') { stats.commitGatePass = (stats.commitGatePass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'commitGatePass'); }
-  const tightened = Number(event.baselinesTightened ?? 0);
-  if (tightened > 0) {
-    stats.autoTightens = (stats.autoTightens ?? 0) + 1;
-    stats.baselinesTightened = (stats.baselinesTightened ?? 0) + tightened;
-    bumpDailyBucket(stats, nowIso, 'autoTightens');
-    appendRecent(stats, {
-      at: nowIso, source, kind: 'tightened',
-      detail: `auto-tightened ${tightened} baseline(s)`,
-    });
-  }
+  recordTightenDetails(stats, nowIso, source, event);
 }
 
 export function recordRunStats(root, event = {}) {
@@ -336,6 +385,18 @@ export function recordRunStats(root, event = {}) {
   }
   if (event.noUndefSkippedReason !== undefined) {
     stats.lastNoUndefSkippedReason = event.noUndefSkippedReason;
+    if (event.noUndefSkippedReason === 'oxlint-missing' || event.noUndefSkippedReason === 'oxlint-error') {
+      stats.noUndefSkippedCount = (stats.noUndefSkippedCount ?? 0) + 1;
+      bumpDailyBucket(stats, nowIso, 'noUndefSkipped');
+    }
+  }
+  if (event.baselineSnapshot && typeof event.baselineSnapshot === 'object') {
+    if (!stats.baselineInitial || typeof stats.baselineInitial !== 'object') stats.baselineInitial = {};
+    for (const [k, v] of Object.entries(event.baselineSnapshot)) {
+      if (typeof v === 'number' && v > 0 && !(k in stats.baselineInitial)) {
+        stats.baselineInitial[k] = v;
+      }
+    }
   }
 
   if (event.autoUpgraded) {
@@ -391,8 +452,10 @@ export function formatRepoStatsLines(stats) {
   );
   const hintNote = stats.surgicalHints ? ` · ${stats.surgicalHints} surgical hint(s)` : '';
   const approveNote = stats.approvals ? ` · ${stats.approvals} approval(s)` : '';
+  const seamNote = stats.seamChecks ? ` · ${stats.seamChecks} seam-check(s)` : '';
+  const oxSkipNote = stats.lastNoUndefSkippedReason === 'oxlint-missing' ? ' · oxlint missing' : '';
   const tightStr = `${stats.autoTightens ?? 0} auto-tighten(s) (${stats.baselinesTightened ?? 0} baselines lowered)`;
-  lines.push(`  Auto-ratcheted  : ${tightStr} · ${stats.autoUpgrades ?? 0} auto-upgrade(s)${hintNote}${approveNote}`);
+  lines.push(`  Auto-ratcheted  : ${tightStr} · ${stats.autoUpgrades ?? 0} auto-upgrade(s)${hintNote}${approveNote}${seamNote}${oxSkipNote}`);
   const recent = Array.isArray(stats.recent) ? stats.recent.slice(0, 4) : [];
   if (recent.length > 0) {
     lines.push('  Recent events   :');

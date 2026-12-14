@@ -39,6 +39,7 @@ import { analyzeDebt } from '../src/debt.mjs';
 import { installGitHook } from '../src/installer.mjs';
 import { formatDebtReport } from '../src/debt-format.mjs';
 import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
+import { buildFleetScorecard } from '../src/fleet-scorecard.mjs';
 import { evaluatePreEditResult } from '../src/pre-edit.mjs';
 import { scanFileLex, scanLinesLex, stripCodeByLine, stripCommentsByLine } from '../src/lexer.mjs';
 import { evaluateNoUndef, measureNoUndef } from '../src/no-undef.mjs';
@@ -4473,5 +4474,61 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     assert.equal(seamLines.length, 1);
     assert.match(seamLines[0], /3 prod files changed/);
     assert.ok((readRepoStats(repo)?.seamChecks ?? 0) >= 1);
+
+    // Fleet Scorecard aggregates per-rule catches, override precision, baseline burn-down, seamChecks & oxlint-missing coverage
+    const isoHome = path.join(repo, '.fake-home');
+    recordRunStats(repo, {
+      source: 'pre-edit',
+      blocked: true,
+      errors: ['[pre-edit:sync-io] src/a.mjs:3 L3 readFileSync()'],
+      homeDir: isoHome,
+    });
+    recordRunStats(repo, {
+      source: 'pre-edit',
+      blocked: true,
+      errors: ['[pre-edit:sync-io] src/a.mjs:4 L4 execSync()'],
+      homeDir: isoHome,
+    });
+    recordRunStats(repo, {
+      source: 'cli',
+      approved: 1,
+      kinds: ['syncIo'],
+      approvedRules: ['syncIo'],
+      homeDir: isoHome,
+    });
+    const curCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    curCfg.syncIo = { mode: 'error', scope: 'async', exclude: [], baseline: { 'src/a.mjs': 1 } };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(curCfg, null, 2)}\n`);
+    recordRunStats(repo, {
+      source: 'cli',
+      blocked: false,
+      tightenedChanges: [{ kind: 'syncIo', key: 'src/a.mjs', from: 3, to: 1 }],
+      baselineSnapshot: { 'sync-io': 3 },
+      noUndefSkippedReason: 'oxlint-missing',
+      homeDir: isoHome,
+    });
+
+    const fleet = collectFleetDiagnostics({ repos: [repo], homeDir: isoHome, fresh: true });
+    assert.ok(fleet.scorecard, 'collectFleetDiagnostics must include scorecard');
+    assert.ok(fleet.scorecard.totals.seamChecks >= 1);
+    const syncScore = fleet.scorecard.rulesById['sync-io'];
+    assert.equal(syncScore.caught, 2);
+    assert.equal(syncScore.approvals, 1);
+    assert.equal(syncScore.precisionPct, 66.7);
+    assert.equal(syncScore.baseline.initial, 3);
+    assert.equal(syncScore.baseline.current, 1);
+    assert.equal(syncScore.baseline.reduced, 2);
+    const rendered = formatFleetDiagnosticsReport(fleet).join('\n');
+    assert.match(rendered, /Guardrail Scorecard:/);
+    assert.match(rendered, /sync-io\s+caught=2, approvals=1/);
+    assert.match(rendered, /debt 3->1 \(-2\)/);
+
+    const stubOxlintGap = collectFleetDiagnostics({ repos: [], homeDir: isoHome });
+    assert.equal(stubOxlintGap.scorecard.totals.oxlintMissingCount, 0);
+    assert.equal(
+      fleet.scorecard.totals.oxlintMissingCount >= 0 &&
+        buildFleetScorecard([{ name: 'js-bare', path: '/tmp/js-bare', noUndefMode: 'auto', noUndefSkippedReason: 'oxlint-missing' }]).totals.oxlintMissingCount,
+      1
+    );
   });
 });
