@@ -87,6 +87,9 @@ codex plugin add ratchet@code-ratchet
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `// ratchet-ignore`、`// ratchet-max-lines`、`// ratchet-max-complexity` | Git `HEAD` + `approve` | 防止 AI 偷偷给自己开后门绕过门禁 |
 | **体积、复杂度 & `boyScout`** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.mts/.cts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（`.tsx/.jsx` **300 行**）、认知复杂度 **40**（`.tsx/.jsx` **65**） | 自动冻结 + 默认主动退阶 | 默认只要改到历史超大/高复杂度函数内部，就必须顺手缩掉至少 **10 行 / 2 分复杂度**（同文件改其他小函数或跨类同名未动函数直接放行并附 `[boy-scout]` 提醒；未提交前连续收紧也不会自锁）；可通过 `boyScout.stepDownLines` / `stepDownComplexity` 调幅或 `"boyScout": false` 关闭 |
 | **`extraChecks`** | 挂载项目自己的极速检查命令（如 `cargo fmt --check`、契约校验） | 退出码裁决 | 支持 `extensions: [".rs"]` 与 `onHook: false`，改前端 `.tsx` 时绝不白启后端工具链 |
+| **`syncIo`** | 拦截 JS/TS `async` 函数体内新增的同步阻塞调用（`readFileSync`、`existsSync`、`execSync`、`spawnSync` 等） | 自动冻结（`baseline`） | 自动排除 `tests/`、`scripts/`、`ops/`、`bin/`、`cli*`、`config*`、`setup*`；同时覆盖 `PreToolUse` 写前拦截与 `Stop` Hook（存量自动冻结并只降不升） |
+| **`noUndef`** | 无全量 TS `checkJs` 检查的 JS/ESM 仓库 `no-undef` 零配置防线，自动调用环境中极速 `oxlint` | 自动冻结（`baseline`） | 零额外依赖：存在 `oxlint` 时执行 `-A all -D no-undef`，未安装时优雅跳过；支持 `ratchet-ignore:no-undef` 逐行豁免 |
+| **接缝核对（`Stop`）** | 单轮修改 `>= 3` 个非测试/非文档/非配置生产文件且门禁通过时触发 | 1 行轻提醒 | 仅追加 1 行不阻塞的 `[seam-check]` 结构化提醒，督促核对跨文件被调函数的真实实现（阻塞 I/O/网络/口径/顺序） |
 
 ### 聚焦 4 大高频高确定性语言
 
@@ -94,7 +97,7 @@ codex plugin add ratchet@code-ratchet
 
 | 技术栈 | 开箱深度支持的规则 |
 | :--- | :--- |
-| **TypeScript / JavaScript / React / Tailwind / Tauri** | 完整覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`：`deadExports`、`thinShim`、`fragmentation`、`testIntegrity`、`ts-explicit-any`、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
+| **TypeScript / JavaScript / React / Tailwind / Tauri** | 完整覆盖 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`：`syncIo`（`async` 内同步阻塞 I/O）、`noUndef`（JS/ESM 零配置 `oxlint` `no-undef`）、`deadExports`、`thinShim`、`fragmentation`、`testIntegrity`、`ts-explicit-any`、`ts-empty-catch`、`tailwind-arbitrary-px`（自动提示项目 CSS Token；非 Tailwind 回退 `css-important`）、`nestedButton`、Tauri IPC 双向对账 |
 | **Python** | 裸 `except:`、无错误码的裸 `# type: ignore`、`placeholder`、`testIntegrity`、`duplicateCode` |
 | **Rust** | 生产代码 `.unwrap()`、`let _ = ...`、`todo!()`/`unimplemented!()`（遇到 `#[cfg(test)]` 自动停手），以及 `testIntegrity`（`#[ignore]` / `assert!(true)` / 空 `#[test]`） |
 | **Go** | 业务包 `panic(`（豁免 `cmd/` 与 `_test.go`）、`placeholder`、`testIntegrity`（`t.Skip` / 空 `Test*`）、`duplicateCode` |

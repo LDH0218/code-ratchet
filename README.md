@@ -87,6 +87,9 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 | **`anti-gaming`** | Unauthorized `// ratchet-ignore`, `// ratchet-max-lines`, or `// ratchet-max-complexity` added vs Git `HEAD` | Git `HEAD` + `approve` | Prevents agents from silencing guardrails behind your back |
 | **Size, Complexity & `boyScout`** | Cliff file caps (`.tsx/.jsx/.vue/.svelte`: **750L**, `.ts/.mts/.cts/.js/.mjs/.cjs`: **700L**, `.css/.scss`: **800L**, `.rs/.go/.py`: **1100L**), function cap (**180L** logic / **300L** `.tsx/.jsx`), cognitive complexity (**40** logic / **65** `.tsx/.jsx`) | Auto-frozen + active step-down | Editing inside any watermarked oversized/complex function requires stepping down by `>= 10L` / `>= 2` complexity pts per edit by default (while editing sibling/same-name peer methods stays allowed with `[boy-scout]` hints and `autoTighten` won't self-lock across turns before commit); configure `boyScout.stepDownLines` / `stepDownComplexity` or `boyScout: false` |
 | **`extraChecks`** | Custom fast project commands (e.g. `cargo fmt --check`, contract validators) | Pass/fail | Supports `extensions: [".rs"]` and `onHook: false` so frontend edits never spawn backend toolchains |
+| **`syncIo`** | Blocking sync FS/process calls (`readFileSync`, `existsSync`, `execSync`, `spawnSync`, etc.) inside `async` functions across JS/TS | Auto-frozen (`baseline`) | Excludes `tests/`, `scripts/`, `ops/`, `bin/`, `cli*`, `config*`, `setup*`; blocks new regressions in both `PreToolUse` and `Stop` hooks (legacy counts auto-freeze & tighten) |
+| **`noUndef`** | Undefined symbols in unchecked JS/ESM repos (no root `tsconfig` `checkJs: true`), auto-detected via `oxlint` (`~10-70ms`) | Auto-frozen (`baseline`) | Zero extra dependencies: runs `oxlint -A all -D no-undef` when installed and gracefully skips when absent; respects `ratchet-ignore:no-undef` |
+| **Seam Check (`Stop`)** | Cross-file edit seams (`>= 3` modified non-test/non-doc/non-config prod files in a turn) | Advisory (`1-line`) | Appends one non-blocking `[seam-check]` note in Stop hook stderr prompting agents to inspect real callee implementations rather than guessing from names |
 
 ### Focused Core Language Support (High-Determinism Only)
 
@@ -94,7 +97,7 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 
 | Stack | Out-of-the-Box Rules |
 | :--- | :--- |
-| **TypeScript / JavaScript / React / Tailwind / Tauri** | Full `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs` coverage: `deadExports`, `thinShim`, `fragmentation`, `testIntegrity`, `ts-explicit-any`, `ts-empty-catch`, `tailwind-arbitrary-px` (suggests your CSS theme tokens; falls back to `css-important`), `nestedButton`, bidirectional `tauriIpc` sync |
+| **TypeScript / JavaScript / React / Tailwind / Tauri** | Full `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs` coverage: `syncIo` (blocking sync I/O in `async`), `noUndef` (zero-config JS/ESM `oxlint` `no-undef`), `deadExports`, `thinShim`, `fragmentation`, `testIntegrity`, `ts-explicit-any`, `ts-empty-catch`, `tailwind-arbitrary-px` (suggests your CSS theme tokens; falls back to `css-important`), `nestedButton`, bidirectional `tauriIpc` sync |
 | **Python** | `python-bare-except` (`except:`), `python-bare-type-ignore` (uncoded `# type: ignore`), `placeholder`, `testIntegrity`, `duplicateCode` |
 | **Rust** | `rust-unwrap`, `rust-silent-discard` (`let _ = ...`), `todo!()`/`unimplemented!()` (production stops at `#[cfg(test)]`), `testIntegrity` (`#[ignore]` / `assert!(true)` / empty `#[test]`) |
 | **Go** | `go-panic` in business packages (excludes `cmd/` and `_test.go`), `placeholder`, `testIntegrity` (`t.Skip` / empty `Test*`), `duplicateCode` |
