@@ -127,6 +127,7 @@ function validateExtraChecks(extraChecks, prefix) {
     if (item.timeoutSec !== undefined) assertPositiveInt(item.timeoutSec, `${label}.timeoutSec`);
     if (item.extensions !== undefined) assertStringArray(item.extensions, `${label}.extensions`);
     assertOptionalBool(item.onHook, `${label}.onHook`);
+    assertOptionalBool(item.onCommit, `${label}.onCommit`);
   }
 }
 
@@ -318,6 +319,7 @@ function validateNoUndefSection(noUndef, prefix) {
   if (typeof noUndef === 'string') return assertModeEnum(noUndef, label, validModes);
   assertPlainObject(noUndef, label);
   if (noUndef.mode !== undefined) assertModeEnum(noUndef.mode, `${label}.mode`, validModes);
+  assertOptionalBool(noUndef.baselinePending, `${label}.baselinePending`);
   if (noUndef.exclude !== undefined) assertStringArray(noUndef.exclude, `${label}.exclude`);
   if (noUndef.baseline !== undefined) assertIntMap(noUndef.baseline, `${label}.baseline`, true);
 }

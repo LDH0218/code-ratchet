@@ -92,7 +92,7 @@ export const HARNESS_PROTOCOLS = Object.freeze({
     block: blockExit2,
     shouldBypass: payload => {
       const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
-      return Boolean(cmdLine && !/\bgit\s+commit\b/.test(cmdLine));
+      return Boolean(cmdLine && !/\bgit\b[\s\S]*\bcommit\b/.test(cmdLine));
     },
     matchPayload: payload =>
       typeof payload.hook_event_name === 'string' &&
@@ -211,7 +211,7 @@ export async function runHookCliFast(explicitHarness) {
 const JS_TS_EXT_SET = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const TS_IMPORT_EXT_CANDIDATES = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 
-function resolveRelativeImportRel(root, fromDir, spec) {
+export function resolveRelativeImportRel(root, fromDir, spec) {
   const cleanSpec = spec.split(/[?#]/)[0];
   const baseRel = path.posix.normalize(fromDir === '.' ? cleanSpec : path.posix.join(fromDir, cleanSpec));
   if (!baseRel || baseRel.startsWith('..')) return null;

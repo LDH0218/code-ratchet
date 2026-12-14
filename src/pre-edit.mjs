@@ -505,7 +505,12 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
       return formatPreEditResponse(harness, 'deny', reason);
     }
     if (commitGate.root) recordRunStats(commitGate.root, { source: 'pre-edit', blocked: false });
-    return formatPreEditResponse(harness, 'allow');
+    const allow = formatPreEditResponse(harness, 'allow');
+    if (commitGate.reasons.length > 0) {
+      const warnText = `[code-ratchet] Commit gate warning(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}\n`;
+      return { ...allow, stderr: `${allow.stderr ?? ''}${warnText}` };
+    }
+    return allow;
   }
   const ops = extractPreEditOperations(payload, options.cwd ?? process.cwd());
   if (ops.length === 0) return formatPreEditResponse(harness, 'allow');

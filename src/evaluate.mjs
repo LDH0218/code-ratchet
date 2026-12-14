@@ -135,6 +135,8 @@ export function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHin
 
 function shouldRunExtraCheck(extra, options, changedRelSet) {
   if (!extra?.command) return false;
+  if (options.skipExternalBins) return false;
+  if (options.skipExtraChecks && !(options.isCommitGate && extra.onCommit === true)) return false;
   if (options.isHook && extra.onHook === false) return false;
   if (changedRelSet && extra.extensions?.length) {
     const extSet = new Set(extra.extensions);
@@ -151,7 +153,6 @@ function shouldRunExtraCheck(extra, options, changedRelSet) {
 }
 
 export function runProjectExtraChecks(root, config, options, changedRelSet, errors) {
-  if (options.skipExtraChecks) return;
   for (const extra of config.extraChecks ?? []) {
     if (!shouldRunExtraCheck(extra, options, changedRelSet)) continue;
     try {

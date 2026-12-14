@@ -25,6 +25,12 @@ function quoteCmdPath(p) {
 }
 
 function buildHookCommand(harness, binPath = BIN_PATH, event = null) {
+  if (event === 'pre-edit') {
+    const preHook = path.join(path.dirname(path.dirname(binPath)), 'scripts', 'pre-edit-hook.mjs');
+    if (fs.existsSync(preHook)) {
+      return `node ${quoteCmdPath(preHook)} --harness ${harness}`;
+    }
+  }
   const ev = event ? ` --event ${event}` : '';
   return `node ${quoteCmdPath(binPath)} hook${ev} --harness ${harness}`;
 }

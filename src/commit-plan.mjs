@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveRelativeImportRel } from './hook-proto.mjs';
+import { stripCommentsByLine } from './lexer.mjs';
 import { isTestFilePath, matchesPathPattern } from './rules.mjs';
 
 export const DEFAULT_COMMIT_MAX_FILES = 15;
@@ -164,13 +166,22 @@ function matchExplicitModule(rel, modules) {
   return best;
 }
 
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesStemWord(base, term) {
+  if (!term || term.length < 3) return false;
+  return new RegExp(`(?:^|[-_./])${escapeRegex(term)}(?:[-_./]|$)`).test(base);
+}
+
 function bindCompanionTestModule(rel, modules) {
   const base = path.posix.basename(rel).toLowerCase();
   const names = Object.keys(modules).sort((a, b) => b.length - a.length);
   for (const name of names) {
     const norm = name.toLowerCase();
     const stem = norm.split('/')[0];
-    if (base.includes(norm) || (stem.length >= 3 && base.includes(stem))) {
+    if (matchesStemWord(base, norm) || matchesStemWord(base, stem)) {
       return { name, risk: modules[name].risk ?? 'business' };
     }
   }
@@ -195,8 +206,9 @@ function readHeadSafe(absPath, maxBytes = 4096) {
 
 function bindCompanionTestByImports(root, rel, modules) {
   if (!root) return null;
-  const head = readHeadSafe(path.join(root, rel));
-  if (!head) return null;
+  const rawHead = readHeadSafe(path.join(root, rel));
+  if (!rawHead) return null;
+  const head = stripCommentsByLine(rawHead, path.extname(rel)).join('\n');
 
   const dir = path.posix.dirname(rel);
   const relImportRe = /(?:\bfrom\s+|import\s+|import\s*\(\s*|require\s*\(\s*)['"](\.[^'"]+)['"]/g;
@@ -204,9 +216,14 @@ function bindCompanionTestByImports(root, rel, modules) {
   const candidates = [];
 
   for (const m of head.matchAll(relImportRe)) {
-    const clean = m[1].split(/[?#]/)[0];
-    const resolved = path.posix.normalize(dir === '.' ? clean : path.posix.join(dir, clean));
-    if (resolved && !resolved.startsWith('..')) candidates.push(resolved);
+    const resolvedFile = resolveRelativeImportRel(root, dir, m[1]);
+    if (resolvedFile) {
+      candidates.push(resolvedFile);
+    } else {
+      const clean = m[1].split(/[?#]/)[0];
+      const norm = path.posix.normalize(dir === '.' ? clean : path.posix.join(dir, clean));
+      if (norm && !norm.startsWith('..')) candidates.push(norm);
+    }
   }
   for (const m of head.matchAll(pyFromRe)) {
     candidates.push(m[1].replace(/\./g, '/'));
@@ -243,7 +260,7 @@ export function classifyFileModule(rel, commitCfg, root = null) {
     return { file: norm, scope: explicit.name, risk: explicit.risk, isTest, isExempt };
   }
   if (isTest) {
-    const bound = bindCompanionTestModule(norm, commitCfg.modules) ?? bindCompanionTestByImports(root, norm, commitCfg.modules);
+    const bound = bindCompanionTestByImports(root, norm, commitCfg.modules) ?? bindCompanionTestModule(norm, commitCfg.modules);
     if (bound) return { file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt };
     return { file: norm, scope: 'test', risk: 'test', isTest: true, isExempt };
   }
@@ -259,7 +276,7 @@ export function classifyFileModule(rel, commitCfg, root = null) {
 
 function runGitLines(root, args) {
   try {
-    const out = execFileSync('git', args, {
+    const out = execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
       cwd: root,
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 4000,
@@ -283,9 +300,12 @@ function parseNumstatMap(root, args) {
   return map;
 }
 
-export function getStagedFilesInfo(root) {
+export function getStagedFilesInfo(root, outNumstat = null) {
   const lines = runGitLines(root, ['diff', '--cached', '--name-status']);
-  const numstat = parseNumstatMap(root, ['diff', '--cached', '--numstat']);
+  const numstat = lines.length > 0 ? parseNumstatMap(root, ['diff', '--cached', '--numstat']) : new Map();
+  if (outNumstat) {
+    for (const [k, v] of numstat) outNumstat.set(k, v);
+  }
   const entries = [];
   for (const line of lines) {
     const parts = line.split('\t');
@@ -298,8 +318,19 @@ export function getStagedFilesInfo(root) {
   return entries;
 }
 
-export function getWorkingTreeEntries(root) {
-  const staged = parseNumstatMap(root, ['diff', '--cached', '--numstat']);
+export function getHeadCommitFiles(root) {
+  const lines = runGitLines(root, ['diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD']);
+  const entries = [];
+  for (const line of lines) {
+    const parts = line.split('\t');
+    if (parts.length < 2) continue;
+    entries.push({ file: toPosix((parts[2] ?? parts[1]).trim()), status: parts[0].trim(), add: 0, del: 0, total: 0 });
+  }
+  return entries;
+}
+
+export function getWorkingTreeEntries(root, cachedStagedNumstat = null) {
+  const staged = cachedStagedNumstat ?? parseNumstatMap(root, ['diff', '--cached', '--numstat']);
   const unstaged = parseNumstatMap(root, ['diff', '--numstat']);
   const entries = [];
   for (const raw of runGitLines(root, ['status', '--porcelain', '-uall'])) {
@@ -308,7 +339,6 @@ export function getWorkingTreeEntries(root) {
     let file = raw.slice(3).trim();
     const arrow = file.indexOf(' -> ');
     if (arrow !== -1) file = file.slice(arrow + 4).trim();
-    if (file.startsWith('"') && file.endsWith('"')) file = file.slice(1, -1);
     file = toPosix(file);
     const s1 = staged.get(file);
     const s2 = unstaged.get(file);
@@ -357,11 +387,13 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
   const riskOrder = { infra: 0, shared: 1, business: 2, ui: 3, extension: 4, test: 5, docs: 6, chore: 7 };
   const sorted = [...groups.values()].sort((a, b) => (riskOrder[a.risk] ?? 9) - (riskOrder[b.risk] ?? 9));
 
+  let exemptMerged = false;
   for (const g of sorted) {
     const suggestedType = suggestTypeForBatch(g.scope, g.risk, g.entries);
     const allFiles = [...g.files];
     if (allFiles.length === 1 && exemptFiles.length > 0 && sorted.length === 1) {
       allFiles.push(...exemptFiles);
+      exemptMerged = true;
     }
     const warnings = [];
     if (g.files.length > commitCfg.maxFiles) {
@@ -395,7 +427,7 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       suggestedAddCmd: `git add ${exemptFiles.map(quoteShellArg).join(' ')}`,
       warnings: [],
     });
-  } else if (exemptFiles.length > 0 && batches.length > 0) {
+  } else if (exemptFiles.length > 0 && batches.length > 0 && !exemptMerged) {
     const note = `Also stage exempt config (${exemptFiles.join(', ')}) with an appropriate batch or chore(ratchet)`;
     batches[batches.length - 1].exemptNote = note;
   }
