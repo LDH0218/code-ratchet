@@ -194,15 +194,16 @@ function extractCommitFlags(commitSeg) {
   return { noVerify, commitAll, message: msgParts.length > 0 ? msgParts.join('\n\n') : null, msgFile };
 }
 
-function parseGitCommitCommand(commandLine) {
+function parseGitTransactions(commandLine) {
   const cmd = String(commandLine ?? '');
   if (!/\bgit\b[\s\S]*\bcommit\b/.test(cmd)) return null;
 
   const segments = splitShellSegments(cmd);
   let targetDir = null;
   let bulkAdd = false;
-  const chainedAdds = [];
-  let commitSeg = null;
+  let sawReset = false;
+  let chainedAdds = [];
+  const txs = [];
 
   for (const tokens of segments) {
     if (tokens[0] === 'cd' && tokens[1]) {
@@ -221,18 +222,30 @@ function parseGitCommitCommand(commandLine) {
       }
     }
     const sub = tokens[i];
-    if (sub === 'add') {
+    if (sub === 'reset') {
+      sawReset = true;
+      bulkAdd = false;
+      chainedAdds = [];
+    } else if (sub === 'add') {
       for (const arg of tokens.slice(i + 1)) {
         if (arg === '-A' || arg === '--all' || arg === '.') bulkAdd = true;
         else if (!arg.startsWith('-')) chainedAdds.push(arg);
       }
     } else if (sub === 'commit') {
-      commitSeg = tokens.slice(i + 1);
+      txs.push({
+        targetDir,
+        sawReset,
+        bulkAdd,
+        chainedAdds,
+        ...extractCommitFlags(tokens.slice(i + 1)),
+      });
+      sawReset = false;
+      bulkAdd = false;
+      chainedAdds = [];
     }
   }
 
-  if (!commitSeg) return null;
-  return { targetDir, bulkAdd, chainedAdds, ...extractCommitFlags(commitSeg) };
+  return txs.length > 0 ? txs : null;
 }
 
 function findRepoRoot(startDir) {
@@ -260,13 +273,62 @@ function mergeChainedAdds(root, startDir, stagedEntries, wtEntries, chainedAdds)
   return [...merged.values()];
 }
 
-export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
-  const parsed = parseGitCommitCommand(commandLine);
-  if (!parsed) return { decision: 'allow', reasons: [] };
+function evaluateSingleTx(tx, state) {
+  const { root, startDir, commitCfg, wtEntries, pendingStaged, committedInChain, deps } = state;
+  const reasons = [];
 
-  const startDir = parsed.targetDir
-    ? (path.isAbsolute(parsed.targetDir) ? parsed.targetDir : path.resolve(cwd, parsed.targetDir))
-    : cwd;
+  if (tx.noVerify && commitCfg.blockNoVerify) {
+    reasons.push(
+      '[commit:anti-bypass] `--no-verify` / `-n` is blocked by code-ratchet strict commit policy' +
+      ' — FIX: resolve checks instead of bypassing'
+    );
+  }
+
+  const remainingWt = wtEntries.filter(e => !committedInChain.has(e.file));
+  if ((tx.bulkAdd || tx.commitAll) && commitCfg.blockBulkAddCommit) {
+    const plan = buildCommitPlan(root, commitCfg, { entries: remainingWt });
+    if (plan.batches.length > 1 || remainingWt.length > commitCfg.maxFiles) {
+      const preview = formatCommitPlanText(plan).slice(0, 12).join('\n');
+      reasons.push(
+        "[commit:bulk-add] Bulk 'git add -A/.' or 'git commit -a' is blocked across mixed/large working tree" +
+        ` — FIX: stage one module batch at a time:\n${preview}`
+      );
+    }
+  }
+
+  const baseStaged = tx.sawReset ? [] : pendingStaged;
+  const stagedEntries = mergeChainedAdds(root, startDir, baseStaged, remainingWt, tx.chainedAdds);
+  if (stagedEntries.length > 0) {
+    const purity = evaluateStagedCommit(root, commitCfg, {
+      stagedEntries,
+      runCheckFn: deps.runCheckFn,
+      skipExtraChecks: true,
+    });
+    reasons.push(...purity.errors);
+  }
+
+  let msgText = tx.message;
+  if (!msgText && tx.msgFile) {
+    try {
+      msgText = fs.readFileSync(path.resolve(startDir, tx.msgFile), 'utf8');
+    } catch {
+      msgText = null;
+    }
+  }
+  if (msgText !== null && !BYPASS_MSG_RE.test(msgText.trim())) {
+    reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg));
+  }
+
+  for (const s of stagedEntries) committedInChain.add(s.file);
+  return reasons;
+}
+
+export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
+  const txs = parseGitTransactions(commandLine);
+  if (!txs) return { decision: 'allow', reasons: [] };
+
+  const firstDir = txs[0].targetDir;
+  const startDir = firstDir ? (path.isAbsolute(firstDir) ? firstDir : path.resolve(cwd, firstDir)) : cwd;
   const root = findRepoRoot(startDir);
   if (!root) return { decision: 'allow', reasons: [] };
 
@@ -280,46 +342,23 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const commitCfg = resolveCommitConfig(config.commit);
   if (commitCfg.mode === 'off') return { decision: 'allow', reasons: [] };
 
-  const reasons = [];
-  if (parsed.noVerify && commitCfg.blockNoVerify) {
-    reasons.push(
-      '[commit:anti-bypass] `--no-verify` / `-n` is blocked by code-ratchet strict commit policy' +
-      ' — FIX: resolve checks instead of bypassing'
-    );
-  }
-
   const wtEntries = getWorkingTreeEntries(root);
-  if ((parsed.bulkAdd || parsed.commitAll) && commitCfg.blockBulkAddCommit) {
-    const plan = buildCommitPlan(root, commitCfg, { entries: wtEntries });
-    if (plan.batches.length > 1 || wtEntries.length > commitCfg.maxFiles) {
-      const preview = formatCommitPlanText(plan).slice(0, 12).join('\n');
-      reasons.push(
-        "[commit:bulk-add] Bulk 'git add -A/.' or 'git commit -a' is blocked across mixed/large working tree" +
-        ` — FIX: stage one module batch at a time:\n${preview}`
-      );
-    }
-  }
+  let pendingStaged = getStagedFilesInfo(root);
+  const committedInChain = new Set();
+  const reasons = [];
 
-  const stagedEntries = mergeChainedAdds(root, startDir, getStagedFilesInfo(root), wtEntries, parsed.chainedAdds);
-  if (stagedEntries.length > 0) {
-    const purity = evaluateStagedCommit(root, commitCfg, {
-      stagedEntries,
-      runCheckFn: deps.runCheckFn,
-      skipExtraChecks: true,
+  for (let idx = 0; idx < txs.length; idx++) {
+    const tx = txs[idx];
+    const txDir = tx.targetDir ? (path.isAbsolute(tx.targetDir) ? tx.targetDir : path.resolve(cwd, tx.targetDir)) : startDir;
+    const txReasons = evaluateSingleTx(tx, {
+      root, startDir: txDir, commitCfg, wtEntries, pendingStaged, committedInChain, deps,
     });
-    reasons.push(...purity.errors);
-  }
-
-  let msgText = parsed.message;
-  if (!msgText && parsed.msgFile) {
-    try {
-      msgText = fs.readFileSync(path.resolve(startDir, parsed.msgFile), 'utf8');
-    } catch {
-      msgText = null;
+    if (txs.length > 1) {
+      for (const r of txReasons) reasons.push(`Commit #${idx + 1}: ${r}`);
+    } else {
+      reasons.push(...txReasons);
     }
-  }
-  if (msgText !== null && !BYPASS_MSG_RE.test(msgText.trim())) {
-    reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg));
+    pendingStaged = [];
   }
 
   if (reasons.length === 0) return { decision: 'allow', reasons: [] };
@@ -336,7 +375,10 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
 
   let errors = [];
   if (stage === 'pre-commit') {
-    errors = evaluateStagedCommit(root, commitCfg, { runCheckFn: deps.runCheckFn }).errors;
+    errors = evaluateStagedCommit(root, commitCfg, {
+      runCheckFn: deps.runCheckFn,
+      skipExtraChecks: !commitCfg.runExtraChecks,
+    }).errors;
   } else if (stage === 'commit-msg') {
     if (!msgFile || !fs.existsSync(msgFile)) {
       return {

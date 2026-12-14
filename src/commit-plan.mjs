@@ -113,6 +113,7 @@ export function resolveCommitConfig(rawCommit) {
     requireBody: true,
     blockNoVerify: true,
     blockBulkAddCommit: true,
+    runExtraChecks: false,
     allowMixedPaths: ['.ratchet.json'],
     modules: {},
   };
@@ -134,6 +135,7 @@ export function resolveCommitConfig(rawCommit) {
     requireBody: rawCommit.requireBody !== false,
     blockNoVerify: rawCommit.blockNoVerify !== false,
     blockBulkAddCommit: rawCommit.blockBulkAddCommit !== false,
+    runExtraChecks: rawCommit.runExtraChecks === true,
     allowMixedPaths: Array.isArray(rawCommit.allowMixedPaths) ? rawCommit.allowMixedPaths : ['.ratchet.json'],
     modules,
   };

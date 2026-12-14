@@ -4009,6 +4009,35 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     assert.equal(goodSingleRes.decision, 'allow');
     assert.equal(runShellPre('git commit -m "Revert \\"bad commit\\""').decision, 'allow');
 
+    // Chained multi-commit atomic transactions in one shell call are allowed when each batch is pure & valid
+    const goodChainRes = runShellPre(
+      'git add src/platform/config.mjs && git commit -m "harden(platform): update config X" -m "Why: clean\nChanges: X\nVerified: ok" && ' +
+      'git add src/admin/auth.mjs && git commit -m "harden(admin): update auth guard" -m "Why: clean\nChanges: auth\nVerified: ok"'
+    );
+    assert.equal(goodChainRes.decision, 'allow', `expected chained atomic commits allowed, got ${JSON.stringify(goodChainRes)}`);
+
+    const badChainRes = runShellPre(
+      'git add src/platform/config.mjs && git commit -m "harden(platform): update config X" -m "Why: clean\nChanges: X\nVerified: ok" && ' +
+      'git add src/admin/auth.mjs src/projects/perp-arb/exec.mjs && git commit -m "harden(admin): mixed second commit" -m "Why: clean\nChanges: two\nVerified: ok"'
+    );
+    assert.equal(badChainRes.decision, 'deny');
+    assert.match(badChainRes.reason, /Commit #2: \[commit:mixed-modules\]/);
+
+    // commit-gate skips slow/failing extraChecks by default and honors runExtraChecks: true
+    cfgObj.extraChecks = [{ name: 'slow-fail', command: 'node -e "process.exit(1)"', timeoutSec: 5 }];
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+    execSync('git add src/platform/config.mjs', { cwd: repo, stdio: 'ignore' });
+    assert.equal(runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck }).ok, true);
+    cfgObj.commit.runExtraChecks = true;
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+    const withExtraGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck });
+    assert.equal(withExtraGate.ok, false);
+    assert.ok(withExtraGate.errors.some(e => e.includes('[extra:slow-fail]')));
+    delete cfgObj.extraChecks;
+    delete cfgObj.commit.runExtraChecks;
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+    execSync('git reset', { cwd: repo, stdio: 'ignore' });
+
     // Real Git hooks (pre-commit + commit-msg) enforce staged purity, quality, and message scope end-to-end
     const cliBin = fileURLToPath(new URL('../bin/code-ratchet.mjs', import.meta.url));
     installGitHook(repo, { binPath: cliBin });
