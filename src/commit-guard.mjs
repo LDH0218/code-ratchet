@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
+import { recordRunStats } from './stats.mjs';
 import {
   buildCommitPlan,
   classifyFileModule,
@@ -325,22 +326,22 @@ function evaluateSingleTx(tx, state) {
 
 export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const txs = parseGitTransactions(commandLine);
-  if (!txs) return { decision: 'allow', reasons: [] };
+  if (!txs) return { decision: 'allow', reasons: [], root: null };
 
   const firstDir = txs[0].targetDir;
   const startDir = firstDir ? (path.isAbsolute(firstDir) ? firstDir : path.resolve(cwd, firstDir)) : cwd;
   const root = findRepoRoot(startDir);
-  if (!root) return { decision: 'allow', reasons: [] };
+  if (!root) return { decision: 'allow', reasons: [], root: null };
 
   let config;
   try {
     config = readValidatedConfig(path.join(root, CONFIG_NAME));
   } catch {
-    return { decision: 'allow', reasons: [] };
+    return { decision: 'allow', reasons: [], root: null };
   }
 
   const commitCfg = resolveCommitConfig(config.commit);
-  if (commitCfg.mode === 'off') return { decision: 'allow', reasons: [] };
+  if (commitCfg.mode === 'off') return { decision: 'allow', reasons: [], root: null };
 
   const wtEntries = getWorkingTreeEntries(root);
   let pendingStaged = getStagedFilesInfo(root);
@@ -354,16 +355,18 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
       root, startDir: txDir, commitCfg, wtEntries, pendingStaged, committedInChain, deps,
     });
     if (txs.length > 1) {
-      for (const r of txReasons) reasons.push(`Commit #${idx + 1}: ${r}`);
+      for (const r of txReasons) {
+        reasons.push(r.replace(/^(\[[^\]]+\])\s*/, `$1 (Commit #${idx + 1}) `));
+      }
     } else {
       reasons.push(...txReasons);
     }
     pendingStaged = [];
   }
 
-  if (reasons.length === 0) return { decision: 'allow', reasons: [] };
-  if (commitCfg.mode === 'warn') return { decision: 'allow', reasons };
-  return { decision: 'deny', reasons };
+  if (reasons.length === 0) return { decision: 'allow', reasons: [], root };
+  if (commitCfg.mode === 'warn') return { decision: 'allow', reasons, root };
+  return { decision: 'deny', reasons, root };
 }
 
 export function runCommitGate(stage, root, msgFile, deps = {}) {
@@ -381,10 +384,9 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
     }).errors;
   } else if (stage === 'commit-msg') {
     if (!msgFile || !fs.existsSync(msgFile)) {
-      return {
-        ok: false, skipped: false,
-        errors: [`[commit:msg] Missing commit message file '${msgFile ?? ''}'`], warnings: [],
-      };
+      const missingErr = [`[commit:msg] Missing commit message file '${msgFile ?? ''}'`];
+      recordRunStats(root, { source: 'hook', blocked: true, errors: missingErr });
+      return { ok: false, skipped: false, errors: missingErr, warnings: [] };
     }
     const rawMsg = fs.readFileSync(msgFile, 'utf8');
     errors = validateCommitMessage(rawMsg, getStagedFilesInfo(root), commitCfg, root);
@@ -392,8 +394,13 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
     throw new Error(`Unsupported commit-gate stage '${stage}' (expected 'pre-commit' or 'commit-msg')`);
   }
 
-  if (commitCfg.mode === 'warn') return { ok: true, skipped: false, errors: [], warnings: errors };
-  return { ok: errors.length === 0, skipped: false, errors, warnings: [] };
+  if (commitCfg.mode === 'warn') {
+    recordRunStats(root, { source: 'hook', blocked: false });
+    return { ok: true, skipped: false, errors: [], warnings: errors };
+  }
+  const ok = errors.length === 0;
+  recordRunStats(root, { source: 'hook', blocked: !ok, errors });
+  return { ok, skipped: false, errors, warnings: [] };
 }
 
 export function buildCommitPlanForRepo(root) {

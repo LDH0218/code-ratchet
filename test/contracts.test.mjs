@@ -4021,7 +4021,7 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
       'git add src/admin/auth.mjs src/projects/perp-arb/exec.mjs && git commit -m "harden(admin): mixed second commit" -m "Why: clean\nChanges: two\nVerified: ok"'
     );
     assert.equal(badChainRes.decision, 'deny');
-    assert.match(badChainRes.reason, /Commit #2: \[commit:mixed-modules\]/);
+    assert.match(badChainRes.reason, /\[commit:mixed-modules\] \(Commit #2\)/);
 
     // commit-gate skips slow/failing extraChecks by default and honors runExtraChecks: true
     cfgObj.extraChecks = [{ name: 'slow-fail', command: 'node -e "process.exit(1)"', timeoutSec: 5 }];
@@ -4090,6 +4090,13 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
       'git -c user.name="t" -c user.email="t@t" commit -m "harden(platform): update default config X" -m "Why: clean update\nChanges: set X=2\nVerified: ratchet pass"',
       { cwd: repo, stdio: 'pipe' }
     );
+
+    // Commit-gate blocks feed directly into repo telemetry for daily-self-audit
+    const stats = readRepoStats(repo);
+    assert.ok((stats?.preEditBlocked ?? 0) >= 1, 'PreToolUse commit denials must record preEditBlocked');
+    assert.ok((stats?.hookBlocked ?? 0) >= 1, 'Git commit-gate denials must record hookBlocked');
+    assert.ok((stats?.byRule?.['commit:anti-bypass'] ?? 0) >= 1);
+    assert.ok((stats?.byRule?.['commit:mixed-modules'] ?? 0) >= 1);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

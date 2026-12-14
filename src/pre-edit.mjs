@@ -498,9 +498,13 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   if (shellCall) {
     const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, { runCheckFn: runCheck });
     if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
+      if (commitGate.root) {
+        recordRunStats(commitGate.root, { source: 'pre-edit', blocked: true, errors: commitGate.reasons });
+      }
       const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
       return formatPreEditResponse(harness, 'deny', reason);
     }
+    if (commitGate.root) recordRunStats(commitGate.root, { source: 'pre-edit', blocked: false });
     return formatPreEditResponse(harness, 'allow');
   }
   const ops = extractPreEditOperations(payload, options.cwd ?? process.cwd());
