@@ -159,21 +159,22 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   return { ok: errors.length === 0, errors, stagedCount: staged.length };
 }
 
-function unquoteToken(tok) {
-  if ((tok.startsWith('"') && tok.endsWith('"')) || (tok.startsWith("'") && tok.endsWith("'"))) {
-    return tok.slice(1, -1);
-  }
-  return tok;
-}
-
-function tokenizeShell(cmd) {
-  const tokens = [];
-  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+function splitShellSegments(cmd) {
+  const segments = [];
+  const tokenRe = /"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'|(&&|\|\||;)|([^\s;&|]+)/g;
+  let cur = [];
   let m;
-  while ((m = re.exec(cmd)) !== null) {
-    tokens.push(m[1] !== undefined ? m[1].replace(/\\(["\\])/g, '$1') : (m[2] ?? m[3]));
+  while ((m = tokenRe.exec(cmd)) !== null) {
+    if (m[3]) {
+      if (cur.length > 0) segments.push(cur);
+      cur = [];
+      continue;
+    }
+    const val = m[1] !== undefined ? m[1].replace(/\\(["\\])/g, '$1') : (m[2] ?? m[4]);
+    cur.push(val);
   }
-  return tokens;
+  if (cur.length > 0) segments.push(cur);
+  return segments;
 }
 
 function extractCommitFlags(commitSeg) {
@@ -197,19 +198,17 @@ function parseGitCommitCommand(commandLine) {
   const cmd = String(commandLine ?? '');
   if (!/\bgit\b[\s\S]*\bcommit\b/.test(cmd)) return null;
 
-  const segments = cmd.split(/&&|;|\|\|/).map(s => s.trim()).filter(Boolean);
+  const segments = splitShellSegments(cmd);
   let targetDir = null;
   let bulkAdd = false;
   const chainedAdds = [];
   let commitSeg = null;
 
-  for (const seg of segments) {
-    const cdMatch = seg.match(/^cd\s+(.+)$/);
-    if (cdMatch) {
-      targetDir = unquoteToken(cdMatch[1].trim());
+  for (const tokens of segments) {
+    if (tokens[0] === 'cd' && tokens[1]) {
+      targetDir = tokens[1];
       continue;
     }
-    const tokens = tokenizeShell(seg);
     const gitIdx = tokens.indexOf('git');
     if (gitIdx === -1) continue;
     let i = gitIdx + 1;

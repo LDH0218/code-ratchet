@@ -4004,7 +4004,7 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     assert.match(missingBodyRes.reason, /\[commit:msg\]/);
 
     const goodSingleRes = runShellPre(
-      'git add src/platform/config.mjs && git commit -m "harden(platform): update default config value" -m "Why: tighten config\nChanges: update X\nVerified: npm test"'
+      'git add src/platform/config.mjs && git commit -m "harden(platform): update default config value" -m "Why: tighten config; keep parity && safety\nChanges: update X\nVerified: npm test"'
     );
     assert.equal(goodSingleRes.decision, 'allow');
     assert.equal(runShellPre('git commit -m "Revert \\"bad commit\\""').decision, 'allow');
