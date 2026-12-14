@@ -183,11 +183,25 @@ function reconcileSyncIoBaseline(next, measurement, policy, changes) {
 
 function reconcileNoUndefBaseline(next, measurement, policy, changes) {
   if (!next.noUndef || typeof next.noUndef !== 'object' || next.noUndef.mode === 'off') return;
-  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedNoUndef));
+  const skipped = Boolean(measurement.noUndefSkippedReason);
+  const wasPending = Boolean(next.noUndef.baselinePending);
+  if (skipped) {
+    if (policy.mode === 'upgrade' && Boolean(policy.addedNoUndef) && !wasPending) {
+      next.noUndef = { ...next.noUndef, baselinePending: true };
+      changes.push({ kind: 'noUndef', key: '<pending>', from: null, to: 'pending' });
+    }
+    return;
+  }
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedNoUndef)) || wasPending;
   const nextBase = reconcileKeyedWatermarks(
     next.noUndef.baseline ?? {}, measurement.currentNoUndef ?? {}, 'noUndef', { acceptAll }, changes
   );
-  next.noUndef = { ...next.noUndef, baseline: nextBase };
+  const nextSection = { ...next.noUndef, baseline: nextBase };
+  if (wasPending) {
+    delete nextSection.baselinePending;
+    changes.push({ kind: 'noUndef', key: '<pending>', from: 'pending', to: 'frozen' });
+  }
+  next.noUndef = nextSection;
 }
 
 function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {

@@ -7,7 +7,7 @@ import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './hardcoding.m
 import { hasRootTsCheckJs, JS_ESM_UNCHECKED_EXTS } from './no-undef.mjs';
 import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES,
-  JS_TS_EXTS, JS_TS_LOGIC_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
+  isTestFilePath, JS_TS_EXTS, JS_TS_LOGIC_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
 } from './rules.mjs';
 
 export const LEGACY_RUST_SILENT_DISCARD_PATTERN = '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)';
@@ -196,15 +196,19 @@ export function detectProjectProfileWithDeps(root, deps) {
   const hasTs =
     fs.existsSync(path.join(root, 'tsconfig.json')) || Boolean(allDeps.typescript) || hasAnyExt(allFiles, TS_ONLY_EXTS);
   const hasJsOrTs = hasTs || hasAnyExt(allFiles, ['.js', '.jsx', '.mjs', '.cjs']);
-  const hasUncheckedJs = hasAnyExt(allFiles, JS_ESM_UNCHECKED_EXTS) && !hasRootTsCheckJs(root);
+  const nonExemptFiles = relPath && isSizeExemptPath
+    ? allFiles.filter(f => !isSizeExemptPath(relPath(root, f), DEFAULT_SIZE_EXCLUDES))
+    : allFiles;
+  const jsSourceFiles = nonExemptFiles.filter(f => {
+    const base = path.basename(f);
+    return !/\.config\.[mc]?[jt]sx?$/.test(base) && !isTestFilePath(relPath ? relPath(root, f) : f);
+  });
+  const hasUncheckedJs = hasAnyExt(jsSourceFiles, JS_ESM_UNCHECKED_EXTS) && !hasRootTsCheckJs(root);
   const tauriLibPath = path.join(root, 'src-tauri', 'src', 'lib.rs');
   const hasTauri =
     fs.existsSync(tauriLibPath) && fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
   const hasRust = fs.existsSync(path.join(root, 'Cargo.toml')) || hasTauri || hasAnyExt(allFiles, ['.rs']);
   const hasGo = fs.existsSync(path.join(root, 'go.mod')) || hasAnyExt(allFiles, ['.go']);
-  const nonExemptFiles = relPath && isSizeExemptPath
-    ? allFiles.filter(f => !isSizeExemptPath(relPath(root, f), DEFAULT_SIZE_EXCLUDES))
-    : allFiles;
   const hasPython =
     fs.existsSync(path.join(root, 'pyproject.toml')) ||
     fs.existsSync(path.join(root, 'requirements.txt')) ||

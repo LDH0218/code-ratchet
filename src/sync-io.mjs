@@ -1,20 +1,20 @@
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
+import { isIgnoredRelPath } from './core.mjs';
 import { scanFileLex } from './lexer.mjs';
 import { isInRoots, isTestFilePath, JS_TS_EXTS, matchesPathPattern, TS_DECL_EXCLUDES } from './rules.mjs';
 
 const JS_TS_SET = new Set(JS_TS_EXTS);
 const SYNC_IO_RE =
   /\b(?:readFileSync|writeFileSync|appendFileSync|statSync|readdirSync|existsSync|execSync|execFileSync|spawnSync)\s*\(/g;
-const ASYNC_HEAD_RE = /(?:^|[^\w$])async\s+(?:function\b|\(|[A-Za-z_$][\w$]*\s*(?:\(|=>))/;
-
-const DEFAULT_SYNC_IO_EXCLUDES = [
-  'scripts/', 'ops/', 'bin/', '/migrations/',
-  '/cli/', 'cli.', '-cli.', '_cli.',
-  '/config/', 'config.', '-config.', '_config.',
-  '/setup/', 'setup.', 'bootstrap.', 'init.',
-  ...TS_DECL_EXCLUDES,
-];
+const EXCLUDED_DIR_RE = /(?:^|\/)(?:scripts|ops|bin|migrations|cli|config|setup)\//;
+const EXCLUDED_BASE_RE = /(?:^|[-_.])(?:cli|config|setup|bootstrap|init)\./;
+const STMT_START_RE = /^\s*(?:export|import|function|async|class|const|let|var|if|for|while|return|throw|try|switch)\b/;
+const LINE_CONT_RE = /(?:=>|&&|\|\||\?\?|[+\-*/?:,(\[.{])\s*$/;
+const REGEX_PREV_KW = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else',
+]);
+const ASYNC_IGNORE_NEXT = new Set([':', '=', ',', ';', ')', '}', ']', '.']);
 
 function normalizeSubMode(val, fallback) {
   return val === 'off' || val === 'warn' || val === 'error' ? val : fallback;
@@ -41,12 +41,18 @@ export function resolveSyncIoConfig(raw) {
   };
 }
 
+function isDefaultSyncIoExcluded(rel) {
+  if (TS_DECL_EXCLUDES.some(ex => rel.endsWith(ex))) return true;
+  if (EXCLUDED_DIR_RE.test(rel)) return true;
+  return EXCLUDED_BASE_RE.test(path.posix.basename(rel));
+}
+
 function isSyncIoTarget(rel, ext, config, syncCfg) {
   if (!syncCfg || syncCfg.mode === 'off') return false;
   if (!JS_TS_SET.has(ext) || isTestFilePath(rel)) return false;
   if (!isInRoots(rel, config.roots ?? ['.'])) return false;
-  if (DEFAULT_SYNC_IO_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return false;
-  if ((config.ignore ?? []).some(ig => matchesPathPattern(rel, ig))) return false;
+  if (isDefaultSyncIoExcluded(rel)) return false;
+  if (isIgnoredRelPath(rel, config.ignore ?? [])) return false;
   if ((syncCfg.exclude ?? []).some(ex => matchesPathPattern(rel, ex))) return false;
   return true;
 }
@@ -66,63 +72,220 @@ function scanLineForSyncIo(line, lineNum, kind, hits) {
   }
 }
 
+function canStartRegex(prevKind, prevVal) {
+  if (!prevKind) return true;
+  if (prevKind === 'op') return prevVal !== ')' && prevVal !== ']' && prevVal !== '++' && prevVal !== '--';
+  if (prevKind === 'id') return REGEX_PREV_KW.has(prevVal);
+  return false;
+}
+
+function scanRegexLiteralEnd(line, slashPos) {
+  let j = slashPos + 1;
+  let inClass = false;
+  while (j < line.length) {
+    const rc = line[j];
+    if (rc === '\\') { j += 2; continue; }
+    if (rc === '[') inClass = true;
+    else if (rc === ']' && inClass) inClass = false;
+    else if (rc === '/' && !inClass) {
+      j++;
+      while (j < line.length && /[a-z]/i.test(line[j])) j++;
+      return j;
+    }
+    j++;
+  }
+  return -1;
+}
+
+function stripJsRegexLiterals(line) {
+  if (!line.includes('/')) return line;
+  let out = '';
+  let prevKind = null;
+  let prevVal = '';
+  for (let i = 0; i < line.length;) {
+    const ch = line[i];
+    if (ch === '/' && canStartRegex(prevKind, prevVal)) {
+      const end = scanRegexLiteralEnd(line, i);
+      if (end !== -1) {
+        out += ' '.repeat(end - i);
+        prevKind = 'lit';
+        prevVal = '';
+        i = end;
+        continue;
+      }
+    }
+    out += ch;
+    if (/\s/.test(ch)) { i++; continue; }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < line.length && /[\w$]/.test(line[j])) j++;
+      out += line.slice(i + 1, j);
+      prevKind = 'id';
+      prevVal = line.slice(i, j);
+      i = j;
+    } else if (/\d/.test(ch)) {
+      prevKind = 'lit';
+      prevVal = ch;
+      i++;
+    } else {
+      const two = line.slice(i, i + 2);
+      const step = two === '++' || two === '--' ? 2 : 1;
+      if (step === 2) out += two[1];
+      prevKind = 'op';
+      prevVal = step === 2 ? two : ch;
+      i += step;
+    }
+  }
+  return out;
+}
+
+function peekNextNonWsChar(line, pos) {
+  for (let i = pos; i < line.length; i++) {
+    if (!/\s/.test(line[i])) return line[i];
+  }
+  return '';
+}
+
+function maybePushAsyncCandidate(state, line, wordStart, wordEnd) {
+  let prevNonWs = '';
+  for (let q = wordStart - 1; q >= 0; q--) {
+    if (!/\s/.test(line[q])) { prevNonWs = line[q]; break; }
+  }
+  const nextNonWs = peekNextNonWsChar(line, wordEnd);
+  if (prevNonWs !== '.' && nextNonWs && !ASYNC_IGNORE_NEXT.has(nextNonWs)) {
+    state.pending.push({
+      state: 'sig',
+      baseParen: state.parenDepth,
+      baseBrace: state.braceDepth,
+      angleDepth: 0,
+      sawParens: false,
+      sawArrow: false,
+      inReturnType: false,
+      exprParen: state.parenDepth,
+      exprBrace: state.braceDepth,
+    });
+  }
+}
+
+function handlePendingOnParenClose(state) {
+  state.parenDepth = Math.max(0, state.parenDepth - 1);
+  while (state.pending.length > 0) {
+    const top = state.pending[state.pending.length - 1];
+    const expired = top.state === 'sig'
+      ? state.parenDepth < top.baseParen
+      : state.parenDepth < top.exprParen;
+    if (expired) state.pending.pop();
+    else break;
+  }
+}
+
+function handlePendingOnBraceClose(state) {
+  while (state.asyncDepths.length > 0 && state.asyncDepths[state.asyncDepths.length - 1] >= state.braceDepth) {
+    state.asyncDepths.pop();
+  }
+  state.braceDepth = Math.max(0, state.braceDepth - 1);
+  while (state.pending.length > 0) {
+    const top = state.pending[state.pending.length - 1];
+    const expired = top.state === 'sig'
+      ? state.braceDepth < top.baseBrace
+      : state.braceDepth <= top.exprBrace;
+    if (expired) state.pending.pop();
+    else break;
+  }
+}
+
+function stepAsyncScannerChar(state, line, j) {
+  const ch = line[j];
+  const top = state.pending[state.pending.length - 1];
+  if (ch === '=' && line[j + 1] === '>') {
+    if (top && top.state === 'sig' && state.parenDepth === top.baseParen && top.angleDepth === 0) {
+      top.sawArrow = true;
+      top.inReturnType = false;
+      const nextCh = peekNextNonWsChar(line, j + 2);
+      if (nextCh && nextCh !== '{') {
+        top.state = 'arrowExpr';
+        top.exprParen = state.parenDepth;
+        top.exprBrace = state.braceDepth;
+        return { step: 2, enteredAsync: true };
+      }
+    }
+    return { step: 2, enteredAsync: false };
+  }
+  if (/[A-Za-z_$]/.test(ch)) {
+    let k = j + 1;
+    while (k < line.length && /[\w$]/.test(line[k])) k++;
+    if (line.slice(j, k) === 'async') maybePushAsyncCandidate(state, line, j, k);
+    return { step: k - j, enteredAsync: false };
+  }
+  if (ch === '(') {
+    state.parenDepth++;
+    if (top && top.state === 'sig' && state.parenDepth === top.baseParen + 1 && !top.inReturnType) top.sawParens = true;
+  } else if (ch === ')') {
+    handlePendingOnParenClose(state);
+  } else if (ch === '<' && top && top.state === 'sig' && state.parenDepth === top.baseParen && (top.inReturnType || !top.sawParens)) {
+    top.angleDepth++;
+  } else if (ch === '>' && top && top.state === 'sig' && state.parenDepth === top.baseParen && top.angleDepth > 0) {
+    top.angleDepth--;
+  } else if (ch === ':' && top && top.state === 'sig' && state.parenDepth === top.baseParen && top.angleDepth === 0 && top.sawParens && !top.sawArrow) {
+    top.inReturnType = true;
+  } else if (ch === '{') {
+    state.braceDepth++;
+    if (top && top.state === 'sig' && state.parenDepth === top.baseParen && top.angleDepth === 0) {
+      state.asyncDepths.push(state.braceDepth);
+      state.pending.pop();
+      return { step: 1, enteredAsync: true };
+    }
+  } else if (ch === '}') {
+    handlePendingOnBraceClose(state);
+  } else if (ch === ';' && top && ((top.state === 'sig' && state.parenDepth === top.baseParen && state.braceDepth === top.baseBrace) ||
+    (top.state === 'arrowExpr' && state.parenDepth <= top.exprParen && state.braceDepth <= top.exprBrace))) {
+    state.pending.pop();
+  } else if (ch === ',' && top && top.state === 'arrowExpr' && state.parenDepth <= top.exprParen && state.braceDepth <= top.exprBrace) {
+    state.pending.pop();
+  }
+  return { step: 1, enteredAsync: false };
+}
+
 function scanSyncIoInFile(content, ext, directives = null, lexed = null, opts = {}) {
   const dirs = directives ?? parseFileDirectives(content);
   if (dirs.ignoreFile) return { hits: [] };
-  const codeLines = lexed?.codeLines ?? scanFileLex(content, ext).codeLines;
+  const refLines = lexed?.lex?.refCodeLines ?? lexed?.refCodeLines ?? scanFileLex(content, ext).refCodeLines;
   const checkHelpers = opts.scope === 'runtime' || (opts.syncHelperMode && opts.syncHelperMode !== 'off');
   const hits = [];
+  const state = { braceDepth: 0, parenDepth: 0, asyncDepths: [], pending: [] };
+  let prevLineStr = '';
 
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let pendingAsync = false;
-  const asyncDepths = [];
-
-  for (let i = 0; i < codeLines.length; i++) {
-    const line = codeLines[i] ?? '';
-    if (!line.trim()) continue;
+  for (let i = 0; i < refLines.length; i++) {
+    const rawLine = refLines[i] ?? '';
+    if (!rawLine.trim()) continue;
+    const line = stripJsRegexLiterals(rawLine);
     const lineNum = i + 1;
     const ignored = isSyncIoIgnored(dirs, lineNum);
 
-    if (ASYNC_HEAD_RE.test(line)) pendingAsync = true;
-
-    const alreadyInAsync = asyncDepths.length > 0;
-    let enteredAsyncOnLine = false;
-
-    for (let j = 0; j < line.length; j++) {
-      const ch = line[j];
-      if (ch === '(') parenDepth++;
-      else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
-      else if (ch === '{') {
-        braceDepth++;
-        if (pendingAsync && parenDepth === 0) {
-          asyncDepths.push(braceDepth);
-          enteredAsyncOnLine = true;
-          pendingAsync = false;
-        }
-      } else if (ch === '}') {
-        while (asyncDepths.length > 0 && asyncDepths[asyncDepths.length - 1] >= braceDepth) {
-          asyncDepths.pop();
-        }
-        braceDepth = Math.max(0, braceDepth - 1);
-      }
+    while (state.pending.length > 0 && state.pending[state.pending.length - 1].state === 'arrowExpr') {
+      const top = state.pending[state.pending.length - 1];
+      if (state.parenDepth === top.exprParen && state.braceDepth === top.exprBrace && (!LINE_CONT_RE.test(prevLineStr) || STMT_START_RE.test(line))) {
+        state.pending.pop();
+      } else break;
     }
 
-    let matchedOnLine = false;
-    if ((alreadyInAsync || enteredAsyncOnLine) && !ignored) {
-      scanLineForSyncIo(line, lineNum, 'async', hits);
-      matchedOnLine = true;
-    } else if (pendingAsync && parenDepth === 0 && /=>\s*[^{]/.test(line)) {
-      if (!ignored) {
-        scanLineForSyncIo(line, lineNum, 'async', hits);
-        matchedOnLine = true;
-      }
-      pendingAsync = false;
+    let lineInAsync = state.asyncDepths.length > 0 || state.pending.some(p => p.state === 'arrowExpr');
+    for (let j = 0; j < line.length;) {
+      const res = stepAsyncScannerChar(state, line, j);
+      if (res.enteredAsync) lineInAsync = true;
+      j += res.step;
     }
 
-    if (!matchedOnLine && checkHelpers && !ignored) {
-      scanLineForSyncIo(line, lineNum, 'helper', hits);
+    const tail = state.pending[state.pending.length - 1];
+    if (tail && tail.state === 'sig' && tail.sawArrow && state.parenDepth === tail.baseParen && tail.angleDepth === 0) {
+      tail.state = 'arrowExpr';
+      tail.exprParen = state.parenDepth;
+      tail.exprBrace = state.braceDepth;
     }
+
+    if (lineInAsync && !ignored) scanLineForSyncIo(line, lineNum, 'async', hits);
+    else if (checkHelpers && !ignored) scanLineForSyncIo(line, lineNum, 'helper', hits);
+    prevLineStr = line;
   }
   return { hits };
 }
@@ -199,11 +362,11 @@ export function evaluateSyncIo(m, config, filterRelSet, errors, tightenHints, wa
     warnings.push(`[sync-io] ${file}: ${hits.length} sync helper I/O (${preview}) — verify not called on async hot path`);
   }
 
-  if (!filterRelSet) {
-    for (const [file, prev] of Object.entries(syncCfg.baseline)) {
-      if (prev > 0 && !(file in (m.currentSyncIo ?? {}))) {
-        tightenHints.push(`syncIo · ${file} cleaned (baseline ${prev})`);
-      }
+  const cleanedFiles = filterRelSet ? [...filterRelSet] : Object.keys(syncCfg.baseline);
+  for (const file of cleanedFiles) {
+    const prev = syncCfg.baseline[file] ?? 0;
+    if (prev > 0 && !(file in (m.currentSyncIo ?? {}))) {
+      tightenHints.push(`syncIo · ${file} cleaned (baseline ${prev})`);
     }
   }
 }

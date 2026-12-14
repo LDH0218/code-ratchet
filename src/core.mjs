@@ -85,7 +85,7 @@ export function listGitChangedRelFiles(root) {
   }
 }
 
-function isIgnoredRelPath(rel, ignorePaths) {
+export function isIgnoredRelPath(rel, ignorePaths) {
   return ignorePaths.some(prefix => {
     if (prefix.includes('*')) return matchesPathPattern(rel, prefix);
     const clean = prefix.replace(/\/$/, '');
@@ -370,6 +370,9 @@ export function initConfig(root) {
     }
     if (config.noUndef && typeof config.noUndef === 'object') {
       config.noUndef.baseline = m.currentNoUndef;
+      if (m.noUndefSkippedReason === 'oxlint-missing' || m.noUndefSkippedReason === 'oxlint-error') {
+        config.noUndef.baselinePending = true;
+      }
     }
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
@@ -428,6 +431,7 @@ export function runCheck(root, options = {}) {
   const m = measureConfig(root, config, filterRelSet, deadExportFilterSet, {
     skipWarnings: Boolean(options.skipWarnings),
     readOnly: Boolean(options.readOnly),
+    skipExternalBins: Boolean(options.skipExternalBins),
   });
   const errors = [];
   const tightenHints = [];
@@ -498,6 +502,7 @@ export function runCheck(root, options = {}) {
     scannedFiles: m.sizeFiles.length, ruleCount: (config.patterns ?? []).length, ipcCount,
     oversizedFiles: Object.keys(config.fileSize?.maxLines ?? {}).length,
     errors, warnings, tightenHints, activeRules: (config.patterns ?? []).map(r => r.id), summary,
+    noUndefSkippedReason: m.noUndefSkippedReason ?? null,
   };
 }
 

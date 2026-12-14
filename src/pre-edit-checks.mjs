@@ -4,7 +4,7 @@ import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
 import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDeadExportsConfig } from './dead-exports.mjs';
 import { fileMatchesRule } from './evaluate.mjs';
 import { evaluatePreEditHardcoding } from './hardcoding.mjs';
-import { stripCodeByLine } from './lexer.mjs';
+import { scanFileLex } from './lexer.mjs';
 import {
   JS_TS_EXTS, isInRoots, isSizeExemptPath, isTestFilePath, matchesPathPattern,
   placeholderSizeExcludes, resolvePlaceholderRoots,
@@ -129,24 +129,26 @@ export function checkProjectedFileGuardrails(params) {
   const newDirectives = parseFileDirectives(projectedContent);
   if (newDirectives.ignoreFile) return;
 
-  const newStripped = stripCodeByLine(projectedContent, ext);
+  const newLex = scanFileLex(projectedContent, ext);
+  const newStripped = newLex.codeLines;
   const newFns = JS_TS_EXT_SET.has(ext) ? scanFunctions(projectedContent, ext, newDirectives, newStripped) : [];
   let oldCache = null;
   const getOldCtx = () => {
     if (oldCache) return oldCache;
     if (!oldContent) {
-      oldCache = { directives: { ignoreFile: false }, stripped: [], fns: [] };
+      oldCache = { directives: { ignoreFile: false }, stripped: [], lex: { codeLines: [], refCodeLines: [] }, fns: [] };
       return oldCache;
     }
     const directives = oldDirectives ?? parseFileDirectives(oldContent);
-    const stripped = stripCodeByLine(oldContent, ext);
+    const lex = scanFileLex(oldContent, ext);
+    const stripped = lex.codeLines;
     const fns = JS_TS_EXT_SET.has(ext) ? scanFunctions(oldContent, ext, directives, stripped) : [];
-    oldCache = { directives, stripped, lex: { codeLines: stripped }, fns };
+    oldCache = { directives, stripped, lex, fns };
     return oldCache;
   };
 
   const ctx = {
-    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newLex: { codeLines: newStripped }, newFns,
+    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newLex, newFns,
     config, inConfigRoots, sizeExclude, getOldCtx, denyErrors, askReasons,
   };
   checkProjectedPlaceholders(ctx);
