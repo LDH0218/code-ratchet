@@ -20,11 +20,11 @@ const BANNED_SUBJECT_RE =
   /^(?:wip|fix(?:\s+bugs?)?|update(?:\s+files?)?|cleanup|clean\s+up|misc|changes?|stuff|tmp|temp|test|\.+)$/i;
 const BYPASS_MSG_RE = /^(?:Merge\s+|Revert\s+"|fixup!\s+|squash!\s+|amend!\s+)/;
 
-function summarizeModules(stagedEntries, commitCfg) {
+function summarizeModules(stagedEntries, commitCfg, root = null) {
   const modules = new Map();
   let exemptOnly = true;
   for (const entry of stagedEntries) {
-    const info = classifyFileModule(entry.file, commitCfg);
+    const info = classifyFileModule(entry.file, commitCfg, root);
     if (info.isExempt) continue;
     exemptOnly = false;
     if (!modules.has(info.scope)) modules.set(info.scope, []);
@@ -33,9 +33,9 @@ function summarizeModules(stagedEntries, commitCfg) {
   return { modules, exemptOnly };
 }
 
-function checkScopeParity(scope, stagedEntries, commitCfg, errors) {
+function checkScopeParity(scope, stagedEntries, commitCfg, errors, root = null) {
   if (!scope || !Array.isArray(stagedEntries) || stagedEntries.length === 0) return;
-  const { modules, exemptOnly } = summarizeModules(stagedEntries, commitCfg);
+  const { modules, exemptOnly } = summarizeModules(stagedEntries, commitCfg, root);
   if (exemptOnly) {
     if (scope !== 'ratchet' && scope !== 'chore' && scope !== 'config') {
       errors.push(
@@ -56,7 +56,7 @@ function checkScopeParity(scope, stagedEntries, commitCfg, errors) {
   }
 }
 
-function validateCommitMessage(rawMessage, stagedEntries, commitCfg) {
+function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null) {
   const errors = [];
   const text = String(rawMessage ?? '').replace(/\r\n/g, '\n');
   const cleanLines = text.split('\n').filter(l => !l.trim().startsWith('#'));
@@ -91,7 +91,7 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg) {
     );
   }
 
-  checkScopeParity(scope, stagedEntries, commitCfg, errors);
+  checkScopeParity(scope, stagedEntries, commitCfg, errors, root);
 
   const nonTrivialLines = stagedEntries.reduce((sum, e) => sum + (e.total ?? 0), 0);
   const needsBody = commitCfg.requireBody && type !== 'docs' && (stagedEntries.length > 1 || nonTrivialLines > 15);
@@ -111,7 +111,7 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   if (staged.length === 0) return { ok: true, errors: [], stagedCount: 0 };
 
   const errors = [];
-  const { modules } = summarizeModules(staged, commitCfg);
+  const { modules } = summarizeModules(staged, commitCfg, root);
   const activeScopes = [...modules.keys()];
 
   if (activeScopes.length > 1) {
@@ -126,7 +126,7 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
     );
   }
 
-  const nonExempt = staged.filter(s => !classifyFileModule(s.file, commitCfg).isExempt);
+  const nonExempt = staged.filter(s => !classifyFileModule(s.file, commitCfg, root).isExempt);
   const totalLines = nonExempt.reduce((sum, s) => sum + (s.total ?? 0), 0);
   const allNewOrDeleted = nonExempt.length > 0 && nonExempt.every(s => s.status === 'A' || s.status === 'D');
   if (!allNewOrDeleted && nonExempt.length > commitCfg.maxFiles) {
@@ -316,7 +316,7 @@ function evaluateSingleTx(tx, state) {
     }
   }
   if (msgText !== null && !BYPASS_MSG_RE.test(msgText.trim())) {
-    reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg));
+    reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg, root));
   }
 
   for (const s of stagedEntries) committedInChain.add(s.file);
@@ -387,7 +387,7 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
       };
     }
     const rawMsg = fs.readFileSync(msgFile, 'utf8');
-    errors = validateCommitMessage(rawMsg, getStagedFilesInfo(root), commitCfg);
+    errors = validateCommitMessage(rawMsg, getStagedFilesInfo(root), commitCfg, root);
   } else {
     throw new Error(`Unsupported commit-gate stage '${stage}' (expected 'pre-commit' or 'commit-msg')`);
   }

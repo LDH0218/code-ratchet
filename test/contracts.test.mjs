@@ -4038,6 +4038,30 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
     execSync('git reset', { cwd: repo, stdio: 'ignore' });
 
+    // Import-aware companion test binding binds unrelated test filenames to dominant business domain (without testPaths),
+    // while keeping genuine multi-domain pipeline tests in 'test'
+    fs.writeFileSync(path.join(repo, 'src/projects/news-trading/bot.mjs'), 'export const tick = () => 2;\n');
+    fs.writeFileSync(
+      path.join(repo, 'test/bsc-dual-engine.test.mjs'),
+      "import { tick } from '../src/projects/news-trading/bot.mjs';\nvoid tick;\n"
+    );
+    fs.writeFileSync(
+      path.join(repo, 'test/cross-module.test.mjs'),
+      "import { run } from '../src/projects/perp-arb/exec.mjs';\nimport { tick } from '../src/projects/news-trading/bot.mjs';\nvoid [run, tick];\n"
+    );
+    const importBoundRes = runShellPre(
+      'git add src/projects/news-trading/bot.mjs test/bsc-dual-engine.test.mjs && git commit -m "fix(news-trading): fix bot tick behavior" -m "Why: fix\nChanges: bot + test\nVerified: ok"'
+    );
+    assert.equal(importBoundRes.decision, 'allow', `expected import-bound test allowed, got ${JSON.stringify(importBoundRes)}`);
+    const crossTestMixed = runShellPre(
+      'git add src/projects/news-trading/bot.mjs test/cross-module.test.mjs && git commit -m "fix(news-trading): update cross test" -m "Why: fix\nChanges: two\nVerified: ok"'
+    );
+    assert.equal(crossTestMixed.decision, 'deny');
+    assert.match(crossTestMixed.reason, /\[commit:mixed-modules\]/);
+    fs.writeFileSync(path.join(repo, 'src/projects/news-trading/bot.mjs'), 'export const tick = () => 1;\n');
+    fs.rmSync(path.join(repo, 'test/bsc-dual-engine.test.mjs'), { force: true });
+    fs.rmSync(path.join(repo, 'test/cross-module.test.mjs'), { force: true });
+
     // Real Git hooks (pre-commit + commit-msg) enforce staged purity, quality, and message scope end-to-end
     const cliBin = fileURLToPath(new URL('../bin/code-ratchet.mjs', import.meta.url));
     installGitHook(repo, { binPath: cliBin });

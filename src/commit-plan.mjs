@@ -177,7 +177,63 @@ function bindCompanionTestModule(rel, modules) {
   return null;
 }
 
-export function classifyFileModule(rel, commitCfg) {
+function readHeadSafe(absPath, maxBytes = 4096) {
+  let fd;
+  try {
+    fd = fs.openSync(absPath, 'r');
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytes = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.toString('utf8', 0, bytes);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function bindCompanionTestByImports(root, rel, modules) {
+  if (!root) return null;
+  const head = readHeadSafe(path.join(root, rel));
+  if (!head) return null;
+
+  const dir = path.posix.dirname(rel);
+  const relImportRe = /(?:\bfrom\s+|import\s+|import\s*\(\s*|require\s*\(\s*)['"](\.[^'"]+)['"]/g;
+  const pyFromRe = /^\s*from\s+([A-Za-z_][\w.]*)\s+import\b/gm;
+  const candidates = [];
+
+  for (const m of head.matchAll(relImportRe)) {
+    const clean = m[1].split(/[?#]/)[0];
+    const resolved = path.posix.normalize(dir === '.' ? clean : path.posix.join(dir, clean));
+    if (resolved && !resolved.startsWith('..')) candidates.push(resolved);
+  }
+  for (const m of head.matchAll(pyFromRe)) {
+    candidates.push(m[1].replace(/\./g, '/'));
+  }
+
+  const domainHits = new Map();
+  const infraHits = new Map();
+  for (const cand of candidates) {
+    const hit = matchExplicitModule(cand, modules);
+    if (!hit || hit.risk === 'test' || hit.risk === 'docs' || hit.risk === 'chore') continue;
+    const bucket = (hit.risk === 'business' || hit.risk === 'ui' || hit.risk === 'extension') ? domainHits : infraHits;
+    bucket.set(hit.name, { risk: hit.risk, count: (bucket.get(hit.name)?.count ?? 0) + 1 });
+  }
+
+  if (domainHits.size === 1) {
+    const [[name, info]] = [...domainHits.entries()];
+    return { name, risk: info.risk };
+  }
+  if (domainHits.size > 1) return null;
+  if (infraHits.size === 1) {
+    const [[name, info]] = [...infraHits.entries()];
+    return { name, risk: info.risk };
+  }
+  return null;
+}
+
+export function classifyFileModule(rel, commitCfg, root = null) {
   const norm = toPosix(rel).replace(/^\.\//, '');
   const isExempt = commitCfg.allowMixedPaths.some(pat => matchPatternScore(norm, pat) > 0);
   const explicit = matchExplicitModule(norm, commitCfg.modules);
@@ -187,7 +243,7 @@ export function classifyFileModule(rel, commitCfg) {
     return { file: norm, scope: explicit.name, risk: explicit.risk, isTest, isExempt };
   }
   if (isTest) {
-    const bound = bindCompanionTestModule(norm, commitCfg.modules);
+    const bound = bindCompanionTestModule(norm, commitCfg.modules) ?? bindCompanionTestByImports(root, norm, commitCfg.modules);
     if (bound) return { file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt };
     return { file: norm, scope: 'test', risk: 'test', isTest: true, isExempt };
   }
@@ -280,7 +336,7 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
   const exemptFiles = [];
 
   for (const entry of entries) {
-    const info = classifyFileModule(entry.file, commitCfg);
+    const info = classifyFileModule(entry.file, commitCfg, root);
     if (info.isExempt) {
       exemptFiles.push(entry.file);
       continue;
