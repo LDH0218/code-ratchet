@@ -189,7 +189,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 14,
+  "engineGen": 15,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
@@ -241,6 +241,52 @@
     "baseline": {
       "files": {},
       "spread": {}
+    }
+  },
+  "commit": {
+    "mode": "strict",
+    "calibrated": true,
+    "maxFiles": 15,
+    "maxLines": 800,
+    "requireBody": true,
+    "blockNoVerify": true,
+    "blockBulkAddCommit": true,
+    "allowMixedPaths": [
+      ".ratchet.json"
+    ],
+    "modules": {
+      "engine": {
+        "paths": [
+          "src/**",
+          "bin/**",
+          "scripts/**"
+        ],
+        "risk": "business",
+        "testPaths": [
+          "test/**"
+        ]
+      },
+      "plugin": {
+        "paths": [
+          "commands/**",
+          "skills/**",
+          "hooks.json",
+          "hooks/**",
+          "plugin.json",
+          ".claude-plugin/**",
+          ".codex-plugin/**",
+          ".agents/**"
+        ],
+        "risk": "infra"
+      },
+      "docs": {
+        "paths": [
+          "README*.md",
+          "AGENTS.md",
+          "assets/**"
+        ],
+        "risk": "docs"
+      }
     }
   }
 }
