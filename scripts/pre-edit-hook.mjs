@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import process from 'node:process';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'apply_patch', 'edit_file', 'write_file', 'edit', 'write']);
+const SHELL_TOOLS = new Set(['run_command', 'Bash', 'shell', 'exec_command']);
+const GIT_COMMIT_CMD_RE = /\bgit\b[\s\S]*\bcommit\b/;
 const idx = process.argv.indexOf('--harness');
 const explicit = idx !== -1 ? process.argv[idx + 1] : undefined;
 
@@ -10,6 +12,13 @@ function emitAllow(harness) {
   if (harness === 'antigravity' || harness === 'opencode') {
     process.stdout.write('{"decision":"allow"}\n');
   }
+}
+
+function extractShellCommandQuick(payload) {
+  const args = payload?.toolCall?.args ?? payload?.tool_input ?? payload?.arguments ?? payload?.args ?? {};
+  const raw = args?.CommandLine ?? args?.command ?? args?.cmd ?? '';
+  if (Array.isArray(raw)) return raw.join(' ');
+  return typeof raw === 'string' ? raw : '';
 }
 
 let raw = '';
@@ -35,7 +44,8 @@ try {
 
 const toolName = payload?.toolCall?.name ?? payload?.tool_name ?? payload?.tool ?? '';
 const isApplyEditsMcp = toolName === 'call_mcp_tool' && payload?.toolCall?.args?.ToolName === 'apply_edits';
-if (!EDIT_TOOLS.has(toolName) && !isApplyEditsMcp) {
+const isGitCommitShell = SHELL_TOOLS.has(toolName) && GIT_COMMIT_CMD_RE.test(extractShellCommandQuick(payload));
+if (!EDIT_TOOLS.has(toolName) && !isApplyEditsMcp && !isGitCommitShell) {
   const h = explicit ?? (payload?.toolCall ? 'antigravity' : 'claude');
   emitAllow(h);
   process.exit(0);

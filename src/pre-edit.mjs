@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
+import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import { parseFileDirectives } from './contracts.mjs';
-import { DEFAULT_SOURCE_EXTS, relPath } from './core.mjs';
+import { DEFAULT_SOURCE_EXTS, relPath, runCheck } from './core.mjs';
 import { scanFunctions } from './scanner.mjs';
 import { checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import {
@@ -25,6 +26,7 @@ const EDIT_TOOLS = new Set([
   'Edit', 'Write', 'MultiEdit', 'apply_patch',
   'edit_file', 'write_file', 'call_mcp_tool', 'edit', 'write',
 ]);
+const SHELL_TOOLS = new Set(['run_command', 'Bash', 'shell', 'exec_command']);
 
 function countLines(text) {
   if (!text) return 0;
@@ -469,6 +471,18 @@ function recordPreEditTouches(touchedByRoot, sessionId) {
   }
 }
 
+function extractShellCommitCall(payload, fallbackCwd = process.cwd()) {
+  if (!payload || typeof payload !== 'object') return null;
+  const cwd = payload.cwd ?? payload.workspacePaths?.[0] ?? payload.workspace_roots?.[0] ?? fallbackCwd;
+  const toolName = payload.toolCall?.name ?? payload.tool_name ?? payload.tool ?? '';
+  if (!SHELL_TOOLS.has(toolName)) return null;
+  const args = payload.toolCall?.args ?? payload.tool_input ?? payload.arguments ?? payload.args ?? {};
+  const raw = args?.CommandLine ?? args?.command ?? args?.cmd ?? '';
+  const command = Array.isArray(raw) ? raw.join(' ') : (typeof raw === 'string' ? raw : '');
+  if (!command) return null;
+  return { command, cwd };
+}
+
 export function evaluatePreEditResult(rawStdin, options = {}) {
   let payload = {};
   const trimmed = (rawStdin ?? '').trim();
@@ -480,6 +494,15 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     }
   }
   const harness = detectPreEditHarness(payload, options.harness);
+  const shellCall = extractShellCommitCall(payload, options.cwd ?? process.cwd());
+  if (shellCall) {
+    const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, { runCheckFn: runCheck });
+    if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
+      const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
+      return formatPreEditResponse(harness, 'deny', reason);
+    }
+    return formatPreEditResponse(harness, 'allow');
+  }
   const ops = extractPreEditOperations(payload, options.cwd ?? process.cwd());
   if (ops.length === 0) return formatPreEditResponse(harness, 'allow');
 

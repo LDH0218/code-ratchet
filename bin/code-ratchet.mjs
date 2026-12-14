@@ -12,6 +12,8 @@ import {
   runCheck,
   tightenConfig,
 } from '../src/core.mjs';
+import { buildCommitPlanForRepo, runCommitGate } from '../src/commit-guard.mjs';
+import { formatCommitPlanText } from '../src/commit-plan.mjs';
 import { makeContractError } from '../src/contracts.mjs';
 import { analyzeDebt } from '../src/debt.mjs';
 import { formatDebtReport } from '../src/debt-format.mjs';
@@ -40,6 +42,8 @@ const COMMAND_FLAGS = {
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
+  'commit-plan': new Set(['help', 'json', 'out']),
+  'commit-gate': new Set(['help', 'json']),
   hook: new Set(['help', 'harness', 'event']),
 };
 
@@ -123,6 +127,8 @@ Usage:
                              --copilot | --git-hook)
   code-ratchet uninstall [options]
                              Cleanly remove installed hooks
+  code-ratchet commit-plan [dir] [--json] [--out <file>]
+                             Cluster dirty files into atomic module commit batches & message templates
 `);
 }
 
@@ -292,6 +298,37 @@ function handleCheck(root, flags) {
   renderCheckOutcome(res, evolve, autoTightened, isReadOnly, debt, flags);
 }
 
+function handleCommitPlan(root, flags) {
+  const plan = buildCommitPlanForRepo(root);
+  if (emitJsonOrOut(flags, plan, { batchCount: plan.batchCount, calibrated: plan.calibrated })) return;
+  for (const line of formatCommitPlanText(plan)) console.log(line);
+  if (!plan.calibrated) {
+    console.log('[code-ratchet] Note: commit.modules is uncalibrated — run /ratchet to refine boundaries in .ratchet.json.');
+  }
+}
+
+function handleCommitGate(positional, flags) {
+  const stage = positional[1];
+  const root = path.resolve(positional[2] ?? process.cwd());
+  const msgFile = positional[3] ? path.resolve(positional[3]) : undefined;
+  if (stage !== 'pre-commit' && stage !== 'commit-msg') {
+    throw makeContractError('INVALID_ARGUMENT', `Usage: code-ratchet commit-gate <pre-commit|commit-msg> [dir] [msgFile]`);
+  }
+  const res = runCommitGate(stage, root, msgFile, { runCheckFn: runCheck });
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify(res)}\n`);
+    if (!res.ok) process.exit(1);
+    return;
+  }
+  for (const w of res.warnings ?? []) console.warn(`  ⚠ ${w}`);
+  if (!res.ok) {
+    console.error(`\n[code-ratchet] Commit gate (${stage}) blocked ${res.errors.length} issue(s):\n`);
+    for (const err of res.errors) console.error(`  ✗ ${err}`);
+    console.error('');
+    process.exit(1);
+  }
+}
+
 function handleApprove(root, flags) {
   const dryRun = Boolean(flags['dry-run']);
   const { cfgPath, changes } = approveConfig(root, { dryRun });
@@ -409,7 +446,7 @@ async function handleInstallUninstall(cmd, positional, flags) {
     const linkOpt = flags.link ? true : flags.copy ? false : undefined;
     if (flags['git-hook']) {
       const res = installGitHook(repo);
-      console.log(`[code-ratchet] Installed Git pre-commit hook -> ${res.path}`);
+      console.log(`[code-ratchet] Installed Git pre-commit & commit-msg hooks -> ${res.path}`);
     }
     if (flags.copilot || positional.includes('copilot')) {
       const res = installCopilotRepoHook(repo, { link: linkOpt });
@@ -434,7 +471,7 @@ async function handleInstallUninstall(cmd, positional, flags) {
   const repo = path.resolve(repoArg ?? process.cwd());
   if (flags['git-hook']) {
     const res = uninstallGitHook(repo);
-    if (res.removed) console.log(`[code-ratchet] Removed Git pre-commit hook (${res.path})`);
+    if (res.removed) console.log(`[code-ratchet] Removed Git pre-commit & commit-msg hooks (${res.path})`);
   }
   if (flags.copilot || positional.includes('copilot')) {
     const res = uninstallCopilotRepoHook(repo);
@@ -488,6 +525,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (cmd === 'install' || cmd === 'uninstall') return await handleInstallUninstall(cmd, positional, flags);
 
     const root = path.resolve(dirArg ?? process.cwd());
+    if (cmd === 'commit-plan') return handleCommitPlan(root, flags);
+    if (cmd === 'commit-gate') return handleCommitGate(positional, flags);
     if (cmd === 'init') return handleInit(root, flags);
     if (cmd === 'approve') return handleApprove(root, flags);
     if (cmd === 'check') return handleCheck(root, flags);

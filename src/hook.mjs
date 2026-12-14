@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import {
   CONFIG_NAME,
   listGitChangedRelFiles,
@@ -118,6 +119,12 @@ export function evaluateHookResult(rawStdin, options = {}) {
     const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget, hasOtherActiveSessions);
     if (out.diag) diagNotes.push(out.diag);
     allErrors.push(...out.errors);
+  }
+  if (harness === 'windsurf') {
+    const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
+    const baseDir = activeTargets[0]?.dir ?? options.cwd ?? process.cwd();
+    const cg = evaluatePreCommitCommand(cmdLine, baseDir, { runCheckFn: runCheck });
+    if (cg.decision === 'deny') allErrors.push(...cg.reasons);
   }
 
   if (allErrors.length === 0) {

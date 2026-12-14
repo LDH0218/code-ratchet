@@ -35,7 +35,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 14;
+export const CURRENT_ENGINE_GEN = 15;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 
 const IGNORED_DIRS = new Set([
@@ -445,6 +445,20 @@ export function runCheck(root, options = {}) {
   evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints, stepCtx);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
+  const uncalibratedCommit =
+    !options.isHook &&
+    !options.skipWarnings &&
+    config.commit &&
+    typeof config.commit === 'object' &&
+    config.commit.mode !== 'off' &&
+    config.commit.calibrated !== true;
+  if (uncalibratedCommit) {
+    const modCount = Object.keys(config.commit.modules ?? {}).length;
+    warnings.push(
+      `[commit-calibration] .ratchet.json commit.modules (${modCount} auto-detected) is uncalibrated — ` +
+      "inspect repo docs/structure, refine commit.modules, set commit.calibrated = true, and run 'code-ratchet install --git-hook .'"
+    );
+  }
 
   // 6. Optional Tauri bidirectional IPC sync
   let ipcCount = 0;

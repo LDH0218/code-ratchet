@@ -1,0 +1,361 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { isTestFilePath, matchesPathPattern } from './rules.mjs';
+
+export const DEFAULT_COMMIT_MAX_FILES = 15;
+export const DEFAULT_COMMIT_MAX_LINES = 600;
+
+const LAYER_RULES = [
+  ['platform', 'src/platform', 'infra'],
+  ['core', 'src/core', 'shared'],
+  ['shared', 'src/shared', 'shared'],
+  ['shared', 'src/projects/shared', 'shared'],
+  ['admin', 'src/admin', 'infra'],
+  ['admin-web', 'admin-web', 'ui'],
+  ['web', 'web', 'ui'],
+  ['frontend', 'frontend', 'ui'],
+  ['tauri', 'src-tauri', 'infra'],
+  ['ops', 'ops', 'infra'],
+  ['scripts', 'scripts', 'infra'],
+];
+
+const SUBPROJECT_PARENTS = [
+  ['src/projects', 'business'],
+  ['packages', 'business'],
+  ['apps', 'business'],
+  ['crates', 'business'],
+  ['services', 'business'],
+  ['extensions', 'extension'],
+];
+
+const CHORE_FILE_RE = new RegExp(
+  '^(?:\\.github/|package(?:-lock)?\\.json$|Cargo\\.(?:toml|lock)$|tsconfig.*\\.json$|' +
+  'hooks(?:\\.json|/)|plugin\\.json|\\.(?:claude|codex)-plugin/)'
+);
+
+export function toPosix(p) {
+  return p.split(path.sep).join('/');
+}
+
+function listChildDirs(root, relParent) {
+  const full = path.join(root, relParent);
+  if (!fs.existsSync(full)) return [];
+  try {
+    return fs.readdirSync(full, { withFileTypes: true })
+      .filter(d => d.isDirectory() && !d.name.startsWith('.'))
+      .map(d => d.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function addModulePattern(modules, name, pattern, risk) {
+  const cleanName = name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!cleanName) return;
+  if (!modules[cleanName]) modules[cleanName] = { paths: [], risk };
+  if (!modules[cleanName].paths.includes(pattern)) {
+    modules[cleanName].paths.push(pattern);
+  }
+}
+
+export function detectCommitModules(root) {
+  const modules = {};
+  let hasMultiDomain = false;
+
+  for (const [parent, risk] of SUBPROJECT_PARENTS) {
+    const children = listChildDirs(root, parent);
+    if (children.length > 0) hasMultiDomain = true;
+    for (const child of children) {
+      if (child === 'shared') {
+        addModulePattern(modules, 'shared', `${parent}/shared/**`, 'shared');
+      } else {
+        addModulePattern(modules, child, `${parent}/${child}/**`, risk);
+      }
+    }
+  }
+
+  for (const [name, relDir, risk] of LAYER_RULES) {
+    if (!fs.existsSync(path.join(root, relDir))) continue;
+    if (name !== 'scripts') hasMultiDomain = true;
+    addModulePattern(modules, name, `${relDir}/**`, risk);
+  }
+
+  if (!hasMultiDomain) {
+    if (fs.existsSync(path.join(root, 'src'))) addModulePattern(modules, 'core', 'src/**', 'business');
+    if (fs.existsSync(path.join(root, 'bin'))) addModulePattern(modules, 'core', 'bin/**', 'business');
+    if (fs.existsSync(path.join(root, 'scripts'))) addModulePattern(modules, 'core', 'scripts/**', 'business');
+    if (fs.existsSync(path.join(root, 'commands')) || fs.existsSync(path.join(root, 'skills'))) {
+      addModulePattern(modules, 'core', 'commands/**', 'business');
+      addModulePattern(modules, 'core', 'skills/**', 'business');
+    }
+  } else if (fs.existsSync(path.join(root, 'src'))) {
+    const topEntries = fs.readdirSync(path.join(root, 'src'), { withFileTypes: true })
+      .filter(d => d.isFile())
+      .map(d => `src/${d.name}`);
+    for (const pat of topEntries) addModulePattern(modules, 'app', pat, 'infra');
+  }
+
+  if (fs.existsSync(path.join(root, 'docs')) || fs.existsSync(path.join(root, 'README.md'))) {
+    addModulePattern(modules, 'docs', 'docs/**', 'docs');
+    addModulePattern(modules, 'docs', '*.md', 'docs');
+  }
+  return modules;
+}
+
+export function resolveCommitConfig(rawCommit) {
+  const defaults = {
+    mode: 'off',
+    calibrated: false,
+    maxFiles: DEFAULT_COMMIT_MAX_FILES,
+    maxLines: DEFAULT_COMMIT_MAX_LINES,
+    requireBody: true,
+    blockNoVerify: true,
+    blockBulkAddCommit: true,
+    allowMixedPaths: ['.ratchet.json'],
+    modules: {},
+  };
+  if (rawCommit === undefined || rawCommit === false) return defaults;
+  if (typeof rawCommit === 'string') return { ...defaults, mode: rawCommit };
+
+  const modules = {};
+  for (const [name, entry] of Object.entries(rawCommit.modules ?? {})) {
+    const paths = Array.isArray(entry) ? entry : (entry?.paths ?? []);
+    const risk = Array.isArray(entry) ? 'business' : (entry?.risk ?? 'business');
+    const testPaths = Array.isArray(entry?.testPaths) ? [...entry.testPaths] : [];
+    modules[name] = { paths: [...paths], risk, testPaths };
+  }
+  return {
+    mode: rawCommit.mode ?? 'strict',
+    calibrated: rawCommit.calibrated === true,
+    maxFiles: rawCommit.maxFiles ?? DEFAULT_COMMIT_MAX_FILES,
+    maxLines: rawCommit.maxLines ?? DEFAULT_COMMIT_MAX_LINES,
+    requireBody: rawCommit.requireBody !== false,
+    blockNoVerify: rawCommit.blockNoVerify !== false,
+    blockBulkAddCommit: rawCommit.blockBulkAddCommit !== false,
+    allowMixedPaths: Array.isArray(rawCommit.allowMixedPaths) ? rawCommit.allowMixedPaths : ['.ratchet.json'],
+    modules,
+  };
+}
+
+function matchPatternScore(rel, pat) {
+  const clean = toPosix(pat).replace(/^\.\//, '');
+  if (matchesPathPattern(rel, clean)) return clean.replace(/\*+$/g, '').length + 1;
+  if (!clean.includes('*')) {
+    const dir = clean.replace(/\/+$/, '');
+    if (rel === dir || rel.startsWith(`${dir}/`)) return dir.length + 1;
+  }
+  return 0;
+}
+
+function matchExplicitModule(rel, modules) {
+  let best = null;
+  for (const [name, spec] of Object.entries(modules)) {
+    for (const pat of [...spec.paths, ...(spec.testPaths ?? [])]) {
+      const score = matchPatternScore(rel, pat);
+      if (score > 0 && (!best || score > best.score)) {
+        best = { name, risk: spec.risk ?? 'business', score };
+      }
+    }
+  }
+  return best;
+}
+
+function bindCompanionTestModule(rel, modules) {
+  const base = path.posix.basename(rel).toLowerCase();
+  const names = Object.keys(modules).sort((a, b) => b.length - a.length);
+  for (const name of names) {
+    const norm = name.toLowerCase();
+    const stem = norm.split('/')[0];
+    if (base.includes(norm) || (stem.length >= 3 && base.includes(stem))) {
+      return { name, risk: modules[name].risk ?? 'business' };
+    }
+  }
+  return null;
+}
+
+export function classifyFileModule(rel, commitCfg) {
+  const norm = toPosix(rel).replace(/^\.\//, '');
+  const isExempt = commitCfg.allowMixedPaths.some(pat => matchPatternScore(norm, pat) > 0);
+  const explicit = matchExplicitModule(norm, commitCfg.modules);
+  const isTest = isTestFilePath(norm);
+
+  if (explicit) {
+    return { file: norm, scope: explicit.name, risk: explicit.risk, isTest, isExempt };
+  }
+  if (isTest) {
+    const bound = bindCompanionTestModule(norm, commitCfg.modules);
+    if (bound) return { file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt };
+    return { file: norm, scope: 'test', risk: 'test', isTest: true, isExempt };
+  }
+  if (/^(?:docs\/|[^/]+\.md$|assets\/)/i.test(norm)) {
+    return { file: norm, scope: 'docs', risk: 'docs', isTest: false, isExempt };
+  }
+  if (CHORE_FILE_RE.test(norm)) {
+    return { file: norm, scope: 'chore', risk: 'chore', isTest: false, isExempt };
+  }
+  const top = norm.includes('/') ? norm.split('/')[0] : 'root';
+  return { file: norm, scope: top, risk: 'business', isTest: false, isExempt };
+}
+
+function runGitLines(root, args) {
+  try {
+    const out = execFileSync('git', args, {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 4000,
+    }).toString('utf8');
+    return out.split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function parseNumstatMap(root, args) {
+  const map = new Map();
+  for (const line of runGitLines(root, args)) {
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const add = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const del = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
+    const file = toPosix(parts[2].trim());
+    map.set(file, { add, del, total: add + del });
+  }
+  return map;
+}
+
+export function getStagedFilesInfo(root) {
+  const lines = runGitLines(root, ['diff', '--cached', '--name-status']);
+  const numstat = parseNumstatMap(root, ['diff', '--cached', '--numstat']);
+  const entries = [];
+  for (const line of lines) {
+    const parts = line.split('\t');
+    if (parts.length < 2) continue;
+    const status = parts[0].trim();
+    const file = toPosix((parts[2] ?? parts[1]).trim());
+    const stat = numstat.get(file) ?? { add: 0, del: 0, total: 0 };
+    entries.push({ file, status, ...stat });
+  }
+  return entries;
+}
+
+export function getWorkingTreeEntries(root) {
+  const staged = parseNumstatMap(root, ['diff', '--cached', '--numstat']);
+  const unstaged = parseNumstatMap(root, ['diff', '--numstat']);
+  const entries = [];
+  for (const raw of runGitLines(root, ['status', '--porcelain', '-uall'])) {
+    if (raw.length < 4) continue;
+    const xy = raw.slice(0, 2);
+    let file = raw.slice(3).trim();
+    const arrow = file.indexOf(' -> ');
+    if (arrow !== -1) file = file.slice(arrow + 4).trim();
+    if (file.startsWith('"') && file.endsWith('"')) file = file.slice(1, -1);
+    file = toPosix(file);
+    const s1 = staged.get(file);
+    const s2 = unstaged.get(file);
+    entries.push({ file, xy, lines: (s1?.total ?? 0) + (s2?.total ?? 0), isUntracked: xy === '??' });
+  }
+  return entries;
+}
+
+function suggestTypeForBatch(scope, risk, entries) {
+  if (scope === 'docs' || risk === 'docs') return 'docs';
+  if (scope === 'test' || risk === 'test') return 'test';
+  if (scope === 'chore' || risk === 'chore') return 'chore';
+  if (risk === 'infra') return 'harden';
+  const allNew = entries.length > 0 && entries.every(e => e.isUntracked || e.xy?.startsWith('A'));
+  return allNew ? 'feat' : 'fix';
+}
+
+function quoteShellArg(arg) {
+  return /[\s"'$`\\]/.test(arg) ? `'${arg.replace(/'/g, `'\\''`)}'` : arg;
+}
+
+export function buildCommitPlan(root, commitCfg, options = {}) {
+  const entries = options.entries ?? getWorkingTreeEntries(root);
+  const groups = new Map();
+  const exemptFiles = [];
+
+  for (const entry of entries) {
+    const info = classifyFileModule(entry.file, commitCfg);
+    if (info.isExempt) {
+      exemptFiles.push(entry.file);
+      continue;
+    }
+    if (!groups.has(info.scope)) {
+      groups.set(info.scope, {
+        scope: info.scope, risk: info.risk, files: [], testFiles: [], entries: [], estLines: 0,
+      });
+    }
+    const g = groups.get(info.scope);
+    g.files.push(info.file);
+    if (info.isTest) g.testFiles.push(info.file);
+    g.entries.push(entry);
+    g.estLines += entry.lines ?? 0;
+  }
+
+  const batches = [];
+  const riskOrder = { infra: 0, shared: 1, business: 2, ui: 3, extension: 4, test: 5, docs: 6, chore: 7 };
+  const sorted = [...groups.values()].sort((a, b) => (riskOrder[a.risk] ?? 9) - (riskOrder[b.risk] ?? 9));
+
+  for (const g of sorted) {
+    const suggestedType = suggestTypeForBatch(g.scope, g.risk, g.entries);
+    const allFiles = [...g.files];
+    if (allFiles.length === 1 && exemptFiles.length > 0 && sorted.length === 1) {
+      allFiles.push(...exemptFiles);
+    }
+    const warnings = [];
+    if (g.files.length > commitCfg.maxFiles) {
+      warnings.push(`Batch has ${g.files.length} files (> cap ${commitCfg.maxFiles}); split by sub-feature`);
+    }
+    if (g.estLines > commitCfg.maxLines) {
+      warnings.push(`Batch has ~${g.estLines} lines (> cap ${commitCfg.maxLines}); split refactor vs behavior`);
+    }
+    batches.push({
+      scope: g.scope,
+      risk: g.risk,
+      files: allFiles,
+      testFiles: g.testFiles,
+      estLines: g.estLines,
+      suggestedType,
+      suggestedHeader: `${suggestedType}(${g.scope}): <describe boundary change in ${g.scope}>`,
+      suggestedAddCmd: `git add ${allFiles.map(quoteShellArg).join(' ')}`,
+      warnings,
+    });
+  }
+
+  if (batches.length === 0 && exemptFiles.length > 0) {
+    batches.push({
+      scope: 'ratchet',
+      risk: 'chore',
+      files: exemptFiles,
+      testFiles: [],
+      estLines: 0,
+      suggestedType: 'chore',
+      suggestedHeader: 'chore(ratchet): update ratchet config or calibrated module boundaries',
+      suggestedAddCmd: `git add ${exemptFiles.map(quoteShellArg).join(' ')}`,
+      warnings: [],
+    });
+  } else if (exemptFiles.length > 0 && batches.length > 0) {
+    const note = `Also stage exempt config (${exemptFiles.join(', ')}) with an appropriate batch or chore(ratchet)`;
+    batches[batches.length - 1].exemptNote = note;
+  }
+
+  return { ok: true, root: path.resolve(root), batchCount: batches.length, batches, exemptFiles };
+}
+
+export function formatCommitPlanText(plan) {
+  if (plan.batches.length === 0) return ['[code-ratchet] Working tree is clean (no uncommitted changes to plan).'];
+  const lines = [`[code-ratchet] Atomic commit plan (${plan.batches.length} batch(es)):`];
+  plan.batches.forEach((b, idx) => {
+    lines.push(`  Batch ${idx + 1} [${b.scope} · ${b.risk}] (${b.files.length} file(s), ~${b.estLines}L):`);
+    lines.push(`    Header: ${b.suggestedHeader}`);
+    lines.push(`    Stage : ${b.suggestedAddCmd}`);
+    if (b.testFiles.length > 0) lines.push(`    Tests : ${b.testFiles.join(', ')}`);
+    for (const w of b.warnings) lines.push(`    Warn  : ${w}`);
+    if (b.exemptNote) lines.push(`    Note  : ${b.exemptNote}`);
+  });
+  lines.push('  Commit body template: Why: / Changes: / Verified: (run module checks per batch before committing)');
+  return lines;
+}

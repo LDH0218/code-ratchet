@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   CURRENT_ENGINE_GEN,
@@ -33,7 +33,10 @@ import {
   shouldBypassHook,
 } from '../src/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
+import { buildCommitPlanForRepo, runCommitGate } from '../src/commit-guard.mjs';
+import { detectCommitModules } from '../src/commit-plan.mjs';
 import { analyzeDebt } from '../src/debt.mjs';
+import { installGitHook } from '../src/installer.mjs';
 import { formatDebtReport } from '../src/debt-format.mjs';
 import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
 import { evaluatePreEditResult } from '../src/pre-edit.mjs';
@@ -3886,6 +3889,154 @@ test('Contract 27: .ratchet.json PreToolUse anti-gaming ask, test-only-export wa
       ).stdout
     );
     assert.equal(optOut.decision, 'allow');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('Contract 28: commit governance (Crash Early schema, module discovery, commit-plan, PreToolUse shell gate, and Git hooks)', () => {
+  // 1. Crash Early schema validation on invalid commit sections
+  for (const badCfg of [
+    { commit: true },
+    { commit: 'aggressive' },
+    { commit: { mode: 'strict', maxFiles: 0 } },
+    { commit: { mode: 'strict', maxLines: -5 } },
+    { commit: { mode: 'strict', modules: { core: { paths: [] } } } },
+    { commit: { mode: 'strict', modules: { core: { paths: ['src/**'], risk: 'bogus' } } } },
+  ]) {
+    assert.throws(() => parseRatchetConfig(badCfg), err => err?.code === 'VALIDATION_ERROR', JSON.stringify(badCfg));
+  }
+  assert.doesNotThrow(() =>
+    parseRatchetConfig({ commit: { mode: 'strict', calibrated: true, modules: { core: { paths: ['src/**'], risk: 'business' } } } })
+  );
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c28-'));
+  try {
+    const repo = path.join(sandbox, 'multi');
+    for (const dir of ['src/platform', 'src/projects/perp-arb', 'src/projects/news-trading', 'src/admin', 'ops', 'test']) {
+      fs.mkdirSync(path.join(repo, dir), { recursive: true });
+    }
+    execSync('git init', { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src/platform/config.mjs'), 'export const X = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src/projects/perp-arb/exec.mjs'), 'export const run = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'src/projects/news-trading/bot.mjs'), 'export const tick = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'src/admin/auth.mjs'), 'export const auth = () => true;\n');
+    fs.writeFileSync(path.join(repo, 'ops/deploy.sh'), '#!/bin/sh\necho ok\n');
+    fs.writeFileSync(path.join(repo, 'test/perp-arb-exec.test.mjs'), 'export const t = 1;\n');
+
+    // Legacy Gen-14 repo auto-upgrades to Gen-15 with auto-detected modules & calibration warning
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({ version: 1, engineGen: 14, roots: ['src'], patterns: [] }, null, 2)
+    );
+    execSync('git add .', { cwd: repo, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "init"', { cwd: repo, stdio: 'ignore' });
+
+    const detected = detectCommitModules(repo);
+    assert.ok(detected['perp-arb'] && detected['news-trading'] && detected.platform && detected.admin && detected.ops);
+    const up = evolveRepoConfig(repo);
+    assert.equal(up.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up.commit.mode, 'strict');
+    assert.equal(up.commit.calibrated, false);
+
+    const preCalChk = runCheck(repo);
+    assert.ok(preCalChk.warnings.some(w => w.includes('[commit-calibration]')));
+
+    // Calibrate modules (set calibrated = true) clears calibration warning
+    const cfgObj = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    cfgObj.commit.calibrated = true;
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+    execSync('git add .ratchet.json && git -c user.name="t" -c user.email="t@t" commit -m "chore(ratchet): calibrate"', {
+      cwd: repo, stdio: 'ignore',
+    });
+    assert.ok(!runCheck(repo).warnings.some(w => w.includes('[commit-calibration]')));
+
+    // Dirty work across multiple modules clusters into atomic batches & binds companion tests
+    fs.writeFileSync(path.join(repo, 'src/platform/config.mjs'), 'export const X = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src/projects/perp-arb/exec.mjs'), 'export const run = () => 2;\n');
+    fs.writeFileSync(path.join(repo, 'test/perp-arb-exec.test.mjs'), 'export const t = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src/admin/auth.mjs'), 'export const auth = () => false;\n');
+
+    const plan = buildCommitPlanForRepo(repo);
+    assert.equal(plan.batchCount, 3);
+    const perpBatch = plan.batches.find(b => b.scope === 'perp-arb');
+    assert.ok(perpBatch.files.includes('src/projects/perp-arb/exec.mjs'));
+    assert.ok(perpBatch.files.includes('test/perp-arb-exec.test.mjs'));
+
+    // PreToolUse shell gate matrix across Antigravity run_command & Claude Bash
+    const runShellPre = (command, harness = 'antigravity') => {
+      const payload = harness === 'antigravity'
+        ? { cwd: repo, hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: command } } }
+        : { cwd: repo, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } };
+      const out = evaluatePreEditResult(JSON.stringify(payload), { harness }).stdout;
+      if (!out) return 'allow';
+      const parsed = JSON.parse(out);
+      return harness === 'antigravity' ? parsed : parsed.hookSpecificOutput;
+    };
+
+    assert.equal(runShellPre('npm test', 'antigravity').decision, 'allow');
+    assert.equal(runShellPre('git status', 'claude'), 'allow');
+
+    const noVerifyRes = runShellPre('git commit --no-verify -m "fix(platform): x"', 'antigravity');
+    assert.equal(noVerifyRes.decision, 'deny');
+    assert.match(noVerifyRes.reason, /\[commit:anti-bypass\]/);
+
+    const bulkRes = runShellPre('git add -A && git commit -m "fix(platform): x"', 'claude');
+    assert.equal(bulkRes.permissionDecision, 'deny');
+    assert.match(bulkRes.permissionDecisionReason, /\[commit:bulk-add\]/);
+
+    const badScopeRes = runShellPre(
+      'git add src/admin/auth.mjs && git commit -m "fix(perp-arb): update auth" -m "Why: fix\nChanges: auth\nVerified: ok"'
+    );
+    assert.equal(badScopeRes.decision, 'deny');
+    assert.match(badScopeRes.reason, /\[commit:scope-mismatch\]/);
+
+    const mixedStageRes = runShellPre(
+      'git add src/platform/config.mjs src/admin/auth.mjs && git commit -m "fix(platform): both" -m "Why: test\nChanges: two\nVerified: ok"'
+    );
+    assert.equal(mixedStageRes.decision, 'deny');
+    assert.match(mixedStageRes.reason, /\[commit:mixed-modules\]/);
+
+    fs.writeFileSync(path.join(repo, 'src/platform/extra.mjs'), 'export const Y = 1;\n');
+    const missingBodyRes = runShellPre('git add src/platform/config.mjs src/platform/extra.mjs && git commit -m "harden(platform): tweak config"');
+    assert.equal(missingBodyRes.decision, 'deny');
+    assert.match(missingBodyRes.reason, /\[commit:msg\]/);
+
+    const goodSingleRes = runShellPre(
+      'git add src/platform/config.mjs && git commit -m "harden(platform): update default config value" -m "Why: tighten config\nChanges: update X\nVerified: npm test"'
+    );
+    assert.equal(goodSingleRes.decision, 'allow');
+    assert.equal(runShellPre('git commit -m "Revert \\"bad commit\\""').decision, 'allow');
+
+    // Real Git hooks (pre-commit + commit-msg) enforce staged purity, quality, and message scope end-to-end
+    const cliBin = fileURLToPath(new URL('../bin/code-ratchet.mjs', import.meta.url));
+    installGitHook(repo, { binPath: cliBin });
+    execSync('git add src/platform/config.mjs src/admin/auth.mjs', { cwd: repo, stdio: 'ignore' });
+    assert.throws(
+      () => execSync('git -c user.name="t" -c user.email="t@t" commit -m "fix(platform): mixed"', { cwd: repo, stdio: 'pipe' }),
+      err => /\[commit:mixed-modules\]/.test(String(err.stderr ?? ''))
+    );
+
+    execSync('git reset && git add src/platform/config.mjs', { cwd: repo, stdio: 'ignore' });
+    assert.throws(
+      () => execSync('git -c user.name="t" -c user.email="t@t" commit -m "fix(admin): wrong scope"', { cwd: repo, stdio: 'pipe' }),
+      err => /\[commit:scope-mismatch\]/.test(String(err.stderr ?? ''))
+    );
+
+    // Quality error in staged file blocks commit via pre-commit gate
+    fs.writeFileSync(path.join(repo, 'src/platform/config.mjs'), 'export const X = 2;\ntry { console.log(X); } catch {}\n');
+    execSync('git add src/platform/config.mjs', { cwd: repo, stdio: 'ignore' });
+    const badQualityGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck });
+    assert.equal(badQualityGate.ok, false);
+    assert.ok(badQualityGate.errors.some(e => e.includes('[commit:quality]')));
+
+    fs.writeFileSync(path.join(repo, 'src/platform/config.mjs'), 'export const X = 2;\n');
+    execSync('git add src/platform/config.mjs', { cwd: repo, stdio: 'ignore' });
+    execSync(
+      'git -c user.name="t" -c user.email="t@t" commit -m "harden(platform): update default config X" -m "Why: clean update\nChanges: set X=2\nVerified: ratchet pass"',
+      { cwd: repo, stdio: 'pipe' }
+    );
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

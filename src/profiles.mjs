@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES, detectCommitModules } from './commit-plan.mjs';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './fragmentation.mjs';
 import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './hardcoding.mjs';
@@ -289,6 +290,17 @@ export function detectProjectProfileWithDeps(root, deps) {
         exclude: [],
         ignore: [],
         baseline: { files: {}, spread: {} },
+      },
+      commit: {
+        mode: 'strict',
+        calibrated: false,
+        maxFiles: DEFAULT_COMMIT_MAX_FILES,
+        maxLines: DEFAULT_COMMIT_MAX_LINES,
+        requireBody: true,
+        blockNoVerify: true,
+        blockBulkAddCommit: true,
+        allowMixedPaths: ['.ratchet.json'],
+        modules: detectCommitModules(root),
       },
       nestedButton: hasMarkup,
       ...(hasTauri

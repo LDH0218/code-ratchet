@@ -268,6 +268,12 @@ function installCodexHarness(home, binPath) {
     'type = "command"',
     `command = "${preCmd}"`,
     'timeout = 10',
+    '[[hooks.PreToolUse]]',
+    'matcher = "Bash|shell|exec_command"',
+    '[[hooks.PreToolUse.hooks]]',
+    'type = "command"',
+    `command = "${preCmd}"`,
+    'timeout = 10',
     '[[hooks.Stop]]',
     'matcher = ""',
     '[[hooks.Stop.hooks]]',
@@ -332,7 +338,7 @@ export function installHarness(target, options = {}) {
     const cfgPath = path.join(home, '.claude', 'settings.json');
     const data = readJsonSafe(cfgPath);
     data.hooks = data.hooks ?? {};
-    upsertClaudeHookEntry(data, 'PreToolUse', 'Edit|Write|MultiEdit', buildHookCommand('claude', binPath, 'pre-edit'), 10);
+    upsertClaudeHookEntry(data, 'PreToolUse', 'Edit|Write|MultiEdit|Bash', buildHookCommand('claude', binPath, 'pre-edit'), 10);
     upsertClaudeHookEntry(data, 'Stop', '', buildHookCommand('claude', binPath), 20);
     writeJsonAtomic(cfgPath, data);
     writeSlashCommandFile(path.join(home, '.claude', 'commands', 'ratchet.md'), binPath);
@@ -521,6 +527,29 @@ export function uninstallCopilotRepoHook(repoRoot) {
   return { path: cfgPath, removed: true };
 }
 
+function writeManagedGitHook(hookFile, commandLine) {
+  let existing = fs.existsSync(hookFile) ? fs.readFileSync(hookFile, 'utf8') : '#!/bin/sh\n';
+  existing = stripManagedBlock(existing).trimEnd();
+  const block = [BLOCK_START, commandLine, BLOCK_END].join('\n');
+  fs.writeFileSync(hookFile, `${existing}\n\n${block}\n`, { encoding: 'utf8', mode: 0o755 });
+  try {
+    fs.chmodSync(hookFile, 0o755);
+  } catch {
+    /* ignore on Windows */
+  }
+}
+
+function removeManagedGitHook(hookFile) {
+  if (!fs.existsSync(hookFile)) return false;
+  const cleaned = stripManagedBlock(fs.readFileSync(hookFile, 'utf8')).trim();
+  if (!cleaned || cleaned === '#!/bin/sh' || cleaned === '#!/usr/bin/env sh') {
+    fs.rmSync(hookFile, { force: true });
+  } else {
+    fs.writeFileSync(hookFile, `${cleaned}\n`, 'utf8');
+  }
+  return true;
+}
+
 export function installGitHook(repoRoot, options = {}) {
   const home = options.homeDir ?? os.homedir();
   const binPath = options.binPath ?? ensureManagedRuntime(home, options).binPath;
@@ -529,33 +558,21 @@ export function installGitHook(repoRoot, options = {}) {
     throw new Error(`Not a Git repository: ${repoRoot}`);
   }
   fs.mkdirSync(hooksDir, { recursive: true });
-  const hookFile = path.join(hooksDir, 'pre-commit');
-  let existing = fs.existsSync(hookFile) ? fs.readFileSync(hookFile, 'utf8') : '#!/bin/sh\n';
-  existing = stripManagedBlock(existing).trimEnd();
-  const block = [
-    BLOCK_START,
-    `node ${quoteCmdPath(binPath)} check --changed "${repoRoot.replace(/"/g, '\\"')}" || exit 1`,
-    BLOCK_END,
-  ].join('\n');
-  fs.writeFileSync(hookFile, `${existing}\n\n${block}\n`, { encoding: 'utf8', mode: 0o755 });
-  try {
-    fs.chmodSync(hookFile, 0o755);
-  } catch {
-    /* ignore on Windows */
-  }
-  return { path: hookFile, installed: true };
+  const quotedBin = quoteCmdPath(binPath);
+  const quotedRoot = repoRoot.replace(/"/g, '\\"');
+  const preCommitFile = path.join(hooksDir, 'pre-commit');
+  const commitMsgFile = path.join(hooksDir, 'commit-msg');
+  writeManagedGitHook(preCommitFile, `node ${quotedBin} commit-gate pre-commit "${quotedRoot}" || exit 1`);
+  writeManagedGitHook(commitMsgFile, `node ${quotedBin} commit-gate commit-msg "${quotedRoot}" "$1" || exit 1`);
+  return { path: preCommitFile, commitMsgPath: commitMsgFile, installed: true };
 }
 
 export function uninstallGitHook(repoRoot) {
-  const hookFile = path.join(repoRoot, '.git', 'hooks', 'pre-commit');
-  if (!fs.existsSync(hookFile)) return { path: hookFile, removed: false };
-  const cleaned = stripManagedBlock(fs.readFileSync(hookFile, 'utf8')).trim();
-  if (!cleaned || cleaned === '#!/bin/sh' || cleaned === '#!/usr/bin/env sh') {
-    fs.rmSync(hookFile, { force: true });
-  } else {
-    fs.writeFileSync(hookFile, `${cleaned}\n`, 'utf8');
-  }
-  return { path: hookFile, removed: true };
+  const preCommitFile = path.join(repoRoot, '.git', 'hooks', 'pre-commit');
+  const commitMsgFile = path.join(repoRoot, '.git', 'hooks', 'commit-msg');
+  const removedPre = removeManagedGitHook(preCommitFile);
+  const removedMsg = removeManagedGitHook(commitMsgFile);
+  return { path: preCommitFile, commitMsgPath: commitMsgFile, removed: removedPre || removedMsg };
 }
 
 function fileContainsMarker(filePath) {

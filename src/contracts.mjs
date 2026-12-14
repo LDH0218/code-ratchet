@@ -261,6 +261,43 @@ function assertMinSpreadFiles(val, label) {
   }
 }
 
+const VALID_COMMIT_MODES = ['off', 'warn', 'strict'];
+const VALID_COMMIT_RISKS = ['business', 'infra', 'shared', 'ui', 'extension', 'docs', 'test', 'chore'];
+
+function validateCommitModuleEntry(entry, label) {
+  if (Array.isArray(entry)) {
+    assertStringArray(entry, label, { nonEmpty: true });
+    return;
+  }
+  assertPlainObject(entry, label);
+  assertStringArray(entry.paths, `${label}.paths`, { nonEmpty: true });
+  if (entry.risk !== undefined) assertModeEnum(entry.risk, `${label}.risk`, VALID_COMMIT_RISKS);
+  if (entry.testPaths !== undefined) assertStringArray(entry.testPaths, `${label}.testPaths`);
+}
+
+function validateCommitSection(commit, prefix) {
+  const label = `${prefix}.commit`;
+  if (typeof commit === 'boolean') {
+    if (commit === false) return;
+    throw makeContractError('VALIDATION_ERROR', `${label} boolean must be false or an object/mode string`);
+  }
+  if (typeof commit === 'string') return assertModeEnum(commit, label, VALID_COMMIT_MODES);
+  assertPlainObject(commit, label);
+  if (commit.mode !== undefined) assertModeEnum(commit.mode, `${label}.mode`, VALID_COMMIT_MODES);
+  for (const k of ['calibrated', 'requireBody', 'blockNoVerify', 'blockBulkAddCommit']) {
+    assertOptionalBool(commit[k], `${label}.${k}`);
+  }
+  if (commit.maxFiles !== undefined) assertPositiveInt(commit.maxFiles, `${label}.maxFiles`);
+  if (commit.maxLines !== undefined) assertPositiveInt(commit.maxLines, `${label}.maxLines`);
+  if (commit.allowMixedPaths !== undefined) assertStringArray(commit.allowMixedPaths, `${label}.allowMixedPaths`);
+  if (commit.modules !== undefined) {
+    assertPlainObject(commit.modules, `${label}.modules`);
+    for (const [modName, modSpec] of Object.entries(commit.modules)) {
+      validateCommitModuleEntry(modSpec, `${label}.modules.${modName}`);
+    }
+  }
+}
+
 function validateHardcodingSection(hc, prefix) {
   const label = `${prefix}.hardcoding`;
   const validModes = ['off', 'warn', 'error'];
@@ -322,6 +359,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['boyScout', validateBoyScoutSection],
     ['testIntegrity', validateTestIntegritySection],
     ['hardcoding', validateHardcodingSection],
+    ['commit', validateCommitSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {
     if (raw[key] !== undefined) validator(raw[key], sourceLabel);

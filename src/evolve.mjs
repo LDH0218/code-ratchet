@@ -54,9 +54,14 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
     config.hardcoding = structuredClone(detected.hardcoding);
     upgradedFields.push('hardcoding');
   }
+  const addedCommit = Boolean(detected.commit && config.commit === undefined);
+  if (addedCommit) {
+    config.commit = structuredClone(detected.commit);
+    upgradedFields.push('commit');
+  }
   return {
     addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder,
-    addedTestIntegrity, addedDuplicateCode, addedFragmentation, addedHardcoding,
+    addedTestIntegrity, addedDuplicateCode, addedFragmentation, addedHardcoding, addedCommit,
   };
 }
 

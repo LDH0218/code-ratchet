@@ -237,15 +237,19 @@ test('installer idempotently installs and cleanly uninstalls all 9 global harnes
     installCopilotRepoHook(repo, { homeDir: fakeHome });
     installGitHook(repo, { homeDir: fakeHome });
     const gitHookBody = fs.readFileSync(path.join(repo, '.git', 'hooks', 'pre-commit'), 'utf8');
-    assert.ok(gitHookBody.includes('.code-ratchet'), 'Git hook must reference managed runtime');
+    const commitMsgHookBody = fs.readFileSync(path.join(repo, '.git', 'hooks', 'commit-msg'), 'utf8');
+    assert.ok(gitHookBody.includes('.code-ratchet'), 'Git pre-commit hook must reference managed runtime');
+    assert.ok(commitMsgHookBody.includes('commit-gate commit-msg'), 'Git commit-msg hook must invoke commit-gate');
     assert.ok(fs.existsSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json')));
     assert.ok(fs.existsSync(path.join(repo, '.github', 'prompts', 'ratchet.prompt.md')));
     assert.ok(fs.existsSync(path.join(repo, '.git', 'hooks', 'pre-commit')));
+    assert.ok(fs.existsSync(path.join(repo, '.git', 'hooks', 'commit-msg')));
     uninstallCopilotRepoHook(repo);
     uninstallGitHook(repo);
     assert.ok(!fs.existsSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json')));
     assert.ok(!fs.existsSync(path.join(repo, '.github', 'prompts', 'ratchet.prompt.md')));
     assert.ok(!fs.existsSync(path.join(repo, '.git', 'hooks', 'pre-commit')));
+    assert.ok(!fs.existsSync(path.join(repo, '.git', 'hooks', 'commit-msg')));
   });
 });
 
