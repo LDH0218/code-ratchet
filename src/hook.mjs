@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { readValidatedConfig } from './config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import {
   CONFIG_NAME,
+  isIgnoredRelPath,
   listGitChangedRelFiles,
   maybeAutoEvolveRepo,
   maybeAutoTightenAfterPass,
@@ -20,7 +22,9 @@ import {
   shouldBypassHook,
 } from './hook-proto.mjs';
 import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
-import { isTestFilePath } from './rules.mjs';
+import {
+  DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, TS_DECL_EXCLUDES,
+} from './rules.mjs';
 import { recordRunStats } from './stats.mjs';
 
 export {
@@ -33,12 +37,28 @@ export {
   shouldBypassHook,
 };
 
+const SEAM_PROD_EXTS = new Set([
+  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rs', '.go', '.vue', '.svelte',
+]);
+
 function countModifiedProdFiles(dir, changed) {
   if (!changed || changed.size === 0) return 0;
+  let config = null;
+  try {
+    config = readValidatedConfig(path.join(dir, CONFIG_NAME));
+  } catch {
+    config = null;
+  }
+  const roots = config?.roots ?? ['.'];
+  const ignore = config?.ignore ?? [];
   let count = 0;
   for (const rel of changed) {
-    if (isTestFilePath(rel)) continue;
-    if (/^(?:docs\/|assets\/)|(?:\.md|\.ratchet\.json(?:\.lock)?|package-lock\.json|Cargo\.lock)$/i.test(rel)) continue;
+    const ext = path.extname(rel).toLowerCase();
+    if (!SEAM_PROD_EXTS.has(ext)) continue;
+    if (isTestFilePath(rel) || TS_DECL_EXCLUDES.some(ex => rel.endsWith(ex))) continue;
+    if (/\.config\.[mc]?[jt]sx?$/i.test(path.posix.basename(rel))) continue;
+    if (isSizeExemptPath(rel, DEFAULT_SIZE_EXCLUDES)) continue;
+    if (!isInRoots(rel, roots) || isIgnoredRelPath(rel, ignore)) continue;
     if (fs.existsSync(path.join(dir, rel))) count++;
   }
   return count;
@@ -67,12 +87,20 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
   }
   if (!res.skipped) {
     const baselinesTightened = evolve && !hasOtherActiveSessions ? maybeAutoTightenAfterPass(dir, res, evolve) : 0;
-    recordRunStats(dir, { source: 'hook', blocked: false, autoUpgraded, baselinesTightened });
+    const prodCount = countModifiedProdFiles(dir, changed);
+    const hasSeamReminder = prodCount >= 3;
+    recordRunStats(dir, {
+      source: 'hook',
+      blocked: false,
+      autoUpgraded,
+      baselinesTightened,
+      seamCheck: hasSeamReminder,
+      noUndefSkippedReason: res.noUndefSkippedReason ?? null,
+    });
     const notes = [];
     const boyNotes = (res.warnings ?? []).filter(w => w.includes('[boy-scout]')).slice(0, 3);
     if (boyNotes.length > 0) notes.push(`[code-ratchet] ${boyNotes.join(' | ')}`);
-    const prodCount = countModifiedProdFiles(dir, changed);
-    if (prodCount >= 3) {
+    if (hasSeamReminder) {
       notes.push(
         `[code-ratchet] [seam-check] ${prodCount} prod files changed — verify cross-file helper impls ` +
           '(sync I/O, hidden network/side-effects, unit/metric parity & guard order).'
@@ -145,6 +173,9 @@ export function evaluateHookResult(rawStdin, options = {}) {
     const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
     const baseDir = activeTargets[0]?.dir ?? options.cwd ?? process.cwd();
     const cg = evaluatePreCommitCommand(cmdLine, baseDir, { runCheckFn: runCheck });
+    if (cg.root) {
+      recordRunStats(cg.root, { source: 'commit-gate', blocked: cg.decision === 'deny', errors: cg.reasons });
+    }
     if (cg.decision === 'deny') allErrors.push(...cg.reasons);
   }
 

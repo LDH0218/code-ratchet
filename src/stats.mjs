@@ -34,10 +34,12 @@ function createEmptyStats(nowIso) {
     since: nowIso,
     lastRunAt: nowIso,
     lastBlockedAt: null,
-    runs: { hook: 0, preEdit: 0, cli: 0 },
+    runs: { hook: 0, preEdit: 0, commitGate: 0, cli: 0 },
     hookPass: 0,
     hookBlocked: 0,
     hookBypassed: 0,
+    commitGatePass: 0,
+    commitGateBlocked: 0,
     preEditAllow: 0,
     preEditBlocked: 0,
     preEditAsked: 0,
@@ -131,9 +133,15 @@ export function registerKnownRepo(root, nowIso = new Date().toISOString(), optio
   return true;
 }
 
-function extractRuleTag(errLine) {
-  const match = String(errLine ?? '').match(/^\[([^\]]+)\]/);
-  return match ? match[1] : 'other';
+function extractRuleTags(errLine) {
+  const text = String(errLine ?? '');
+  const primary = text.match(/^\[([^\]]+)\]/);
+  if (!primary) return ['other'];
+  if (primary[1] === 'commit:quality') {
+    const nested = text.slice(primary[0].length).trimStart().match(/^\[([^\]]+)\]/);
+    if (nested) return [primary[1], nested[1]];
+  }
+  return [primary[1]];
 }
 
 const ERROR_LOC_RE =
@@ -200,9 +208,10 @@ function appendRecent(stats, entry) {
 function tallyErrorsByRule(stats, errors, countHints) {
   const ruleSet = new Set();
   for (const err of errors) {
-    const rule = extractRuleTag(err);
-    stats.byRule[rule] = (stats.byRule[rule] ?? 0) + 1;
-    ruleSet.add(rule);
+    for (const rule of extractRuleTags(err)) {
+      stats.byRule[rule] = (stats.byRule[rule] ?? 0) + 1;
+      ruleSet.add(rule);
+    }
     if (countHints && (String(err).includes('surgical split hint:') || String(err).includes('surgical fn hint:'))) {
       stats.surgicalHints = (stats.surgicalHints ?? 0) + 1;
     }
@@ -219,7 +228,7 @@ function recordBypassOutcome(stats, source, nowIso, event, errors) {
     stats.hookBypassed = (stats.hookBypassed ?? 0) + 1;
     bumpDailyBucket(stats, nowIso, 'hookBypassed');
   }
-  const rules = errors.length > 0 ? [...new Set(errors.map(extractRuleTag))] : [];
+  const rules = errors.length > 0 ? [...new Set(errors.flatMap(extractRuleTags))] : [];
   const files = Array.isArray(event.files) && event.files.length > 0
     ? event.files.slice(0, 6)
     : extractFilesFromErrors(errors);
@@ -242,6 +251,7 @@ function applyOutcome(stats, source, nowIso, event) {
   if (event.blocked) {
     if (source === 'hook') { stats.hookBlocked = (stats.hookBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookBlocked'); }
     else if (source === 'pre-edit') { stats.preEditBlocked = (stats.preEditBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditBlocked'); }
+    else if (source === 'commit-gate') { stats.commitGateBlocked = (stats.commitGateBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'commitGateBlocked'); }
     stats.lastBlockedAt = nowIso;
     stats.totalViolationsCaught = (stats.totalViolationsCaught ?? 0) + errors.length;
     bumpDailyBucket(stats, nowIso, 'violations', errors.length);
@@ -290,6 +300,7 @@ function applyOutcome(stats, source, nowIso, event) {
   }
   if (source === 'hook') { stats.hookPass = (stats.hookPass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookPass'); }
   else if (source === 'pre-edit') { stats.preEditAllow = (stats.preEditAllow ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditAllow'); }
+  else if (source === 'commit-gate') { stats.commitGatePass = (stats.commitGatePass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'commitGatePass'); }
   const tightened = Number(event.baselinesTightened ?? 0);
   if (tightened > 0) {
     stats.autoTightens = (stats.autoTightens ?? 0) + 1;
@@ -308,11 +319,24 @@ export function recordRunStats(root, event = {}) {
   const statsPath = path.join(gitDir, STATS_FILENAME);
   const nowIso = new Date().toISOString();
   const stats = readRepoStats(root) ?? createEmptyStats(nowIso);
-  const source = event.source === 'cli' ? 'cli' : event.source === 'pre-edit' ? 'pre-edit' : 'hook';
-  const runKey = source === 'pre-edit' ? 'preEdit' : source;
+  const source = event.source === 'cli'
+    ? 'cli'
+    : event.source === 'pre-edit'
+      ? 'pre-edit'
+      : event.source === 'commit-gate'
+        ? 'commit-gate'
+        : 'hook';
+  const runKey = source === 'pre-edit' ? 'preEdit' : source === 'commit-gate' ? 'commitGate' : source;
 
   stats.lastRunAt = nowIso;
   stats.runs[runKey] = (stats.runs[runKey] ?? 0) + 1;
+  if (event.seamCheck) {
+    stats.seamChecks = (stats.seamChecks ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'seamChecks');
+  }
+  if (event.noUndefSkippedReason !== undefined) {
+    stats.lastNoUndefSkippedReason = event.noUndefSkippedReason;
+  }
 
   if (event.autoUpgraded) {
     stats.autoUpgrades = (stats.autoUpgrades ?? 0) + 1;
@@ -351,9 +375,11 @@ export function formatRepoStatsLines(stats) {
   const hookBypassed = stats.hookBypassed ?? 0;
   const bypassPart = hookBypassed > 0 ? `, ${hookBypassed} bypassed` : '';
   const hookPart = `${stats.runs.hook ?? 0} Stop-hook (${stats.hookPass ?? 0} pass, ${stats.hookBlocked ?? 0} blocked${bypassPart})`;
+  const cgTotal = Math.max(stats.runs?.commitGate ?? 0, (stats.commitGatePass ?? 0) + (stats.commitGateBlocked ?? 0));
+  const cgNote = cgTotal > 0 ? ` · ${cgTotal} Commit-gate (${stats.commitGatePass ?? 0} pass, ${stats.commitGateBlocked ?? 0} blocked)` : '';
   const lines = [
     `[code-ratchet] Local activity (since ${since}):`,
-    `  Runs            : ${hookPart}${preNote} · ${stats.runs.cli ?? 0} CLI`,
+    `  Runs            : ${hookPart}${cgNote}${preNote} · ${stats.runs.cli ?? 0} CLI`,
   ];
   const topRules = Object.entries(stats.byRule ?? {})
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
