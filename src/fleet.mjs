@@ -444,8 +444,8 @@ function buildRepoFromCache(cached, repoPath, gitState, cacheReason, nowIso) {
   const stats = readRepoStats(repoPath);
   const cfg = readRepoConfigSafe(repoPath);
   const { recent2d, statsSummary, baselineCounts, noUndefMode, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
-  const noUndefSkippedReason = statsSummary && statsSummary.lastNoUndefSkippedReason !== undefined
-    ? statsSummary.lastNoUndefSkippedReason
+  const noUndefSkippedReason = stats && stats.lastNoUndefSkippedReason !== undefined
+    ? stats.lastNoUndefSkippedReason
     : (cached.repo.noUndefSkippedReason ?? null);
   return {
     ...cached.repo,

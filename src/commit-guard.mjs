@@ -283,7 +283,7 @@ function extractCommitFlags(commitSeg) {
     else if (t === '--file' && commitSeg[idxRef.i + 1]) flags.msgFile = commitSeg[++idxRef.i];
     else if (t.startsWith('--file=')) flags.msgFile = t.slice('--file='.length);
     else if (COMMIT_TWO_ARG_OPTS.has(t) && commitSeg[idxRef.i + 1] !== undefined) idxRef.i++;
-    else if (/^-[A-Za-z]+$/.test(t) && !t.startsWith('-C') && !t.startsWith('-c') && !t.startsWith('-t')) {
+    else if ((/^-[A-Za-z]+$/.test(t) || /^-[A-Za-z]*[mF]/.test(t)) && !t.startsWith('-C') && !t.startsWith('-c') && !t.startsWith('-t')) {
       consumeCommitShortCluster(t, commitSeg, idxRef, flags);
     }
   }
