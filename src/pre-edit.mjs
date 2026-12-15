@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
+import { classifyRatchetConfigEdit } from './config-diff.mjs';
 import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import { parseFileDirectives } from './contracts.mjs';
@@ -47,6 +48,24 @@ function matchesProtectedPath(rel, patterns) {
   ));
 }
 
+function checkRatchetConfigEdit(root, op, config, highRiskAskReasons) {
+  if (config.antiGaming?.enabled === false) return;
+  let oldRaw = null;
+  try {
+    oldRaw = fs.readFileSync(path.join(root, CONFIG_NAME), 'utf8');
+  } catch {
+    oldRaw = null;
+  }
+  const diff = classifyRatchetConfigEdit(oldRaw, op.isDeleteOnly ? null : op.projectedContent);
+  if (diff.allow) return;
+  const shown = diff.relaxations.slice(0, 3).join('; ');
+  const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
+  highRiskAskReasons.push(
+    `[pre-edit:anti-gaming] ${CONFIG_NAME}: ${shown}${extra} — ` +
+      "confirm human approval (use 'code-ratchet check' or 'code-ratchet approve' instead of hand-editing baselines)"
+  );
+}
+
 function checkSingleOperation(op, root, config, state) {
   const { denyErrors, highRiskAskReasons, askReasons } = state;
   const lexicalRel = relPath(root, op.absPath);
@@ -62,12 +81,7 @@ function checkSingleOperation(op, root, config, state) {
   }
 
   if (isConfigPathRel(lexicalRel) || isConfigPathRel(realRel)) {
-    if (config.antiGaming?.enabled !== false) {
-      highRiskAskReasons.push(
-        `[pre-edit:anti-gaming] ${CONFIG_NAME}: direct edit to ratchet config — ` +
-          "confirm human approval (use 'code-ratchet check' or 'code-ratchet approve' instead of hand-editing baselines)"
-      );
-    }
+    checkRatchetConfigEdit(root, op, config, highRiskAskReasons);
     return;
   }
 

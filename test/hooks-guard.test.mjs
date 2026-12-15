@@ -1065,3 +1065,92 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     assert.equal(allowedViaModule.ok, true, `exemptTooLarge should allow fixture, got: ${allowedViaModule.errors.join('; ')}`);
   });
 });
+
+test('Cut #4: .ratchet.json PreToolUse semantic diff allows tightening/calibration and asks (Codex denies) relaxations', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const baseCfg = {
+      version: 1, engineGen: 21, roots: ['src'], extensions: ['.ts'], ignore: ['legacy-skip'],
+      fileSize: { defaultMaxLines: 800, maxLines: { 'src/big.ts': 900 } },
+      deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: { 'src/a.ts': ['oldDead'] } },
+      syncIo: { mode: 'error', scope: 'runtime', baseline: {} },
+      directiveBudget: { 'src/a.ts': { maxLines: 900, maxFnCap: 200 } },
+      extraChecks: [{ name: 'meta', command: 'node -v', timeoutSec: 10 }],
+      boundaries: {
+        mode: 'error', noCycles: true,
+        rules: [{ id: 'core-pure', from: 'src/core/**', deny: ['src/ui/**'] }],
+        baseline: { edges: { 'core-pure': ['src/core/x.ts -> src/ui/y.ts'] }, cycles: [] },
+      },
+      commit: { mode: 'strict', calibrated: false, modules: { src: { paths: ['src/**'], risk: 'business' } } },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(baseCfg, null, 2)}\n`);
+
+    const evalEdit = (content, harness = 'antigravity') => {
+      const payload = harness === 'codex'
+        ? JSON.stringify({
+            cwd: repo, hook_event_name: 'PreToolUse', tool_name: 'Write',
+            tool_input: { file_path: cfgPath, content },
+          })
+        : JSON.stringify({
+            cwd: repo, hookEventName: 'PreToolUse',
+            toolCall: { name: 'write_file', args: { Path: cfgPath, Content: content } },
+          });
+      const out = evaluatePreEditResult(payload, { harness }).stdout.trim();
+      return out ? JSON.parse(out) : null;
+    };
+
+    const clone = fn => { const c = structuredClone(baseCfg); fn(c); return `${JSON.stringify(c, null, 2)}\n`; };
+
+    // 1. Tightening & calibration edits -> silent ALLOW (incl. B4 noCycles default ignoreTypeImports: true)
+    const allowCases = [
+      ['add stricter boundary rule', clone(c => c.boundaries.rules.push({ id: 'no-fs', from: 'src/core/**', deny: ['node:fs'] }))],
+      ['expand noCycles: true -> object with default ignoreTypeImports: true', clone(c => {
+        c.boundaries.noCycles = { enabled: true, ignoreTypeImports: true };
+      })],
+      ['lower defaultMaxLines', clone(c => { c.fileSize.defaultMaxLines = 600; })],
+      ['shrink deadExports & boundaries baselines', clone(c => { c.deadExports.baseline = {}; c.boundaries.baseline.edges = {}; })],
+      ['calibrate commit.modules', clone(c => {
+        c.commit.calibrated = true;
+        c.commit.modules.core = { paths: ['src/core/**'], risk: 'core' };
+      })],
+    ];
+    for (const [label, nextText] of allowCases) {
+      assert.equal(evalEdit(nextText, 'antigravity').decision, 'allow', `expected allow for ${label}`);
+      assert.equal(evalEdit(nextText, 'codex'), null, `expected Codex allow for ${label}`);
+    }
+
+    // 2. Relaxation & invalid JSON edits -> Antigravity ASK + Codex DENY with specific reason (incl. B1-B5)
+    const relaxCases = [
+      ['raise defaultMaxLines', clone(c => { c.fileSize.defaultMaxLines = 950; }), /fileSize\.defaultMaxLines/],
+      ['weaken boundaries.mode', clone(c => { c.boundaries.mode = 'warn'; }), /boundaries\.mode/],
+      ['add to top-level ignore', clone(c => { c.ignore.push('src/secret'); }), /ignore/],
+      ['add to deadExports.ignore', clone(c => { c.deadExports.ignore.push('sym'); }), /deadExports\.ignore/],
+      ['remove boundary rule', clone(c => { c.boundaries.rules = []; }), /boundaries\.rules/],
+      ['disable default-on boyScout (B1a)', clone(c => { c.boyScout = false; }), /boyScout/],
+      ['lower boyScout stepDown floors (B1b)', clone(c => {
+        c.boyScout = { enabled: true, stepDownLines: 0, stepDownComplexity: 0 };
+      }), /stepDown/],
+      ['raise directiveBudget maxFnCap (B2a)', clone(c => { c.directiveBudget['src/a.ts'].maxFnCap = 9999; }), /maxFnCap/],
+      ['add unset directiveBudget inlineIgnores (B2b)', clone(c => { c.directiveBudget['src/a.ts'].inlineIgnores = 50; }), /inlineIgnores/],
+      ['weaken syncIo.scope runtime -> async (B3)', clone(c => { c.syncIo.scope = 'async'; }), /syncIo\.scope/],
+      ['narrow unscoped deadExports.roots (B5a)', clone(c => { c.deadExports.roots = ['none']; }), /deadExports\.roots/],
+      ['disable extraChecks onHook & lower timeoutSec (B5b)', clone(c => {
+        c.extraChecks[0].onHook = false;
+        c.extraChecks[0].timeoutSec = 2;
+      }), /extraChecks/],
+      ['invalid JSON', '{not-valid-json', /JSON|parse/i],
+    ];
+    for (const [label, nextText, matchRe] of relaxCases) {
+      const ag = evalEdit(nextText, 'antigravity');
+      assert.equal(ag.decision, 'ask', `expected ask for ${label}, got ${JSON.stringify(ag)}`);
+      assert.match(ag.reason, /\[pre-edit:anti-gaming\] \.ratchet\.json:/);
+      assert.match(ag.reason, matchRe, `expected ${matchRe} in reason for ${label}: ${ag.reason}`);
+
+      const cx = evalEdit(nextText, 'codex');
+      assert.equal(cx?.hookSpecificOutput?.permissionDecision, 'deny', `expected Codex deny for ${label}`);
+      assert.match(cx.hookSpecificOutput.permissionDecisionReason, matchRe);
+    }
+  });
+});
