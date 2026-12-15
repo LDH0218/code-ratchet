@@ -244,6 +244,17 @@ function handleInit(root, flags) {
     `  Watermarked    : ${Object.keys(config.fileSize.maxLines).length} oversized file(s) (default cap ${config.fileSize.defaultMaxLines} lines)`
   );
   console.log(`  Active rules   : ${config.patterns.map(p => p.id).join(', ') || 'none'}`);
+  if (config.boundaries && typeof config.boundaries === 'object' && config.boundaries.mode !== 'off') {
+    const ruleCnt = config.boundaries.rules?.length ?? 0;
+    const edgeCnt = Object.values(config.boundaries.baseline?.edges ?? {}).reduce((n, a) => n + a.length, 0);
+    const cycCnt = config.boundaries.baseline?.cycles?.length ?? 0;
+    const nc = config.boundaries.noCycles;
+    const cycState = nc === true || (nc && typeof nc === 'object' && nc.enabled !== false && nc.mode !== 'off') ? 'on' : 'off';
+    console.log(
+      `  Boundaries     : ${config.boundaries.mode} (${ruleCnt} rule(s), noCycles=${cycState}, ` +
+      `frozen ${edgeCnt} edge(s), ${cycCnt} cycle(s))`
+    );
+  }
   if (config.tauriIpc) console.log('  Tauri IPC sync : enabled');
   printDebtLines(debt, flags);
 }
@@ -415,7 +426,7 @@ function formatAutoFeaturesLine(root) {
     const autoUp = cfg.autoUpgrade === false ? 'off' : 'on';
     const autoTi = cfg.autoTighten === false ? 'off' : 'on';
     const gen = cfg.engineGen ?? 1;
-    const antiSlop = ['deadExports', 'thinShim', 'placeholder', 'duplicateCode'].filter(k => {
+    const antiSlop = ['deadExports', 'thinShim', 'placeholder', 'duplicateCode', 'boundaries'].filter(k => {
       const v = cfg[k];
       return v && v !== 'off' && v.enabled !== false && v.mode !== 'off';
     });

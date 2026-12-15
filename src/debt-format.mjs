@@ -17,6 +17,10 @@ function formatDebtItemLine(item) {
     return `    - ${tag}[${item.kind}] ${subTag}${item.target} — ${item.action}`;
   }
   if (item.tier === 'P1') {
+    if (item.kind === 'boundaries-edge' || item.kind === 'boundaries-cycle') {
+      const loc = item.line ? ` (L${item.line})` : '';
+      return `    - ${tag}[${item.ruleId}] ${item.target}${loc} — ${item.action}`;
+    }
     if (item.kind === 'hardcoding-spread') {
       const peers = item.files?.length ? ` (${item.files.slice(0, 3).join(', ')})` : '';
       return `    - ${tag}[hardcoding-spread] ${item.target}: ${item.current} files (baseline ${item.baseline} -> 1)${peers} — ${item.action}`;

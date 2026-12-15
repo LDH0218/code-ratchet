@@ -1,3 +1,4 @@
+import { resolveBoundariesConfig } from './boundaries.mjs';
 import { resolveDocSyncConfig } from './doc-sync.mjs';
 import { resolveFragmentationConfig } from './fragmentation.mjs';
 import { formatHardcodingSpreadGuidance, resolveHardcodingConfig } from './hardcoding.mjs';
@@ -358,9 +359,73 @@ function collectP1DocSync(config, m, items) {
   }
 }
 
+function collectP1BoundaryEdges(bCfg, ruleById, m, items) {
+  for (const [ruleId, prevEdges] of Object.entries(bCfg.baseline.edges ?? {})) {
+    const liveSet = new Set(m.currentBoundaryEdges?.[ruleId] ?? []);
+    const detailByKey = new Map((m.boundaryEdgeDetails?.[ruleId] ?? []).map(d => [d.key, d]));
+    for (const edgeKey of prevEdges) {
+      const live = liveSet.has(edgeKey);
+      const detail = detailByKey.get(edgeKey);
+      const file = detail?.file ?? edgeKey.split(' -> ')[0];
+      const msg = detail?.message || ruleById.get(ruleId)?.message;
+      items.push({
+        tier: 'P1', source: 'frozen', kind: 'boundaries-edge', ruleId: `boundaries:${ruleId}`,
+        file, line: detail?.line ?? null, target: edgeKey,
+        current: live ? 1 : 0, baseline: 1, cap: 0, reducible: live ? 1 : 0, stale: !live,
+        action: live ? (msg || `remove forbidden import edge (${edgeKey})`) : 'already cleaned (auto-tightenable)',
+      });
+    }
+  }
+  for (const [ruleId, details] of Object.entries(m.boundaryEdgeDetails ?? {})) {
+    if ((ruleById.get(ruleId)?.mode ?? bCfg.mode) !== 'warn') continue;
+    const baseSet = new Set(bCfg.baseline.edges?.[ruleId] ?? []);
+    const seen = new Set();
+    for (const d of details) {
+      if (baseSet.has(d.key) || seen.has(d.key)) continue;
+      seen.add(d.key);
+      const msg = d.message || ruleById.get(ruleId)?.message;
+      items.push({
+        tier: 'P1', source: 'yellow-zone', kind: 'boundaries-edge', ruleId: `boundaries:${ruleId}`,
+        file: d.file, line: d.line, target: d.key, current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
+        action: msg || `remove forbidden import edge (${d.key})`,
+      });
+    }
+  }
+}
+
+function collectP1Boundaries(config, m, items) {
+  const bCfg = resolveBoundariesConfig(config.boundaries);
+  if (!bCfg.enabled) return;
+  const ruleById = new Map(bCfg.rules.map(r => [r.id, r]));
+  collectP1BoundaryEdges(bCfg, ruleById, m, items);
+
+  const liveCycles = new Set(m.currentBoundaryCycles ?? []);
+  const baseCycles = bCfg.baseline.cycles ?? [];
+  for (const cycle of baseCycles) {
+    const live = liveCycles.has(cycle);
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'boundaries-cycle', ruleId: 'boundaries:cycle',
+      file: cycle.split(' -> ')[0], line: null, target: cycle,
+      current: live ? 1 : 0, baseline: 1, cap: 0, reducible: live ? 1 : 0, stale: !live,
+      action: live ? 'break circular dependency (extract shared contract or invert dependency)' : 'already broken (auto-tightenable)',
+    });
+  }
+  if (!bCfg.noCycles.enabled || bCfg.noCycles.mode !== 'warn') return;
+  const baseCycleSet = new Set(baseCycles);
+  for (const cycle of m.currentBoundaryCycles ?? []) {
+    if (baseCycleSet.has(cycle)) continue;
+    items.push({
+      tier: 'P1', source: 'yellow-zone', kind: 'boundaries-cycle', ruleId: 'boundaries:cycle',
+      file: cycle.split(' -> ')[0], line: null, target: cycle, current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
+      action: 'break circular dependency (extract shared contract or invert dependency)',
+    });
+  }
+}
+
 function collectP1Items(config, m) {
   const byRuleId = new Map((m.patternResults ?? []).map(pr => [pr.rule.id, pr]));
   const items = [];
+  collectP1Boundaries(config, m, items);
   collectP1Hardcoding(config, m, items);
   collectP1Fragmentation(config, m, items);
   collectP1SyncIo(config, m, items);

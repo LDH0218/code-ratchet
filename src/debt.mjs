@@ -4,10 +4,11 @@ import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from './config-io.mjs';
 import { CONFIG_NAME, measureConfig, resolveContainedPath } from './core.mjs';
 import { collectP0P1Debt } from './debt-collectors.mjs';
+import { getStylesheetExts } from './languages/registry.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 
-const STYLESHEET_EXTS = new Set(['.css', '.scss', '.sass', '.less']);
+const STYLESHEET_EXTS = new Set(getStylesheetExts());
 
 const DEBT_TIER_META = {
   P0: {
@@ -17,7 +18,7 @@ const DEBT_TIER_META = {
   },
   P1: {
     id: 'P1', roi: 'high', roiLabel: 'High ROI',
-    title: 'Hardcoding/config drift, syncIo, noUndef, anti-fragmentation & pattern debt (silent-discard, empty-catch, ...)',
+    title: 'Architecture boundaries/cycles, hardcoding/config drift, syncIo, noUndef, anti-fragmentation & pattern debt',
     complexity: 'low-medium', risk: 'low', effortLabel: 'low-medium complexity · local cleanup',
   },
   P2: {

@@ -16,6 +16,12 @@ const SCORECARD_RULE_GROUPS = [
     byRuleKeys: ['doc-sync:path', 'doc-sync:script', 'doc-sync:handoff', 'pre-edit:doc-sync'],
     canonicalKeys: ['doc-sync'],
   },
+  {
+    id: 'boundaries',
+    label: 'boundaries',
+    prefixes: ['boundaries:', 'pre-edit:boundaries:'],
+    canonicalKeys: ['boundaries', 'boundariesCycle'],
+  },
 ];
 
 function sumObjectCounts(obj) {
@@ -42,14 +48,18 @@ export function extractBaselineCountsFromConfig(cfg) {
       sumObjectCounts(cfg.docSync?.baseline?.paths) +
       sumObjectCounts(cfg.docSync?.baseline?.scripts) +
       sumObjectCounts(cfg.docSync?.baseline?.handoff),
+    boundaries:
+      sumObjectCounts(cfg.boundaries?.baseline?.edges) +
+      (Array.isArray(cfg.boundaries?.baseline?.cycles) ? cfg.boundaries.baseline.cycles.length : 0),
   };
 }
 
 function sumGroupCaught(byRule, group) {
   let total = 0;
-  if (group.prefix) {
+  const prefixes = group.prefixes ?? (group.prefix ? [group.prefix] : null);
+  if (prefixes) {
     for (const [k, v] of Object.entries(byRule ?? {})) {
-      if (k.startsWith(group.prefix)) total += v ?? 0;
+      if (prefixes.some(p => k.startsWith(p))) total += v ?? 0;
     }
     return total;
   }
