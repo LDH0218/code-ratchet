@@ -193,36 +193,74 @@ function isIntentionalLazyImportCaller(rawText, stem) {
   return new RegExp(`\\b(?:dynamic|lazy)\\s*\\([\\s\\S]{0,160}\\bimport\\s*\\([^)]*\\b${stemEsc}\\b`).test(rawText);
 }
 
-function countCompanionExternalCallers(root, rel, ext, fns, corpusFiles, relPathFn, lexCache) {
-  const base = path.basename(rel);
-  const stem = base.slice(0, base.length - ext.length);
-  const symbolNames = (fns ?? []).map(f => f.name).filter(n => n.length >= 4);
-  const terms = [stem, ...symbolNames.slice(0, 24)].map(escapeRegExp);
-  const re = new RegExp(`\\b(?:${terms.join('|')})\\b`);
-  const callers = [];
-  let singleCallerFile = null;
-  let singleCallerCached = null;
+function readFileOrNull(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
 
-  for (const file of corpusFiles) {
+function buildCompanionTermIndex(cands) {
+  const termToCands = new Map();
+  for (let idx = 0; idx < cands.length; idx++) {
+    const cand = cands[idx];
+    const base = path.basename(cand.rel);
+    const stem = base.slice(0, base.length - cand.ext.length);
+    cand.stem = stem;
+    cand.callers = [];
+    cand.singleCallerFile = null;
+    cand.singleCallerCached = null;
+    const terms = [stem, ...cand.fns.map(f => f.name).filter(n => n.length >= 4).slice(0, 24)];
+    for (const term of terms) {
+      let set = termToCands.get(term);
+      if (!set) { set = new Set(); termToCands.set(term, set); }
+      set.add(idx);
+    }
+  }
+  return termToCands;
+}
+
+function buildTermRegexChunks(terms) {
+  const chunks = [];
+  for (let i = 0; i < terms.length; i += 80) {
+    const slice = terms.slice(i, i + 80).map(escapeRegExp);
+    chunks.push(new RegExp(`\\b(?:${slice.join('|')})\\b`, 'g'));
+  }
+  return chunks;
+}
+
+function indexCorpusGroupCallers(root, cands, corpus, relPathFn, lexCache) {
+  const termToCands = buildCompanionTermIndex(cands);
+  const regexChunks = buildTermRegexChunks([...termToCands.keys()]);
+  let remaining = cands.length;
+
+  for (const file of corpus) {
+    if (remaining === 0) break;
     const otherRel = relPathFn(root, file);
-    if (otherRel === rel) continue;
     const cached = lexCache?.get(otherRel);
-    const text = cached?.strippedText ?? cached?.content ?? fs.readFileSync(file, 'utf8');
-    if (re.test(text)) {
-      callers.push(otherRel);
-      if (callers.length === 1) {
-        singleCallerFile = file;
-        singleCallerCached = cached;
+    const text = cached?.strippedText ?? cached?.content ?? readFileOrNull(file);
+    if (text === null) continue;
+    const hitCands = new Set();
+    for (const re of regexChunks) {
+      re.lastIndex = 0;
+      for (const m of text.matchAll(re)) {
+        const owners = termToCands.get(m[0]);
+        if (owners) for (const idx of owners) hitCands.add(idx);
+      }
+    }
+    for (const idx of hitCands) {
+      const cand = cands[idx];
+      if (cand.rel === otherRel || cand.callers.length >= 2) continue;
+      cand.callers.push(otherRel);
+      if (cand.callers.length === 1) {
+        cand.singleCallerFile = file;
+        cand.singleCallerCached = cached;
       } else {
-        break;
+        remaining--;
       }
     }
   }
-  if (callers.length === 1 && JS_TS_EXT_SET.has(ext) && singleCallerFile) {
-    const rawText = singleCallerCached?.content ?? fs.readFileSync(singleCallerFile, 'utf8');
-    if (isIntentionalLazyImportCaller(rawText, stem)) return [];
-  }
-  return callers;
 }
 
 function isFragmentationExempt(rel, sizeExclude, extraExclude) {
@@ -270,8 +308,9 @@ function scanSignatureBloat(root, config, fragCfg, sizeFiles, options) {
     if (!fns?.length) continue;
     const ext = path.extname(rel);
     const cached = lexCache?.get(rel);
-    const content = cached?.content ?? fs.readFileSync(file, 'utf8');
-    const directives = cached?.directives ?? parseFileDirectives(content);
+    const content = cached?.content ?? readFileOrNull(file);
+    if (content === null) continue;
+    const directives = cached?.directives ?? parseFileDirectives(content, ext);
     if (directives.ignoreFile) continue;
     const strippedLines = cached?.strippedLines ?? stripCodeByLine(content, ext);
 
@@ -305,38 +344,42 @@ function scanCompanionSplits(root, config, fragCfg, sizeFiles, options) {
   for (const file of sizeFiles) {
     const rel = relPath(root, file);
     if (!COMPANION_SPLIT_RE.test(rel) || isFragmentationExempt(rel, sizeExclude, fragCfg.exclude)) continue;
+    const ext = path.extname(rel);
     const cached = lexCache?.get(rel);
-    const content = cached?.content ?? fs.readFileSync(file, 'utf8');
-    const directives = cached?.directives ?? parseFileDirectives(content);
+    const content = cached?.content ?? readFileOrNull(file);
+    if (content === null) continue;
+    const directives = cached?.directives ?? parseFileDirectives(content, ext);
     if (directives.ignoreFile || isLineIgnoredByDirective(directives, 1, 'fragmentation')) continue;
     const fns = fnsByFile?.[rel] ?? [];
     if (fns.length === 0) continue;
-    candidates.push({ rel, ext: path.extname(rel), fns, lines: content.split('\n').length });
+    candidates.push({ rel, ext, fns, lines: content.split('\n').length });
   }
   if (candidates.length === 0) return [];
 
-  const corpusByKey = new Map();
-  const smells = [];
+  const groupsByKey = new Map();
   for (const cand of candidates) {
     const exts = companionCorpusExtsFor(cand.ext);
     const cacheKey = exts.join(',');
-    let corpus = corpusByKey.get(cacheKey);
-    if (!corpus) {
-      corpus = walkSourceFiles(root, allRoots, exts, ignore, null);
-      corpusByKey.set(cacheKey, corpus);
-    }
-    const callers = countCompanionExternalCallers(root, cand.rel, cand.ext, cand.fns, corpus, relPath, lexCache);
-    if (callers.length === 1) {
-      const callerRel = callers[0];
+    let grp = groupsByKey.get(cacheKey);
+    if (!grp) { grp = { exts, cands: [] }; groupsByKey.set(cacheKey, grp); }
+    grp.cands.push(cand);
+  }
+
+  const smells = [];
+  for (const { exts, cands } of groupsByKey.values()) {
+    const corpus = walkSourceFiles(root, allRoots, exts, ignore, null);
+    indexCorpusGroupCallers(root, cands, corpus, relPath, lexCache);
+    for (const cand of cands) {
+      if (cand.callers.length !== 1) continue;
+      if (JS_TS_EXT_SET.has(cand.ext) && cand.singleCallerFile) {
+        const rawText = cand.singleCallerCached?.content ?? readFileOrNull(cand.singleCallerFile) ?? '';
+        if (isIntentionalLazyImportCaller(rawText, cand.stem)) continue;
+      }
+      const callerRel = cand.callers[0];
       const callerLines = getLineCount(root, callerRel, allLineCounts, lexCache);
       const callerCap = defaultCapForFile(callerRel, config.fileSize);
       if (callerLines + cand.lines > callerCap) continue;
-      smells.push({
-        file: cand.rel,
-        caller: callerRel,
-        fnCount: cand.fns.length,
-        lines: cand.lines,
-      });
+      smells.push({ file: cand.rel, caller: callerRel, fnCount: cand.fns.length, lines: cand.lines });
     }
   }
   return smells;
