@@ -4677,3 +4677,31 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     );
   });
 });
+
+test('Contract 30: fleet scorecard aggregates boy-scout:hardcoding catches under hardcoding rule group', () => {
+  const scorecard = buildFleetScorecard([
+    {
+      name: 'biz-a',
+      path: '/tmp/biz-a',
+      statsSummary: {
+        byRule: { hardcoding: 2, 'pre-edit:hardcoding': 3, 'boy-scout:hardcoding': 7 },
+        approvalsByRule: { hardcoding: 1 },
+        tightenedByRule: { hardcoding: 2 },
+      },
+      baselineCounts: { hardcoding: 4 },
+    },
+    {
+      name: 'biz-b',
+      path: '/tmp/biz-b',
+      statsSummary: {
+        byRule: { 'boy-scout:hardcoding': 5 },
+      },
+      baselineCounts: { hardcoding: 10 },
+    },
+  ]);
+  const hc = scorecard.rulesById.hardcoding;
+  assert.equal(hc.caught, 17);
+  assert.equal(hc.approvals, 1);
+  assert.equal(hc.baseline.current, 14);
+  assert.equal(hc.baseline.tightened, 2);
+});

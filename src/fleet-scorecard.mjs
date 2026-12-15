@@ -5,7 +5,7 @@ const SCORECARD_RULE_GROUPS = [
   {
     id: 'hardcoding',
     label: 'hardcoding',
-    byRuleKeys: ['hardcoding', 'pre-edit:hardcoding', 'hardcoding-spread'],
+    byRuleKeys: ['hardcoding', 'pre-edit:hardcoding', 'boy-scout:hardcoding', 'hardcoding-spread'],
     canonicalKeys: ['hardcoding', 'hardcoding-spread'],
   },
   { id: 'dead-exports', label: 'dead-exports', byRuleKeys: ['dead-exports', 'pre-edit:dead-exports', 'test-only-export'], canonicalKeys: ['dead-exports'] },
