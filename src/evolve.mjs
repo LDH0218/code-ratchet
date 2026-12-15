@@ -362,6 +362,42 @@ function freezeCleanFnMetrics(section, mapField, curMap, kind, dirtyFiles, chang
   if (mutated) section[mapField] = baseline;
 }
 
+function sccHasDirtyNode(nodes, dirtyFiles) {
+  if (!dirtyFiles || dirtyFiles.size === 0) return false;
+  for (const node of nodes) {
+    if (dirtyFiles.has(node)) return true;
+    for (const dirty of dirtyFiles) {
+      if (dirty.startsWith(`${node}/`) || (node === '.' && !dirty.includes('/'))) return true;
+    }
+  }
+  return false;
+}
+
+function seedGen23BoundarySccs(nextConfig, m, prevEngineGen, dirtyFiles, changes) {
+  if (prevEngineGen >= 23) return;
+  const b = nextConfig.boundaries;
+  if (!b || typeof b !== 'object' || b.mode === 'off') return;
+  const baseCycles = b.baseline?.cycles;
+  if (!Array.isArray(baseCycles) || baseCycles.length === 0) return;
+  if (Array.isArray(b.baseline?.sccs) && b.baseline.sccs.length > 0) return;
+  const cycleNodes = new Set();
+  for (const cyc of baseCycles) {
+    for (const node of String(cyc).split(' -> ')) cycleNodes.add(node);
+  }
+  const seeded = (m.boundarySccs ?? [])
+    .filter(s => s.size >= 3 && s.nodes.some(n => cycleNodes.has(n)) && !sccHasDirtyNode(s.nodes, dirtyFiles))
+    .map(s => ({ nodes: [...s.nodes].sort(), edges: s.internalEdges }))
+    .sort((a, b) => a.nodes[0].localeCompare(b.nodes[0]) || a.nodes.length - b.nodes.length);
+  if (seeded.length === 0) return;
+  b.baseline = { ...b.baseline, sccs: seeded };
+  for (const s of seeded) {
+    changes.push({
+      kind: 'boundariesScc', ruleId: 'boundaries', key: s.nodes[0],
+      from: null, to: `${s.nodes.length}n/${s.edges}e`,
+    });
+  }
+}
+
 function freezeGen20PolyglotBaseline(nextConfig, m, prevEngineGen, dirtyFiles, changes) {
   if (prevEngineGen < 20) {
     freezeCleanSymbolEntries(nextConfig.deadExports, m.currentDeadExports, 'deadExports', dirtyFiles, changes, GEN20_POLYGLOT_SYMBOL_EXTS);
@@ -402,7 +438,7 @@ function computeUpgradedConfig(root, config, options, deps) {
   const dirBudget = refreshDirectiveBudget
     ? measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], deps.relPath)
     : undefined;
-  const gitChanged = flags.prevEngineGen < 21 && typeof deps.listGitChangedRelFiles === 'function'
+  const gitChanged = flags.prevEngineGen < 23 && typeof deps.listGitChangedRelFiles === 'function'
     ? deps.listGitChangedRelFiles(root)
     : null;
   const freezeGen17Unmasked = flags.prevEngineGen < 17 && !gitChanged?.gitError;
@@ -441,6 +477,7 @@ function computeUpgradedConfig(root, config, options, deps) {
   );
   if (!gitChanged?.gitError) {
     freezeGen20PolyglotBaseline(nextConfig, m, flags.prevEngineGen, gen17DirtyFiles, changes);
+    seedGen23BoundarySccs(nextConfig, m, flags.prevEngineGen, gen17DirtyFiles, changes);
   }
 
   return { config: nextConfig, stackTags, addedRules, upgradedFields, changes };

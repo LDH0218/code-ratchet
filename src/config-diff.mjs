@@ -343,6 +343,43 @@ function diffBoundariesNoCycles(oldNc, newNc, relaxations) {
   diffBoolExemption(o.ignoreTypeImports, n.ignoreTypeImports, true, 'boundaries.noCycles.ignoreTypeImports', relaxations);
 }
 
+function diffBoundariesSccs(oldSccs, newSccs, relaxations) {
+  if (newSccs === undefined) return;
+  if (!Array.isArray(newSccs)) {
+    relaxations.push('invalid boundaries.baseline.sccs');
+    return;
+  }
+  if (newSccs.length === 0) return;
+  const oList = Array.isArray(oldSccs) ? oldSccs : [];
+  if (oList.length === 0) {
+    relaxations.push('adding boundaries.baseline.sccs');
+    return;
+  }
+  const oldEntries = oList
+    .filter(os => isPlainObject(os) && Array.isArray(os.nodes) && typeof os.edges === 'number')
+    .map(os => ({ os, nodeSet: new Set(os.nodes) }));
+  const validNew = [];
+  for (const ns of newSccs) {
+    if (!isPlainObject(ns) || !Array.isArray(ns.nodes) || ns.nodes.length < 3 || typeof ns.edges !== 'number') {
+      relaxations.push('invalid boundaries.baseline.sccs');
+      continue;
+    }
+    validNew.push(ns);
+    if (!oldEntries.some(({ nodeSet }) => ns.nodes.every(n => nodeSet.has(n)))) {
+      relaxations.push('expanding/adding boundaries.baseline.sccs');
+    }
+  }
+  for (const { os, nodeSet } of oldEntries) {
+    let edgeSum = 0;
+    for (const ns of validNew) {
+      if (ns.nodes.every(n => nodeSet.has(n))) edgeSum += ns.edges;
+    }
+    if (edgeSum > os.edges) {
+      relaxations.push(`raising boundaries.baseline.sccs edges (${os.edges} -> ${edgeSum})`);
+    }
+  }
+}
+
 function diffBoundariesSection(oldRaw, newRaw, relaxations) {
   const o = normalizeSection(oldRaw);
   const n = normalizeSection(newRaw);
@@ -378,6 +415,7 @@ function diffBoundariesSection(oldRaw, newRaw, relaxations) {
   diffEncapsulateList(o.encapsulate, n.encapsulate, relaxations);
   diffSymbolBaselineMap(o.baseline?.edges, n.baseline?.edges, 'boundaries.baseline.edges', relaxations);
   diffExemptSet(o.baseline?.cycles, n.baseline?.cycles, 'boundaries.baseline.cycles', relaxations);
+  diffBoundariesSccs(o.baseline?.sccs, n.baseline?.sccs, relaxations);
 }
 
 function diffLayoutRule(oldRule, newRule, relaxations) {

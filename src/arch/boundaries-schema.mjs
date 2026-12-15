@@ -102,6 +102,25 @@ function validateNoCycles(noCycles, label) {
   if (noCycles.exclude !== undefined) assertStringList(noCycles.exclude, `${label}.exclude`);
 }
 
+function validateBaselineSccs(sccs, label) {
+  if (!Array.isArray(sccs)) throw makeValidationError(`${label} must be an array`);
+  for (let i = 0; i < sccs.length; i++) {
+    const entry = sccs[i];
+    const sLabel = `${label}[${i}]`;
+    if (!isPlainObject(entry)) throw makeValidationError(`${sLabel} must be a plain object`);
+    assertStringList(entry.nodes, `${sLabel}.nodes`);
+    if (entry.nodes.length < 3) throw makeValidationError(`${sLabel}.nodes must contain at least 3 nodes`);
+    const seenNodes = new Set();
+    for (const node of entry.nodes) {
+      if (seenNodes.has(node)) throw makeValidationError(`${sLabel}.nodes contains duplicate node '${node}'`);
+      seenNodes.add(node);
+    }
+    if (!Number.isInteger(entry.edges) || entry.edges < entry.nodes.length) {
+      throw makeValidationError(`${sLabel}.edges must be an integer >= ${entry.nodes.length}`);
+    }
+  }
+}
+
 function validateBaseline(baseline, label) {
   if (!isPlainObject(baseline)) throw makeValidationError(`${label} must be a plain object`);
   if (baseline.edges !== undefined) {
@@ -109,6 +128,7 @@ function validateBaseline(baseline, label) {
     for (const [k, list] of Object.entries(baseline.edges)) assertStringList(list, `${label}.edges["${k}"]`);
   }
   if (baseline.cycles !== undefined) assertStringList(baseline.cycles, `${label}.cycles`);
+  if (baseline.sccs !== undefined) validateBaselineSccs(baseline.sccs, `${label}.sccs`);
 }
 
 export function validateBoundariesSection(boundaries, prefix = '.ratchet.json') {

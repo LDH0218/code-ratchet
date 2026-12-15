@@ -3,7 +3,7 @@ import path from 'node:path';
 import {
   analyzeRepoGraph, compileGlobBody, computeManifestFingerprint, edgeMatchesDenyTransitive,
   getGlobRegex, getRegex, IMPORT_EXTS, IMPORT_EXT_SET, inspectLineIgnoreTokens,
-  isAmbiguousBareRootPattern, matchesTargetPattern, matchRulesForFile,
+  isAmbiguousBareRootPattern, matchesTargetPattern, matchRulesForFile, nodeKeyForRel,
 } from './boundaries-graph.mjs';
 import { extractDirPrefixesFromPatterns, extractRepoPathRefs } from './path-refs.mjs';
 import { parseFileDirectives } from '../contracts.mjs';
@@ -170,7 +170,7 @@ function makeDisabledConfig() {
   return {
     enabled: false, mode: 'off', noCycles: { enabled: false, mode: 'off', ignoreTypeImports: true, exclude: [] },
     includeTests: false, ignoreTypeImports: false, exclude: [], aliases: {},
-    rules: [], encapsulate: [], baseline: { edges: {}, cycles: [] },
+    rules: [], encapsulate: [], baseline: { edges: {}, cycles: [], sccs: [] },
   };
 }
 
@@ -219,7 +219,12 @@ function normalizeBaseline(rawBaseline) {
   if (isPlainObject(rawBaseline?.edges)) {
     for (const [k, v] of Object.entries(rawBaseline.edges)) edges[k] = Array.isArray(v) ? [...v] : [];
   }
-  return { edges, cycles: Array.isArray(rawBaseline?.cycles) ? [...rawBaseline.cycles] : [] };
+  const sccs = Array.isArray(rawBaseline?.sccs)
+    ? rawBaseline.sccs
+        .filter(s => isPlainObject(s) && Array.isArray(s.nodes) && typeof s.edges === 'number')
+        .map(s => ({ nodes: [...s.nodes], edges: s.edges }))
+    : [];
+  return { edges, cycles: Array.isArray(rawBaseline?.cycles) ? [...rawBaseline.cycles] : [], sccs };
 }
 
 export function resolveBoundariesConfig(raw) {
@@ -363,7 +368,7 @@ function collectBoundaryConfigWarnings(root, bCfg) {
 export function measureBoundaries(root, config, options = {}) {
   const empty = {
     currentBoundaryEdges: {}, boundaryEdgeDetails: {},
-    currentBoundaryCycles: [], boundaryCycleDetails: [], boundaryConfigWarnings: [],
+    currentBoundaryCycles: [], boundaryCycleDetails: [], boundarySccs: [], boundaryConfigWarnings: [],
   };
   const bCfg = resolveBoundariesConfig(config?.boundaries);
   if (!bCfg.enabled) return empty;
@@ -395,7 +400,7 @@ export function measureBoundaries(root, config, options = {}) {
     .filter(r => r.mode === 'warn' && r.denyTransitive.length > 0 && Boolean(options.skipWarnings))
     .map(r => r.id);
 
-  let cycleRes = { currentBoundaryCycles: [], boundaryCycleDetails: [], cyclesSkipped: bCfg.noCycles.enabled };
+  let cycleRes = { currentBoundaryCycles: [], boundaryCycleDetails: [], boundarySccs: [], cyclesSkipped: bCfg.noCycles.enabled };
   if (runCycles || transitiveRules.length > 0) {
     const graphRes = analyzeRepoGraph(root, config, bCfg, resolver, {
       walkFn, relFn, readFileFn, scanExts, lexCache, extractedByRel,
@@ -405,6 +410,7 @@ export function measureBoundaries(root, config, options = {}) {
     cycleRes = {
       currentBoundaryCycles: graphRes.currentBoundaryCycles,
       boundaryCycleDetails: graphRes.boundaryCycleDetails,
+      boundarySccs: graphRes.boundarySccs ?? [],
       ...(graphRes.cyclesSkipped ? { cyclesSkipped: true } : {}),
     };
   }
@@ -413,15 +419,130 @@ export function measureBoundaries(root, config, options = {}) {
   return { ...finalizeEdgeMaps(edgeKeysByRule, detailsByRule), ...cycleRes, skippedTransitiveRuleIds, boundaryConfigWarnings };
 }
 
-function cycleTouchesScope(cycleKey, scopeSet) {
-  if (!scopeSet) return true;
-  const nodes = cycleKey.split(' -> ');
+function nodeTouchesScope(node, scopeSet) {
   for (const file of scopeSet) {
-    for (const node of nodes) {
-      if (file === node || file.startsWith(`${node}/`) || (node === '.' && !file.includes('/'))) return true;
+    if (file === node || nodeKeyForRel(file) === node || file.startsWith(`${node}/`) || (node === '.' && !file.includes('/'))) {
+      return true;
     }
   }
   return false;
+}
+
+function nodesTouchScope(nodes, scopeSet) {
+  if (!scopeSet) return true;
+  return nodes.some(node => nodeTouchesScope(node, scopeSet));
+}
+
+function cycleTouchesScope(cycleKey, scopeSet) {
+  return nodesTouchScope(cycleKey.split(' -> '), scopeSet);
+}
+
+function findSmallestCoveringBaseline(sccNodes, baselineEntries) {
+  let best = null;
+  for (const entry of baselineEntries) {
+    if (!sccNodes.every(n => entry.nodeSet.has(n))) continue;
+    if (!best || entry.b.nodes.length < best.b.nodes.length) best = entry;
+  }
+  return best;
+}
+
+function findBestOverlappingBaseline(sccNodes, baselineEntries) {
+  let best = null;
+  let bestOverlap = 0;
+  for (const entry of baselineEntries) {
+    let overlap = 0;
+    for (const n of sccNodes) if (entry.nodeSet.has(n)) overlap += 1;
+    if (overlap === 0) continue;
+    entry.expanded = true;
+    if (overlap > bestOverlap || (overlap === bestOverlap && best && entry.b.nodes.length < best.b.nodes.length)) {
+      best = entry;
+      bestOverlap = overlap;
+    }
+  }
+  return best;
+}
+
+function cycleBelongsToUnchangedScc(cycleKey, baselineEntries) {
+  if (baselineEntries.length === 0) return false;
+  const nodes = cycleKey.split(' -> ');
+  if (nodes.length > 1 && nodes[0] === nodes[nodes.length - 1]) nodes.pop();
+  return baselineEntries.some(e =>
+    !e.expanded && e.covered.length === 1 &&
+    e.nodeSum === e.b.nodes.length && e.edgeSum >= e.b.edges &&
+    nodes.every(n => e.nodeSet.has(n))
+  );
+}
+
+function findEscapedNodesFromAllowedCycles(c, allowedCycles) {
+  const sampled = c.sampledCycles ?? [];
+  if (sampled.length === 0 || !sampled.every(cyc => allowedCycles.has(cyc))) return [];
+  const sampledNodes = new Set();
+  for (const cyc of sampled) {
+    for (const node of cyc.split(' -> ')) sampledNodes.add(node);
+  }
+  return c.nodes.filter(n => !sampledNodes.has(n));
+}
+
+function evaluateCyclesAndSccs(m, bCfg, config, scopeSet, errors, tightenHints, warnings) {
+  const emitCycle = text => (bCfg.noCycles.mode === 'warn' ? warnings?.push(text) : errors.push(text));
+  const allowedCycles = new Set(bCfg.baseline.cycles ?? []);
+  const enforceSccEnvelope = config?.engineGen === undefined || config.engineGen >= 23;
+  const baselineEntries = (bCfg.baseline.sccs ?? []).map(b => ({
+    b, nodeSet: new Set(b.nodes), covered: [], nodeSum: 0, edgeSum: 0, expanded: false,
+  }));
+  const coveredCycles = new Set();
+
+  for (const c of m.boundarySccs ?? []) {
+    const cover = findSmallestCoveringBaseline(c.nodes, baselineEntries);
+    if (cover) {
+      cover.covered.push(c);
+      cover.nodeSum += c.size;
+      cover.edgeSum += c.internalEdges;
+      for (const cyc of c.sampledCycles ?? []) coveredCycles.add(cyc);
+      continue;
+    }
+    const overlap = findBestOverlappingBaseline(c.nodes, baselineEntries);
+    const addedNodes = c.size >= 3 && overlap
+      ? c.nodes.filter(n => !overlap.nodeSet.has(n))
+      : (c.size >= 3 && enforceSccEnvelope ? findEscapedNodesFromAllowedCycles(c, allowedCycles) : []);
+    if (addedNodes.length > 0) {
+      const addedPreview = addedNodes.slice(0, 4).join(', ');
+      emitCycle(
+        `[boundaries:cycle] SCC expanded (+${addedNodes.length} node(s): ${addedPreview}; ` +
+          `now ${c.size} nodes, ${c.internalEdges} edges; hub: ${c.hubs[0]?.node}) — decouple newly added node(s) from the cycle`
+      );
+    }
+  }
+
+  const currentCycles = m.currentBoundaryCycles ?? [];
+  const currentCycleSet = new Set(currentCycles);
+  for (const cycle of currentCycles) {
+    if (coveredCycles.has(cycle) || allowedCycles.has(cycle)) continue;
+    emitCycle(`[boundaries:cycle] ${cycle} — break circular dependency by extracting shared contract/interface or inverting dependency`);
+  }
+
+  for (const entry of baselineEntries) {
+    const { b, covered, nodeSum, edgeSum, expanded } = entry;
+    if (edgeSum > b.edges) {
+      emitCycle(
+        `[boundaries:cycle] SCC grew denser (${edgeSum} > baseline ${b.edges} internal edges within ${b.nodes.length}-node envelope) ` +
+          '— remove newly added intra-SCC dependency edge(s)'
+      );
+    } else if (
+      !expanded &&
+      nodesTouchScope(b.nodes, scopeSet) &&
+      (covered.length === 0 || nodeSum < b.nodes.length || edgeSum < b.edges ||
+        covered.some(c => c.size < 3) || covered.length > 1)
+    ) {
+      tightenHints.push(`boundaries:scc ${b.nodes.length}n/${b.edges}e shrank`);
+    }
+  }
+
+  for (const prevCycle of bCfg.baseline.cycles ?? []) {
+    if (!cycleTouchesScope(prevCycle, scopeSet) || currentCycleSet.has(prevCycle)) continue;
+    if (cycleBelongsToUnchangedScc(prevCycle, baselineEntries)) continue;
+    tightenHints.push(`boundaries:cycle ${prevCycle} cleaned`);
+  }
 }
 
 function formatEdgeViolation(ruleId, d, rule) {
@@ -467,20 +588,7 @@ export function evaluateBoundaries(m, config, scopeSet, errors, tightenHints, wa
   evaluateEdgeRules(m, bCfg, scopeSet, errors, tightenHints, warnings);
 
   if (!bCfg.noCycles.enabled || bCfg.noCycles.mode === 'off' || m.cyclesSkipped) return;
-  const allowedCycles = new Set(bCfg.baseline.cycles ?? []);
-  const currentCycles = m.currentBoundaryCycles ?? [];
-  const currentCycleSet = new Set(currentCycles);
-  for (const cycle of currentCycles) {
-    if (allowedCycles.has(cycle)) continue;
-    const text = `[boundaries:cycle] ${cycle} — break circular dependency by extracting shared contract/interface or inverting dependency`;
-    if (bCfg.noCycles.mode === 'warn') warnings?.push(text);
-    else errors.push(text);
-  }
-  for (const prevCycle of bCfg.baseline.cycles ?? []) {
-    if (cycleTouchesScope(prevCycle, scopeSet) && !currentCycleSet.has(prevCycle)) {
-      tightenHints.push(`boundaries:cycle ${prevCycle} cleaned`);
-    }
-  }
+  evaluateCyclesAndSccs(m, bCfg, config, scopeSet, errors, tightenHints, warnings);
 }
 
 function collectOldViolationKeys(oldContent, rel, ext, resolver, matchedRules, getOldCtx) {

@@ -46,7 +46,7 @@ export {
   resolveContainedPath, walkSourceFiles, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 22;
+export const CURRENT_ENGINE_GEN = 23;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 
@@ -336,6 +336,15 @@ function applyInitialBaselines(config, m) {
   config.fileSize.maxLines = m.currentMaxLines;
   config.functionSize.maxLines = m.currentMaxFnLines;
   if (config.complexity) config.complexity.maxScores = m.currentMaxComplexity;
+  const initialBoundarySccs = (m.boundarySccs ?? [])
+    .filter(s => s.size >= 3)
+    .map(s => ({ nodes: [...s.nodes].sort(), edges: s.internalEdges }))
+    .sort((a, b) => a.nodes[0].localeCompare(b.nodes[0]) || a.nodes.length - b.nodes.length);
+  const boundariesBaseline = {
+    edges: m.currentBoundaryEdges,
+    cycles: m.currentBoundaryCycles,
+    ...(initialBoundarySccs.length > 0 ? { sccs: initialBoundarySccs } : {}),
+  };
   const baselineEntries = [
     ['deadExports', m.currentDeadExports],
     ['thinShim', m.currentThinShims],
@@ -347,7 +356,7 @@ function applyInitialBaselines(config, m) {
     ['syncIo', m.currentSyncIo],
     ['noUndef', m.currentNoUndef],
     ['docSync', { paths: m.currentDocPaths, scripts: m.currentDocScripts, handoff: m.currentDocHandoffs }],
-    ['boundaries', { edges: m.currentBoundaryEdges, cycles: m.currentBoundaryCycles }],
+    ['boundaries', boundariesBaseline],
     ['layout', m.currentLayout],
   ];
   for (const [key, baseline] of baselineEntries) {

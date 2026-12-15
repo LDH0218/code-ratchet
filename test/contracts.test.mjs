@@ -1309,7 +1309,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
       }, null, 2)
     );
     const up22 = evolveRepoConfig(repo);
-    assert.equal(up22.engineGen, 22);
+    assert.equal(up22.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up22.fileSize.defaultMaxLines, 1000);
     assert.equal(up22.fileSize.tierMaxLines['.ts'], 1000);
     assert.equal(up22.fileSize.tierMaxLines['.tsx'], 1000);

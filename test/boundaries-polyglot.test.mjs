@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  approveConfig, initConfig, parseRatchetConfig, reconcileBudgets, runCheck, tightenConfig,
+  CURRENT_ENGINE_GEN, approveConfig, initConfig, maybeAutoEvolveRepo, maybeAutoTightenAfterPass,
+  parseRatchetConfig, reconcileBudgets, runCheck, tightenConfig,
 } from '../src/core.mjs';
+import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
@@ -639,5 +641,283 @@ test('Contract 36: Polyglot deadExports & thinShim Conservative Matrix', () => {
     const gen20 = runCheck(repo, { readOnly: true });
     assert.equal(gen20.ok, false, 'gen-20 scan must catch polyglot dead exports');
     assertErrors(gen20.errors, [/legacy_rs_dead/, /legacy_py_dead/], [], 'gen-20 polyglot gate');
+  });
+});
+
+test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-Tamper, Gen 23 & re: raw)', async () => {
+  // 1. Pure SCC primitive (findTarjanSccs + summarizeTarjanSccs)
+  const { findTarjanSccs, summarizeTarjanSccs } = await import('../src/arch/scc.mjs');
+  const adj = new Map([
+    ['b/x.ts', ['b/y.ts', 'b/x.ts']],
+    ['b/y.ts', ['b/x.ts']],
+    ['a/1.ts', ['a/2.ts', 'a/3.ts']],
+    ['a/2.ts', ['a/3.ts', 'a/1.ts']],
+    ['a/3.ts', ['a/1.ts']],
+    ['solo.ts', ['a/1.ts']],
+  ]);
+  assert.deepEqual(findTarjanSccs(adj), [
+    ['a/1.ts', 'a/2.ts', 'a/3.ts'],
+    ['b/x.ts', 'b/y.ts'],
+  ]);
+  const summaries = summarizeTarjanSccs(adj, {
+    folderForNode: n => (n.includes('/') ? n.split('/')[0] : '.'),
+    maxHubs: 2,
+  });
+  assert.equal(summaries.length, 2);
+  assert.equal(summaries[0].size, 3);
+  assert.equal(summaries[0].internalEdges, 5);
+  assert.deepEqual(summaries[0].folders, ['a']);
+  assert.deepEqual(summaries[0].hubs, [
+    { node: 'a/1.ts', inDeg: 2, outDeg: 2 },
+    { node: 'a/3.ts', inDeg: 2, outDeg: 1 },
+  ]);
+  assert.equal(summaries[1].size, 2);
+  assert.equal(summaries[1].internalEdges, 2);
+
+  // 2. Crash-Early schema validation for boundaries.baseline.sccs
+  const badSccs = [
+    ['non-array sccs', { sccs: {} }],
+    ['non-object entry', { sccs: ['bad'] }],
+    ['fewer than 3 nodes', { sccs: [{ nodes: ['src/a.ts', 'src/b.ts'], edges: 2 }] }],
+    ['duplicate nodes', { sccs: [{ nodes: ['src/a.ts', 'src/b.ts', 'src/a.ts'], edges: 3 }] }],
+    ['empty node string', { sccs: [{ nodes: ['src/a.ts', '', 'src/c.ts'], edges: 3 }] }],
+    ['non-string node', { sccs: [{ nodes: ['src/a.ts', 42, 'src/c.ts'], edges: 3 }] }],
+    ['edges < nodes.length', { sccs: [{ nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 2 }] }],
+    ['non-integer edges', { sccs: [{ nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 3.5 }] }],
+    ['string edges', { sccs: [{ nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: '3' }] }],
+  ];
+  for (const [name, baseline] of badSccs) {
+    assert.throws(
+      () => parseRatchetConfig({ version: 1, boundaries: { mode: 'error', noCycles: true, baseline } }, name),
+      err => err?.code === 'VALIDATION_ERROR',
+      name
+    );
+  }
+  assert.ok(parseRatchetConfig({
+    version: 1,
+    boundaries: {
+      mode: 'error', noCycles: true,
+      baseline: { edges: {}, cycles: [], sccs: [{ nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 3 }] },
+    },
+  }));
+
+  // 3. Hydra-proof 10-node SCC (> MAX_CYCLES_PER_SCC=8, truncated: true): shrink, auto-tighten, split & regression blocks
+  const makeBiRing = (count, links) => {
+    const outMap = new Map(Array.from({ length: count }, (_, i) => [i, new Set()]));
+    for (const [u, v] of links) outMap.get(u).add(v);
+    const files = {};
+    for (let i = 0; i < count; i++) {
+      const name = `n${String(i).padStart(2, '0')}`;
+      const imps = [...outMap.get(i)].sort((a, b) => a - b).map(t => {
+        const tn = `n${String(t).padStart(2, '0')}`;
+        return `import { ${tn} } from './${tn}';`;
+      });
+      const refs = [...outMap.get(i)].sort((a, b) => a - b).map(t => `n${String(t).padStart(2, '0')}`);
+      files[`src/${name}.ts`] = `${imps.join('\n')}${imps.length ? '\n' : ''}export const ${name} = [${refs.join(', ')}].length;\n`;
+    }
+    return files;
+  };
+
+  withTempDir(repo => {
+    // 10-node bidirectional ring -> 20 directed edges, 10 edge-disjoint 2-cycles (>8 -> truncated: true)
+    const ring10 = [];
+    for (let i = 0; i < 10; i++) {
+      ring10.push([i, (i + 1) % 10], [(i + 1) % 10, i]);
+    }
+    writeFiles(repo, makeBiRing(10, ring10));
+    writeConfig(repo, makeBoundaryConfig(
+      { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+      { extensions: ['.ts'] }
+    ));
+
+    const initial = runCheck(repo, { includeMeasurement: true });
+    assert.equal(initial.ok, false);
+    assert.equal(initial.measurement.boundarySccs.length, 1);
+    assert.equal(initial.measurement.boundarySccs[0].size, 10);
+    assert.equal(initial.measurement.boundarySccs[0].internalEdges, 20);
+    assert.equal(initial.measurement.boundarySccs[0].truncated, true);
+    assert.equal(initial.measurement.boundaryCycleDetails[0].sccSize, 10);
+    assert.equal(initial.measurement.boundaryCycleDetails[0].sccTruncated, true);
+    assert.ok(initial.measurement.boundaryCycleDetails[0].sccHub);
+
+    const approved = approveConfig(repo);
+    assert.equal(approved.config.boundaries.baseline.sccs.length, 1);
+    assert.equal(approved.config.boundaries.baseline.sccs[0].nodes.length, 10);
+    assert.equal(approved.config.boundaries.baseline.sccs[0].edges, 20);
+    assert.equal(approved.config.boundaries.baseline.cycles.includes('src/n08.ts -> src/n09.ts -> src/n08.ts'), false);
+    assert.equal(runCheck(repo).ok, true, 'approved 10-node SCC must pass');
+
+    // Decouple n00 & n01 -> leaves 8-node SCC (n02..n09, 14 edges) and UNMASKS hidden cycle n08 <-> n09!
+    const shrunk8 = [];
+    for (let i = 2; i < 9; i++) shrunk8.push([i, i + 1], [i + 1, i]);
+    writeFiles(repo, makeBiRing(10, shrunk8));
+
+    const afterShrink = runCheck(repo, { includeMeasurement: true });
+    assert.equal(afterShrink.ok, true, `shrinking SCC must not trigger Hydra false error, got:\n${afterShrink.errors.join('\n')}`);
+    assert.ok(afterShrink.measurement.currentBoundaryCycles.includes('src/n08.ts -> src/n09.ts -> src/n08.ts'));
+    assert.ok(afterShrink.tightenHints.some(h => h.includes('boundaries:scc 10n/20e shrank')));
+
+    const autoChanges = [];
+    const tightenedCount = maybeAutoTightenAfterPass(repo, afterShrink, { autoTighten: true }, autoChanges);
+    assert.ok(tightenedCount > 0, 'auto-tighten must tighten shrunk SCC immediately');
+    assert.ok(autoChanges.some(c => c.kind === 'boundariesScc'));
+    const cfgAfterShrink = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(cfgAfterShrink.boundaries.baseline.sccs.length, 1);
+    assert.equal(cfgAfterShrink.boundaries.baseline.sccs[0].nodes.length, 8);
+    assert.equal(cfgAfterShrink.boundaries.baseline.sccs[0].edges, 14);
+    assert.ok(cfgAfterShrink.boundaries.baseline.cycles.includes('src/n08.ts -> src/n09.ts -> src/n08.ts'));
+
+    // Split n02..n09 by cutting n05 <-> n06 -> two 4-node SCCs (6 edges each, 12 <= 14)
+    const split4x2 = shrunk8.filter(([u, v]) => !((u === 5 && v === 6) || (u === 6 && v === 5)));
+    writeFiles(repo, makeBiRing(10, split4x2));
+    const afterSplit = runCheck(repo);
+    assert.equal(afterSplit.ok, true, `splitting SCC must pass, got:\n${afterSplit.errors.join('\n')}`);
+    assert.ok(afterSplit.tightenHints.some(h => h.includes('boundaries:scc 8n/14e shrank')));
+    const tightenedSplit = tightenConfig(repo);
+    assert.equal(tightenedSplit.config.boundaries.baseline.sccs.length, 2);
+    assert.deepEqual(tightenedSplit.config.boundaries.baseline.sccs.map(s => [s.nodes.length, s.edges]), [[4, 6], [4, 6]]);
+
+    // Regression A: re-adding freed node n01 into first SCC MUST FAIL
+    writeFiles(repo, makeBiRing(10, [...split4x2, [1, 2], [2, 1]]));
+    const regExpand = runCheck(repo);
+    assert.equal(regExpand.ok, false, 're-adding freed node to SCC must fail');
+    assertErrors(regExpand.errors, [/\[boundaries:cycle\] SCC expanded \(\+1 node\(s\): src\/n01\.ts/], [], 're-add node');
+
+    // Regression B: adding intra-SCC edge n02 -> n04 (7 > 6 internal edges) MUST FAIL
+    writeFiles(repo, makeBiRing(10, [...split4x2, [2, 4]]));
+    const regDense = runCheck(repo);
+    assert.equal(regDense.ok, false, 'adding intra-SCC edge must fail');
+    assertErrors(regDense.errors, [/\[boundaries:cycle\] SCC grew denser \(7 > baseline 6 internal edges/], [], 'denser SCC');
+
+    // Regression C: merging two split SCCs back together (n05 <-> n06) MUST FAIL
+    writeFiles(repo, makeBiRing(10, shrunk8));
+    const regMerge = runCheck(repo);
+    assert.equal(regMerge.ok, false, 'merging two split SCCs must fail');
+    assertErrors(regMerge.errors, [/\[boundaries:cycle\] SCC expanded/], [], 'merge split SCCs');
+  });
+
+  // 4. Shrinking a 3-node SCC to a 2-node cycle drops baseline.sccs cleanly while preserving 2-node cycle
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'src/a.ts': "import { b } from './b';\nexport const a = b + 1;\n",
+      'src/b.ts': "import { a } from './a';\nimport { c } from './c';\nexport const b = a + c;\n",
+      'src/c.ts': "import { a } from './a';\nexport const c = a + 1;\n",
+    });
+    writeConfig(repo, makeBoundaryConfig(
+      { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+      { extensions: ['.ts'] }
+    ));
+    const approved = approveConfig(repo);
+    assert.equal(approved.config.boundaries.baseline.sccs.length, 1);
+
+    writeFiles(repo, {
+      'src/b.ts': "import { a } from './a';\nexport const b = a + 1;\n",
+      'src/c.ts': 'export const c = 1;\n',
+    });
+    const shrunkRes = runCheck(repo);
+    assert.equal(shrunkRes.ok, true, `3-node -> 2-node shrink must pass, got:\n${shrunkRes.errors.join('\n')}`);
+    assert.ok(shrunkRes.tightenHints.some(h => h.includes('boundaries:scc 3n/4e shrank')));
+
+    const tightened = tightenConfig(repo);
+    assert.equal(tightened.config.boundaries.baseline.sccs, undefined, 'empty sccs must be omitted from baseline');
+    assert.deepEqual(tightened.config.boundaries.baseline.cycles, ['src/a.ts -> src/b.ts -> src/a.ts']);
+    assert.equal(runCheck(repo).ok, true, '2-node cycle remains allowed after dropping baseline.sccs');
+
+    writeFiles(repo, {
+      'src/b.ts': "import { a } from './a';\nimport { c } from './c';\nexport const b = a + c;\n",
+      'src/c.ts': "import { a } from './a';\nexport const c = a + 1;\n",
+    });
+    assert.equal(runCheck(repo).ok, false, 're-adding 3rd node after dropping baseline.sccs must fail');
+  });
+
+  // 5. classifyRatchetConfigEdit anti-tamper for boundaries.baseline.sccs
+  const mkCfgStr = sccs => JSON.stringify({
+    version: 1,
+    boundaries: {
+      mode: 'error', noCycles: true,
+      baseline: { edges: {}, cycles: [], ...(sccs !== undefined ? { sccs } : {}) },
+    },
+  });
+  const baseSix = [{ nodes: ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts', 'f.ts'], edges: 10 }];
+  const diffCases = [
+    ['shrink nodes and edges allowed', baseSix, [{ nodes: ['a.ts', 'b.ts', 'c.ts'], edges: 4 }], true],
+    ['split within edge budget allowed', baseSix, [
+      { nodes: ['a.ts', 'b.ts', 'c.ts'], edges: 5 },
+      { nodes: ['d.ts', 'e.ts', 'f.ts'], edges: 5 },
+    ], true],
+    ['removing sccs allowed', baseSix, undefined, true],
+    ['adding sccs when absent blocked', undefined, [{ nodes: ['a.ts', 'b.ts', 'c.ts'], edges: 3 }], false],
+    ['widening nodes blocked', baseSix, [{ nodes: ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts', 'f.ts', 'g.ts'], edges: 10 }], false],
+    ['raising edges blocked', baseSix, [{ nodes: ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts', 'f.ts'], edges: 11 }], false],
+    ['split exceeding edge sum blocked', baseSix, [
+      { nodes: ['a.ts', 'b.ts', 'c.ts'], edges: 6 },
+      { nodes: ['d.ts', 'e.ts', 'f.ts'], edges: 5 },
+    ], false],
+    ['merging split sccs blocked', [
+      { nodes: ['a.ts', 'b.ts', 'c.ts'], edges: 4 },
+      { nodes: ['d.ts', 'e.ts', 'f.ts'], edges: 4 },
+    ], [{ nodes: ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts', 'f.ts'], edges: 8 }], false],
+  ];
+  for (const [name, oldSccs, newSccs, expectAllow] of diffCases) {
+    const res = classifyRatchetConfigEdit(mkCfgStr(oldSccs), mkCfgStr(newSccs));
+    assert.equal(res.allow, expectAllow, `${name}: expected allow=${expectAllow}, relaxations=${JSON.stringify(res.relaxations)}`);
+  }
+
+  // 6. engineGen 22 -> 23 auto-upgrade seeds baseline.sccs for clean 3+ node SCCs only (skips dirty SCCs)
+  withTempDir(repo => {
+    initGitRepo(repo);
+    writeFiles(repo, {
+      'src/a.ts': "import { b } from './b';\nexport const a = b;\n",
+      'src/b.ts': "import { c } from './c';\nexport const b = c;\n",
+      'src/c.ts': "import { a } from './a';\nexport const c = a;\n",
+      'src/x.ts': "import { y } from './y';\nexport const x = y;\n",
+      'src/y.ts': "import { z } from './z';\nexport const y = z;\n",
+      'src/z.ts': "import { x } from './x';\nexport const z = x;\n",
+    });
+    writeConfig(repo, makeBoundaryConfig({
+      mode: 'error', noCycles: true, rules: [],
+      baseline: {
+        edges: {},
+        cycles: ['src/a.ts -> src/b.ts -> src/c.ts -> src/a.ts', 'src/x.ts -> src/y.ts -> src/z.ts -> src/x.ts'],
+      },
+    }, { engineGen: 22, extensions: ['.ts'] }));
+    commitAll(repo);
+
+    // Dirty one node in the x/y/z SCC so only clean a/b/c SCC should be seeded
+    writeFiles(repo, { 'src/x.ts': "import { y } from './y';\nexport const x = y + 1;\n" });
+    const evolved = maybeAutoEvolveRepo(repo);
+    assert.equal(evolved.autoUpgraded, true);
+    const upCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(upCfg.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(CURRENT_ENGINE_GEN, 23);
+    assert.deepEqual(upCfg.boundaries.baseline.sccs, [
+      { nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 3 },
+    ]);
+  });
+
+  // 7. re: boundary pattern matches both edge.target AND edge.raw (direct + transitive)
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@secret/*': ['src/secret/*'] } } }),
+      'src/secret/vault.ts': 'export const vault = 1;\n',
+      'src/mid/bridge.ts': "import { vault } from '@secret/vault';\nexport const bridge = vault;\n",
+      'src/core/direct.ts': "import { vault } from '@secret/vault';\nexport const direct = vault;\n",
+      'src/core/via.ts': "import { bridge } from '../mid/bridge';\nexport const via = bridge;\n",
+    });
+    writeConfig(repo, makeBoundaryConfig({
+      mode: 'error', noCycles: false,
+      rules: [
+        { id: 're-raw', from: 'src/core/direct.ts', deny: ['re:^@secret/'] },
+        { id: 're-target', from: 'src/core/direct.ts', deny: ['re:^src/secret/'] },
+        { id: 're-trans-raw', from: 'src/core/via.ts', denyTransitive: ['re:^@secret/'] },
+      ],
+    }, { extensions: ['.ts'] }));
+    const res = runCheck(repo);
+    assert.equal(res.ok, false);
+    assertErrors(res.errors, [
+      /\[boundaries:re-raw\] src\/core\/direct\.ts:1 -> src\/secret\/vault\.ts/,
+      /\[boundaries:re-target\] src\/core\/direct\.ts:1 -> src\/secret\/vault\.ts/,
+      /\[boundaries:re-trans-raw\] src\/core\/via\.ts:1 -> src\/mid\/bridge\.ts -> src\/secret\/vault\.ts \(transitive\)/,
+    ], [], 're: raw + target matching');
   });
 });

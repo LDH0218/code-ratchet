@@ -5,9 +5,10 @@ import { extractFileImports, isKnownCCppStdlib, isKnownGoStdlib, normalizeNodeBu
 import { scanFileLex } from '../lexer.mjs';
 import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { resolveGitDir } from '../repo-walk.mjs';
+import { summarizeTarjanSccs } from './scc.mjs';
 
 const CACHE_FILENAME = 'code-ratchet.imports.cache.json';
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 const MAX_CACHE_ENTRIES = 10000;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SCC_BFS_STARTS = 200;
@@ -33,7 +34,7 @@ const regexCache = new Map();
 const globRegexCache = new Map();
 
 const escapeRegex = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const nodeKeyForRel = rel => (rel.endsWith('.go') ? path.posix.dirname(rel) : rel);
+export const nodeKeyForRel = rel => (rel.endsWith('.go') ? path.posix.dirname(rel) : rel);
 
 function getCached(map, key, factory) {
   let val = map.get(key);
@@ -170,7 +171,8 @@ function matchesExternalPattern(pat, edge) {
 
 export function matchesTargetPattern(rawPat, captures, edge) {
   if (rawPat.startsWith('re:')) {
-    return getRegex(substituteCaptures(rawPat.slice(3), captures, true)).test(edge.target);
+    const re = getRegex(substituteCaptures(rawPat.slice(3), captures, true));
+    return re.test(edge.target) || (Boolean(edge.raw) && edge.raw !== edge.target && re.test(edge.raw));
   }
   if (rawPat.startsWith('ext:')) {
     return matchesExternalPattern(substituteCaptures(rawPat.slice(4), captures, false), edge);
@@ -275,8 +277,11 @@ function toCompactGraphEntry(mtimeMs, size, edges, directives, commentLines) {
   for (const edge of edges) {
     if (edge.importKind === 'mod') continue;
     const isType = edge.importKind === 'type' ? 1 : 0;
-    if (edge.kind === 'internal') int.push([edge.target, isType, edge.line]);
-    else if (edge.kind === 'stdlib' || edge.kind === 'external') ext.push([edge.target, isType, edge.raw, edge.line]);
+    if (edge.kind === 'internal') {
+      int.push(edge.raw && edge.raw !== edge.target ? [edge.target, isType, edge.line, edge.raw] : [edge.target, isType, edge.line]);
+    } else if (edge.kind === 'stdlib' || edge.kind === 'external') {
+      ext.push([edge.target, isType, edge.raw, edge.line]);
+    }
   }
   const ign = buildEdgeIgnoreMap(edges, directives, commentLines);
   return ign ? { mtimeMs, size, ignoreFile: false, int, ext, ign } : { mtimeMs, size, ignoreFile: false, int, ext };
@@ -317,53 +322,6 @@ function loadFileGraphEntry(file, rel, ext, state) {
   state.nextDiskFiles[rel] = entry;
   state.cacheDirty = true;
   return entry;
-}
-
-function popTarjanComponent(sccStack, onStack, root) {
-  const comp = [];
-  while (sccStack.length > 0) {
-    const n = sccStack.pop();
-    onStack.delete(n);
-    comp.push(n);
-    if (n === root) break;
-  }
-  return comp;
-}
-
-function findTarjanSccs(adj) {
-  const nodes = [...adj.keys()].sort();
-  let nextIndex = 0;
-  const indices = new Map();
-  const lowlink = new Map();
-  const onStack = new Set();
-  const sccStack = [];
-  const sccs = [];
-  const pushNode = v => { indices.set(v, nextIndex); lowlink.set(v, nextIndex++); sccStack.push(v); onStack.add(v); };
-
-  for (const start of nodes) {
-    if (indices.has(start)) continue;
-    pushNode(start);
-    const callStack = [{ v: start, neighbors: adj.get(start) ?? [], i: 0 }];
-    while (callStack.length > 0) {
-      const frame = callStack[callStack.length - 1];
-      if (frame.i < frame.neighbors.length) {
-        const w = frame.neighbors[frame.i++];
-        if (!indices.has(w)) { pushNode(w); callStack.push({ v: w, neighbors: adj.get(w) ?? [], i: 0 }); }
-        else if (onStack.has(w)) lowlink.set(frame.v, Math.min(lowlink.get(frame.v), indices.get(w)));
-        continue;
-      }
-      callStack.pop();
-      if (lowlink.get(frame.v) === indices.get(frame.v)) {
-        const comp = popTarjanComponent(sccStack, onStack, frame.v);
-        if (comp.length >= 2) sccs.push(comp.sort());
-      }
-      if (callStack.length > 0) {
-        const p = callStack[callStack.length - 1];
-        lowlink.set(p.v, Math.min(lowlink.get(p.v), lowlink.get(frame.v)));
-      }
-    }
-  }
-  return sccs;
 }
 
 function reconstructRotatedCycle(start, endNode, parent) {
@@ -423,7 +381,8 @@ function extractCyclesFromScc(comp, adj) {
       localAdj.set(u, (localAdj.get(u) ?? []).filter(w => w !== v));
     }
   }
-  return found;
+  const truncated = found.length === MAX_CYCLES_PER_SCC && extractCanonicalCycle(comp, localAdj) !== null;
+  return { cycles: found, truncated };
 }
 
 function computeRepoCycles(entriesByRel, bCfg) {
@@ -443,16 +402,33 @@ function computeRepoCycles(entriesByRel, bCfg) {
     adj.set(u, [...targets].filter(v => v !== u && rawEdgesByNode.has(v)).sort());
   }
   const detailsByKey = new Map();
-  for (const comp of findTarjanSccs(adj)) {
-    for (const cycle of extractCyclesFromScc(comp, adj)) {
-      if (!detailsByKey.has(cycle.key)) detailsByKey.set(cycle.key, cycle);
+  const boundarySccs = [];
+  const rawSccs = summarizeTarjanSccs(adj);
+  for (let sccIndex = 0; sccIndex < rawSccs.length; sccIndex++) {
+    const summary = rawSccs[sccIndex];
+    const { cycles, truncated } = extractCyclesFromScc(summary.nodes, adj);
+    const scc = { ...summary, sampledCycles: cycles.map(c => c.key), truncated: Boolean(truncated) };
+    boundarySccs.push(scc);
+    const sccHub = scc.hubs[0]?.node ?? null;
+    for (const cycle of cycles) {
+      if (!detailsByKey.has(cycle.key)) {
+        detailsByKey.set(cycle.key, {
+          ...cycle, sccIndex, sccSize: scc.size, sccHub, sccTruncated: scc.truncated,
+        });
+      }
     }
   }
   const currentBoundaryCycles = [...detailsByKey.keys()].sort();
-  return { currentBoundaryCycles, boundaryCycleDetails: currentBoundaryCycles.map(k => detailsByKey.get(k)) };
+  return {
+    currentBoundaryCycles,
+    boundaryCycleDetails: currentBoundaryCycles.map(k => detailsByKey.get(k)),
+    boundarySccs,
+  };
 }
 
-const toIntEdge = t => ({ kind: 'internal', target: t[0], raw: t[0], importKind: t[1] ? 'type' : 'value', line: t[2] ?? 1 });
+const toIntEdge = t => ({
+  kind: 'internal', target: t[0], raw: t[3] ?? t[0], importKind: t[1] ? 'type' : 'value', line: t[2] ?? 1,
+});
 const toExtEdge = t => ({ kind: 'external', target: t[0], raw: t[2] ?? t[0], importKind: t[1] ? 'type' : 'value', line: t[3] ?? 1 });
 
 function indexFileForReverseTaint(rel, entry, rule, revAdj, tainted) {
@@ -601,7 +577,7 @@ export function analyzeRepoGraph(root, config, bCfg, resolver, options) {
 
   const cycleRes = runCycles
     ? computeRepoCycles(entriesByRel, bCfg)
-    : { currentBoundaryCycles: [], boundaryCycleDetails: [], cyclesSkipped: bCfg.noCycles.enabled };
+    : { currentBoundaryCycles: [], boundaryCycleDetails: [], boundarySccs: [], cyclesSkipped: bCfg.noCycles.enabled };
   const transitiveHits = transitiveRules?.length > 0 ? collectTransitiveViolations(entriesByRel, transitiveRules) : [];
   return { ...cycleRes, transitiveHits };
 }

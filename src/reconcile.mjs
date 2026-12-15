@@ -253,6 +253,98 @@ function reconcileDocSyncBaseline(next, measurement, policy, changes) {
   next.docSync = { ...curCfg, baseline: { paths: nextPaths, scripts: nextScripts, handoff: nextHandoff } };
 }
 
+const sortBaselineSccs = list =>
+  list.sort((a, b) => a.nodes[0].localeCompare(b.nodes[0]) || a.nodes.length - b.nodes.length);
+
+const toBaselineSccs = sccs => sortBaselineSccs(
+  (sccs ?? [])
+    .filter(s => s.size >= 3)
+    .map(s => ({ nodes: [...s.nodes].sort(), edges: s.internalEdges }))
+);
+
+function tightenBaselineSccs(prevSccs, liveSccs) {
+  const entries = prevSccs.map(b => ({ b, nodeSet: new Set(b.nodes), covered: [], expanded: false }));
+  for (const c of liveSccs ?? []) {
+    let bestCover = null;
+    for (const entry of entries) {
+      if (!c.nodes.every(n => entry.nodeSet.has(n))) continue;
+      if (!bestCover || entry.b.nodes.length < bestCover.b.nodes.length) bestCover = entry;
+    }
+    if (bestCover) {
+      bestCover.covered.push(c);
+      continue;
+    }
+    for (const entry of entries) {
+      if (c.nodes.some(n => entry.nodeSet.has(n))) entry.expanded = true;
+    }
+  }
+  const nextSccs = [];
+  const coveredRefreshedCycles = [];
+  for (const { b, covered, expanded } of entries) {
+    const edgeSum = covered.reduce((acc, c) => acc + c.internalEdges, 0);
+    if (!expanded && edgeSum <= b.edges) {
+      for (const c of covered) {
+        if (c.size >= 3) nextSccs.push({ nodes: [...c.nodes].sort(), edges: c.internalEdges });
+        for (const cyc of c.sampledCycles ?? []) coveredRefreshedCycles.push(cyc);
+      }
+    } else {
+      nextSccs.push({ nodes: [...b.nodes].sort(), edges: b.edges });
+    }
+  }
+  return { nextSccs: sortBaselineSccs(nextSccs), coveredRefreshedCycles };
+}
+
+function recordSccChanges(prevSccs, nextSccs, changes) {
+  const sig = s => `${s.nodes.join('\0')}#${s.edges}`;
+  const prevNorm = sortBaselineSccs(prevSccs.map(s => ({ nodes: [...s.nodes].sort(), edges: s.edges })));
+  const prevBySig = new Map();
+  for (const ps of prevNorm) {
+    const k = sig(ps);
+    prevBySig.set(k, (prevBySig.get(k) ?? 0) + 1);
+  }
+  const nextRem = [];
+  for (const ns of nextSccs) {
+    const k = sig(ns);
+    const count = prevBySig.get(k) ?? 0;
+    if (count > 0) prevBySig.set(k, count - 1);
+    else nextRem.push(ns);
+  }
+  const prevRem = [];
+  for (const ps of prevNorm) {
+    const k = sig(ps);
+    const count = prevBySig.get(k) ?? 0;
+    if (count > 0) {
+      prevBySig.set(k, count - 1);
+      prevRem.push({ ps, nodeSet: new Set(ps.nodes) });
+    }
+  }
+  const matchedPrev = new Set();
+  for (const ns of nextRem) {
+    const idx = prevRem.findIndex(({ nodeSet }) => ns.nodes.every(n => nodeSet.has(n)));
+    if (idx !== -1) {
+      matchedPrev.add(idx);
+      const { ps } = prevRem[idx];
+      changes.push({
+        kind: 'boundariesScc', ruleId: 'boundaries', key: ns.nodes[0],
+        from: `${ps.nodes.length}n/${ps.edges}e`, to: `${ns.nodes.length}n/${ns.edges}e`,
+      });
+    } else {
+      changes.push({
+        kind: 'boundariesScc', ruleId: 'boundaries', key: ns.nodes[0],
+        from: null, to: `${ns.nodes.length}n/${ns.edges}e`,
+      });
+    }
+  }
+  for (let i = 0; i < prevRem.length; i++) {
+    if (matchedPrev.has(i)) continue;
+    const { ps } = prevRem[i];
+    changes.push({
+      kind: 'boundariesScc', ruleId: 'boundaries', key: ps.nodes[0],
+      from: `${ps.nodes.length}n/${ps.edges}e`, to: null,
+    });
+  }
+}
+
 function reconcileBoundariesBaseline(next, measurement, policy, changes) {
   if (!next.boundaries || next.boundaries === 'off') return;
   const curCfg = typeof next.boundaries === 'string'
@@ -264,13 +356,20 @@ function reconcileBoundariesBaseline(next, measurement, policy, changes) {
     curCfg.baseline?.edges ?? {}, measurement.currentBoundaryEdges ?? {}, 'boundaries', acceptAll, changes
   );
   const prevCycles = curCfg.baseline?.cycles ?? [];
+  const prevSccs = curCfg.baseline?.sccs ?? [];
   let nextCycles = prevCycles;
+  let nextSccs = prevSccs.map(s => ({ nodes: [...s.nodes].sort(), edges: s.edges }));
   if (!measurement.cyclesSkipped) {
     const curCycles = measurement.currentBoundaryCycles ?? [];
     const curCycleSet = new Set(curCycles);
-    nextCycles = acceptAll
-      ? [...new Set(curCycles)].sort()
-      : [...new Set(prevCycles.filter(c => curCycleSet.has(c)))].sort();
+    if (acceptAll) {
+      nextSccs = toBaselineSccs(measurement.boundarySccs ?? []);
+      nextCycles = [...new Set(curCycles)].sort();
+    } else {
+      const tightened = tightenBaselineSccs(prevSccs, measurement.boundarySccs ?? []);
+      nextSccs = tightened.nextSccs;
+      nextCycles = [...new Set([...prevCycles.filter(c => curCycleSet.has(c)), ...tightened.coveredRefreshedCycles])].sort();
+    }
     const prevSet = new Set(prevCycles);
     const nextSet = new Set(nextCycles);
     for (const c of nextCycles) {
@@ -279,8 +378,10 @@ function reconcileBoundariesBaseline(next, measurement, policy, changes) {
     for (const c of prevCycles) {
       if (!nextSet.has(c)) changes.push({ kind: 'boundariesCycle', ruleId: 'boundaries', key: c, from: 'baseline', to: null });
     }
+    recordSccChanges(prevSccs, nextSccs, changes);
   }
-  next.boundaries = { ...curCfg, baseline: { edges: nextEdges, cycles: nextCycles } };
+  const nextBaseline = { edges: nextEdges, cycles: nextCycles, ...(nextSccs.length > 0 ? { sccs: nextSccs } : {}) };
+  next.boundaries = { ...curCfg, baseline: nextBaseline };
 }
 
 function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
