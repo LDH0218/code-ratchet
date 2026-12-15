@@ -37,6 +37,26 @@ assert.equal(
   0,
   'package.json must remain zero-dependency (no dependencies allowed)'
 );
+assert.equal(
+  Object.keys(parsed[0].data.optionalDependencies ?? {}).length,
+  0,
+  'package.json must remain zero-dependency (no optionalDependencies allowed)'
+);
+
+function verifyHookScriptPaths(entries, label) {
+  for (const entry of entries) {
+    const items = Array.isArray(entry.hooks) ? entry.hooks : [entry];
+    for (const h of items) {
+      for (const field of ['command', 'commandWindows']) {
+        if (!h[field]) continue;
+        const m = String(h[field]).match(/(?:\.\/|\$\{CLAUDE_PLUGIN_ROOT\}\/|\$env:CLAUDE_PLUGIN_ROOT\\)([A-Za-z0-9_.\-/\\]+\.[cm]?js)/);
+        assert.ok(m, `Could not resolve script path from ${label}.${field}: ${h[field]}`);
+        const relPath = m[1].replace(/\\/g, '/');
+        assert.ok(fs.existsSync(path.join(ROOT, relPath)), `Hook script missing for ${label}.${field}: ${relPath}`);
+      }
+    }
+  }
+}
 
 const rootHooks = readJson('hooks.json');
 const pluginHooks = readJson('hooks/hooks.json');
@@ -44,6 +64,24 @@ assert.ok(Array.isArray(rootHooks['code-ratchet']?.Stop), 'hooks.json must defin
 assert.ok(Array.isArray(rootHooks['code-ratchet']?.PreToolUse), 'hooks.json must define code-ratchet.PreToolUse');
 assert.ok(Array.isArray(pluginHooks.hooks?.Stop), 'hooks/hooks.json must define hooks.Stop');
 assert.ok(Array.isArray(pluginHooks.hooks?.PreToolUse), 'hooks/hooks.json must define hooks.PreToolUse');
+verifyHookScriptPaths(rootHooks['code-ratchet'].Stop, 'hooks.json:Stop');
+verifyHookScriptPaths(rootHooks['code-ratchet'].PreToolUse, 'hooks.json:PreToolUse');
+verifyHookScriptPaths(pluginHooks.hooks.Stop, 'hooks/hooks.json:Stop');
+verifyHookScriptPaths(pluginHooks.hooks.PreToolUse, 'hooks/hooks.json:PreToolUse');
+
+const marketplaceRel = '.agents/plugins/marketplace.json';
+if (fs.existsSync(path.join(ROOT, marketplaceRel))) {
+  const marketplace = readJson(marketplaceRel);
+  assert.ok(Array.isArray(marketplace.plugins) && marketplace.plugins.length > 0, `${marketplaceRel} must declare plugins`);
+  if (marketplace.version !== undefined) {
+    assert.equal(marketplace.version, expectedVersion, `Version drift in ${marketplaceRel}`);
+  }
+  for (const plugin of marketplace.plugins) {
+    if (plugin.version !== undefined) {
+      assert.equal(plugin.version, expectedVersion, `Version drift in ${marketplaceRel} plugin ${plugin.name}`);
+    }
+  }
+}
 
 for (const logoRel of [parsed[1].data.logo, parsed[3].data.interface?.logo, parsed[3].data.interface?.composerIcon]) {
   assert.ok(logoRel, 'Logo path missing in plugin manifest');

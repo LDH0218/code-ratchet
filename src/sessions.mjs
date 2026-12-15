@@ -6,7 +6,7 @@ import { resolveGitDir } from './stats.mjs';
 
 const SESSIONS_DIR = 'code-ratchet-sessions';
 const SESSION_VERSION = 1;
-const DEFAULT_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 
 export function extractSessionId(payload) {
   if (!payload || typeof payload !== 'object') return null;
@@ -47,12 +47,39 @@ function readSessionFileSafe(filePath) {
   return null;
 }
 
-function writeSessionAtomic(filePath, data) {
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(data)}\n`, 'utf8');
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function isSessionAlive(parsed) {
+  const livePid = parsed.ownerPid ?? parsed.ppid;
+  if (typeof livePid === 'number') {
+    return isPidAlive(livePid);
+  }
+  return true;
+}
+
+function writeSessionAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  const rand = crypto.randomBytes(4).toString('hex');
+  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${rand}.tmp`);
+  try {
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(data)}\n`, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, filePath);
   } catch {
+    /* fail-open on concurrent rename */
+  } finally {
     fs.rmSync(tmp, { force: true });
   }
 }
@@ -69,7 +96,7 @@ function loadAndPruneSessions(sessionsDir, now, ttlMs) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const full = path.join(sessionsDir, entry.name);
     const parsed = readSessionFileSafe(full);
-    if (!parsed || typeof parsed.updatedAt !== 'number' || now - parsed.updatedAt > ttlMs) {
+    if (!parsed || typeof parsed.updatedAt !== 'number' || now - parsed.updatedAt > ttlMs || !isSessionAlive(parsed)) {
       try {
         fs.rmSync(full, { force: true });
       } catch {
@@ -98,14 +125,16 @@ export function recordSessionTouch(root, sessionId, filePaths, options = {}) {
   const ttlMs = options.ttlMs ?? DEFAULT_SESSION_TTL_MS;
 
   try {
-    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
     loadAndPruneSessions(sessionsDir, now, ttlMs);
     const existing = readSessionFileSafe(filePath);
     const merged = [...new Set([...(existing?.touchedFiles ?? []), ...rels])].sort();
+    const ownerPid = options.ownerPid ?? options.ppid;
     writeSessionAtomic(filePath, {
       v: SESSION_VERSION,
       id,
       pid: process.pid,
+      ...(typeof ownerPid === 'number' ? { ownerPid } : {}),
       updatedAt: now,
       touchedFiles: merged,
     });
@@ -140,11 +169,22 @@ export function resolveSessionHookScope(root, sessionId, gitChangedRelSet, optio
     return { scopedChanged: gitChangedRelSet, hasOtherActiveSessions: false, skipCheck: false };
   }
 
-  const myTouched = Array.isArray(mySession?.touchedFiles) ? mySession.touchedFiles : [];
-  const scopedChanged = new Set(myTouched.filter(f => gitChangedRelSet === null || gitChangedRelSet.has(f)));
-  return {
-    scopedChanged,
-    hasOtherActiveSessions: true,
-    skipCheck: scopedChanged.size === 0,
-  };
+  if (mySession) {
+    const scopedChanged = new Set(mySession.touchedFiles.filter(f => gitChangedRelSet === null || gitChangedRelSet.has(f)));
+    return {
+      scopedChanged,
+      hasOtherActiveSessions: true,
+      skipCheck: scopedChanged.size === 0,
+    };
+  }
+
+  if (gitChangedRelSet === null) {
+    return { scopedChanged: null, hasOtherActiveSessions: true, skipCheck: false };
+  }
+  const otherTouched = new Set(otherActive.flatMap(s => s.touchedFiles));
+  const unownedDirty = [...gitChangedRelSet].filter(f => !otherTouched.has(f));
+  if (unownedDirty.length === 0) {
+    return { scopedChanged: new Set(), hasOtherActiveSessions: true, skipCheck: true };
+  }
+  return { scopedChanged: new Set(unownedDirty), hasOtherActiveSessions: true, skipCheck: false };
 }

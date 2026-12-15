@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -21,24 +22,30 @@ function isPidAlive(pid) {
 }
 
 function isLockStale(lockPath, staleMs) {
+  let stat;
   try {
-    const stat = fs.statSync(lockPath);
-    if (Date.now() - stat.mtimeMs > staleMs) return true;
+    stat = fs.statSync(lockPath);
+  } catch {
+    return false;
+  }
+  const ageMs = Date.now() - stat.mtimeMs;
+  if (ageMs > staleMs) return true;
+  try {
     const raw = fs.readFileSync(lockPath, 'utf8').trim();
-    if (!raw) return false;
+    if (!raw) return ageMs > 5000;
     const parsed = JSON.parse(raw);
     if (parsed?.pid && !isPidAlive(parsed.pid)) return true;
     return Boolean(parsed?.createdAt && Date.now() - parsed.createdAt > staleMs);
   } catch {
-    return true;
+    return ageMs > 5000;
   }
 }
 
-function tryAcquireLockOnce(lockPath) {
+function tryAcquireLockOnce(lockPath, token) {
   try {
-    const fd = fs.openSync(lockPath, 'wx');
+    const fd = fs.openSync(lockPath, 'wx', 0o600);
     try {
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8');
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }), 'utf8');
     } finally {
       fs.closeSync(fd);
     }
@@ -54,8 +61,9 @@ export function withConfigLock(root, fn, options = {}) {
   const timeoutMs = options.timeoutMs ?? 5000;
   const staleMs = options.staleMs ?? 30000;
   const deadline = Date.now() + timeoutMs;
+  const token = crypto.randomUUID();
 
-  while (!tryAcquireLockOnce(lockPath)) {
+  while (!tryAcquireLockOnce(lockPath, token)) {
     if (isLockStale(lockPath, staleMs)) {
       try {
         fs.rmSync(lockPath, { force: true });
@@ -74,26 +82,42 @@ export function withConfigLock(root, fn, options = {}) {
     return fn();
   } finally {
     try {
-      fs.rmSync(lockPath, { force: true });
+      const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (current?.token === token) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
-      /* ignore cleanup error */
+      /* lock already removed or superseded */
     }
   }
 }
 
 export function writeConfigAtomic(cfgPath, config) {
-  const tmpPath = `${cfgPath}.${process.pid}.${Date.now()}.tmp`;
+  const dir = path.dirname(cfgPath);
+  const rand = crypto.randomBytes(4).toString('hex');
+  const tmpPath = path.join(dir, `.${path.basename(cfgPath)}.${process.pid}.${Date.now()}.${rand}.tmp`);
   const payload = `${JSON.stringify(config, null, 2)}\n`;
-  fs.writeFileSync(tmpPath, payload, 'utf8');
   try {
-    fs.renameSync(tmpPath, cfgPath);
-  } catch (err) {
-    fs.rmSync(tmpPath, { force: true });
-    if (err?.code === 'EXDEV' || err?.code === 'EPERM' || err?.code === 'EACCES') {
-      fs.writeFileSync(cfgPath, payload, 'utf8');
-      return;
+    const fd = fs.openSync(tmpPath, 'wx', 0o644);
+    try {
+      fs.writeFileSync(fd, payload, 'utf8');
+    } finally {
+      fs.closeSync(fd);
     }
-    throw err;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, cfgPath);
+        return;
+      } catch (err) {
+        if ((err?.code === 'EPERM' || err?.code === 'EACCES') && attempt < 3) {
+          sleepSync(15 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
   }
 }
 

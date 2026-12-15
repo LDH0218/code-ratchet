@@ -186,13 +186,28 @@ function resolveGlobalTargets(positional, flags, globalHarnesses, detectInstalle
 }
 
 function resolveUninstallTargets(positional, flags, globalHarnesses) {
+  const validPositional = new Set([...globalHarnesses, 't3code', 'copilot', 'git-hook']);
+  const hasRepoFlag = Boolean(flags['git-hook'] || flags.copilot || positional.includes('copilot') || positional.includes('git-hook'));
+  for (const arg of positional.slice(1)) {
+    if (validPositional.has(arg)) continue;
+    if ((hasRepoFlag || flags.all) && fs.existsSync(arg) && fs.statSync(arg).isDirectory()) continue;
+    throw makeContractError(
+      'INVALID_ARGUMENT',
+      `Unknown uninstall target '${arg}'. Pass --all or a valid harness (e.g. --claude, --codex, --copilot, --git-hook).`
+    );
+  }
+  if (flags.all) return globalHarnesses;
   const chosen = new Set(globalHarnesses.filter(name => flags[name] || positional.includes(name)));
   if (flags.t3code || positional.includes('t3code')) {
     chosen.add('claude');
     chosen.add('codex');
   }
   if (chosen.size > 0) return [...chosen];
-  return flags.all || (!flags['git-hook'] && !flags.copilot) ? globalHarnesses : [];
+  if (hasRepoFlag) return [];
+  throw makeContractError(
+    'INVALID_ARGUMENT',
+    'Specify --all or a target harness to uninstall (e.g. --claude, --codex, --copilot, --git-hook).'
+  );
 }
 
 function formatChangeLine(change) {
@@ -266,8 +281,14 @@ function handleMissingConfigCheck(root, flags, isReadOnly) {
   console.log(`[code-ratchet] No ${CONFIG_NAME} found, skipping (read-only).`);
 }
 
+function isEnvTruthy(val) {
+  if (!val) return false;
+  const norm = String(val).trim().toLowerCase();
+  return norm !== '' && norm !== '0' && norm !== 'false' && norm !== 'no' && norm !== 'off';
+}
+
 function handleCheck(root, flags) {
-  const isReadOnly = Boolean(flags.readonly || process.env.CI);
+  const isReadOnly = Boolean(flags.readonly || isEnvTruthy(process.env.CI));
   const changedOnly = Boolean(flags.changed);
   const canMutate = !isReadOnly && !changedOnly;
   if (!fs.existsSync(path.join(root, CONFIG_NAME))) {
@@ -282,7 +303,12 @@ function handleCheck(root, flags) {
     preTightenSnapshot = undefined;
   }
   const t0 = performance.now();
-  const res = runCheck(root, { changedOnly, skipExtraChecks: Boolean(flags['skip-extra']), readOnly: isReadOnly });
+  const res = runCheck(root, {
+    changedOnly,
+    skipExtraChecks: Boolean(flags['skip-extra']),
+    readOnly: isReadOnly,
+    includeMeasurement: Boolean(flags.debt && !changedOnly),
+  });
   const scanMs = Math.round(performance.now() - t0);
   const hasPendingNoUndef = res.tightenHints.some(h => h.startsWith('noUndef · froze initial baseline'));
   const shouldTighten = res.ok && canMutate && (hasPendingNoUndef || (Boolean(evolve?.autoTighten) && res.tightenHints.length > 0));
@@ -301,8 +327,9 @@ function handleCheck(root, flags) {
     registerKnownRepo(root);
   }
 
-  const debt = flags.debt ? analyzeDebt(root) : null;
-  const payload = { ...res, autoUpgraded: Boolean(evolve?.autoUpgraded), autoTightened };
+  const debt = flags.debt ? analyzeDebt(root, !tightenOut && res.measurement ? { measurement: res.measurement } : {}) : null;
+  const { measurement: _omittedMeasurement, ...publicRes } = res;
+  const payload = { ...publicRes, autoUpgraded: Boolean(evolve?.autoUpgraded), autoTightened };
   const extra = { errorCount: res.errors.length, summary: res.summary, autoTightened };
   if (debt) {
     payload.debt = debt;
@@ -409,13 +436,13 @@ function printRepoStatus(root, repo, stats) {
   for (const line of formatRepoStatsLines(stats)) console.log(line);
 }
 
-async function emitStatusJson(root, flags, stats, debt) {
-  const repo = runCheck(root, { skipExtraChecks: Boolean(flags['skip-extra']) });
-  const base = { ...repo, stats, ...(debt ? { debt } : {}) };
+async function emitStatusJson(repo, flags, stats, debt) {
+  const { measurement: _omittedMeasurement, ...publicRepo } = repo;
+  const base = { ...publicRepo, stats, ...(debt ? { debt } : {}) };
   const payload = flags['repo-only']
     ? base
     : { ...base, harnesses: (await import('../src/installer.mjs')).detectInstalledHarnesses() };
-  const extra = { enabled: repo.enabled, summary: repo.summary, ...(debt ? { debtTotal: debt.totalItems } : {}) };
+  const extra = { enabled: publicRepo.enabled, summary: publicRepo.summary, ...(debt ? { debtTotal: debt.totalItems } : {}) };
   return emitJsonOrOut(flags, payload, extra);
 }
 
@@ -426,7 +453,7 @@ async function handleStatus(positional, flags) {
       fresh: Boolean(flags.fresh),
     });
     const extra = { repoCount: fleet.repoCount, failCount: fleet.failCount, anomalyCount: fleet.anomalyCount };
-    if (emitJsonOrOut(flags, { ok: fleet.failCount === 0, ...fleet }, extra)) return;
+    if (emitJsonOrOut(flags, fleet, extra)) return;
     for (const line of formatFleetDiagnosticsReport(fleet)) console.log(line);
     return;
   }
@@ -435,11 +462,15 @@ async function handleStatus(positional, flags) {
   const hasConfig = fs.existsSync(path.join(root, CONFIG_NAME));
   if (hasConfig) registerKnownRepo(root);
   const stats = hasConfig ? readRepoStats(root) : null;
-  const debt = flags.debt ? analyzeDebt(root) : null;
-  if ((flags.json || flags.out) && (await emitStatusJson(root, flags, stats, debt))) return;
+  const needRepoCheck = Boolean(flags.json || flags.out || positional[1] || flags['repo-only'] || hasConfig || flags.debt);
+  const repo = needRepoCheck
+    ? runCheck(root, { skipExtraChecks, readOnly: true, includeMeasurement: Boolean(flags.debt) })
+    : null;
+  const debt = flags.debt ? analyzeDebt(root, repo?.measurement ? { measurement: repo.measurement } : {}) : null;
+  if ((flags.json || flags.out) && (await emitStatusJson(repo, flags, stats, debt))) return;
 
   if (positional[1] || flags['repo-only'] || hasConfig) {
-    printRepoStatus(root, runCheck(root, { skipExtraChecks }), stats);
+    printRepoStatus(root, repo, stats);
     printDebtLines(debt, flags);
     if (flags['repo-only']) return;
   } else {
@@ -457,9 +488,9 @@ async function handleInstallUninstall(cmd, positional, flags) {
   const {
     GLOBAL_HARNESSES,
     detectInstalledHarnesses,
+    installAllHarnesses,
     installCopilotRepoHook,
     installGitHook,
-    installHarness,
     uninstallCopilotRepoHook,
     uninstallGitHook,
     uninstallHarness,
@@ -472,7 +503,7 @@ async function handleInstallUninstall(cmd, positional, flags) {
     const repo = path.resolve(repoArg ?? process.cwd());
     const linkOpt = flags.link ? true : flags.copy ? false : undefined;
     if (flags['git-hook']) {
-      const res = installGitHook(repo);
+      const res = installGitHook(repo, { link: linkOpt });
       console.log(`[code-ratchet] Installed Git pre-commit & commit-msg hooks -> ${res.path}`);
     }
     if (flags.copilot || positional.includes('copilot')) {
@@ -484,19 +515,24 @@ async function handleInstallUninstall(cmd, positional, flags) {
       console.log('[code-ratchet] No local harnesses detected. Pass explicit flags like --claude, --opencode, or --codex.');
       return;
     }
-    for (const target of targets) {
-      const res = installHarness(target, { link: linkOpt });
+    const { installed, failed } = installAllHarnesses(targets, { link: linkOpt });
+    for (const res of installed) {
       console.log(`[code-ratchet] Installed ${res.target} hook${res.mode === 'link' ? ' (linked)' : ''} -> ${res.path}`);
       if (res.note) console.log(`  Note: ${res.note}`);
     }
+    for (const item of failed) {
+      console.error(`[code-ratchet] Failed to install ${item.target} hook: ${item.error}`);
+    }
+    if (failed.length > 0) process.exitCode = 1;
     return;
   }
 
   const repoArg = positional.find(
-    p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot' && p !== 't3code'
+    p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot' && p !== 't3code' && p !== 'git-hook'
   );
   const repo = path.resolve(repoArg ?? process.cwd());
-  if (flags['git-hook']) {
+  const list = resolveUninstallTargets(positional, flags, GLOBAL_HARNESSES);
+  if (flags['git-hook'] || positional.includes('git-hook')) {
     const res = uninstallGitHook(repo);
     if (res.removed) console.log(`[code-ratchet] Removed Git pre-commit & commit-msg hooks (${res.path})`);
   }
@@ -504,7 +540,6 @@ async function handleInstallUninstall(cmd, positional, flags) {
     const res = uninstallCopilotRepoHook(repo);
     if (res.removed) console.log(`[code-ratchet] Removed Copilot Stop hook (${res.path})`);
   }
-  const list = resolveUninstallTargets(positional, flags, GLOBAL_HARNESSES);
   for (const target of list) {
     const res = uninstallHarness(target);
     if (res.removed) console.log(`[code-ratchet] Uninstalled ${res.target} hook (${res.path})`);
@@ -534,12 +569,35 @@ async function handleHookCommand(flags) {
   await runHookCliFast(harnessArg);
 }
 
+function extractArgFlag(argv, name) {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === `--${name}` && argv[i + 1]) return argv[i + 1];
+    if (argv[i].startsWith(`--${name}=`)) return argv[i].slice(name.length + 3);
+  }
+  return undefined;
+}
+
+function emitHookFailOpenAllow(argv, flags) {
+  const rawHarness = typeof flags.harness === 'string' ? flags.harness : extractArgFlag(argv, 'harness');
+  const norm = rawHarness ? String(rawHarness).trim().toLowerCase() : 'antigravity';
+  const harness = HARNESS_NAMES.includes(norm) ? norm : 'antigravity';
+  const event = typeof flags.event === 'string' ? flags.event : extractArgFlag(argv, 'event');
+  if (event === 'pre-edit') {
+    if (harness === 'antigravity' || harness === 'opencode') process.stdout.write('{"decision":"allow"}\n');
+    return;
+  }
+  if (harness === 'cline') process.stdout.write('{"cancel":false}\n');
+  else if (harness === 'antigravity' || harness === 'opencode' || harness === 'cursor') process.stdout.write('{}\n');
+}
+
 export async function main(argv = process.argv.slice(2)) {
   let positional = [];
   let flags = {};
+  let resolvedCmd;
   try {
     ({ positional, flags } = parseArgs(argv));
     const { cmd, dirArg } = resolveCommandAndDir(positional, flags);
+    resolvedCmd = cmd;
 
     if (cmd === 'help' || flags.help) {
       printHelp();
@@ -560,6 +618,12 @@ export async function main(argv = process.argv.slice(2)) {
 
     throw makeContractError('INVALID_ARGUMENT', `Unknown command: ${cmd}`);
   } catch (err) {
+    const isHookCmd = resolvedCmd === 'hook' || positional[0] === 'hook' || argv[0] === 'hook' || flags.event === 'pre-edit';
+    if (isHookCmd) {
+      emitHookFailOpenAllow(argv, flags);
+      console.error(`[code-ratchet] hook skipped (fail-open): ${err?.message ?? err}`);
+      return;
+    }
     const code = err instanceof SyntaxError ? 'VALIDATION_ERROR' : err?.code ?? 'EXECUTION_ERROR';
     if (flags.json) {
       process.stdout.write(`${JSON.stringify({ ok: false, error: { code, message: err?.message ?? String(err) } })}\n`);
