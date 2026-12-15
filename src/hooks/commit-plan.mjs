@@ -2,8 +2,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRelativeImportRel } from './hook-proto.mjs';
-import { stripCommentsByLine } from './lexer.mjs';
-import { isTestFilePath, matchesPathPattern } from './rules.mjs';
+import { stripCommentsByLine } from '../lexer.mjs';
+import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 
 export const DEFAULT_COMMIT_MAX_FILES = 15;
 export const DEFAULT_COMMIT_MAX_LINES = 600;
@@ -203,6 +203,29 @@ export function resolveCommitConfig(rawCommit) {
   };
 }
 
+const moduleGlobCache = new Map();
+
+function matchAnchoredModuleGlob(rel, clean) {
+  if (clean.startsWith('**/') || clean.startsWith('*')) return matchesPathPattern(rel, clean);
+  if (!clean.includes('*')) {
+    const dir = clean.replace(/\/+$/, '');
+    return rel === dir || rel.startsWith(`${dir}/`);
+  }
+  let re = moduleGlobCache.get(clean);
+  if (!re) {
+    const body = escapeRegex(clean)
+      .replace(/\/\\\*\\\*\//g, '(?:/.*)?/')
+      .replace(/\/\\\*\\\*$/g, '(?:/.*)?')
+      .replace(/^\\\*\\\*\//g, '(?:.*/)?')
+      .replace(/\\\*\\\*/g, '.*')
+      .replace(/\\\*/g, '[^/]*');
+    re = new RegExp(`^${body}$`);
+    if (moduleGlobCache.size >= 256) moduleGlobCache.clear();
+    moduleGlobCache.set(clean, re);
+  }
+  return re.test(rel);
+}
+
 function matchPatternScore(rel, pat) {
   const clean = toPosix(pat).replace(/^\.\//, '');
   if (matchesPathPattern(rel, clean)) return clean.replace(/\*+$/g, '').length + 1;
@@ -213,11 +236,17 @@ function matchPatternScore(rel, pat) {
   return 0;
 }
 
+function matchModulePatternScore(rel, pat) {
+  const clean = toPosix(pat).replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!clean) return 0;
+  return matchAnchoredModuleGlob(rel, clean) ? clean.replace(/\*+$/g, '').length + 1 : 0;
+}
+
 function matchExplicitModule(rel, modules) {
   let best = null;
   for (const [name, spec] of Object.entries(modules)) {
     for (const pat of [...spec.paths, ...(spec.testPaths ?? [])]) {
-      const score = matchPatternScore(rel, pat);
+      const score = matchModulePatternScore(rel, pat);
       if (score > 0 && (!best || score > best.score)) {
         best = { name, risk: spec.risk ?? 'business', score };
       }

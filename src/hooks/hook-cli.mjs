@@ -10,7 +10,7 @@ import {
   formatAllowResult,
   getHookBypassReason,
 } from './hook-proto.mjs';
-import { recordInternalError, recordRunStats, resolveGitDir } from './stats.mjs';
+import { recordInternalError, recordRunStats, resolveGitDir } from '../telemetry/stats.mjs';
 
 const RATCHET_CFG_FILE = '.ratchet.json';
 

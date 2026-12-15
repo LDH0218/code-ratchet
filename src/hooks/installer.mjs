@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeContractError } from './contracts.mjs';
+import { makeContractError } from '../contracts.mjs';
 import {
   BIN_PATH,
   buildCodexSkillMarkdown,

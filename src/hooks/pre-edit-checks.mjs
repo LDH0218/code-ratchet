@@ -1,23 +1,23 @@
-import { evaluatePreEditBoundaries } from './boundaries.mjs';
-import { measureFunctionComplexity } from './complexity.mjs';
-import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
-import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
-import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDeadExportsConfig } from './dead-exports.mjs';
-import { evaluatePreEditDocSync } from './doc-sync.mjs';
-import { fileMatchesRule } from './evaluate.mjs';
-import { evaluateAddedTextHardcoding, evaluatePreEditHardcoding } from './hardcoding.mjs';
-import { getDefaultSourceExts, getMarkupExts } from './languages/registry.mjs';
-import { scanFileLex } from './lexer.mjs';
+import { evaluatePreEditBoundaries } from '../arch/boundaries.mjs';
+import { measureFunctionComplexity } from '../guards/complexity.mjs';
+import { getFnComplexityCap, parseFileDirectives } from '../contracts.mjs';
+import { scanFunctions, scanNestedButton, scanPattern } from '../scanner.mjs';
+import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDeadExportsConfig } from '../guards/dead-exports.mjs';
+import { evaluatePreEditDocSync } from '../guards/doc-sync.mjs';
+import { fileMatchesRule } from '../evaluate.mjs';
+import { evaluateAddedTextHardcoding, evaluatePreEditHardcoding } from '../guards/hardcoding.mjs';
+import { getDefaultSourceExts, getMarkupExts } from '../languages/registry.mjs';
+import { scanFileLex } from '../lexer.mjs';
 import {
   JS_TS_EXTS, defaultComplexityCapForFile, defaultFnCapForFile, isInRoots, isSizeExemptPath,
   isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots,
-} from './rules.mjs';
-import { scanPlaceholdersInFile } from './slop.mjs';
-import { detectFnInlineSvgHint } from './surgery.mjs';
-import { evaluatePreEditSyncIo } from './sync-io.mjs';
+} from '../rules.mjs';
+import { scanPlaceholdersInFile } from '../guards/slop.mjs';
+import { detectFnInlineSvgHint } from '../surgery.mjs';
+import { evaluatePreEditSyncIo } from '../guards/sync-io.mjs';
 import {
   evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
-} from './test-integrity.mjs';
+} from '../guards/test-integrity.mjs';
 
 const DEFAULT_SOURCE_EXTS = getDefaultSourceExts();
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);

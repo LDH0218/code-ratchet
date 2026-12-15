@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { readValidatedConfig } from './config-io.mjs';
+import { readValidatedConfig } from '../config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
-import { shouldEmitDocSyncReminder } from './doc-sync.mjs';
+import { shouldEmitDocSyncReminder } from '../guards/doc-sync.mjs';
 import {
   CONFIG_NAME,
   isIgnoredRelPath,
@@ -16,7 +16,7 @@ import {
   walkSourceFiles,
   withConfigLock,
   writeConfigAtomic,
-} from './core.mjs';
+} from '../core.mjs';
 import {
   HARNESS_NAMES,
   HARNESS_PROTOCOLS,
@@ -29,13 +29,13 @@ import {
   recordClineBlockResult,
   shouldBypassHook,
 } from './hook-proto.mjs';
-import { extractBaselineCountsFromConfig } from './fleet-scorecard.mjs';
-import { getSeamProdExts } from './languages/registry.mjs';
+import { extractBaselineCountsFromConfig } from '../telemetry/fleet-scorecard.mjs';
+import { getSeamProdExts } from '../languages/registry.mjs';
 import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
 import {
   DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, TS_DECL_EXCLUDES,
-} from './rules.mjs';
-import { recordRunStats } from './stats.mjs';
+} from '../rules.mjs';
+import { recordRunStats } from '../telemetry/stats.mjs';
 
 export {
   HARNESS_NAMES,

@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
-import { recordRunStats, resolveGitDir } from './stats.mjs';
+import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
+import { recordRunStats, resolveGitDir } from '../telemetry/stats.mjs';
 import {
   buildCommitPlan,
   classifyFileModule,

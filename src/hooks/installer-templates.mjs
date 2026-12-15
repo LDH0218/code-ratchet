@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const BIN_PATH = path.join(PKG_ROOT, 'bin', 'code-ratchet.mjs');
 export const CORE_PATH = path.join(PKG_ROOT, 'src', 'core.mjs');
 const CMD_TEMPLATE_PATH = path.join(PKG_ROOT, 'commands', 'ratchet.md');
@@ -29,8 +29,8 @@ export function buildHookCommand(harness, binPath = BIN_PATH, event = null) {
 
 export function buildOpenCodePluginSource(corePath) {
   const coreUrl = pathToFileURL(corePath).href;
-  const hookProtoUrl = pathToFileURL(path.join(path.dirname(corePath), 'hook-proto.mjs')).href;
-  const statsUrl = pathToFileURL(path.join(path.dirname(corePath), 'stats.mjs')).href;
+  const hookProtoUrl = pathToFileURL(path.join(path.dirname(corePath), 'hooks', 'hook-proto.mjs')).href;
+  const statsUrl = pathToFileURL(path.join(path.dirname(corePath), 'telemetry', 'stats.mjs')).href;
   return `// Managed by code-ratchet — zero-dependency OpenCode Stop/Idle guardrail plugin
 import fs from 'node:fs';
 import path from 'node:path';

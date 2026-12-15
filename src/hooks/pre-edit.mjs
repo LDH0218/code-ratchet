@@ -2,20 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
-import { classifyRatchetConfigEdit } from './config-diff.mjs';
-import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
+import { classifyRatchetConfigEdit } from '../config-diff.mjs';
+import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
-import { parseFileDirectives } from './contracts.mjs';
-import { getDefaultSourceExts } from './languages/registry.mjs';
-import { scanFunctions } from './scanner.mjs';
+import { parseFileDirectives } from '../contracts.mjs';
+import { getDefaultSourceExts } from '../languages/registry.mjs';
+import { scanFunctions } from '../scanner.mjs';
 import { checkAddedTextHygiene, checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import { extractPreEditOperations, resolveRealPathWithFallback } from './pre-edit-ops.mjs';
 import {
   defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, matchesPathPattern,
-} from './rules.mjs';
+} from '../rules.mjs';
 import { extractSessionId, recordSessionTouch } from './sessions.mjs';
-import { recordInternalError, recordRunStats } from './stats.mjs';
-import { suggestFileSplit } from './surgery.mjs';
+import { recordInternalError, recordRunStats } from '../telemetry/stats.mjs';
+import { suggestFileSplit } from '../surgery.mjs';
 
 const DEFAULT_SOURCE_EXTS = getDefaultSourceExts();
 const IS_CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
@@ -319,7 +319,7 @@ export async function runPreEditCliFast(explicitHarness, options = {}) {
     if (trimmed) {
       parsed = JSON.parse(trimmed);
       if (extractShellCommitCall(parsed)) {
-        ({ runCheck: runCheckFn } = await import('./core.mjs'));
+        ({ runCheck: runCheckFn } = await import('../core.mjs'));
       }
     }
     const res = evaluatePreEditResult(raw, { harness: explicitHarness, runCheckFn, startMs });

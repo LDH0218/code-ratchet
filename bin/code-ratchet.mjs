@@ -13,15 +13,16 @@ import {
   tightenConfig,
 } from '../src/core.mjs';
 import { analyzeArchitecture, formatArchitectureReport } from '../src/arch/index.mjs';
-import { buildCommitPlanForRepo, runCommitGate } from '../src/commit-guard.mjs';
-import { formatCommitPlanText } from '../src/commit-plan.mjs';
+import { buildCommitPlanForRepo, runCommitGate } from '../src/hooks/commit-guard.mjs';
+import { formatCommitPlanText } from '../src/hooks/commit-plan.mjs';
 import { makeContractError } from '../src/contracts.mjs';
-import { analyzeDebt } from '../src/debt.mjs';
-import { formatDebtReport } from '../src/debt-format.mjs';
-import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
-import { classifyApproveChanges, extractBaselineCountsFromConfig } from '../src/fleet-scorecard.mjs';
-import { HARNESS_NAMES } from '../src/hook-proto.mjs';
-import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
+import { analyzeDebt } from '../src/telemetry/debt.mjs';
+import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
+import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
+import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
+import { classifyApproveChanges, extractBaselineCountsFromConfig } from '../src/telemetry/fleet-scorecard.mjs';
+import { HARNESS_NAMES } from '../src/hooks/hook-proto.mjs';
+import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/telemetry/stats.mjs';
 
 const VALUE_FLAGS = new Set(['harness', 'out', 'event']);
 const DEFAULT_CLI_LIMIT = 15;
@@ -169,49 +170,6 @@ function printCappedLines(items, renderLine, noun, flags, writer = console.log, 
   if (items.length > max) {
     writer(`  ... and ${items.length - max} more ${noun} omitted (pass --verbose or --out <file> for full report)`);
   }
-}
-
-function resolveGlobalTargets(positional, flags, globalHarnesses, detectInstalledHarnesses) {
-  const chosen = new Set();
-  if (flags.t3code || positional.includes('t3code')) {
-    chosen.add('claude');
-    chosen.add('codex');
-  }
-  for (const name of globalHarnesses) {
-    if (flags[name] || positional.includes(name)) chosen.add(name);
-  }
-  const repoOnly = Boolean(flags['git-hook'] || flags.copilot || positional.includes('copilot'));
-  if (flags.all || (chosen.size === 0 && !repoOnly)) {
-    for (const item of detectInstalledHarnesses()) {
-      if (item.detected) chosen.add(item.target);
-    }
-  }
-  return [...chosen];
-}
-
-function resolveUninstallTargets(positional, flags, globalHarnesses) {
-  const validPositional = new Set([...globalHarnesses, 't3code', 'copilot', 'git-hook']);
-  const hasRepoFlag = Boolean(flags['git-hook'] || flags.copilot || positional.includes('copilot') || positional.includes('git-hook'));
-  for (const arg of positional.slice(1)) {
-    if (validPositional.has(arg)) continue;
-    if ((hasRepoFlag || flags.all) && fs.existsSync(arg) && fs.statSync(arg).isDirectory()) continue;
-    throw makeContractError(
-      'INVALID_ARGUMENT',
-      `Unknown uninstall target '${arg}'. Pass --all or a valid harness (e.g. --claude, --codex, --copilot, --git-hook).`
-    );
-  }
-  if (flags.all) return globalHarnesses;
-  const chosen = new Set(globalHarnesses.filter(name => flags[name] || positional.includes(name)));
-  if (flags.t3code || positional.includes('t3code')) {
-    chosen.add('claude');
-    chosen.add('codex');
-  }
-  if (chosen.size > 0) return [...chosen];
-  if (hasRepoFlag) return [];
-  throw makeContractError(
-    'INVALID_ARGUMENT',
-    'Specify --all or a target harness to uninstall (e.g. --claude, --codex, --copilot, --git-hook).'
-  );
 }
 
 function formatChangeLine(change) {
@@ -473,7 +431,7 @@ async function emitStatusJson(repo, flags, stats, debt) {
   const base = { ...publicRepo, stats, ...(debt ? { debt } : {}) };
   const payload = flags['repo-only']
     ? base
-    : { ...base, harnesses: (await import('../src/installer.mjs')).detectInstalledHarnesses() };
+    : { ...base, harnesses: (await import('../src/hooks/installer.mjs')).detectInstalledHarnesses() };
   const extra = { enabled: publicRepo.enabled, summary: publicRepo.summary, ...(debt ? { debtTotal: debt.totalItems } : {}) };
   return emitJsonOrOut(flags, payload, extra);
 }
@@ -508,7 +466,7 @@ async function handleStatus(positional, flags) {
   } else {
     printDebtLines(debt, flags);
   }
-  const { detectInstalledHarnesses } = await import('../src/installer.mjs');
+  const { detectInstalledHarnesses } = await import('../src/hooks/installer.mjs');
   console.log('[code-ratchet] Harness status:');
   for (const item of detectInstalledHarnesses()) {
     const state = item.configured ? 'INSTALLED' : item.detected ? 'detected (not installed)' : 'not found';
@@ -517,65 +475,8 @@ async function handleStatus(positional, flags) {
 }
 
 async function handleInstallUninstall(cmd, positional, flags) {
-  const {
-    GLOBAL_HARNESSES,
-    detectInstalledHarnesses,
-    installAllHarnesses,
-    installCopilotRepoHook,
-    installGitHook,
-    uninstallCopilotRepoHook,
-    uninstallGitHook,
-    uninstallHarness,
-  } = await import('../src/installer.mjs');
-
-  if (cmd === 'install') {
-    const repoArg = positional.find(
-      p => !GLOBAL_HARNESSES.includes(p) && p !== 'install' && p !== 'copilot' && p !== 't3code'
-    );
-    const repo = path.resolve(repoArg ?? process.cwd());
-    const linkOpt = flags.link ? true : flags.copy ? false : undefined;
-    if (flags['git-hook']) {
-      const res = installGitHook(repo, { link: linkOpt });
-      console.log(`[code-ratchet] Installed Git pre-commit & commit-msg hooks -> ${res.path}`);
-    }
-    if (flags.copilot || positional.includes('copilot')) {
-      const res = installCopilotRepoHook(repo, { link: linkOpt });
-      console.log(`[code-ratchet] Installed Copilot / VS Code Agent Stop hook -> ${res.path}`);
-    }
-    const targets = resolveGlobalTargets(positional.slice(1), flags, GLOBAL_HARNESSES, detectInstalledHarnesses);
-    if (targets.length === 0 && !flags['git-hook'] && !flags.copilot && !positional.includes('copilot')) {
-      console.log('[code-ratchet] No local harnesses detected. Pass explicit flags like --claude, --opencode, or --codex.');
-      return;
-    }
-    const { installed, failed } = installAllHarnesses(targets, { link: linkOpt });
-    for (const res of installed) {
-      console.log(`[code-ratchet] Installed ${res.target} hook${res.mode === 'link' ? ' (linked)' : ''} -> ${res.path}`);
-      if (res.note) console.log(`  Note: ${res.note}`);
-    }
-    for (const item of failed) {
-      console.error(`[code-ratchet] Failed to install ${item.target} hook: ${item.error}`);
-    }
-    if (failed.length > 0) process.exitCode = 1;
-    return;
-  }
-
-  const repoArg = positional.find(
-    p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot' && p !== 't3code' && p !== 'git-hook'
-  );
-  const repo = path.resolve(repoArg ?? process.cwd());
-  const list = resolveUninstallTargets(positional, flags, GLOBAL_HARNESSES);
-  if (flags['git-hook'] || positional.includes('git-hook')) {
-    const res = uninstallGitHook(repo);
-    if (res.removed) console.log(`[code-ratchet] Removed Git pre-commit & commit-msg hooks (${res.path})`);
-  }
-  if (flags.copilot || positional.includes('copilot')) {
-    const res = uninstallCopilotRepoHook(repo);
-    if (res.removed) console.log(`[code-ratchet] Removed Copilot Stop hook (${res.path})`);
-  }
-  for (const target of list) {
-    const res = uninstallHarness(target);
-    if (res.removed) console.log(`[code-ratchet] Uninstalled ${res.target} hook (${res.path})`);
-  }
+  const { runInstallUninstallCommand } = await import('../src/hooks/installer-cli.mjs');
+  runInstallUninstallCommand(cmd, positional, flags);
 }
 
 function resolveCommandAndDir(positional, flags) {
@@ -593,11 +494,11 @@ function resolveCommandAndDir(positional, flags) {
 async function handleHookCommand(flags) {
   const harnessArg = typeof flags.harness === 'string' ? flags.harness : undefined;
   if (flags.event === 'pre-edit') {
-    const { runPreEditCliFast } = await import('../src/pre-edit.mjs');
+    const { runPreEditCliFast } = await import('../src/hooks/pre-edit.mjs');
     runPreEditCliFast(harnessArg);
     return;
   }
-  const { runHookCliFast } = await import('../src/hook-cli.mjs');
+  const { runHookCliFast } = await import('../src/hooks/hook-cli.mjs');
   await runHookCliFast(harnessArg);
 }
 

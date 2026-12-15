@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { resolveGitDir } from './stats.mjs';
+import { resolveGitDir } from '../telemetry/stats.mjs';
 
 const RATCHET_CFG_FILE = '.ratchet.json';
 const CLINE_RETRY_TTL_MS = 15 * 60 * 1000;
