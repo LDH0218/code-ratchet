@@ -349,7 +349,7 @@ test('S-07 + Direction 1: case/symlink bypass, Codex apply_patch Move+projection
     // 5. Direction 1: PRE_EDIT_DELTA_BUFFER tightened (cannot creep +3 past cap or grow over-cap file)
     const mkLines = (n, start = 0) => Array.from({ length: n }, (_, i) => `export const v_${start + i} = ${i};`).join('\n');
     const nearCapPath = path.join(repo, 'src', 'near-cap.ts');
-    fs.writeFileSync(nearCapPath, `${mkLines(698)}\n// END\n`);
+    fs.writeFileSync(nearCapPath, `${mkLines(998)}\n// END\n`);
     const crossByTwo = JSON.parse(
       evaluatePreEditResult(
         JSON.stringify({
@@ -364,7 +364,7 @@ test('S-07 + Direction 1: case/symlink bypass, Codex apply_patch Move+projection
     assert.match(crossByTwo.reason, /\[pre-edit:file-size\]/);
 
     const overCapPath = path.join(repo, 'src', 'over-cap.ts');
-    fs.writeFileSync(overCapPath, `${mkLines(705)}\n// END\n`);
+    fs.writeFileSync(overCapPath, `${mkLines(1005)}\n// END\n`);
     const growOverCap = JSON.parse(
       evaluatePreEditResult(
         JSON.stringify({

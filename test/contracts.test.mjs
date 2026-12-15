@@ -1235,15 +1235,15 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
   });
 });
 
-test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff caps (180L/strict), gen-6/9 upgrade, and restrained Stop hook', () => {
-  assert.equal(DEFAULT_MAX_FN_LINES, 180);
+test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrated caps (1000L/150L/strict), gen-6/22 upgrade, and restrained Stop hook', () => {
+  assert.equal(DEFAULT_MAX_FN_LINES, 150);
   const emptyDebt = analyzeDebt(os.tmpdir());
   assert.equal(emptyDebt.tiers.P0.roi, 'highest');
   assert.equal(emptyDebt.tiers.P3.roi, 'low');
 
   const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
 
-  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 180 releases 155L fn, freezes dead export, blocks >180L regressions
+  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 150 freezes 155L fn, freezes dead export, blocks >150L regressions
   withTempDir(repo => {
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -1269,17 +1269,56 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff ca
     const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.deadExports.mode, 'strict');
-    assert.equal(up.config.functionSize.defaultMaxLines, 180);
+    assert.equal(up.config.functionSize.defaultMaxLines, 150);
     assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['localOnlyLegacy']);
-    assert.deepEqual(up.config.functionSize.maxLines, {});
+    assert.equal(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'], 155);
     assert.equal(runCheck(repo).ok, true, 'upgraded legacy repo must pass without breaking');
 
-    // Newly added 186-line function is blocked under new 180L cliff default
-    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 184)}\n  return n_0;\n}\n`);
+    // Newly added 156-line function is blocked under new 150L default
+    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 154)}\n  return n_0;\n}\n`);
     fs.appendFileSync(path.join(repo, 'src', 'main.ts'), "import { tooLongNew } from './fresh';\ntooLongNew();\n");
     const blocked = runCheck(repo);
     assert.equal(blocked.ok, false);
     assert.ok(blocked.errors.some(e => e.includes('[function-size] src/fresh.ts::tooLongNew')));
+  });
+
+  // 1b. Gen 21 -> Gen 22 deep-module calibration: raises exact 700/750 -> 1000 (releasing 820L file), lowers 180 -> 150 & .tsx 300 -> 250 (freezing clean legacy fns)
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'deep.ts'),
+      `${Array.from({ length: 815 }, (_, i) => `const d_${i} = ${i};`).join('\n')}\nexport function mid165() {\n${mkLines('m', 162)}\n  return d_0 + m_0;\n}\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'Panel.tsx'),
+      `export function Panel() {\n${mkLines('p', 266)}\n  return <div>{p_0}</div>;\n}\n`
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { mid165 } from './deep';\nexport { Panel } from './Panel';\n");
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        engineGen: 21,
+        roots: ['src'],
+        extensions: ['.ts', '.tsx'],
+        fileSize: { defaultMaxLines: 800, tierMaxLines: { '.ts': 700, '.tsx': 750 }, maxLines: { 'src/deep.ts': 982 } },
+        functionSize: { enabled: true, defaultMaxLines: 180, tierMaxLines: { '.tsx': 300 }, maxLines: {} },
+        complexity: { enabled: true, defaultMaxScore: 40, tierMaxScores: { '.tsx': 65 }, maxScores: {} },
+        patterns: [],
+      }, null, 2)
+    );
+    const up22 = evolveRepoConfig(repo);
+    assert.equal(up22.engineGen, 22);
+    assert.equal(up22.fileSize.defaultMaxLines, 1000);
+    assert.equal(up22.fileSize.tierMaxLines['.ts'], 1000);
+    assert.equal(up22.fileSize.tierMaxLines['.tsx'], 1000);
+    assert.deepEqual(up22.fileSize.maxLines, {}, '982L file under new 1000L cap must release cleanly from baseline');
+    assert.equal(up22.functionSize.defaultMaxLines, 150);
+    assert.equal(up22.functionSize.tierMaxLines['.tsx'], 250);
+    assert.equal(up22.functionSize.maxLines['src/deep.ts::mid165'], 165);
+    assert.equal(up22.functionSize.maxLines['src/Panel.tsx::Panel'], 269);
+    assert.equal(runCheck(repo).ok, true, 'Gen 21 -> 22 auto-upgrade must pass non-destructively');
   });
 
   // 2. Full P0-P3 ROI debt report (frozen + yellow-zone + surgical split/fn hints + stylesheet review + CLI --debt/--json + restrained Stop hook)
@@ -1360,10 +1399,10 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff ca
       '  return step;',
       '}',
     ].join('\n');
-    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 166)}\n  return yf_0;\n}\n`;
+    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 139)}\n  return yf_0;\n}\n`;
     fs.writeFileSync(path.join(repo, 'src', 'p2.ts'), `${deeplyNested}\n${oversizedPhasedFn}\n${yellowFn}`);
 
-    // P3: oversized code monolith (>700L with cohesive cluster -> surgical split hint) + large stylesheet (>800L)
+    // P3: oversized code monolith (>1000L with cohesive cluster -> surgical split hint) + large stylesheet (>1000L)
     const invoiceCluster = [
       'function formatInvoiceRow(n: number) {', mkLines('row', 28), '  return String(n);', '}',
       'function calculateInvoiceTax(n: number) {', mkLines('tax', 28), '  return n * 2;', '}',
@@ -1374,13 +1413,13 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff ca
       '  return a + String(b);',
       '}',
     ].join('\n');
-    const fillerFns = Array.from({ length: 13 }, (_, idx) =>
+    const fillerFns = Array.from({ length: 19 }, (_, idx) =>
       `export function miscTask${idx}() {\n${mkLines(`m${idx}`, 48)}\n  return ${idx};\n}`
     ).join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'monolith.ts'), `${invoiceCluster}\n${fillerFns}\n`);
     fs.writeFileSync(
       path.join(repo, 'src', 'theme.css'),
-      Array.from({ length: 830 }, (_, i) => `.tok-${i} { color: #111; }`).join('\n')
+      Array.from({ length: 1030 }, (_, i) => `.tok-${i} { color: #111; }`).join('\n')
     );
 
     // Entrypoint referencing non-dead symbols so dead-export classification is crisp
@@ -1398,7 +1437,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, cliff ca
 
     const { config } = initConfig(repo);
     assert.equal(config.deadExports.mode, 'strict');
-    assert.equal(config.functionSize.defaultMaxLines, 180);
+    assert.equal(config.functionSize.defaultMaxLines, 150);
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'freeze'], { cwd: repo, stdio: 'ignore' });
 
@@ -1487,9 +1526,9 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
   }
 
   // 2. Tiered fn/complexity caps & Crash Early config validation
-  assert.equal(defaultFnCapForFile('src/App.tsx'), 300);
-  assert.equal(defaultFnCapForFile('src/App.jsx'), 300);
-  assert.equal(defaultFnCapForFile('src/engine.ts'), 180);
+  assert.equal(defaultFnCapForFile('src/App.tsx'), 250);
+  assert.equal(defaultFnCapForFile('src/App.jsx'), 250);
+  assert.equal(defaultFnCapForFile('src/engine.ts'), 150);
   assert.equal(defaultComplexityCapForFile('src/App.tsx'), 65);
   assert.equal(defaultComplexityCapForFile('src/engine.ts'), 40);
   assert.throws(
@@ -1600,11 +1639,11 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
 
     const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 750);
-    assert.equal(up.config.fileSize.tierMaxLines['.ts'], 700);
+    assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 1000);
+    assert.equal(up.config.fileSize.tierMaxLines['.ts'], 1000);
     assert.equal(up.config.fileSize.tierMaxLines['.py'], 1100);
-    assert.equal(up.config.functionSize.defaultMaxLines, 180);
-    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 300);
+    assert.equal(up.config.functionSize.defaultMaxLines, 150);
+    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 250);
     assert.equal(up.config.complexity.defaultMaxScore, 40);
     assert.equal(up.config.complexity.tierMaxScores['.tsx'], 65);
     assert.equal(up.config.fragmentation.mode, 'error');
@@ -1654,7 +1693,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
 
-    // Create a ~695-line file (just under 700L .ts cap) with a cohesive extractable cluster so surgical split hint triggers
+    // Create a ~995-line file (just under 1000L .ts cap) with a cohesive extractable cluster so surgical split hint triggers
     const cluster = [
       'function formatInvoiceRow(n: number) {', mkLines('row', 28), '  return String(n);', '}',
       'function calculateInvoiceTax(n: number) {', mkLines('tax', 28), '  return n * 2;', '}',
@@ -1662,8 +1701,8 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
       '  return formatInvoiceRow(n) + String(calculateInvoiceTax(n));',
       '}',
     ].join('\n');
-    const filler = Array.from({ length: 12 }, (_, idx) =>
-      `export function task${idx}() {\n${mkLines(`t${idx}`, 49)}\n  return ${idx};\n}`
+    const filler = Array.from({ length: 18 }, (_, idx) =>
+      `export function task${idx}() {\n${mkLines(`t${idx}`, 48)}\n  return ${idx};\n}`
     ).join('\n');
     const fullSrc = `${cluster}\n${filler}\n// MARKER_A\nexport const tail = 1;\n`;
     const bigFile = path.join(repo, 'src', 'big.ts');
@@ -1671,7 +1710,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
     fs.writeFileSync(path.join(repo, 'src', 'small.ts'), '// ratchet-ignore:ts-empty-catch\ntry {} catch (e) {}\nexport const x = 1;\n');
     initConfig(repo);
     const bigLines = fullSrc.split('\n').length;
-    assert.ok(bigLines >= 680 && bigLines <= 700, `expected ~695 lines, got ${bigLines}`);
+    assert.ok(bigLines >= 980 && bigLines <= 1000, `expected ~995 lines, got ${bigLines}`);
 
     // 1. Antigravity edit_file: delete/shrink (delta < 0) -> ALLOW
     const agShrink = evaluatePreEditResult(JSON.stringify({
@@ -1728,7 +1767,7 @@ test('Contract 12: PreToolUse pre-edit gate (Antigravity, Claude, Codex apply_pa
       cwd: repo,
       hook_event_name: 'PreToolUse',
       tool_name: 'Write',
-      tool_input: { file_path: path.join(repo, 'src', 'huge-new.ts'), content: Array.from({ length: 715 }, (_, i) => `const v${i} = ${i};`).join('\n') },
+      tool_input: { file_path: path.join(repo, 'src', 'huge-new.ts'), content: Array.from({ length: 1015 }, (_, i) => `const v${i} = ${i};`).join('\n') },
     }), { harness: 'claude' });
     const claudeDenyObj = JSON.parse(claudeDenySize.stdout);
     assert.equal(claudeDenyObj.hookSpecificOutput.permissionDecision, 'deny');
@@ -1952,15 +1991,15 @@ test('Contract 13: anti-fragmentation counter-metrics (prop/param bloat + single
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     const mkBody = (prefix, n) => Array.from({ length: n }, (_, i) => `const ${prefix}_${i} = ${i};`).join('\n');
-    // coldBig is larger (780L) but touched only once; hotMid is smaller (725L) but edited 5 times in last 30 days
-    fs.writeFileSync(path.join(repo, 'src', 'coldBig.ts'), `${mkBody('c', 778)}\nexport const cold = c_0;\n`);
-    fs.writeFileSync(path.join(repo, 'src', 'hotMid.ts'), `${mkBody('h', 723)}\nexport const hot = h_0;\n`);
+    // coldBig is larger (1080L) but touched only once; hotMid is smaller (1025L) but edited 5 times in last 30 days
+    fs.writeFileSync(path.join(repo, 'src', 'coldBig.ts'), `${mkBody('c', 1078)}\nexport const cold = c_0;\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'hotMid.ts'), `${mkBody('h', 1023)}\nexport const hot = h_0;\n`);
     fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { cold } from './coldBig';\nexport { hot } from './hotMid';\n");
     initConfig(repo);
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
     for (let i = 1; i <= 4; i++) {
-      fs.writeFileSync(path.join(repo, 'src', 'hotMid.ts'), `${mkBody('h', 723)}\nexport const hot = h_0 + ${i};\n`);
+      fs.writeFileSync(path.join(repo, 'src', 'hotMid.ts'), `${mkBody('h', 1023)}\nexport const hot = h_0 + ${i};\n`);
       execFileSync('git', ['add', 'src/hotMid.ts'], { cwd: repo, stdio: 'ignore' });
       execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', `churn ${i}`], { cwd: repo, stdio: 'ignore' });
     }
@@ -2003,8 +2042,8 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
 
     const { config } = initConfig(repo);
     assert.ok(config.extensions.includes('.mts') && config.extensions.includes('.cts'));
-    assert.equal(config.fileSize.tierMaxLines['.mts'], 700);
-    assert.equal(config.fileSize.tierMaxLines['.cts'], 700);
+    assert.equal(config.fileSize.tierMaxLines['.mts'], 1000);
+    assert.equal(config.fileSize.tierMaxLines['.cts'], 1000);
     assert.ok(config.fileSize.exclude.includes('.d.mts') && config.fileSize.exclude.includes('.d.cts'));
 
     const clean = runCheck(repo);
@@ -2073,7 +2112,7 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
     const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.ok(up.config.extensions.includes('.mts') && up.config.extensions.includes('.cts'));
-    assert.equal(up.config.fileSize.tierMaxLines['.mts'], 700);
+    assert.equal(up.config.fileSize.tierMaxLines['.mts'], 1000);
     assert.ok(up.config.fileSize.exclude.includes('.d.mts') && up.config.fileSize.exclude.includes('.d.cts'));
     assert.deepEqual(up.config.deadExports.baseline['src/old-script.mts'], ['oldDeadMts']);
     assert.equal(up.config.patterns.find(p => p.id === 'ts-explicit-any').budget['src/old-script.mts'], 1);
@@ -2094,9 +2133,9 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
 
-    // 3a. Size-bound companion split: 380L helper + 446L runner = 826L > 700L cap -> must NOT warn to merge back
-    const helperBody = Array.from({ length: 377 }, (_, i) => `const h_${i} = ${i};`).join('\n');
-    const runnerBody = Array.from({ length: 443 }, (_, i) => `const r_${i} = ${i};`).join('\n');
+    // 3a. Size-bound companion split: 520L helper + 540L runner = 1060L > 1000L cap -> must NOT warn to merge back
+    const helperBody = Array.from({ length: 517 }, (_, i) => `const h_${i} = ${i};`).join('\n');
+    const runnerBody = Array.from({ length: 537 }, (_, i) => `const r_${i} = ${i};`).join('\n');
     fs.writeFileSync(
       path.join(repo, 'src', 'english-helpers.mts'),
       `export function buildPrompt() {\n${helperBody}\n  return h_0;\n}\n`
@@ -2409,9 +2448,9 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
 
-    const fn179 = [
+    const fn149 = [
       'export function bigFn(a: number) {',
-      ...Array.from({ length: 177 }, (_, i) => `  const v${i} = ${i};`),
+      ...Array.from({ length: 147 }, (_, i) => `  const v${i} = ${i};`),
       '  return v0 + a;',
       '}',
     ].join('\n');
@@ -2421,7 +2460,7 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
       '  return l0 + a;',
       '}',
     ].join('\n');
-    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), `${fn179}\nexport const helper = (x: number) => x;\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), `${fn149}\nexport const helper = (x: number) => x;\n`);
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
       `${legacy186}\nexport const legacyAny = (x: any) => x;\nexport const legacyClean = (n: number) => n;\n`
@@ -2553,7 +2592,7 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
     const cluster = [
       'function alphaOne(n: number) {', ...Array.from({ length: 30 }, (_, i) => `  const a${i} = n + ${i};`), '  return a0;', '}',
       'function alphaTwo(n: number) {', ...Array.from({ length: 30 }, (_, i) => `  const b${i} = alphaOne(n) + ${i};`), '  return b0;', '}',
-      ...Array.from({ length: 14 }, (_, f) => `export function filler_${f}() {\n${Array.from({ length: 48 }, (_, i) => `  const f${i} = ${i};`).join('\n')}\n  return f0;\n}`),
+      ...Array.from({ length: 20 }, (_, f) => `export function filler_${f}() {\n${Array.from({ length: 48 }, (_, i) => `  const f${i} = ${i};`).join('\n')}\n  return f0;\n}`),
     ].join('\n');
     const newHugeRes = JSON.parse(
       evaluatePreEditResult(

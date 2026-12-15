@@ -1,8 +1,8 @@
 import path from 'node:path';
 import { getDefaultTestPathExcludes, getLanguageById, getTierCaps } from './languages/registry.mjs';
 
-export const DEFAULT_MAX_LINES = 800;
-export const DEFAULT_MAX_FN_LINES = 180;
+export const DEFAULT_MAX_LINES = 1000;
+export const DEFAULT_MAX_FN_LINES = 150;
 export const DEFAULT_MAX_COMPLEXITY = 40;
 
 const tsLang = getLanguageById('typescript');

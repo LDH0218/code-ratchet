@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { reconcileLayoutBaseline } from './arch/layout.mjs';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES } from './rules.mjs';
@@ -286,11 +287,15 @@ function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
   const freezeMts = isUpgrade && Boolean(policy.freezeNewMtsCts);
   const lowered = isUpgrade && Boolean(policy.loweredFnDefaultCap);
   const freezeGen17 = isUpgrade && Boolean(policy.freezeGen17Unmasked);
+  const prevCapForKey = key => {
+    const ext = path.extname(String(key).split('::')[0]).toLowerCase();
+    return policy.oldFnTierCaps?.[ext] ?? policy.oldFnDefaultCap ?? 0;
+  };
   return {
     acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedFnSize) || Boolean(policy.allowSizeRaise))),
     freezeNewIf: (lowered || freezeMts || freezeGen17)
       ? (lines, key) =>
-          (lowered && lines <= policy.oldFnDefaultCap) ||
+          (lowered && lines <= prevCapForKey(key)) ||
           (freezeMts && isMtsCtsKey(key)) ||
           (freezeGen17 && isCleanGen17Key(key, policy))
       : null,

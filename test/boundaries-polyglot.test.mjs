@@ -98,7 +98,7 @@ test('Contract 33: Language Adapter Registry & Polyglot Patterns', async () => {
   const tierCaps = getTierCaps();
   for (const ext of ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']) {
     assert.equal(getLanguageByExt(ext)?.id, 'c-cpp');
-    assert.equal(tierCaps.tierMaxLines[ext], 900);
+    assert.equal(tierCaps.tierMaxLines[ext], 1000);
   }
 
   withTempDir(repo => {

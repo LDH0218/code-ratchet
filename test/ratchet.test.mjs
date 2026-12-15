@@ -266,9 +266,9 @@ test('detectHarness handles explicit overrides and payload signatures without ge
 
 test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slash commands work end-to-end', async () => {
   await withTempDir(async root => {
-    // 1. Cliff tiered caps: UI 750, TS 700, Rust/Go/Py 1100
-    assert.equal(defaultCapForFile('src/features/App.tsx'), 750);
-    assert.equal(defaultCapForFile('src/lib/store.ts'), 700);
+    // 1. Deep-module tiered caps: UI/TS 1000, Rust/Go/Py 1100
+    assert.equal(defaultCapForFile('src/features/App.tsx'), 1000);
+    assert.equal(defaultCapForFile('src/lib/store.ts'), 1000);
     assert.equal(defaultCapForFile('src-tauri/src/engine.rs'), 1100);
 
     // 2. DTO, contracts, schema, generated, and frontend test files are auto-exempt
@@ -496,11 +496,11 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
       )
     );
 
-    // Project B: legacy TS/React project with 770-line .tsx (under old flat 800 cap, over new 750 .tsx tier cap) and empty catch
+    // Project B: legacy TS/React project with 1050-line .tsx (under old flat 1200 cap, over new 1000 .tsx tier cap) and empty catch
     const projB = path.join(workspace, 'proj-b');
     fs.mkdirSync(path.join(projB, 'src'), { recursive: true });
     fs.writeFileSync(path.join(projB, 'tsconfig.json'), '{}');
-    const tsxLines = Array.from({ length: 770 }, (_, i) => `export const v${i} = ${i};`).join('\n');
+    const tsxLines = Array.from({ length: 1050 }, (_, i) => `export const v${i} = ${i};`).join('\n');
     fs.writeFileSync(
       path.join(projB, 'src', 'View.tsx'),
       `${tsxLines}\nexport function swallow(p: Promise<void>) { p.catch(() => {}); }\n`
@@ -512,7 +512,7 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
           version: 1,
           roots: ['src'],
           extensions: ['.ts', '.tsx'],
-          fileSize: { defaultMaxLines: 800, roots: ['src'], maxLines: {} },
+          fileSize: { defaultMaxLines: 1200, roots: ['src'], maxLines: {} },
           patterns: [
             {
               id: 'ts-explicit-any',
@@ -561,9 +561,9 @@ test('auto-upgrade non-destructively backfills v1.2+/complexity rules & function
     assert.equal(cfgA.patterns.find(p => p.id === 'long-line').budget['src/lib.rs'], 1);
     assert.equal(runCheck(projA).ok, true);
 
-    // Verify Project B froze 772-line View.tsx under new .tsx=750 tier cap AND froze ts-empty-catch=1 so check passes 100%!
+    // Verify Project B froze 1052-line View.tsx under new .tsx=1000 tier cap AND froze ts-empty-catch=1 so check passes 100%!
     const cfgB = JSON.parse(fs.readFileSync(path.join(projB, '.ratchet.json'), 'utf8'));
-    assert.equal(cfgB.fileSize.maxLines['src/View.tsx'], 772);
+    assert.equal(cfgB.fileSize.maxLines['src/View.tsx'], 1052);
     assert.equal(cfgB.patterns.find(p => p.id === 'ts-empty-catch').budget['src/View.tsx'], 1);
     assert.equal(runCheck(projB).ok, true);
 
@@ -709,12 +709,12 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     execSync('git add .', { cwd: repo, stdio: 'ignore' });
     execSync('git -c user.name="t" -c user.email="t@t" commit -m "baseline"', { cwd: repo, stdio: 'ignore' });
 
-    // 1. Yellow-zone warning at >=90% of 700-line .ts cap (640 lines)
-    const yellowBody = Array.from({ length: 639 }, (_, i) => `const c${i} = ${i};`).join('\n');
+    // 1. Yellow-zone warning at >=90% of 1000-line .ts cap (910 lines)
+    const yellowBody = Array.from({ length: 909 }, (_, i) => `const c${i} = ${i};`).join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'warn.ts'), `${yellowBody}\n`);
     const yellowCheck = runCheck(repo);
     assert.equal(yellowCheck.ok, true);
-    assert.ok(yellowCheck.warnings.some(w => w.includes('[yellow-zone] src/warn.ts: 640/700')));
+    assert.ok(yellowCheck.warnings.some(w => w.includes('[yellow-zone] src/warn.ts: 910/1000')));
 
     // 2. Synthetic 740-line monolith with a cohesive 3-fn invoice cluster + 190-line phased mega-function
     const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
@@ -747,7 +747,7 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
       '}',
     ].join('\n');
 
-    const fillerFns = Array.from({ length: 9 }, (_, idx) =>
+    const fillerFns = Array.from({ length: 15 }, (_, idx) =>
       `export function miscTask${idx}() {\n${mkLines(`m${idx}`, 48)}\n  return ${idx};\n}`
     ).join('\n');
 

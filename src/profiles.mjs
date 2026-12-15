@@ -171,6 +171,18 @@ function detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts)
   };
 }
 
+function collectTestOnlyLangIds(root, roots, walkSourceFiles, defaultSourceExts) {
+  if (roots.includes('.')) return new Set();
+  const extraTestRoots = TEST_SCAN_DIRS.filter(d => !roots.includes(d) && fs.existsSync(path.join(root, d)));
+  if (extraTestRoots.length === 0) return new Set();
+  const ids = new Set();
+  for (const f of walkSourceFiles(root, extraTestRoots, defaultSourceExts)) {
+    const lang = getLanguageByExt(path.extname(f));
+    if (lang) ids.add(lang.id);
+  }
+  return ids;
+}
+
 export function detectProjectProfileWithDeps(root, deps) {
   const { walkSourceFiles, relPath, isSizeExemptPath, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES } = deps;
   const { DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_LINE_CHARS } = deps;
@@ -192,17 +204,7 @@ export function detectProjectProfileWithDeps(root, deps) {
   });
   const hasUncheckedJs = hasAnyExt(jsSourceFiles, JS_ESM_UNCHECKED_EXTS) && !hasRootTsCheckJs(root);
 
-  const extraTestRoots = roots.includes('.')
-    ? []
-    : TEST_SCAN_DIRS.filter(d => !roots.includes(d) && fs.existsSync(path.join(root, d)));
-  const extraTestFiles = extraTestRoots.length > 0
-    ? walkSourceFiles(root, extraTestRoots, DEFAULT_SOURCE_EXTS)
-    : [];
-  const testOnlyLangIds = new Set();
-  for (const f of extraTestFiles) {
-    const lang = getLanguageByExt(path.extname(f));
-    if (lang) testOnlyLangIds.add(lang.id);
-  }
+  const testOnlyLangIds = collectTestOnlyLangIds(root, roots, walkSourceFiles, DEFAULT_SOURCE_EXTS);
 
   const stack = detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts);
   const scoped = resolveScopedLists(stack.activeLangIds, testOnlyLangIds, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES);

@@ -307,7 +307,7 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     isSeamProd: true,
     isLogic: true,
     lex: SLASH_NON_REGEX_LEX,
-    caps: { maxLines: 900 },
+    caps: { maxLines: 1000 },
     fnStyle: 'brace',
     maxFnBraceDepth: 2,
     detectFnName: detectCCppFnName,

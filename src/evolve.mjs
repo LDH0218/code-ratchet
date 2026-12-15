@@ -127,7 +127,7 @@ function upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedField
   if (uiChanged || sysChanged) upgradedFields.push('fileSize.tierMaxLines');
 
   if (config.functionSize?.defaultMaxLines === 120) {
-    config.functionSize.defaultMaxLines = deps.DEFAULT_MAX_FN_LINES;
+    config.functionSize.defaultMaxLines = 150;
     upgradedFields.push('functionSize.defaultMaxLines');
   }
   if (bumpExactTierValues(config.functionSize?.tierMaxLines, 240, 260, ['.tsx', '.jsx'])) {
@@ -155,10 +155,6 @@ function upgradeGen9CliffWatermarks(config, prevEngineGen, deps, upgradedFields)
   const cssChanged = bumpExactTierValues(tiers, 600, 800, ['.css', '.scss']);
   if (uiChanged || jsChanged || cssChanged) upgradedFields.push('fileSize.tierMaxLines');
 
-  if (config.functionSize?.defaultMaxLines === 150) {
-    config.functionSize.defaultMaxLines = deps.DEFAULT_MAX_FN_LINES;
-    upgradedFields.push('functionSize.defaultMaxLines');
-  }
   if (bumpExactTierValues(config.functionSize?.tierMaxLines, 260, 300, ['.tsx', '.jsx'])) {
     upgradedFields.push('functionSize.tierMaxLines');
   }
@@ -169,6 +165,38 @@ function upgradeGen9CliffWatermarks(config, prevEngineGen, deps, upgradedFields)
   if (bumpExactTierValues(config.complexity?.tierMaxScores, 55, 65, ['.tsx', '.jsx'])) {
     upgradedFields.push('complexity.tierMaxScores');
   }
+}
+
+function upgradeGen22DeepModuleCaps(config, prevEngineGen, deps, upgradedFields) {
+  if (prevEngineGen >= 22) return { loweredFn: false, oldFnCap: null, oldFnTierCaps: null };
+  if (config.fileSize?.defaultMaxLines === 800) {
+    config.fileSize.defaultMaxLines = deps.DEFAULT_MAX_LINES;
+    upgradedFields.push('fileSize.defaultMaxLines');
+  }
+  const tiers = config.fileSize?.tierMaxLines;
+  const jsRaised = bumpExactTierValues(tiers, 700, 1000, ['.ts', '.js', '.mjs', '.cjs', '.mts', '.cts']);
+  const uiRaised = bumpExactTierValues(tiers, 750, 1000, ['.tsx', '.jsx', '.vue', '.svelte']);
+  const cssRaised = bumpExactTierValues(tiers, 800, 1000, ['.css', '.scss']);
+  const cppRaised = bumpExactTierValues(tiers, 900, 1000, ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
+  if (jsRaised || uiRaised || cssRaised || cppRaised) upgradedFields.push('fileSize.tierMaxLines');
+
+  let loweredFn = false;
+  let oldFnCap = null;
+  let oldFnTierCaps = null;
+  if (config.functionSize && config.functionSize.enabled !== false) {
+    if (config.functionSize.defaultMaxLines === 180) {
+      config.functionSize.defaultMaxLines = deps.DEFAULT_MAX_FN_LINES;
+      upgradedFields.push('functionSize.defaultMaxLines');
+      loweredFn = true;
+      oldFnCap = 180;
+    }
+    if (bumpExactTierValues(config.functionSize.tierMaxLines, 300, 250, ['.tsx', '.jsx'])) {
+      upgradedFields.push('functionSize.tierMaxLines');
+      loweredFn = true;
+      oldFnTierCaps = { '.tsx': 300, '.jsx': 300 };
+    }
+  }
+  return { loweredFn, oldFnCap, oldFnTierCaps };
 }
 
 function appendMissingUnique(list, triggers, extras) {
@@ -269,10 +297,16 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedFields);
   upgradeGen9CliffWatermarks(config, prevEngineGen, deps, upgradedFields);
   const freezeNewMtsCts = upgradeGen10MtsCtsSupport(config, prevEngineGen, upgradedFields);
+  const gen22 = upgradeGen22DeepModuleCaps(config, prevEngineGen, deps, upgradedFields);
+  if (gen22.loweredFn) {
+    loweredFnDefaultCap = true;
+    if (gen22.oldFnCap !== null) oldFnDefaultCap = Math.max(oldFnDefaultCap ?? 0, gen22.oldFnCap);
+  }
   const slopFlags = upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields);
   return {
     prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize,
-    loweredFnDefaultCap, oldFnDefaultCap, addedComplexity, freezeNewMtsCts, ...slopFlags,
+    loweredFnDefaultCap, oldFnDefaultCap, oldFnTierCaps: gen22.oldFnTierCaps,
+    addedComplexity, freezeNewMtsCts, ...slopFlags,
   };
 }
 
@@ -384,6 +418,7 @@ function computeUpgradedConfig(root, config, options, deps) {
       addedFnSize: flags.addedFnSize,
       loweredFnDefaultCap: flags.loweredFnDefaultCap,
       oldFnDefaultCap: flags.oldFnDefaultCap,
+      oldFnTierCaps: flags.oldFnTierCaps,
       addedComplexity: flags.addedComplexity,
       addedDeadExports: flags.addedDeadExports,
       upgradedDeadExportsStrict: flags.upgradedDeadExportsStrict,

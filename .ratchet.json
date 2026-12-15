@@ -28,24 +28,24 @@
   ],
   "ignore": [],
   "fileSize": {
-    "defaultMaxLines": 800,
+    "defaultMaxLines": 1000,
     "tierMaxLines": {
-      ".tsx": 750,
-      ".jsx": 750,
-      ".ts": 700,
-      ".js": 700,
-      ".mjs": 700,
+      ".tsx": 1000,
+      ".jsx": 1000,
+      ".ts": 1000,
+      ".js": 1000,
+      ".mjs": 1000,
       ".rs": 1100,
       ".go": 1100,
       ".py": 1100,
-      ".c": 900,
-      ".cc": 900,
-      ".cpp": 900,
-      ".cxx": 900,
-      ".h": 900,
-      ".hpp": 900,
-      ".mts": 700,
-      ".cts": 700
+      ".c": 1000,
+      ".cc": 1000,
+      ".cpp": 1000,
+      ".cxx": 1000,
+      ".h": 1000,
+      ".hpp": 1000,
+      ".mts": 1000,
+      ".cts": 1000
     },
     "roots": [
       "src",
@@ -85,11 +85,11 @@
   },
   "functionSize": {
     "enabled": true,
-    "defaultMaxLines": 180,
+    "defaultMaxLines": 150,
     "maxLines": {},
     "tierMaxLines": {
-      ".tsx": 300,
-      ".jsx": 300
+      ".tsx": 250,
+      ".jsx": 250
     }
   },
   "nestedButton": false,
@@ -204,7 +204,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 21,
+  "engineGen": 22,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
