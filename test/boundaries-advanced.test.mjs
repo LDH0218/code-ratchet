@@ -533,3 +533,198 @@ test('Contract 39: Lightweight Import-Graph JS/TS deadExports (#6-Lite)', () => 
     );
   });
 });
+
+test('Contract 40: Rust Workspace [lib] name & #[path] Parent super:: Resolution', () => {
+  // 1. Cargo workspace [lib] name (plus custom [lib] path & [[bin]] isolation): use + inline resolve as internal
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+      'crates/foo-core/Cargo.toml': [
+        '[package]',
+        'name = "foo-core"',
+        'version = "0.1.0"',
+        '',
+        '[lib]',
+        'name = "foo_lib"',
+        '',
+        '[[bin]]',
+        'name = "foo-cli"',
+        'path = "bin/cli.rs"',
+      ].join('\n'),
+      'crates/foo-core/src/lib.rs': 'pub mod mod_a;\npub mod mod_b;\n',
+      'crates/foo-core/src/mod_a.rs': 'pub const X: i32 = 1;\n',
+      'crates/foo-core/src/mod_b.rs': 'pub fn run() {}\n',
+      'crates/bar-core/Cargo.toml': [
+        '[package]',
+        'name = "bar-core"',
+        'version = "0.1.0"',
+        '',
+        '[lib]',
+        'name = "bar-lib"',
+        'path = "custom/entry.rs"',
+      ].join('\n'),
+      'crates/bar-core/custom/entry.rs': 'pub mod sub;\npub struct BarRoot;\n',
+      'crates/bar-core/custom/sub.rs': 'pub fn call() {}\n',
+      'crates/app/Cargo.toml': '[package]\nname = "app"\nversion = "0.1.0"\n',
+      'crates/app/src/main.rs': [
+        'use foo_lib::mod_a::X;',
+        'use foo_core::mod_a::X as Y;',
+        'use bar_lib::sub::call;',
+        'use bar_lib::BarRoot;',
+        'pub fn entry() {',
+        '  let _ = (X, Y);',
+        '  foo_lib::mod_b::run();',
+        '  bar_lib::sub::call();',
+        '  call();',
+        '  let _ = foo_cli::ignored();',
+        '}',
+      ].join('\n'),
+      'crates/app/src/clean.rs': 'pub fn ok() { let _s = "foo_lib::mod_b::run()"; }\n',
+    });
+    writeConfig(repo, makeConfig({
+      roots: ['crates'],
+      extensions: ['.rs'],
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'app-no-foo', from: 'crates/app/**', deny: ['crates/foo-core/**'] },
+          { id: 'app-no-bar', from: 'crates/app/**', deny: ['crates/bar-core/**'] },
+        ],
+        baseline: { edges: {}, cycles: [] },
+      },
+    }));
+
+    const res = runCheck(repo);
+    assert.equal(res.ok, false, 'workspace [lib] name imports must resolve internally and fail deny rule');
+    assertErrors(res.errors, [
+      /\[boundaries:app-no-foo\] crates\/app\/src\/main\.rs:1 -> crates\/foo-core\/src\/mod_a\.rs/,
+      /\[boundaries:app-no-foo\] crates\/app\/src\/main\.rs:2 -> crates\/foo-core\/src\/mod_a\.rs/,
+      /\[boundaries:app-no-bar\] crates\/app\/src\/main\.rs:3 -> crates\/bar-core\/custom\/sub\.rs/,
+      /\[boundaries:app-no-bar\] crates\/app\/src\/main\.rs:4 -> crates\/bar-core\/custom\/entry\.rs/,
+      /\[boundaries:app-no-foo\] crates\/app\/src\/main\.rs:7 -> crates\/foo-core\/src\/mod_b\.rs/,
+      /\[boundaries:app-no-bar\] crates\/app\/src\/main\.rs:8 -> crates\/bar-core\/custom\/sub\.rs/,
+    ], [/clean\.rs/, /main\.rs:10\b/], 'Rust workspace [lib] name');
+
+    const cleanAbs = path.join(repo, 'crates/app/src/clean.rs');
+    const preDeny = preEdit(repo, 'edit_file', {
+      Path: cleanAbs,
+      Target: 'let _s = "foo_lib::mod_b::run()";',
+      Replacement: 'foo_lib::mod_b::run();',
+    });
+    assert.equal(preDeny.decision, 'deny');
+    assert.match(preDeny.reason, /\[pre-edit:boundaries:app-no-foo\]/);
+  });
+
+  // 2. Sibling #[path = "..."] mod sub; parent-module super:: resolution (local item, sibling #[path] mod, super::super::, #[cfg(test)], chained #[path])
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
+      'src/lib.rs': 'pub mod cdp;\n',
+      'src/cdp/aaa_comments.rs': [
+        '// #[path = "managed_process.rs"]',
+        '// mod fake;',
+        'pub const DOC: &str = r#"',
+        '#[path = "managed_process.rs"]',
+        'mod fake;',
+        '"#;',
+      ].join('\n'),
+      'src/cdp/mod.rs': 'pub mod aaa_comments;\npub mod managed_cdp;\npub mod types;\npub fn cdp_root_fn() {}\n',
+      'src/cdp/types.rs': 'pub struct Err;\npub fn relay_err() -> Err { Err }\n',
+      'src/cdp/managed_cdp/regular_sub.rs': 'pub fn sub_fn() {}\n',
+      'src/cdp/managed_cdp.rs': [
+        '#[path = "managed_process.rs"]',
+        'mod process;',
+        '#[path = "team_bots.rs"]',
+        'pub(crate) mod bots;',
+        'mod regular_sub;',
+        'pub struct LocalItem;',
+        'pub fn local_helper() {}',
+        '#[cfg(test)]',
+        '#[path = "managed_cdp_tests.rs"]',
+        'mod tests;',
+      ].join('\n'),
+      'src/cdp/team_bots.rs': 'pub fn validate_teammate() {}\n',
+      'src/cdp/managed_process.rs': [
+        '#[path = "managed_worker.rs"] mod worker;',
+        'use super::LocalItem;',
+        'use super::local_helper;',
+        'use super::bots::validate_teammate;',
+        'use super::regular_sub::sub_fn;',
+        'use super::super::types::Err;',
+        'pub fn run() -> Err {',
+        '  let _ = LocalItem;',
+        '  local_helper();',
+        '  validate_teammate();',
+        '  sub_fn();',
+        '  super::bots::validate_teammate();',
+        '  super::super::types::relay_err()',
+        '}',
+      ].join('\n'),
+      'src/cdp/managed_worker.rs': [
+        'use super::*;',
+        'use super::super::LocalItem;',
+        'use super::super::bots::validate_teammate;',
+        'use super::super::super::types::Err;',
+        'pub fn work() -> Err { let _ = LocalItem; validate_teammate(); Err }',
+      ].join('\n'),
+      'src/cdp/managed_cdp_tests.rs': [
+        'use super::LocalItem;',
+        'use super::bots::validate_teammate;',
+        'use super::super::types::Err;',
+        'pub fn check() -> Err { let _ = LocalItem; validate_teammate(); Err }',
+      ].join('\n'),
+    });
+    writeConfig(repo, makeConfig({
+      extensions: ['.rs'],
+      boundaries: {
+        mode: 'error',
+        includeTests: true,
+        noCycles: true,
+        rules: [
+          {
+            id: 'proc-targets',
+            from: ['src/cdp/managed_process.rs', 'src/cdp/managed_worker.rs', 'src/cdp/managed_cdp_tests.rs'],
+            deny: [
+              'src/cdp/managed_cdp.rs',
+              'src/cdp/managed_process.rs',
+              'src/cdp/team_bots.rs',
+              'src/cdp/managed_cdp/regular_sub.rs',
+              'src/cdp/types.rs',
+              'src/cdp/mod.rs',
+              'src/cdp/aaa_comments.rs',
+              'src/cdp/bots.rs',
+              'src/types.rs',
+            ],
+          },
+        ],
+        baseline: { edges: {}, cycles: [] },
+      },
+    }));
+
+    const res = runCheck(repo);
+    assert.equal(res.ok, false);
+    assertErrors(res.errors, [
+      /\[boundaries:proc-targets\] src\/cdp\/managed_process\.rs:2 -> src\/cdp\/managed_cdp\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_process\.rs:3 -> src\/cdp\/managed_cdp\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_process\.rs:4 -> src\/cdp\/team_bots\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_process\.rs:5 -> src\/cdp\/managed_cdp\/regular_sub\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_process\.rs:6 -> src\/cdp\/types\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_process\.rs:12 -> src\/cdp\/team_bots\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_process\.rs:13 -> src\/cdp\/types\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_worker\.rs:1 -> src\/cdp\/managed_process\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_worker\.rs:2 -> src\/cdp\/managed_cdp\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_worker\.rs:3 -> src\/cdp\/team_bots\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_worker\.rs:4 -> src\/cdp\/types\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_cdp_tests\.rs:1 -> src\/cdp\/managed_cdp\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_cdp_tests\.rs:2 -> src\/cdp\/team_bots\.rs/,
+      /\[boundaries:proc-targets\] src\/cdp\/managed_cdp_tests\.rs:3 -> src\/cdp\/types\.rs/,
+    ], [
+      /src\/cdp\/mod\.rs/,
+      /src\/cdp\/aaa_comments\.rs/,
+      /src\/cdp\/bots\.rs/,
+      /src\/types\.rs/,
+      /LocalItem\.rs/,
+      /\[boundaries:cycle\]/,
+    ], 'Rust #[path] parent super:: resolution');
+  });
+});

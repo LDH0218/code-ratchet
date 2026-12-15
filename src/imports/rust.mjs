@@ -3,13 +3,15 @@ import path from 'node:path';
 import { scanFileLex } from '../lexer.mjs';
 
 const RUST_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
-const RUST_MOD_DECL_RE = /(?:^|[;{}])\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;/g;
+const RUST_MOD_DECL_RE = /(?:^|[;{}\]])\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;/g;
 const RUST_USE_START_RE = /(?:^|[;{}])\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+/g;
 const RUST_INLINE_PATH_RE = /(?<![A-Za-z0-9_:])(?:::)?(crate|super|self|std|core|alloc)((?:::[A-Za-z_]\w*)+)/g;
 const RUST_STDLIB_ROOTS = new Set(['std', 'core', 'alloc']);
 const RUST_UPPER_IDENT_RE = /^[A-Z]/;
 const RUST_VIS_IN_RE = /\bin\s+$/;
-const RUST_PATH_ATTR_RE = /^\s*#\[path\s*=\s*"([^"]+)"\s*\]\s*$/;
+const RUST_PATH_ATTR_RE = /^\s*#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*$/;
+const RUST_PATH_ATTR_HINT_RE = /#\[\s*path\s*=/;
+const RUST_ATTRS_ONLY_RE = /^(?:\s*#\[[^\]]*\])*\s*$/;
 const MAX_USE_TREE_DEPTH = 16;
 
 function escapeRegex(str) {
@@ -37,14 +39,18 @@ function parseCargoToml(text, resolver) {
   const lines = text.split('\n');
   let section = '';
   let packageName = null;
+  let libName = null;
   let libPath = null;
   let workspaceMembers = null;
 
   for (let i = 0; i < lines.length; i++) {
     const clean = resolver.stripHashComment(lines[i]).trim();
     if (!clean) continue;
-    const secMatch = /^\s*\[([^\]]+)\]\s*$/.exec(clean);
-    if (secMatch) { section = secMatch[1].trim(); continue; }
+    const secMatch = /^\s*(?:\[\[([^\]]+)\]\]|\[([^\]]+)\])\s*$/.exec(clean);
+    if (secMatch) {
+      section = secMatch[1] ? `[[${secMatch[1].trim()}]]` : secMatch[2].trim();
+      continue;
+    }
     const eqIdx = clean.indexOf('=');
     if (eqIdx === -1) continue;
     const key = clean.slice(0, eqIdx).trim();
@@ -52,6 +58,8 @@ function parseCargoToml(text, resolver) {
 
     if (section === 'package' && key === 'name' && !packageName) {
       packageName = /^["']([^"']+)["']/.exec(val)?.[1] ?? null;
+    } else if (section === 'lib' && key === 'name' && !libName) {
+      libName = /^["']([^"']+)["']/.exec(val)?.[1] ?? null;
     } else if (section === 'lib' && key === 'path' && !libPath) {
       libPath = /^["']([^"']+)["']/.exec(val)?.[1] ?? null;
     } else if (section === 'workspace' && key === 'members') {
@@ -60,21 +68,35 @@ function parseCargoToml(text, resolver) {
       i = res.endIdx;
     }
   }
-  return { packageName, libPath, workspaceMembers };
+  return { packageName, libName, libPath, workspaceMembers };
 }
 
 function buildCrateInfo(resolver, crateDirRel, parsed) {
-  const srcRootRel = parsed.libPath
+  const libFileRel = parsed.libPath
     ? resolver.normalizePosix(
-      path.posix.dirname(crateDirRel === '.' ? parsed.libPath : path.posix.join(crateDirRel, parsed.libPath))
+      crateDirRel === '.' ? parsed.libPath : path.posix.join(crateDirRel, parsed.libPath)
     )
+    : null;
+  const srcRootRel = libFileRel
+    ? resolver.normalizePosix(path.posix.dirname(libFileRel))
     : (crateDirRel === '.' ? 'src' : `${crateDirRel}/src`);
+  const identName = parsed.packageName.replace(/-/g, '_');
+  const rawLibIdent = parsed.libName ? parsed.libName.replace(/-/g, '_') : null;
   return {
     crateName: parsed.packageName,
-    identName: parsed.packageName.replace(/-/g, '_'),
+    identName,
+    libIdentName: rawLibIdent && rawLibIdent !== identName ? rawLibIdent : null,
     crateDirRel,
     srcRootRel: srcRootRel || '.',
+    libFileRel,
   };
+}
+
+function registerWorkspaceCrate(map, info) {
+  if (info.identName) map.set(info.identName, info);
+  if (info.libIdentName && info.libIdentName !== info.identName) {
+    map.set(info.libIdentName, info);
+  }
 }
 
 function expandWorkspaceMemberDirs(resolver, baseDirRel, memberPattern) {
@@ -108,14 +130,14 @@ function getWorkspaceCrates(resolver) {
   if (txt !== null) {
     const parsed = parseCargoToml(txt, resolver);
     if (parsed.workspaceMembers) {
+      if (parsed.packageName) registerWorkspaceCrate(map, buildCrateInfo(resolver, '.', parsed));
       for (const pat of parsed.workspaceMembers) {
         for (const memberDir of expandWorkspaceMemberDirs(resolver, '.', pat)) {
           const memberTxt = resolver.readText(path.join(resolver.root, memberDir, 'Cargo.toml'));
           if (memberTxt === null) continue;
           const mParsed = parseCargoToml(memberTxt, resolver);
           if (!mParsed.packageName) continue;
-          const info = buildCrateInfo(resolver, memberDir, mParsed);
-          map.set(info.identName, info);
+          registerWorkspaceCrate(map, buildCrateInfo(resolver, memberDir, mParsed));
         }
       }
     }
@@ -138,7 +160,14 @@ function inferFallbackCrate(rel) {
   const parts = rel.split('/');
   const srcIdx = parts.lastIndexOf('src');
   const srcRootRel = srcIdx !== -1 ? parts.slice(0, srcIdx + 1).join('/') : '.';
-  return { crateName: '', identName: '', crateDirRel: srcIdx > 0 ? parts.slice(0, srcIdx).join('/') : '.', srcRootRel };
+  return {
+    crateName: '',
+    identName: '',
+    libIdentName: null,
+    crateDirRel: srcIdx > 0 ? parts.slice(0, srcIdx).join('/') : '.',
+    srcRootRel,
+    libFileRel: null,
+  };
 }
 
 function getRustCrateForDir(resolver, rel) {
@@ -194,10 +223,14 @@ function resolveRustParentModFile(resolver, baseDirRel) {
   return null;
 }
 
-function resolveRustModulePath(resolver, baseDirRel, rawSegs, parentFallbackMode) {
+function resolveRustModulePath(resolver, baseDirRel, rawSegs, parentFallbackMode, crateRootFile = null) {
   const segs = rawSegs.filter(s => s && s !== '*');
+  const findParentFile = () => (
+    (crateRootFile && resolver.isFile(crateRootFile) ? crateRootFile : null)
+    ?? resolveRustParentModFile(resolver, baseDirRel)
+  );
   if (segs.length === 0) {
-    return resolveRustParentModFile(resolver, baseDirRel)
+    return findParentFile()
       ?? (baseDirRel === '.' ? 'lib.rs' : `${baseDirRel}/lib.rs`);
   }
 
@@ -210,7 +243,7 @@ function resolveRustModulePath(resolver, baseDirRel, rawSegs, parentFallbackMode
     ? (segs.length === 1 || RUST_UPPER_IDENT_RE.test(segs[0]))
     : (parentFallbackMode === 'upper' && RUST_UPPER_IDENT_RE.test(segs[0]));
   if (allowParent) {
-    const parentFile = resolveRustParentModFile(resolver, baseDirRel);
+    const parentFile = findParentFile();
     if (parentFile) return parentFile;
   }
 
@@ -294,11 +327,106 @@ function resolveRustSelfPath(resolver, rel, segs, ctx) {
     const hit = resolveExistingRustMod(resolver, selfDir, rest.slice(0, len));
     if (hit) return { raw: segs.join('::'), kind: 'internal', target: hit };
   }
+  if (ctx.modTargets.has(rest[0])) {
+    return { raw: segs.join('::'), kind: 'internal', target: ctx.modTargets.get(rest[0]) };
+  }
   if (!ctx.declaredMods.has(rest[0]) && (ctx.isInline || RUST_UPPER_IDENT_RE.test(rest[0]))) {
     return null;
   }
   const target = resolveRustModulePath(resolver, selfDir, rest, 'none');
   return { raw: segs.join('::'), kind: 'internal', target };
+}
+
+function collectRustPathModDecls(content, dirRel, resolver) {
+  const { codeLines, codeWithStringsLines: strLines } = scanFileLex(content, '.rs');
+  const out = [];
+  for (let i = 0; i < codeLines.length; i++) {
+    const line = codeLines[i] ?? '';
+    if (!line.includes('mod')) continue;
+    RUST_MOD_DECL_RE.lastIndex = 0;
+    let m;
+    while ((m = RUST_MOD_DECL_RE.exec(line)) !== null) {
+      const pathAttr = findPrecedingPathAttr(codeLines, strLines, i, m.index, m[1]);
+      if (!pathAttr) continue;
+      const target = resolver.normalizePosix(dirRel === '.' ? pathAttr : path.posix.join(dirRel, pathAttr));
+      if (target && !target.startsWith('..')) out.push({ name: m[1], target });
+    }
+  }
+  return out;
+}
+
+function getRustPathParentsForDir(resolver, dirRel) {
+  let byDir = resolver.cache.rustPathParentsByDir;
+  if (!byDir) {
+    byDir = new Map();
+    resolver.cache.rustPathParentsByDir = byDir;
+  }
+  if (byDir.has(dirRel)) return byDir.get(dirRel);
+
+  const dirMap = new Map();
+  byDir.set(dirRel, dirMap);
+  const dirAbs = dirRel === '.' ? resolver.root : path.join(resolver.root, dirRel);
+  if (!resolver.isDir(dirAbs)) return dirMap;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+  } catch {
+    return dirMap;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.rs')) continue;
+    const parentRel = dirRel === '.' ? ent.name : `${dirRel}/${ent.name}`;
+    const content = resolver.readText(path.join(dirAbs, ent.name));
+    if (!content || !RUST_PATH_ATTR_HINT_RE.test(content)) continue;
+    const decls = collectRustPathModDecls(content, dirRel, resolver);
+    if (decls.length === 0) continue;
+    const siblingModTargets = new Map();
+    for (const d of decls) siblingModTargets.set(d.name, d.target);
+    for (const d of decls) {
+      if (d.target !== parentRel && !dirMap.has(d.target)) {
+        dirMap.set(d.target, { parentRel, siblingModTargets });
+      }
+    }
+  }
+  return dirMap;
+}
+
+function resolveRustSuperPath(resolver, rel, segs) {
+  const raw = segs.join('::');
+  let superCount = 0;
+  while (segs[superCount] === 'super') superCount++;
+
+  let curRel = rel;
+  let remaining = superCount;
+  let landed = null;
+  while (remaining > 0) {
+    const link = getRustPathParentsForDir(resolver, path.posix.dirname(curRel)).get(curRel);
+    if (!link) break;
+    curRel = link.parentRel;
+    landed = link;
+    remaining--;
+  }
+
+  if (remaining === 0 && landed) {
+    const rest = segs.slice(superCount).filter(s => s && s !== '*');
+    if (rest.length === 0) return { raw, kind: 'internal', target: landed.parentRel };
+    if (landed.siblingModTargets.has(rest[0])) {
+      return { raw, kind: 'internal', target: landed.siblingModTargets.get(rest[0]) };
+    }
+    const parentSelfDir = getRustSelfDir(landed.parentRel);
+    for (let len = rest.length; len >= 1; len--) {
+      const hit = resolveExistingRustMod(resolver, parentSelfDir, rest.slice(0, len));
+      if (hit) return { raw, kind: 'internal', target: hit };
+    }
+    return { raw, kind: 'internal', target: landed.parentRel };
+  }
+
+  const baseDir = resolveRustSuperDir(curRel, remaining);
+  if (baseDir === null) return { raw, kind: 'external', target: raw };
+  return { raw, kind: 'internal', target: resolveRustModulePath(resolver, baseDir, segs.slice(superCount), 'any') };
 }
 
 function resolveRustUseLeaf(resolver, rel, crateInfo, segs, ctx) {
@@ -310,20 +438,16 @@ function resolveRustUseLeaf(resolver, rel, crateInfo, segs, ctx) {
     return { raw, kind: 'stdlib', target: clean || root };
   }
   if (root === 'crate') {
-    return { raw, kind: 'internal', target: resolveRustModulePath(resolver, crateInfo.srcRootRel, segs.slice(1), 'upper') };
+    const target = resolveRustModulePath(resolver, crateInfo.srcRootRel, segs.slice(1), 'upper', crateInfo.libFileRel);
+    return { raw, kind: 'internal', target };
   }
-  if (root === 'super') {
-    let superCount = 0;
-    while (segs[superCount] === 'super') superCount++;
-    const baseDir = resolveRustSuperDir(rel, superCount);
-    if (baseDir === null) return { raw, kind: 'external', target: raw };
-    return { raw, kind: 'internal', target: resolveRustModulePath(resolver, baseDir, segs.slice(superCount), 'any') };
-  }
+  if (root === 'super') return resolveRustSuperPath(resolver, rel, segs);
   if (root === 'self') return resolveRustSelfPath(resolver, rel, segs, ctx);
 
   const member = ctx.wsCrates.get(root);
   if (member) {
-    return { raw, kind: 'internal', target: resolveRustModulePath(resolver, member.srcRootRel, segs.slice(1), 'upper') };
+    const target = resolveRustModulePath(resolver, member.srcRootRel, segs.slice(1), 'upper', member.libFileRel);
+    return { raw, kind: 'internal', target };
   }
   if (!ctx.isInline) {
     if (ctx.modTargets.has(root)) {
@@ -366,7 +490,20 @@ function consumeMultilineUse(codeLines, inlineLines, startIdx, startCol, stopLim
   return { expr: rest.slice(0, semiIdx), endIdx };
 }
 
-function findPrecedingPathAttr(strLines, lineIdx) {
+function findPrecedingPathAttr(codeLines, strLines, lineIdx, matchIdx, modName) {
+  const strLine = strLines[lineIdx] ?? '';
+  if (RUST_PATH_ATTR_HINT_RE.test(strLine)) {
+    const inlineRe = new RegExp(
+      `#\\[\\s*path\\s*=\\s*"([^"]+)"\\s*\\](?:\\s*#\\[[^\\]]*\\])*\\s*(?:pub(?:\\s*\\([^)]*\\))?\\s+)?mod\\s+${modName}\\s*;`
+    );
+    const inlineHit = inlineRe.exec(strLine);
+    if (inlineHit) return inlineHit[1].trim();
+  }
+
+  const codeLine = codeLines[lineIdx] ?? '';
+  const beforeMod = codeLine.slice(0, matchIdx) + (codeLine[matchIdx] === ']' ? ']' : '');
+  if (!RUST_ATTRS_ONLY_RE.test(beforeMod)) return null;
+
   for (let k = lineIdx - 1; k >= 0; k--) {
     const t = (strLines[k] ?? '').trim();
     if (!t) continue;
@@ -392,7 +529,7 @@ function collectRustStatements(codeLines, strLines) {
     RUST_MOD_DECL_RE.lastIndex = 0;
     let m;
     while ((m = RUST_MOD_DECL_RE.exec(line)) !== null) {
-      modDecls.push({ line: i + 1, name: m[1], pathAttr: findPrecedingPathAttr(strLines, i) });
+      modDecls.push({ line: i + 1, name: m[1], pathAttr: findPrecedingPathAttr(codeLines, strLines, i, m.index, m[1]) });
       inlineLines[i] = blankSpan(inlineLines[i], m.index, m.index + m[0].length);
     }
     RUST_USE_START_RE.lastIndex = 0;
