@@ -8,6 +8,8 @@
   "extensions": [
     ".ts",
     ".tsx",
+    ".mts",
+    ".cts",
     ".js",
     ".jsx",
     ".mjs",
@@ -17,28 +19,14 @@
     ".rs",
     ".go",
     ".py",
-    ".java",
-    ".kt",
-    ".kts",
-    ".scala",
-    ".cs",
     ".c",
     ".cc",
     ".cpp",
     ".cxx",
     ".h",
     ".hpp",
-    ".rb",
-    ".php",
-    ".swift",
-    ".dart",
-    ".ex",
-    ".exs",
-    ".zig",
     ".css",
-    ".scss",
-    ".mts",
-    ".cts"
+    ".scss"
   ],
   "ignore": [],
   "fileSize": {
@@ -54,10 +42,12 @@
       ".rs": 1100,
       ".go": 1100,
       ".py": 1100,
-      ".java": 900,
-      ".kt": 900,
-      ".cs": 900,
+      ".c": 900,
+      ".cc": 900,
       ".cpp": 900,
+      ".cxx": 900,
+      ".h": 900,
+      ".hpp": 900,
       ".mts": 700,
       ".cts": 700
     },
@@ -75,8 +65,6 @@
       "/test_",
       ".test.",
       ".spec.",
-      "Test.java",
-      "Test.kt",
       "/tests/",
       "/Tests/",
       "/__tests__/",
@@ -153,12 +141,10 @@
         ".rs",
         ".go",
         ".py",
-        ".java",
-        ".kt",
-        ".cs",
         ".c",
         ".cc",
         ".cpp",
+        ".cxx",
         ".h",
         ".hpp",
         ".mts",
@@ -352,6 +338,98 @@
       "paths": {},
       "scripts": {},
       "handoff": {}
+    }
+  },
+  "boundaries": {
+    "mode": "error",
+    "includeTests": false,
+    "exclude": [],
+    "aliases": {},
+    "noCycles": {
+      "enabled": true,
+      "mode": "error"
+    },
+    "rules": [
+      {
+        "id": "lang-registry-leaf",
+        "from": "src/languages/**",
+        "fromNot": [
+          "src/languages/symbols.mjs"
+        ],
+        "deny": [
+          "src/*",
+          "src/imports/**",
+          "bin/**",
+          "node:child_process"
+        ],
+        "message": "Layer 0 language registry must remain independent of engine, imports, CLI, and subprocesses"
+      },
+      {
+        "id": "lang-symbols-no-engine",
+        "from": "src/languages/symbols.mjs",
+        "deny": [
+          "src/core.mjs",
+          "src/hook*.mjs",
+          "src/pre-edit*.mjs",
+          "src/boundaries*.mjs",
+          "src/dead-exports*.mjs",
+          "src/thin-shim.mjs",
+          "src/installer*.mjs",
+          "src/imports/**",
+          "bin/**"
+        ],
+        "message": "Polyglot symbol extractors may depend only on low-level lexer/contract primitives"
+      },
+      {
+        "id": "schema-leaf",
+        "from": "src/boundaries-schema.mjs",
+        "deny": [
+          "src/**",
+          "bin/**",
+          "node:*"
+        ],
+        "message": "boundaries-schema must remain a zero-dependency leaf module"
+      },
+      {
+        "id": "imports-no-engine",
+        "from": "src/imports/**",
+        "deny": [
+          "src/core.mjs",
+          "src/hook*.mjs",
+          "src/pre-edit*.mjs",
+          "src/boundaries*.mjs",
+          "src/dead-exports*.mjs",
+          "src/installer*.mjs",
+          "src/fleet*.mjs",
+          "bin/**"
+        ],
+        "message": "Static import extractors must not depend upward on engine, boundaries, hooks, or CLI"
+      },
+      {
+        "id": "hook-proto-no-engine",
+        "from": "src/hook-proto.mjs",
+        "deny": [
+          "src/hook.mjs",
+          "src/hook-cli.mjs",
+          "src/core.mjs",
+          "src/pre-edit*.mjs",
+          "src/boundaries*.mjs",
+          "bin/**"
+        ],
+        "message": "Hook protocol layer must stay decoupled from hook runtime/CLI to keep hooks acyclic and fast"
+      },
+      {
+        "id": "src-no-bin",
+        "from": "src/**",
+        "deny": [
+          "bin/**"
+        ],
+        "message": "Library modules under src/ must not import the CLI entrypoint under bin/"
+      }
+    ],
+    "baseline": {
+      "edges": {},
+      "cycles": []
     }
   }
 }

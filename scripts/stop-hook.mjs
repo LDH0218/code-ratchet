@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { performance } from 'node:perf_hooks';
-import { runHookCliFast } from '../src/hook-proto.mjs';
+import { runHookCliFast } from '../src/hook-cli.mjs';
 
 const startMs = performance.now();
 const idx = process.argv.indexOf('--harness');

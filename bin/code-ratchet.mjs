@@ -576,7 +576,7 @@ async function handleHookCommand(flags) {
     runPreEditCliFast(harnessArg);
     return;
   }
-  const { runHookCliFast } = await import('../src/hook-proto.mjs');
+  const { runHookCliFast } = await import('../src/hook-cli.mjs');
   await runHookCliFast(harnessArg);
 }
 

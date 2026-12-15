@@ -27,7 +27,6 @@ import {
   formatBlockResult,
   getHookBypassReason,
   recordClineBlockResult,
-  runHookCliFast,
   shouldBypassHook,
 } from './hook-proto.mjs';
 import { extractBaselineCountsFromConfig } from './fleet-scorecard.mjs';
