@@ -1,7 +1,7 @@
 {
   "name": "ratchet",
   "version": "1.6.1",
-  "description": "Zero-dependency polyglot quality ratchet & completion-hook guardrails (.ratchet.json) for AI coding.",
+  "description": "Zero-dependency architecture boundaries & quality ratchet (.ratchet.json) for JS/TS, Python, Go, Rust & C/C++ AI coding.",
   "author": {
     "name": "juzi",
     "url": "https://github.com/LDH0218"

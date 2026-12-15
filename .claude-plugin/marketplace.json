@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "code-ratchet",
-  "description": "Zero-dependency polyglot quality ratchet & Stop-hook guardrails (.ratchet.json) for AI coding.",
+  "description": "Zero-dependency architecture boundaries & quality ratchet (.ratchet.json) for JS/TS, Python, Go, Rust & C/C++ AI coding.",
   "owner": {
     "name": "juzi",
     "url": "https://github.com/LDH0218"
