@@ -112,7 +112,7 @@ export function validateCommandArgs(cmd, flags) {
 }
 
 function printHelp() {
-  console.log(`code-ratchet — Zero-dependency polyglot quality ratchet for AI coding harnesses
+  console.log(`code-ratchet — Zero-dependency architecture boundaries & quality ratchet (JS/TS, Python, Go, Rust, C/C++)
 
 Usage:
   code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
