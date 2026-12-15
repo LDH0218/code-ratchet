@@ -4704,4 +4704,16 @@ test('Contract 30: fleet scorecard aggregates boy-scout:hardcoding catches under
   assert.equal(hc.approvals, 1);
   assert.equal(hc.baseline.current, 14);
   assert.equal(hc.baseline.tightened, 2);
+
+  // Next.js App Router layout maps app/components/styles -> ui, lib -> lib, scripts -> scripts without core duplication
+  withTempDir(nextRepo => {
+    for (const d of ['app', 'components', 'lib', 'scripts', 'styles', 'docs']) {
+      fs.mkdirSync(path.join(nextRepo, d), { recursive: true });
+    }
+    const nextMods = detectCommitModules(nextRepo);
+    assert.deepEqual(nextMods.ui?.paths, ['app/**', 'components/**', 'styles/**']);
+    assert.deepEqual(nextMods.lib?.paths, ['lib/**']);
+    assert.deepEqual(nextMods.scripts?.paths, ['scripts/**']);
+    assert.equal(nextMods.core, undefined, 'scripts/** must not be duplicated into core');
+  });
 });

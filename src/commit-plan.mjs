@@ -17,6 +17,10 @@ const LAYER_RULES = [
   ['admin-web', 'admin-web', 'ui'],
   ['web', 'web', 'ui'],
   ['frontend', 'frontend', 'ui'],
+  ['ui', 'app', 'ui'],
+  ['ui', 'components', 'ui'],
+  ['ui', 'styles', 'ui'],
+  ['lib', 'lib', 'business'],
   ['tauri', 'src-tauri', 'infra'],
   ['ops', 'ops', 'infra'],
   ['scripts', 'scripts', 'infra'],
@@ -87,7 +91,9 @@ export function detectCommitModules(root) {
   if (!hasMultiDomain) {
     if (fs.existsSync(path.join(root, 'src'))) addModulePattern(modules, 'core', 'src/**', 'business');
     if (fs.existsSync(path.join(root, 'bin'))) addModulePattern(modules, 'core', 'bin/**', 'business');
-    if (fs.existsSync(path.join(root, 'scripts'))) addModulePattern(modules, 'core', 'scripts/**', 'business');
+    if (fs.existsSync(path.join(root, 'scripts')) && !modules.scripts) {
+      addModulePattern(modules, 'core', 'scripts/**', 'business');
+    }
     if (fs.existsSync(path.join(root, 'commands')) || fs.existsSync(path.join(root, 'skills'))) {
       addModulePattern(modules, 'core', 'commands/**', 'business');
       addModulePattern(modules, 'core', 'skills/**', 'business');
