@@ -13,14 +13,14 @@
   "exports": {
     ".": "./src/core.mjs",
     "./arch": "./src/arch/index.mjs",
-    "./complexity": "./src/complexity.mjs",
+    "./complexity": "./src/guards/complexity.mjs",
     "./contracts": "./src/contracts.mjs",
-    "./dead-exports": "./src/dead-exports.mjs",
-    "./debt": "./src/debt.mjs",
-    "./hook": "./src/hook.mjs",
-    "./installer": "./src/installer.mjs",
-    "./pre-edit": "./src/pre-edit.mjs",
-    "./slop": "./src/slop.mjs",
+    "./dead-exports": "./src/guards/dead-exports.mjs",
+    "./debt": "./src/telemetry/debt.mjs",
+    "./hook": "./src/hooks/hook.mjs",
+    "./installer": "./src/hooks/installer.mjs",
+    "./pre-edit": "./src/hooks/pre-edit.mjs",
+    "./slop": "./src/guards/slop.mjs",
     "./surgery": "./src/surgery.mjs"
   },
   "files": [
