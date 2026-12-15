@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { evaluateLayout, measureLayout } from './arch/layout.mjs';
 import { evaluateBoundaries, measureBoundaries } from './boundaries.mjs';
 import { resolveBoyScoutConfig } from './boy-scout.mjs';
 import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './complexity.mjs';
@@ -316,12 +317,16 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   const boundariesMetrics = measureBoundaries(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, lexCache, readFileSafe, ...measureOpts,
   });
+  const layoutMetrics = measureLayout(root, config, {
+    isHook: Boolean(measureOpts.isHook), filterRelSet,
+  });
 
   return {
     isPartial: Boolean(filterRelSet),
     sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
     ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics,
     ...hardcodingMetrics, ...syncIoMetrics, ...noUndefMetrics, ...docSyncMetrics, ...boundariesMetrics,
+    ...layoutMetrics,
     nestedIssues, patternResults,
     oversizedWarnings: [...new Set(oversizeWarnings)],
   };
@@ -343,6 +348,7 @@ function applyInitialBaselines(config, m) {
     ['noUndef', m.currentNoUndef],
     ['docSync', { paths: m.currentDocPaths, scripts: m.currentDocScripts, handoff: m.currentDocHandoffs }],
     ['boundaries', { edges: m.currentBoundaryEdges, cycles: m.currentBoundaryCycles }],
+    ['layout', m.currentLayout],
   ];
   for (const [key, baseline] of baselineEntries) {
     if (config[key] && typeof config[key] === 'object') config[key].baseline = baseline;
@@ -475,6 +481,7 @@ export function runCheck(root, options = {}) {
   evaluateNoUndef(m, config, filterRelSet, errors, tightenHints, warnings, options);
   evaluateDocSync(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   evaluateBoundaries(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
+  evaluateLayout(m, config, errors, tightenHints, options.skipWarnings ? null : warnings);
   const uncalibratedCommit =
     !options.isHook &&
     !options.skipWarnings &&

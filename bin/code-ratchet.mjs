@@ -12,6 +12,7 @@ import {
   runCheck,
   tightenConfig,
 } from '../src/core.mjs';
+import { analyzeArchitecture, formatArchitectureReport } from '../src/arch/index.mjs';
 import { buildCommitPlanForRepo, runCommitGate } from '../src/commit-guard.mjs';
 import { formatCommitPlanText } from '../src/commit-plan.mjs';
 import { makeContractError } from '../src/contracts.mjs';
@@ -41,6 +42,7 @@ const COMMAND_FLAGS = {
   init: new Set(['help', 'json', 'out']),
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
+  audit: new Set(['help', 'verbose', 'json', 'out']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   'commit-plan': new Set(['help', 'json', 'out']),
@@ -122,6 +124,8 @@ Usage:
                              Human sign-off: bless added ratchet-* directives & re-sample baselines
   code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
                              Show repo ratchet status, cross-repo fleet audit (--all), ROI debt tiers (--debt), & harnesses
+  code-ratchet audit [dir] [--verbose] [--json] [--out <file>]
+                             Read-only architecture & topology triage (data mixing, runtime data/ coupling, flat dirs, git bloat, graph hubs)
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
@@ -351,6 +355,12 @@ function handleCheck(root, flags) {
     return;
   }
   renderCheckOutcome(res, evolve, autoTightened, isReadOnly, debt, flags);
+}
+
+function handleAudit(root, flags) {
+  const arch = analyzeArchitecture(root);
+  if (emitJsonOrOut(flags, arch, { verdict: arch.verdict, findings: arch.counts.total })) return;
+  for (const line of formatArchitectureReport(arch, { verbose: Boolean(flags.verbose) })) console.log(line);
 }
 
 function handleCommitPlan(root, flags) {
@@ -632,6 +642,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (cmd === 'install' || cmd === 'uninstall') return await handleInstallUninstall(cmd, positional, flags);
 
     const root = path.resolve(dirArg ?? process.cwd());
+    if (cmd === 'audit') return handleAudit(root, flags);
     if (cmd === 'commit-plan') return handleCommitPlan(root, flags);
     if (cmd === 'commit-gate') return handleCommitGate(positional, flags);
     if (cmd === 'init') return handleInit(root, flags);

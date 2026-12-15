@@ -5,6 +5,7 @@ import {
   getGlobRegex, getRegex, IMPORT_EXTS, IMPORT_EXT_SET, inspectLineIgnoreTokens,
   isAmbiguousBareRootPattern, matchesTargetPattern, matchRulesForFile,
 } from './boundaries-graph.mjs';
+import { extractDirPrefixesFromPatterns, extractRepoPathRefs } from './arch/path-refs.mjs';
 import { parseFileDirectives } from './contracts.mjs';
 import { createProjectResolver, extractFileImports } from './imports/index.mjs';
 import { scanFileLex } from './lexer.mjs';
@@ -106,8 +107,42 @@ function evaluateEdgeAgainstRule(edge, rel, rule, captures, includeDirectTransit
   return null;
 }
 
+function matchesPathRulePattern(rawPat, captures, target) {
+  return matchesTargetPattern(rawPat.startsWith('re:') ? rawPat : `path:${rawPat.replace(/^path:/, '')}`, captures, {
+    kind: 'internal', target, raw: target, isPackageTarget: false,
+  });
+}
+
+function collectRulePathViolations(rel, rule, captures, ctx, violations) {
+  if (!rule.denyPaths?.length) return;
+  const { edges, codeWithStringsLines, directives, commentLines } = ctx;
+  const seenOcc = new Set();
+  const pushHit = (line, target, raw) => {
+    if (isBoundaryLineIgnored(directives, commentLines, line, rule.id)) return;
+    if (rule.allowPaths?.some(p => matchesPathRulePattern(p, captures, target))) return;
+    if (!rule.denyPaths.some(p => matchesPathRulePattern(p, captures, target))) return;
+    const occKey = `${line}:${target}`;
+    if (seenOcc.has(occKey)) return;
+    seenOcc.add(occKey);
+    violations.push({
+      ruleId: rule.id, mode: rule.mode, message: rule.message,
+      file: rel, line, target: `path:${target}`, raw, kind: 'path',
+      key: `${rel} -> path:${target}`,
+    });
+  };
+  for (const edge of edges) {
+    if (edge.kind === 'internal' && edge.target !== rel) pushHit(edge.line, edge.target, edge.raw);
+  }
+  if (!codeWithStringsLines) return;
+  const dirPrefixes = extractDirPrefixesFromPatterns(rule.denyPaths);
+  for (const ref of extractRepoPathRefs(codeWithStringsLines, dirPrefixes, { allowWebAssetLeadingSlash: true })) {
+    pushHit(ref.line, ref.target, ref.raw);
+  }
+}
+
 function findFileRuleViolations(rel, edges, matchedRules, directives, commentLines, opts = {}) {
   const includeDirectTransitive = Boolean(opts.includeDirectTransitive);
+  const codeWithStringsLines = opts.codeWithStringsLines ?? null;
   const violations = [];
   for (const { rule, captures } of matchedRules) {
     const seenOcc = new Set();
@@ -125,6 +160,7 @@ function findFileRuleViolations(rel, edges, matchedRules, directives, commentLin
         ...(verdict.isDirectTransitive ? { directKey: `${rel} -> ${edge.target}` } : {}),
       });
     }
+    collectRulePathViolations(rel, rule, captures, { edges, codeWithStringsLines, directives, commentLines }, violations);
   }
   return violations;
 }
@@ -159,6 +195,8 @@ function normalizeRule(rule, parentMode, defaultIgnoreTypes) {
     deny: Array.isArray(rule.deny) ? [...rule.deny] : [],
     allow: Array.isArray(rule.allow) ? [...rule.allow] : [],
     denyTransitive: Array.isArray(rule.denyTransitive) ? [...rule.denyTransitive] : [],
+    denyPaths: Array.isArray(rule.denyPaths) ? [...rule.denyPaths] : [],
+    allowPaths: Array.isArray(rule.allowPaths) ? [...rule.allowPaths] : [],
     denyExternal: rule.denyExternal === true,
     ignoreTypeImports: typeof rule.ignoreTypeImports === 'boolean' ? rule.ignoreTypeImports : defaultIgnoreTypes,
   };
@@ -171,7 +209,7 @@ function normalizeEncapsulate(entry, idx, parentMode, defaultIgnoreTypes) {
     dirs: Array.isArray(entry.dirs) ? [...entry.dirs] : [entry.dirs],
     public: Array.isArray(entry.public) ? [...entry.public] : [...DEFAULT_ENCAPSULATE_PUBLIC],
     ignoreTypeImports: typeof entry.ignoreTypeImports === 'boolean' ? entry.ignoreTypeImports : defaultIgnoreTypes,
-    from: ['**'], fromNot: [], deny: [], allow: [], denyTransitive: [], denyExternal: false,
+    from: ['**'], fromNot: [], deny: [], allow: [], denyTransitive: [], denyPaths: [], allowPaths: [], denyExternal: false,
   };
 }
 
@@ -266,7 +304,7 @@ function finalizeEdgeMaps(edgeKeysByRule, detailsByRule) {
 
 function measureDirectRuleEdges(root, config, bCfg, ctx, edgeKeysByRule, detailsByRule) {
   const activeRules = bCfg.rules.filter(
-    r => r.mode !== 'off' && (r.kind === 'encapsulate' || r.deny.length > 0 || (r.allow.length > 0 && r.denyTransitive.length === 0))
+    r => r.mode !== 'off' && (r.kind === 'encapsulate' || r.deny.length > 0 || r.denyPaths.length > 0 || (r.allow.length > 0 && r.denyTransitive.length === 0))
   );
   if (activeRules.length === 0) return;
 
@@ -291,7 +329,10 @@ function measureDirectRuleEdges(root, config, bCfg, ctx, edgeKeysByRule, details
     const lex = cached?.lex ?? scanFileLex(content, ext);
     const edges = extractFileImports(content, rel, ext, resolver, lex);
     extractedByRel.set(rel, { directives, lex, edges });
-    recordRuleHits(findFileRuleViolations(rel, edges, matchedRules, directives, lex.commentLines), edgeKeysByRule, detailsByRule);
+    recordRuleHits(
+      findFileRuleViolations(rel, edges, matchedRules, directives, lex.commentLines, { codeWithStringsLines: lex.codeWithStringsLines }),
+      edgeKeysByRule, detailsByRule
+    );
   }
 }
 
@@ -449,7 +490,8 @@ function collectOldViolationKeys(oldContent, rel, ext, resolver, matchedRules, g
   const oldLex = oldCtx?.lex ?? scanFileLex(oldContent, ext);
   const oldEdges = extractFileImports(oldContent, rel, ext, resolver, oldLex);
   const oldHits = findFileRuleViolations(
-    rel, oldEdges, matchedRules, oldDirectives, oldLex.commentLines, { includeDirectTransitive: true }
+    rel, oldEdges, matchedRules, oldDirectives, oldLex.commentLines,
+    { includeDirectTransitive: true, codeWithStringsLines: oldLex.codeWithStringsLines }
   );
   for (const v of oldHits) {
     let set = byRule.get(v.ruleId);
@@ -479,10 +521,12 @@ export function evaluatePreEditBoundaries(ctx) {
   const resolver = getCachedProjectResolver(root ?? '.', bCfg.aliases);
   const lex = newLex ?? scanFileLex(projectedContent, ext);
   const projectedEdges = extractFileImports(projectedContent, rel, ext, resolver, lex);
-  if (projectedEdges.length === 0) return;
+  const hasPathRules = matchedRules.some(({ rule }) => rule.denyPaths?.length > 0);
+  if (projectedEdges.length === 0 && !hasPathRules) return;
 
   const projectedViolations = findFileRuleViolations(
-    rel, projectedEdges, matchedRules, newDirectives, lex.commentLines, { includeDirectTransitive: true }
+    rel, projectedEdges, matchedRules, newDirectives, lex.commentLines,
+    { includeDirectTransitive: true, codeWithStringsLines: lex.codeWithStringsLines }
   ).filter(v => {
     const base = bCfg.baseline.edges[v.ruleId] ?? [];
     return !base.includes(v.key) && !(v.directKey && base.includes(v.directKey));

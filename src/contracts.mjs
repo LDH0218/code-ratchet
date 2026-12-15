@@ -1,3 +1,4 @@
+import { validateLayoutSection } from './arch/layout-schema.mjs';
 import { validateBoundariesSection } from './boundaries-schema.mjs';
 import { scanCommentSlicesByLine } from './lexer.mjs';
 
@@ -420,6 +421,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['noUndef', validateNoUndefSection],
     ['docSync', validateDocSyncSection],
     ['boundaries', validateBoundariesSection],
+    ['layout', validateLayoutSection],
     ['commit', validateCommitSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {

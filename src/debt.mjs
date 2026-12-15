@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { analyzeArchitecture } from './arch/index.mjs';
 import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from './config-io.mjs';
 import { CONFIG_NAME, measureConfig, resolveContainedPath } from './core.mjs';
@@ -340,12 +341,14 @@ export function analyzeDebt(root, options = {}) {
     P3: buildTierRecord('P3', p3Items, summarizeP3(p3Items)),
   };
   const allItems = [...sortedP0Items, ...p1Items, ...p2Items, ...p3Items];
+  const arch = options.skipArch ? null : analyzeArchitecture(resolvedRoot, { config, lexCache: m.lexCache ?? null });
   return {
     enabled: true, root: resolvedRoot, totalItems: allItems.length,
     frozenTotal: allItems.filter(i => i.source === 'frozen').length,
     yellowZoneTotal: allItems.filter(i => i.source === 'yellow-zone').length,
     staleCount: allItems.filter(i => i.stale).length,
     churn: { available: churn.available, windowDays: churn.windowDays },
+    ...(arch ? { arch } : {}),
     summary: `total=${allItems.length} (P0=${sortedP0Items.length}, P1=${p1Items.length}, P2=${p2Items.length}, P3=${p3Items.length})`,
     tiers,
   };

@@ -496,6 +496,10 @@ export function formatHardcodingSpreadGuidance(kind, configEntry = null) {
   if (kind === 'env') {
     return `consolidate env reading & Crash-Early validation into ${target} and import parsed config (do NOT read env directly across business files)`;
   }
+  if (kind === 'config-path') {
+    return 'route shared data/file paths through one Data Gateway/store module (seal callers with boundaries.rules[].denyPaths) ' +
+      `or export once from a single domain module (do NOT invent new env vars for static paths); if env-dependent, centralize in ${target}`;
+  }
   return `if static across environments, export once from a single domain constants module (do NOT invent new env vars for static paths/URLs); ` +
     `if env-dependent, centralize in ${target}`;
 }

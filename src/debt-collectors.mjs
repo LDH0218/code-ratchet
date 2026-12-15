@@ -1,3 +1,4 @@
+import { resolveLayoutConfig } from './arch/layout-schema.mjs';
 import { resolveBoundariesConfig } from './boundaries.mjs';
 import { resolveDocSyncConfig } from './doc-sync.mjs';
 import { resolveFragmentationConfig } from './fragmentation.mjs';
@@ -422,10 +423,45 @@ function collectP1Boundaries(config, m, items) {
   }
 }
 
+function collectP1Layout(config, m, items) {
+  const lCfg = resolveLayoutConfig(config.layout);
+  if (!lCfg.enabled) return;
+  const ruleById = new Map(lCfg.rules.map(r => [r.id, r]));
+  for (const [ruleId, prevKeys] of Object.entries(lCfg.baseline ?? {})) {
+    const liveSet = new Set(m.currentLayout?.[ruleId] ?? []);
+    const detailByKey = new Map((m.layoutDetails?.[ruleId] ?? []).map(d => [d.key, d]));
+    for (const key of prevKeys) {
+      const live = liveSet.has(key);
+      const detail = detailByKey.get(key);
+      const target = detail?.target ?? key.replace(/^[^:]+:/, '');
+      const msg = detail?.message || ruleById.get(ruleId)?.message;
+      items.push({
+        tier: 'P1', source: 'frozen', kind: 'layout', ruleId: `layout:${ruleId}`,
+        file: target, line: null, target: key,
+        current: live ? 1 : 0, baseline: 1, cap: 0, reducible: live ? 1 : 0, stale: !live,
+        action: live ? (msg || detail?.detail || `resolve layout violation '${key}'`) : 'already cleaned (auto-tightenable)',
+      });
+    }
+  }
+  for (const [ruleId, hits] of Object.entries(m.layoutDetails ?? {})) {
+    if ((ruleById.get(ruleId)?.mode ?? lCfg.mode) !== 'warn') continue;
+    const baseSet = new Set(lCfg.baseline?.[ruleId] ?? []);
+    for (const h of hits) {
+      if (baseSet.has(h.key)) continue;
+      items.push({
+        tier: 'P1', source: 'yellow-zone', kind: 'layout', ruleId: `layout:${ruleId}`,
+        file: h.target, line: null, target: h.key, current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
+        action: h.message || h.detail,
+      });
+    }
+  }
+}
+
 function collectP1Items(config, m) {
   const byRuleId = new Map((m.patternResults ?? []).map(pr => [pr.rule.id, pr]));
   const items = [];
   collectP1Boundaries(config, m, items);
+  collectP1Layout(config, m, items);
   collectP1Hardcoding(config, m, items);
   collectP1Fragmentation(config, m, items);
   collectP1SyncIo(config, m, items);
@@ -454,7 +490,7 @@ function collectP1Items(config, m) {
       (a.kind === 'pattern' ? 1 : 0) - (b.kind === 'pattern' ? 1 : 0) ||
       b.reducible - a.reducible ||
       a.ruleId.localeCompare(b.ruleId) ||
-      a.file.localeCompare(b.file)
+      (a.file ?? a.target ?? '').localeCompare(b.file ?? b.target ?? '')
   );
 }
 

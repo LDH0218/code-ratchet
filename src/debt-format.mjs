@@ -1,3 +1,5 @@
+import { formatArchTriageLines } from './arch/index.mjs';
+
 const DEBT_TIER_ORDER = ['P0', 'P1', 'P2', 'P3'];
 
 function formatChurnTag(churn) {
@@ -17,7 +19,7 @@ function formatDebtItemLine(item) {
     return `    - ${tag}[${item.kind}] ${subTag}${item.target} — ${item.action}`;
   }
   if (item.tier === 'P1') {
-    if (item.kind === 'boundaries-edge' || item.kind === 'boundaries-cycle') {
+    if (item.kind === 'boundaries-edge' || item.kind === 'boundaries-cycle' || item.kind === 'layout') {
       const loc = item.line ? ` (L${item.line})` : '';
       return `    - ${tag}[${item.ruleId}] ${item.target}${loc} — ${item.action}`;
     }
@@ -77,9 +79,13 @@ function appendP3TierLines(tier, limit, lines) {
  */
 export function formatDebtReport(report, options = {}) {
   if (!report?.enabled) return ['[code-ratchet] Debt report: disabled (no .ratchet.json)'];
-  const lines = [
-    `[code-ratchet] ROI Debt Report (P0 highest -> P3 review): ${report.summary} [frozen=${report.frozenTotal}, yellow-zone=${report.yellowZoneTotal}]`,
-  ];
+  const lines = [];
+  if (report.arch) {
+    lines.push(...formatArchTriageLines(report.arch, options));
+  }
+  lines.push(
+    `[code-ratchet] ROI Debt Report (P0 highest -> P3 review): ${report.summary} [frozen=${report.frozenTotal}, yellow-zone=${report.yellowZoneTotal}]`
+  );
   if (report.totalItems === 0) {
     lines.push('  All clear! Zero frozen baselines or yellow-zone items remain.');
     return lines;

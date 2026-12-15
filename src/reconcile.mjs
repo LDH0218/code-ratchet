@@ -1,3 +1,4 @@
+import { reconcileLayoutBaseline } from './arch/layout.mjs';
 import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_FN_LINES } from './rules.mjs';
@@ -393,6 +394,7 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   reconcileNoUndefBaseline(next, measurement, policy, changes);
   reconcileDocSyncBaseline(next, measurement, policy, changes);
   reconcileBoundariesBaseline(next, measurement, policy, changes);
+  reconcileLayoutBaseline(next, measurement, policy, changes);
 
   if (isUpdate) {
     if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;

@@ -66,8 +66,10 @@ function validateBoundaryRule(rule, idx, label, seenIds) {
   if (rule.deny !== undefined) validateTargetPatternList(rule.deny, `${rLabel}.deny`);
   if (rule.allow !== undefined) validateTargetPatternList(rule.allow, `${rLabel}.allow`);
   if (rule.denyTransitive !== undefined) validateTargetPatternList(rule.denyTransitive, `${rLabel}.denyTransitive`);
-  if (!(rule.deny?.length > 0) && !(rule.allow?.length > 0) && !(rule.denyTransitive?.length > 0)) {
-    throw makeValidationError(`${rLabel} must provide a non-empty 'deny', 'allow', or 'denyTransitive' array`);
+  if (rule.denyPaths !== undefined) validateTargetPatternList(rule.denyPaths, `${rLabel}.denyPaths`);
+  if (rule.allowPaths !== undefined) validateTargetPatternList(rule.allowPaths, `${rLabel}.allowPaths`);
+  if (!(rule.deny?.length > 0) && !(rule.allow?.length > 0) && !(rule.denyTransitive?.length > 0) && !(rule.denyPaths?.length > 0)) {
+    throw makeValidationError(`${rLabel} must provide a non-empty 'deny', 'allow', 'denyTransitive', or 'denyPaths' array`);
   }
   if (rule.description !== undefined) assertNonEmptyStr(rule.description, `${rLabel}.description`);
   if (rule.message !== undefined) assertNonEmptyStr(rule.message, `${rLabel}.message`);

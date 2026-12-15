@@ -19,7 +19,7 @@ const KNOWN_TOP_KEYS = new Set([
   'fileSize', 'functionSize', 'complexity', 'patterns', 'extraChecks',
   'tauriIpc', 'deadExports', 'thinShim', 'placeholder', 'duplicateCode',
   'fragmentation', 'boyScout', 'testIntegrity', 'hardcoding', 'syncIo',
-  'noUndef', 'docSync', 'boundaries', 'commit', 'directiveBudget',
+  'noUndef', 'docSync', 'boundaries', 'layout', 'commit', 'directiveBudget',
 ]);
 
 const isPlainObject = val => val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -300,7 +300,9 @@ function diffBoundaryRule(oldRule, newRule, relaxations) {
   diffExemptSet(toStrArr(oldRule.fromNot), toStrArr(newRule.fromNot), `${p}.fromNot`, relaxations);
   diffRequiredSet(oldRule.deny, newRule.deny, `${p}.deny`, relaxations);
   diffRequiredSet(oldRule.denyTransitive, newRule.denyTransitive, `${p}.denyTransitive`, relaxations);
+  diffRequiredSet(oldRule.denyPaths, newRule.denyPaths, `${p}.denyPaths`, relaxations);
   diffExemptSet(oldRule.allow, newRule.allow, `${p}.allow`, relaxations);
+  diffExemptSet(oldRule.allowPaths, newRule.allowPaths, `${p}.allowPaths`, relaxations);
   diffBoolExemption(oldRule.ignoreTypeImports, newRule.ignoreTypeImports, false, `${p}.ignoreTypeImports`, relaxations);
   diffBoolGuard(oldRule.denyExternal, newRule.denyExternal, false, `${p}.denyExternal`, relaxations);
 }
@@ -376,6 +378,46 @@ function diffBoundariesSection(oldRaw, newRaw, relaxations) {
   diffEncapsulateList(o.encapsulate, n.encapsulate, relaxations);
   diffSymbolBaselineMap(o.baseline?.edges, n.baseline?.edges, 'boundaries.baseline.edges', relaxations);
   diffExemptSet(o.baseline?.cycles, n.baseline?.cycles, 'boundaries.baseline.cycles', relaxations);
+}
+
+function diffLayoutRule(oldRule, newRule, relaxations) {
+  const p = `layout.rules[${oldRule.id}]`;
+  diffMode(oldRule.mode, newRule.mode, 'error', `${p}.mode`, relaxations);
+  if (oldRule.dir !== newRule.dir) relaxations.push(`modifying ${p}.dir`);
+  if (Array.isArray(oldRule.allowSubdirs)) diffExemptSet(oldRule.allowSubdirs, newRule.allowSubdirs, `${p}.allowSubdirs`, relaxations);
+  diffRequiredSet(oldRule.denySubdirs, newRule.denySubdirs, `${p}.denySubdirs`, relaxations);
+  diffBoolGuard(oldRule.denyRootFiles, newRule.denyRootFiles, false, `${p}.denyRootFiles`, relaxations);
+  diffExemptSet(oldRule.allowRootFiles, newRule.allowRootFiles, `${p}.allowRootFiles`, relaxations);
+  diffRequiredSet(oldRule.denyExtensions, newRule.denyExtensions, `${p}.denyExtensions`, relaxations);
+  if (Array.isArray(oldRule.allowExtensions)) diffExemptSet(oldRule.allowExtensions, newRule.allowExtensions, `${p}.allowExtensions`, relaxations);
+  diffCapNumber(oldRule.maxEntries, newRule.maxEntries, `${p}.maxEntries`, relaxations);
+  diffBoolExemption(oldRule.trackedOnly, newRule.trackedOnly, false, `${p}.trackedOnly`, relaxations);
+  diffExemptSet(oldRule.exclude, newRule.exclude, `${p}.exclude`, relaxations);
+}
+
+function diffLayoutSection(oldRaw, newRaw, relaxations) {
+  const o = normalizeSection(oldRaw);
+  const n = normalizeSection(newRaw);
+  if (!o) return;
+  if (!n || n.__invalid) {
+    if (isSectionActive(o)) relaxations.push('removing layout');
+    return;
+  }
+  diffMode(o.mode, n.mode, 'error', 'layout.mode', relaxations);
+  if (Array.isArray(o.rules)) {
+    if (!Array.isArray(n.rules)) {
+      relaxations.push('removing layout.rules');
+    } else {
+      const nById = new Map(n.rules.filter(isPlainObject).map(r => [r.id, r]));
+      for (const or of o.rules) {
+        if (!isPlainObject(or)) continue;
+        const nr = nById.get(or.id);
+        if (!nr) relaxations.push(`removing layout.rules "${or.id}"`);
+        else diffLayoutRule(or, nr, relaxations);
+      }
+    }
+  }
+  diffSymbolBaselineMap(o.baseline, n.baseline, 'layout.baseline', relaxations);
 }
 
 function diffCommitSection(oldRaw, newRaw, relaxations) {
@@ -602,6 +644,7 @@ export function classifyRatchetConfigEdit(oldRaw, newRaw) {
   }
   diffBoyScoutSection(oldCfg.boyScout, newCfg.boyScout, relaxations);
   diffBoundariesSection(oldCfg.boundaries, newCfg.boundaries, relaxations);
+  diffLayoutSection(oldCfg.layout, newCfg.layout, relaxations);
   diffCommitSection(oldCfg.commit, newCfg.commit, relaxations);
   diffDirectiveBudget(oldCfg.directiveBudget, newCfg.directiveBudget, relaxations);
 
