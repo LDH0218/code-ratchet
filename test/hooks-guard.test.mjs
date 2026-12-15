@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/commit-guard.mjs';
-import { isStandardLockfile } from '../src/commit-plan.mjs';
+import { classifyFileModule, detectCommitModules, resolveCommitConfig } from '../src/commit-plan.mjs';
 import { initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,
@@ -711,12 +711,14 @@ test('commit:too-large excludes standard dependency lockfiles from commit.maxLin
     'flake.lock',
     'go.sum',
   ];
+  const baseCommitCfg = resolveCommitConfig({ mode: 'strict' });
   for (const name of lockfiles) {
-    assert.equal(isStandardLockfile(name), true, `root ${name} should match`);
-    assert.equal(isStandardLockfile(`packages/app/${name}`), true, `nested ${name} should match`);
+    assert.equal(classifyFileModule(name, baseCommitCfg).isTooLargeExempt, true, `root ${name} should match`);
+    assert.equal(classifyFileModule(`packages/app/${name}`, baseCommitCfg).isTooLargeExempt, true, `nested ${name} should match`);
   }
   for (const nonLock of ['Cargo.toml', 'package.json', 'src/lock.ts', 'custom.lock', 'go.mod', '']) {
-    assert.equal(isStandardLockfile(nonLock), false, `${nonLock} must not match`);
+    const expected = nonLock === 'package.json';
+    assert.equal(classifyFileModule(nonLock, baseCommitCfg).isTooLargeExempt, expected, `${nonLock} expectation`);
   }
 
   const repeatLines = (prefix, count) =>
@@ -817,5 +819,147 @@ test('commit:too-large excludes standard dependency lockfiles from commit.maxLin
     const fileSizeCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(fileSizeCheck.ok, false);
     assert.ok(fileSizeCheck.errors.some(e => e.includes('packages/web/app.ts') && e.includes('600')));
+  });
+});
+
+test('commit:too-large exempts non-code data/asset files, isolates A/D from M, and honors tooLargeExclude & risk:data', () => {
+  const repeatLines = (prefix, count) =>
+    Array.from({ length: count }, (_, i) => `${prefix}${i}`).join('\n') + '\n';
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'data', 'cards'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'data', 'svg'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fixtures'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const entry = 0;\n');
+    fs.writeFileSync(path.join(repo, 'data', 'manifest.json'), '{"items":[]}\n');
+    fs.writeFileSync(path.join(repo, 'data', 'pack-09.json'), '{"pack":9}\n');
+    fs.writeFileSync(path.join(repo, 'fixtures', 'corpus.txt'), 'seed\n');
+    initGitRepo(repo);
+
+    // detectCommitModules recognizes data/ with risk='data' without breaking src/ -> core
+    const detected = detectCommitModules(repo);
+    assert.equal(detected.data?.risk, 'data');
+    assert.equal(detected.core?.risk, 'business');
+
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['src'];
+    cfg.fileSize.roots = ['src'];
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 600,
+      modules: {
+        core: { paths: ['src/**'], risk: 'business' },
+        data: { paths: ['data/**'], risk: 'data' },
+        fixtures: { paths: ['fixtures/**'], risk: 'business' },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(core): initial');
+
+    // 1. Real-world batch: oversized modified JSONs (2407L + 1611L) + 30 new JSON cards + 20 new SVGs
+    fs.writeFileSync(path.join(repo, 'data', 'manifest.json'), repeatLines('  "card_', 2407));
+    fs.writeFileSync(path.join(repo, 'data', 'pack-09.json'), repeatLines('  "item_', 1611));
+    for (let i = 0; i < 30; i++) {
+      fs.writeFileSync(path.join(repo, 'data', 'cards', `card-${i}.json`), repeatLines('  "line_', 100));
+    }
+    for (let i = 0; i < 20; i++) {
+      fs.writeFileSync(path.join(repo, 'data', 'svg', `card-${i}.svg`), repeatLines('<path d="M0 0" />', 80));
+    }
+    execFileSync('git', ['add', 'data'], { cwd: repo, stdio: 'ignore' });
+
+    const dataGate = runCommitGate('pre-commit', repo);
+    assert.equal(dataGate.ok, true, `data/svg batch should pass, got: ${dataGate.errors.join('; ')}`);
+
+    const dataPlan = buildCommitPlanForRepo(repo);
+    const dataBatch = dataPlan.batches.find(b => b.scope === 'data');
+    assert.ok(dataBatch && dataBatch.warnings.length === 0, `unexpected data batch warnings: ${JSON.stringify(dataBatch?.warnings)}`);
+
+    const validDataCmd = evaluatePreCommitCommand(
+      'git commit -m "chore(data): update manifest and add card pack" -m "Why: keep manifest and cards atomic\nChanges: data json + svg\nVerified: schema check"',
+      repo
+    );
+    assert.equal(validDataCmd.decision, 'allow', `expected allow, got: ${validDataCmd.reasons.join('; ')}`);
+
+    // Single-module bulk add of data/svg files is not falsely blocked by commit:bulk-add
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    const bulkDataCmd = evaluatePreCommitCommand(
+      'git add -A && git commit -m "chore(data): bulk add card pack" -m "Why: atomic content drop\nChanges: data\nVerified: schema check"',
+      repo
+    );
+    assert.equal(bulkDataCmd.decision, 'allow', `single-module data bulk-add should allow, got: ${bulkDataCmd.reasons.join('; ')}`);
+
+    // Scope, requireBody, and blockNoVerify still apply to data files
+    execFileSync('git', ['add', 'data'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(evaluatePreCommitCommand('git commit --no-verify -m "chore(data): x" -m "Why: a\nChanges: b\nVerified: c"', repo).decision, 'deny');
+    assert.equal(evaluatePreCommitCommand('git commit -m "chore(data): missing body"', repo).decision, 'deny');
+    assert.equal(
+      evaluatePreCommitCommand('git commit -m "feat(core): wrong scope" -m "Why: a\nChanges: b\nVerified: c"', repo).decision,
+      'deny'
+    );
+
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'data/manifest.json', 'data/pack-09.json'], { cwd: repo, stdio: 'ignore' });
+    fs.rmSync(path.join(repo, 'data', 'cards'), { recursive: true, force: true });
+    fs.rmSync(path.join(repo, 'data', 'svg'), { recursive: true, force: true });
+
+    // 2. Mixed A + M source files: 18 newly added .ts files + 1 small modified .ts file passes,
+    //    while 1 oversized modified .ts file (or 16 modified .ts files) is still blocked
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), repeatLines('export const m_', 20));
+    for (let i = 0; i < 18; i++) {
+      fs.writeFileSync(path.join(repo, 'src', `new-${i}.ts`), repeatLines('export const n_', 10));
+    }
+    execFileSync('git', ['add', 'src'], { cwd: repo, stdio: 'ignore' });
+    const mixedAddModOk = runCommitGate('pre-commit', repo);
+    assert.equal(mixedAddModOk.ok, true, `18 A + 1 small M should pass, got: ${mixedAddModOk.errors.join('; ')}`);
+
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), repeatLines('export const big_', 650));
+    execFileSync('git', ['add', 'src/index.ts'], { cwd: repo, stdio: 'ignore' });
+    const mixedAddBigMod = runCommitGate('pre-commit', repo);
+    assert.equal(mixedAddBigMod.ok, false);
+    assert.ok(mixedAddBigMod.errors.some(e => e.includes('[commit:too-large]')));
+
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/index.ts'], { cwd: repo, stdio: 'ignore' });
+    for (let i = 0; i < 18; i++) fs.rmSync(path.join(repo, 'src', `new-${i}.ts`), { force: true });
+
+    // 16 modified .ts files still exceed maxFiles (15)
+    for (let i = 0; i < 16; i++) {
+      fs.writeFileSync(path.join(repo, 'src', `mod-${i}.ts`), `export const f${i} = 1;\n`);
+    }
+    commitAll(repo, 'feat(core): seed 16 files');
+    for (let i = 0; i < 16; i++) {
+      fs.writeFileSync(path.join(repo, 'src', `mod-${i}.ts`), `export const f${i} = 2;\n`);
+    }
+    execFileSync('git', ['add', 'src'], { cwd: repo, stdio: 'ignore' });
+    const sixteenMod = runCommitGate('pre-commit', repo);
+    assert.equal(sixteenMod.ok, false);
+    assert.ok(sixteenMod.errors.some(e => e.includes('[commit:too-large]') && e.includes('16')));
+
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src'], { cwd: repo, stdio: 'ignore' });
+
+    // 3. Non-exempt custom text fixture (> 600 lines) is blocked until tooLargeExclude / exemptTooLarge is configured
+    fs.writeFileSync(path.join(repo, 'fixtures', 'corpus.txt'), repeatLines('row_', 700));
+    execFileSync('git', ['add', 'fixtures/corpus.txt'], { cwd: repo, stdio: 'ignore' });
+    const blockedFixture = runCommitGate('pre-commit', repo);
+    assert.equal(blockedFixture.ok, false);
+    assert.ok(blockedFixture.errors.some(e => e.includes('[commit:too-large]')));
+
+    cfg.commit.tooLargeExclude = ['fixtures/**'];
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const allowedViaExclude = runCommitGate('pre-commit', repo);
+    assert.equal(allowedViaExclude.ok, true, `tooLargeExclude should allow fixture, got: ${allowedViaExclude.errors.join('; ')}`);
+
+    delete cfg.commit.tooLargeExclude;
+    cfg.commit.modules.fixtures = { paths: ['fixtures/**'], risk: 'business', exemptTooLarge: true };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const allowedViaModule = runCommitGate('pre-commit', repo);
+    assert.equal(allowedViaModule.ok, true, `exemptTooLarge should allow fixture, got: ${allowedViaModule.errors.join('; ')}`);
   });
 });

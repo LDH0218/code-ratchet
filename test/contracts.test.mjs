@@ -3908,11 +3908,23 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     { commit: { mode: 'strict', maxLines: -5 } },
     { commit: { mode: 'strict', modules: { core: { paths: [] } } } },
     { commit: { mode: 'strict', modules: { core: { paths: ['src/**'], risk: 'bogus' } } } },
+    { commit: { mode: 'strict', tooLargeExclude: 'data/**' } },
+    { commit: { mode: 'strict', modules: { data: { paths: ['data/**'], exemptTooLarge: 'yes' } } } },
   ]) {
     assert.throws(() => parseRatchetConfig(badCfg), err => err?.code === 'VALIDATION_ERROR', JSON.stringify(badCfg));
   }
   assert.doesNotThrow(() =>
-    parseRatchetConfig({ commit: { mode: 'strict', calibrated: true, modules: { core: { paths: ['src/**'], risk: 'business' } } } })
+    parseRatchetConfig({
+      commit: {
+        mode: 'strict',
+        calibrated: true,
+        tooLargeExclude: ['fixtures/**'],
+        modules: {
+          core: { paths: ['src/**'], risk: 'business' },
+          data: { paths: ['data/**'], risk: 'data', exemptTooLarge: true },
+        },
+      },
+    })
   );
 
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c28-'));

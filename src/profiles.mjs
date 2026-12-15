@@ -310,6 +310,7 @@ export function detectProjectProfileWithDeps(root, deps) {
         blockNoVerify: true,
         blockBulkAddCommit: true,
         allowMixedPaths: ['.ratchet.json'],
+        tooLargeExclude: [],
         modules: detectCommitModules(root),
       },
       nestedButton: hasMarkup,

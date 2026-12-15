@@ -11,8 +11,8 @@ import {
   getHeadCommitFiles,
   getStagedFilesInfo,
   getWorkingTreeEntries,
-  isStandardLockfile,
   resolveCommitConfig,
+  summarizeCommitSize,
   toPosix,
 } from './commit-plan.mjs';
 
@@ -207,17 +207,12 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
       );
     }
 
-    const nonExempt = staged.filter(s => !classifyFileModule(s.file, commitCfg, root).isExempt);
-    const totalLines = nonExempt.reduce(
-      (sum, s) => sum + (isStandardLockfile(s.file) ? 0 : (s.total ?? 0)),
-      0
-    );
-    const allNewOrDeleted = nonExempt.length > 0 && nonExempt.every(s => s.status === 'A' || s.status === 'D');
-    if (!allNewOrDeleted && nonExempt.length > commitCfg.maxFiles) {
+    const { fileCount, totalLines } = summarizeCommitSize(staged, commitCfg, root);
+    if (fileCount > commitCfg.maxFiles) {
       errors.push(
-        `[commit:too-large] Staged ${nonExempt.length} files > cap ${commitCfg.maxFiles} — FIX: split into smaller commits`
+        `[commit:too-large] Staged ${fileCount} files > cap ${commitCfg.maxFiles} — FIX: split into smaller commits`
       );
-    } else if (!allNewOrDeleted && totalLines > commitCfg.maxLines) {
+    } else if (totalLines > commitCfg.maxLines) {
       errors.push(
         `[commit:too-large] Staged ${totalLines} changed lines > cap ${commitCfg.maxLines}` +
         ' — FIX: separate pure refactors from behavior changes'
@@ -554,7 +549,11 @@ function evaluateSingleTx(tx, state) {
   if ((isWholeTreeAdd || tx.commitAll || tx.updateTrackedAdd) && commitCfg.blockBulkAddCommit) {
     const scopeWt = isWholeTreeAdd ? remainingWt : remainingWt.filter(e => !e.isUntracked);
     const plan = buildCommitPlan(root, commitCfg, { entries: scopeWt });
-    if (plan.batches.length > 1 || scopeWt.length > commitCfg.maxFiles) {
+    const cappedCount = scopeWt.filter(e => {
+      const info = classifyFileModule(e.file, commitCfg, root);
+      return !info.isExempt && !info.isTooLargeExempt;
+    }).length;
+    if (plan.batches.length > 1 || cappedCount > commitCfg.maxFiles) {
       const preview = formatCommitPlanText(plan).slice(0, 12).join('\n');
       reasons.push(
         "[commit:bulk-add] Bulk 'git add -A/.' or 'git commit -a' is blocked across mixed/large working tree" +

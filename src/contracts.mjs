@@ -269,7 +269,7 @@ function assertMinSpreadFiles(val, label) {
 }
 
 const VALID_COMMIT_MODES = ['off', 'warn', 'strict'];
-const VALID_COMMIT_RISKS = ['business', 'infra', 'shared', 'ui', 'extension', 'docs', 'test', 'chore'];
+const VALID_COMMIT_RISKS = ['business', 'infra', 'shared', 'ui', 'extension', 'data', 'docs', 'test', 'chore'];
 
 function validateCommitModuleEntry(entry, label) {
   if (Array.isArray(entry)) {
@@ -280,6 +280,7 @@ function validateCommitModuleEntry(entry, label) {
   assertStringArray(entry.paths, `${label}.paths`, { nonEmpty: true });
   if (entry.risk !== undefined) assertModeEnum(entry.risk, `${label}.risk`, VALID_COMMIT_RISKS);
   if (entry.testPaths !== undefined) assertStringArray(entry.testPaths, `${label}.testPaths`);
+  assertOptionalBool(entry.exemptTooLarge, `${label}.exemptTooLarge`);
 }
 
 function validateCommitSection(commit, prefix) {
@@ -297,6 +298,7 @@ function validateCommitSection(commit, prefix) {
   if (commit.maxFiles !== undefined) assertPositiveInt(commit.maxFiles, `${label}.maxFiles`);
   if (commit.maxLines !== undefined) assertPositiveInt(commit.maxLines, `${label}.maxLines`);
   if (commit.allowMixedPaths !== undefined) assertStringArray(commit.allowMixedPaths, `${label}.allowMixedPaths`);
+  if (commit.tooLargeExclude !== undefined) assertStringArray(commit.tooLargeExclude, `${label}.tooLargeExclude`);
   if (commit.modules !== undefined) {
     assertPlainObject(commit.modules, `${label}.modules`);
     for (const [modName, modSpec] of Object.entries(commit.modules)) {
