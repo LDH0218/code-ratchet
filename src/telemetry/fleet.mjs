@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFilesDetailed, resolveContainedPath, runCheck } from '../core.mjs';
 import { analyzeDebt } from './debt.mjs';
 import {
-  buildFleetScorecard, collectHealthAnomalies, extractBaselineCountsFromConfig,
-  summarizeRecentHealth,
+  buildFleetScorecard, collectHealthAnomalies, collectPrecisionAnomalies,
+  extractBaselineCountsFromConfig, summarizeRecentHealth,
 } from './fleet-scorecard.mjs';
 import { resolveNoUndefConfig } from '../guards/no-undef.mjs';
 import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir } from '../repo-walk.mjs';
@@ -23,7 +23,7 @@ const SLOW_SCAN_MS = 5000;
 const DORMANT_REPO_DAYS = 7;
 const BYPASS_WINDOW_MS = 7 * 86400_000;
 const FLEET_CACHE_FILENAME = 'fleet-cache.json';
-const FLEET_CACHE_VERSION = 1;
+const FLEET_CACHE_VERSION = 2;
 const MAX_HASHED_FILE_BYTES = 512 * 1024;
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -303,6 +303,109 @@ function collectDebtCalibrationSamples(repoName, repoPath, checkRes, debt, cfg, 
   });
 }
 
+function summarizeRepoArch(arch) {
+  if (!arch) return null;
+  return {
+    verdict: arch.verdict,
+    highCount: arch.counts?.high ?? 0,
+    mediumCount: arch.counts?.medium ?? 0,
+    cycleSccCount: arch.stats?.cycleSccCount ?? 0,
+    largestSccSize: arch.stats?.largestSccSize ?? 0,
+    recastLevel: arch.recastSignal?.level ?? 'none',
+    recastScore: arch.recastSignal?.score ?? 0,
+    topSccHub: arch.graph?.sccs?.[0]?.hubs?.[0]?.node ?? null,
+  };
+}
+
+function collectArchAnomalies(repoName, repoPath, arch, anomalies) {
+  if (!arch) return;
+  const largestSccSize = arch.stats?.largestSccSize ?? 0;
+  const recastLevel = arch.recastSignal?.level ?? 'none';
+  const shouldAlert =
+    arch.verdict === 'ARCHITECTURE-FIRST' ||
+    largestSccSize >= 4 ||
+    recastLevel !== 'none';
+  if (!shouldAlert) return;
+
+  const severity = recastLevel === 'recommended' || largestSccSize >= 8 ? 'high' : 'medium';
+  const highCount = arch.counts?.high ?? 0;
+  const mediumCount = arch.counts?.medium ?? 0;
+  const topHub = arch.graph?.sccs?.[0]?.hubs?.[0]?.node ?? null;
+  const countsPart = highCount > 0
+    ? ` (${highCount} high, ${mediumCount} medium)`
+    : mediumCount > 0 ? ` (${mediumCount} medium)` : '';
+  const sccPart = largestSccSize > 0
+    ? `, scc=${arch.stats?.cycleSccCount ?? 1} (largest=${largestSccSize}n${topHub ? `, hub=${topHub}` : ''})`
+    : '';
+  const recastPart = recastLevel !== 'none'
+    ? `, recast=${recastLevel}(score=${arch.recastSignal?.score ?? 0})`
+    : '';
+
+  const findings = Array.isArray(arch.findings) ? arch.findings : [];
+  const prioritized = findings.filter(f => f.severity === 'high' || f.id === 'cycle-scc');
+  const selected = (prioritized.length > 0 ? prioritized : findings.filter(f => f.severity === 'medium')).slice(0, 3);
+  const evidence = selected.map(f => ({
+    target: f.target ?? f.id,
+    detail: f.evidence ? `${f.title} (${f.evidence})` : f.title,
+  }));
+
+  anomalies.push({
+    kind: 'ARCH_STRUCTURAL_ALERT',
+    severity,
+    repo: repoName,
+    path: repoPath,
+    verdict: arch.verdict,
+    largestSccSize,
+    recastLevel,
+    detail: `${arch.verdict}${countsPart}${sccPart}${recastPart}`,
+    evidence,
+  });
+}
+
+function collectCapCeilingAnomalies(repoName, repoPath, debt, cfg, scannedModules, anomalies) {
+  const yzFiles = (debt.tiers?.P3?.items ?? []).filter(i => i.kind === 'yellow-zone-file' && !i.isStylesheet);
+  const yzFns = (debt.tiers?.P2?.items ?? []).filter(i => i.kind === 'yellow-zone-function');
+  const denom = Math.max(scannedModules || debt.arch?.stats?.codeModules || 0, yzFiles.length, 1);
+  const fileRatio = yzFiles.length / denom;
+  const filePressure = (yzFiles.length >= 8 && fileRatio >= 0.08) || yzFiles.length >= 15;
+  const fnPressure = yzFns.length >= 15;
+  if (!filePressure && !fnPressure) return;
+
+  const severity = yzFiles.length >= 15 || (yzFiles.length >= 8 && fileRatio >= 0.12) ? 'medium' : 'info';
+  const parts = [];
+  if (filePressure) {
+    const pct = Math.round(fileRatio * 100);
+    const capNote = cfg?.fileSize?.defaultMaxLines ? ` (defaultMaxLines=${cfg.fileSize.defaultMaxLines})` : '';
+    parts.push(`${yzFiles.length}/${denom} prod files (${pct}%) sit at >=90% of fileSize cap${capNote}`);
+  }
+  if (fnPressure) {
+    const fnCapNote = cfg?.functionSize?.defaultMaxLines ? ` (defaultMaxLines=${cfg.functionSize.defaultMaxLines})` : '';
+    parts.push(`${yzFns.length} functions sit at >=90% of functionSize cap${fnCapNote}`);
+  }
+  const sampleItems = filePressure && fnPressure
+    ? [...yzFiles.slice(0, 3), ...yzFns.slice(0, 2)]
+    : (filePressure ? yzFiles : yzFns).slice(0, 5);
+  const evidence = sampleItems.map(i => ({
+    tier: i.tier,
+    target: `${i.target} (${i.current}/${i.cap}, ${i.pct}%)`,
+    file: i.file,
+    line: i.line ?? null,
+  }));
+
+  anomalies.push({
+    kind: 'CAP_CEILING_PRESSURE',
+    severity,
+    repo: repoName,
+    path: repoPath,
+    yellowZoneFiles: yzFiles.length,
+    yellowZoneFns: yzFns.length,
+    fileRatio: Number(fileRatio.toFixed(3)),
+    defaultMaxLines: cfg?.fileSize?.defaultMaxLines ?? null,
+    detail: `${parts.join('; ')} — cap may be too tight and forcing artificial splitting`,
+    evidence,
+  });
+}
+
 function readFleetCache(homeDir) {
   const cachePath = path.join(resolveCodeRatchetHomeDir(homeDir), FLEET_CACHE_FILENAME);
   try {
@@ -516,8 +619,12 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
   const scanAnomalies = [];
   collectCheckAnomalies(name, repoPath, checkRes, gitState.dirtyFiles, scanMs, fileCache, scanAnomalies);
   collectDebtCalibrationSamples(name, repoPath, checkRes, debt, cfg, fileCache, scanAnomalies);
+  collectArchAnomalies(name, repoPath, debt.arch, scanAnomalies);
+  collectCapCeilingAnomalies(name, repoPath, debt, cfg, checkRes.scannedFiles, scanAnomalies);
   const { recent2d, statsSummary, baselineCounts, noUndefMode, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
   const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
+  const yellowZoneFiles = debt.tiers.P3.items.filter(i => i.kind === 'yellow-zone-file' && !i.isStylesheet).length;
+  const yellowZoneFns = debt.tiers.P2.items.filter(i => i.kind === 'yellow-zone-function').length;
 
   const repo = {
     name, path: repoPath, ok: checkRes.ok, engineGen: cfg?.engineGen ?? 1,
@@ -525,8 +632,10 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
     tightenHintsCount: checkRes.tightenHints.length, noUndefMode,
     noUndefSkippedReason: checkRes.noUndefSkippedReason ?? null, baselineCounts,
     dirtyFiles: gitState.dirtyFiles, scanMs, cached: false, cacheReason: null, lastCommitAt,
+    arch: summarizeRepoArch(debt.arch),
     debt: {
       totalItems: debt.totalItems, frozenTotal: debt.frozenTotal, yellowZoneTotal: debt.yellowZoneTotal,
+      yellowZoneFiles, yellowZoneFns,
       counts: { P0: debt.tiers.P0.count, P1: debt.tiers.P1.count, P2: debt.tiers.P2.count, P3: debt.tiers.P3.count },
     },
     recent2d, statsSummary, anomalies: [...scanAnomalies, ...statAnomalies],
@@ -612,6 +721,9 @@ export function collectFleetDiagnostics(options = {}) {
     }, anomalies);
   }
 
+  const scorecard = buildFleetScorecard(repos);
+  collectPrecisionAnomalies(repos, scorecard, anomalies);
+
   const failCount = repos.filter(r => !r.ok).length;
   const hasScanError = anomalies.some(a => a.kind === 'REPO_SCAN_ERROR');
   return {
@@ -622,7 +734,7 @@ export function collectFleetDiagnostics(options = {}) {
     failCount,
     anomalyCount: anomalies.length,
     globalInternalErrors,
-    scorecard: buildFleetScorecard(repos),
+    scorecard,
     repos,
     anomalies,
   };

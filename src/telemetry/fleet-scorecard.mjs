@@ -236,6 +236,51 @@ export function buildFleetScorecard(repos = []) {
   };
 }
 
+function buildRuleRepoBreakdown(repos, group) {
+  const keys = group.canonicalKeys ?? [group.id];
+  const rows = [];
+  for (const repo of repos) {
+    const s = repo.statsSummary;
+    if (!s) continue;
+    const caught = sumGroupCaught(s.byRule, group);
+    let approvals = 0;
+    for (const k of keys) approvals += s.approvalsByRule?.[k] ?? 0;
+    if (approvals > 0) rows.push({ repoName: repo.name, approvals, caught });
+  }
+  return rows
+    .sort((a, b) => b.approvals - a.approvals || b.caught - a.caught || a.repoName.localeCompare(b.repoName))
+    .slice(0, 4);
+}
+
+/**
+ * Emit global `LOW_RULE_PRECISION` anomaly signals when a scorecard rule accumulates >= 3 overrides at >= 40% override rate.
+ */
+export function collectPrecisionAnomalies(repos, scorecard, anomalies) {
+  if (!scorecard || !Array.isArray(scorecard.rules)) return;
+  const groupsById = new Map(SCORECARD_RULE_GROUPS.map(g => [g.id, g]));
+  for (const r of scorecard.rules) {
+    if (!(r.approvals >= 3 && r.overrideRate !== null && r.overrideRate >= 0.4)) continue;
+    const group = groupsById.get(r.id);
+    const breakdown = group ? buildRuleRepoBreakdown(repos, group) : [];
+    const total = r.caught + r.approvals;
+    anomalies.push({
+      kind: 'LOW_RULE_PRECISION',
+      severity: r.approvals >= 10 && r.overrideRate >= 0.5 ? 'high' : 'medium',
+      repo: 'global',
+      path: null,
+      rule: r.id,
+      precisionPct: r.precisionPct,
+      approvals: r.approvals,
+      caught: r.caught,
+      overrideRate: r.overrideRate,
+      detail:
+        `rule '${r.label}' precision dropped to ${r.precisionPct}% (${r.approvals}/${total} overrides) ` +
+        '— investigate false positives or baseline churn',
+      evidence: breakdown.map(b => ({ detail: `${b.repoName}: approvals=${b.approvals}, caught=${b.caught}` })),
+    });
+  }
+}
+
 /**
  * Format Fleet guardrail scorecard into concise terminal-ready summary lines.
  */

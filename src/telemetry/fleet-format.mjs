@@ -8,12 +8,26 @@ function formatRecent2dSuffix(r2d) {
   return ` · 48h: ${hook} ${pre}`;
 }
 
+function formatArchSuffix(arch) {
+  if (!arch) return '';
+  const isAlert =
+    arch.verdict === 'ARCHITECTURE-FIRST' ||
+    (arch.largestSccSize ?? 0) >= 4 ||
+    (arch.recastLevel && arch.recastLevel !== 'none');
+  if (!isAlert) return '';
+  const sccNote = (arch.largestSccSize ?? 0) >= 4 ? `(scc=${arch.largestSccSize}n)` : '';
+  const recastNote = arch.recastLevel && arch.recastLevel !== 'none' ? ` recast=${arch.recastLevel}` : '';
+  return ` arch=${arch.verdict}${sccNote}${recastNote}`;
+}
+
 function formatEvidencePreviewLines(ev) {
   const lines = [];
   if (ev.error) lines.push(`        ${ev.error}`);
   else if (ev.target) {
     const loc = ev.line && !String(ev.target).includes(`:${ev.line}`) ? `:${ev.line}` : '';
-    lines.push(`        [${ev.tier ?? 'sample'}] ${ev.target}${loc}${ev.testFile ? ` (test: ${ev.testFile})` : ''}`);
+    const testNote = ev.testFile ? ` (test: ${ev.testFile})` : '';
+    const detailNote = ev.detail ? ` — ${ev.detail}` : '';
+    lines.push(`        [${ev.tier ?? 'sample'}] ${ev.target}${loc}${testNote}${detailNote}`);
   } else if (ev.samples?.length) lines.push(`        ${ev.samples[0]}`);
   else if (ev.sample) lines.push(`        ${ev.sample}`);
   else if (ev.detail) lines.push(`        ${ev.detail}`);
@@ -41,20 +55,21 @@ export function formatFleetDiagnosticsReport(fleet) {
     const statusTag = r.ok ? 'PASS' : `FAIL(${r.errorCount})`;
     const cleanTag = r.dirtyFiles === 0 ? 'clean' : r.dirtyFiles === null ? 'no-git' : `${r.dirtyFiles} dirty`;
     const r2d = formatRecent2dSuffix(r.recent2d);
+    const archTag = formatArchSuffix(r.arch);
     const d = r.debt.counts;
     const timingTag = r.cached ? `cached:${r.cacheReason === 'git-dormant' ? 'dormant' : 'unchanged'}` : `${r.scanMs}ms`;
     const meta = `[gen=${r.engineGen} · ${r.scannedFiles}f · ${timingTag} · ${cleanTag}]`;
-    lines.push(`  - ${r.name.padEnd(22)} ${statusTag.padEnd(9)} ${meta} debt(P0=${d.P0},P1=${d.P1},P2=${d.P2},P3=${d.P3})${r2d}`);
+    lines.push(`  - ${r.name.padEnd(22)} ${statusTag.padEnd(9)} ${meta} debt(P0=${d.P0},P1=${d.P1},P2=${d.P2},P3=${d.P3})${r2d}${archTag}`);
   }
   lines.push('\n  Tool Self-Diagnosis Signals (for code-ratchet iteration):');
   if (fleet.anomalies.length === 0) {
     lines.push('    All quiet across all monitored repos — zero clean-tree failures or repeated friction signals.');
-    return lines;
-  }
-  for (const a of fleet.anomalies) {
-    lines.push(`    - [${a.severity.toUpperCase()}] [${a.kind}] ${a.repo}: ${a.detail}`);
-    for (const ev of (a.evidence ?? []).slice(0, 3)) {
-      lines.push(...formatEvidencePreviewLines(ev));
+  } else {
+    for (const a of fleet.anomalies) {
+      lines.push(`    - [${a.severity.toUpperCase()}] [${a.kind}] ${a.repo}: ${a.detail}`);
+      for (const ev of (a.evidence ?? []).slice(0, 3)) {
+        lines.push(...formatEvidencePreviewLines(ev));
+      }
     }
   }
   lines.push(...formatFleetScorecardLines(fleet.scorecard));

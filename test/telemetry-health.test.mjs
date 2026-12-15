@@ -628,3 +628,278 @@ test('boundariesScc scorecard contract: classifies initial freeze as onboarding,
     );
   });
 });
+
+test('Fleet radar ARCH_STRUCTURAL_ALERT: exposes repo.arch, emits high alert on 8-node SCC, persists in cache v2, and renders badge', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const sccRepo = path.join(tmp, 'scc-alert-repo');
+    const cleanRepo = path.join(tmp, 'clean-arch-repo');
+
+    // 1. Repo with an 8-node bidirectional ring SCC + extra hub spokes on n00 -> uniquely topSccHub = src/n00.ts
+    initGitRepo(sccRepo);
+    fs.mkdirSync(path.join(sccRepo, 'src'), { recursive: true });
+    const out = new Map(Array.from({ length: 8 }, (_, i) => [i, new Set()]));
+    for (let i = 0; i < 8; i++) {
+      out.get(i).add((i + 1) % 8);
+      out.get((i + 1) % 8).add(i);
+    }
+    out.get(0).add(3); out.get(3).add(0);
+    out.get(0).add(4); out.get(4).add(0);
+    for (let i = 0; i < 8; i++) {
+      const name = `n${String(i).padStart(2, '0')}`;
+      const targets = [...out.get(i)].sort((a, b) => a - b);
+      const imps = targets.map(t => {
+        const tn = `n${String(t).padStart(2, '0')}`;
+        return `import { ${tn} } from './${tn}';`;
+      });
+      const refs = targets.map(t => `n${String(t).padStart(2, '0')}`);
+      fs.writeFileSync(
+        path.join(sccRepo, 'src', `${name}.ts`),
+        `${imps.join('\n')}\nexport const ${name} = [${refs.join(', ')}].length;\n`
+      );
+    }
+    fs.writeFileSync(path.join(sccRepo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, tierMaxLines: {}, maxLines: {} },
+      functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      deadExports: { enabled: false },
+      boundaries: { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+    }, null, 2));
+    approveConfig(sccRepo);
+    execFileSync('git', ['add', '.'], { cwd: sccRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init scc'], { cwd: sccRepo, stdio: 'ignore' });
+
+    // 2. Clean acyclic repo must NOT emit ARCH_STRUCTURAL_ALERT or render arch= badge
+    initGitRepo(cleanRepo);
+    fs.mkdirSync(path.join(cleanRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(cleanRepo, 'src', 'leaf.ts'), 'export const leaf = 1;\n');
+    fs.writeFileSync(path.join(cleanRepo, 'src', 'index.ts'), "import { leaf } from './leaf';\nexport const main = leaf + 1;\n");
+    fs.writeFileSync(path.join(cleanRepo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, tierMaxLines: {}, maxLines: {} },
+      functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      deadExports: { enabled: false },
+      boundaries: { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: cleanRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init clean'], { cwd: cleanRepo, stdio: 'ignore' });
+
+    const fleet = collectFleetDiagnostics({ repos: [sccRepo, cleanRepo], homeDir: fakeHome, fresh: true });
+    assert.equal(fleet.anomalyCount, fleet.anomalies.length);
+    const sccRec = fleet.repos.find(r => r.name === 'scc-alert-repo');
+    const cleanRec = fleet.repos.find(r => r.name === 'clean-arch-repo');
+
+    assert.ok(sccRec.arch, 'repo.arch summary must be populated');
+    assert.equal(sccRec.arch.verdict, 'ARCHITECTURE-FIRST');
+    assert.ok(sccRec.arch.highCount >= 1);
+    assert.equal(sccRec.arch.cycleSccCount, 1);
+    assert.equal(sccRec.arch.largestSccSize, 8);
+    assert.equal(sccRec.arch.topSccHub, 'src/n00.ts');
+    assert.equal(typeof sccRec.arch.recastLevel, 'string');
+    assert.equal(typeof sccRec.arch.recastScore, 'number');
+
+    const archAlert = fleet.anomalies.find(a => a.kind === 'ARCH_STRUCTURAL_ALERT' && a.repo === 'scc-alert-repo');
+    assert.ok(archAlert, '8-node SCC must emit ARCH_STRUCTURAL_ALERT');
+    assert.equal(archAlert.severity, 'high');
+    assert.equal(archAlert.path, sccRepo);
+    assert.equal(archAlert.verdict, 'ARCHITECTURE-FIRST');
+    assert.equal(archAlert.largestSccSize, 8);
+    assert.equal(archAlert.recastLevel, sccRec.arch.recastLevel);
+    assert.match(archAlert.detail, /ARCHITECTURE-FIRST/);
+    assert.match(archAlert.detail, /src\/n00\.ts/);
+    assert.ok(Array.isArray(archAlert.evidence) && archAlert.evidence.length >= 1 && archAlert.evidence.length <= 3);
+    assert.equal(archAlert.evidence[0].target, 'src/n00.ts');
+    assert.ok(typeof archAlert.evidence[0].detail === 'string' && archAlert.evidence[0].detail.length > 0);
+
+    assert.equal(cleanRec.arch?.verdict, 'CLEAN-SKELETON');
+    assert.equal(fleet.anomalies.some(a => a.kind === 'ARCH_STRUCTURAL_ALERT' && a.repo === 'clean-arch-repo'), false);
+
+    // Cache v2 schema check + warm cache preserves repo.arch and ARCH_STRUCTURAL_ALERT
+    const cachePath = path.join(fakeHome, '.code-ratchet', 'fleet-cache.json');
+    const cacheJson = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    assert.equal(cacheJson.v, 2, 'fleet-cache.json must bump schema version to v2');
+    const cachedFleet = collectFleetDiagnostics({ repos: [sccRepo, cleanRepo], homeDir: fakeHome });
+    const cachedScc = cachedFleet.repos.find(r => r.name === 'scc-alert-repo');
+    assert.equal(cachedScc.cached, true);
+    assert.equal(cachedScc.arch?.largestSccSize, 8);
+    assert.equal(cachedScc.arch?.topSccHub, 'src/n00.ts');
+    assert.ok(cachedFleet.anomalies.some(a => a.kind === 'ARCH_STRUCTURAL_ALERT' && a.repo === 'scc-alert-repo'));
+
+    // Formatted report shows compact arch badge for alert repo, omits badge for clean repo, and prints signal details
+    const report = formatFleetDiagnosticsReport(fleet).join('\n');
+    assert.match(report, /scc-alert-repo[^\n]*arch=ARCHITECTURE-FIRST\(scc=8n\)/);
+    const cleanLine = report.split('\n').find(l => l.includes('clean-arch-repo')) ?? '';
+    assert.ok(!cleanLine.includes('arch='), `clean repo line should not include arch= badge, got: ${cleanLine}`);
+    assert.match(report, /\[HIGH\] \[ARCH_STRUCTURAL_ALERT\] scc-alert-repo:/);
+    assert.match(report, /src\/n00\.ts/);
+  });
+});
+
+test('Fleet radar CAP_CEILING_PRESSURE: alerts on >=8 near-cap prod files, excludes stylesheets, and ignores healthy repos', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const tightRepo = path.join(tmp, 'tight-cap-repo');
+    const healthyRepo = path.join(tmp, 'healthy-cap-repo');
+    const makeLines = (idx, count) => {
+      const body = Array.from({ length: count - 1 }, (_, k) => `const v${k} = ${k};`).join('\n');
+      return `${body}\nexport const mod${idx} = v0;`;
+    };
+    const capCfg = {
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts', '.css'], ignore: [],
+      fileSize: { defaultMaxLines: 20, tierMaxLines: {}, maxLines: {} },
+      functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      deadExports: { enabled: false },
+    };
+
+    // 1. Tight repo: 8 prod files at 19/20 lines (95%), 2 short files, 1 near-cap stylesheet (excluded)
+    initGitRepo(tightRepo);
+    fs.mkdirSync(path.join(tightRepo, 'src'), { recursive: true });
+    for (let i = 0; i < 8; i++) fs.writeFileSync(path.join(tightRepo, 'src', `m${i}.ts`), makeLines(i, 19));
+    fs.writeFileSync(path.join(tightRepo, 'src', 'small1.ts'), 'export const s1 = 1;\n');
+    fs.writeFileSync(path.join(tightRepo, 'src', 'small2.ts'), 'export const s2 = 2;\n');
+    fs.writeFileSync(path.join(tightRepo, 'src', 'theme.css'), `${'.a { color: red; }\n'.repeat(19)}`);
+    fs.writeFileSync(path.join(tightRepo, '.ratchet.json'), JSON.stringify(capCfg, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: tightRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init tight'], { cwd: tightRepo, stdio: 'ignore' });
+
+    // 2. Healthy repo: only 1 near-cap file + 9 short files -> must NOT false-trigger
+    initGitRepo(healthyRepo);
+    fs.mkdirSync(path.join(healthyRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(healthyRepo, 'src', 'm0.ts'), makeLines(0, 19));
+    for (let i = 1; i < 10; i++) fs.writeFileSync(path.join(healthyRepo, 'src', `s${i}.ts`), `export const s${i} = ${i};\n`);
+    fs.writeFileSync(path.join(healthyRepo, '.ratchet.json'), JSON.stringify(capCfg, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: healthyRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init healthy'], { cwd: healthyRepo, stdio: 'ignore' });
+
+    const fleet = collectFleetDiagnostics({ repos: [tightRepo, healthyRepo], homeDir: fakeHome, fresh: true });
+    const tightRec = fleet.repos.find(r => r.name === 'tight-cap-repo');
+    const healthyRec = fleet.repos.find(r => r.name === 'healthy-cap-repo');
+
+    assert.equal(tightRec.debt.yellowZoneFiles, 8, 'must count non-stylesheet yellow-zone files only');
+    assert.equal(tightRec.debt.yellowZoneFns, 0);
+    assert.equal(healthyRec.debt.yellowZoneFiles, 1);
+
+    const capAlert = fleet.anomalies.find(a => a.kind === 'CAP_CEILING_PRESSURE' && a.repo === 'tight-cap-repo');
+    assert.ok(capAlert, 'expected CAP_CEILING_PRESSURE on tight-cap-repo');
+    assert.equal(capAlert.severity, 'medium');
+    assert.equal(capAlert.path, tightRepo);
+    assert.equal(capAlert.yellowZoneFiles, 8);
+    assert.equal(capAlert.yellowZoneFns, 0);
+    assert.equal(capAlert.defaultMaxLines, 20);
+    assert.ok(capAlert.fileRatio >= 0.12 && capAlert.fileRatio <= 1);
+    assert.match(capAlert.detail, /defaultMaxLines=20/);
+    assert.match(capAlert.detail, />=90%/);
+    assert.equal(capAlert.evidence.length, 5, 'CAP_CEILING_PRESSURE evidence must carry top 5 near-cap samples');
+    assert.equal(capAlert.evidence[0].tier, 'P3');
+    assert.match(capAlert.evidence[0].target, /\(19\/20, 95%\)/);
+
+    assert.equal(fleet.anomalies.some(a => a.kind === 'CAP_CEILING_PRESSURE' && a.repo === 'healthy-cap-repo'), false);
+  });
+});
+
+test('Fleet radar LOW_RULE_PRECISION: alerts on approvals >= 3 & overrideRate >= 0.4, ignores onboarding and < 3 overrides', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repoA = path.join(tmp, 'repo-a');
+    const repoB = path.join(tmp, 'repo-b');
+    const makeCleanRepo = dir => {
+      initGitRepo(dir);
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export const ok = 1;\n');
+      fs.writeFileSync(path.join(dir, '.ratchet.json'), JSON.stringify({
+        version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+        fileSize: { defaultMaxLines: 800, tierMaxLines: {}, maxLines: {} },
+        functionSize: { enabled: false }, complexity: { enabled: false },
+        patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+        deadExports: { enabled: false },
+      }, null, 2));
+      execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+    };
+    makeCleanRepo(repoA);
+    makeCleanRepo(repoB);
+
+    // 1. Onboarding approvals (>= 5) and < 3 real overrides (2/2 = 100% overrideRate) must NOT trigger LOW_RULE_PRECISION
+    recordRunStats(repoA, {
+      source: 'cli', onboarded: 5,
+      onboardedRules: ['deadExports', 'deadExports', 'deadExports', 'deadExports', 'deadExports'],
+      homeDir: fakeHome,
+    });
+    for (let i = 0; i < 2; i++) {
+      recordRunStats(repoA, { source: 'cli', approved: 1, approvedRules: ['syncIo'], homeDir: fakeHome });
+    }
+    const quietFleet = collectFleetDiagnostics({ repos: [repoA, repoB], homeDir: fakeHome, fresh: true });
+    assert.equal(quietFleet.anomalies.some(a => a.kind === 'LOW_RULE_PRECISION'), false);
+
+    // 2. Hardcoding: repo-a (approvals=3, caught=1) + repo-b (approvals=1, caught=3) -> 4/8 = 0.5 overrideRate -> medium alert
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(repoA, { source: 'cli', approved: 1, approvedRules: ['hardcoding'], homeDir: fakeHome });
+    }
+    recordRunStats(repoA, { source: 'hook', blocked: true, errors: ['[hardcoding] src/index.ts:1'], homeDir: fakeHome });
+    recordRunStats(repoB, { source: 'cli', approved: 1, approvedRules: ['hardcoding'], homeDir: fakeHome });
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(repoB, { source: 'hook', blocked: true, errors: ['[hardcoding] src/index.ts:1'], homeDir: fakeHome });
+    }
+
+    const medFleet = collectFleetDiagnostics({ repos: [repoA, repoB], homeDir: fakeHome, fresh: true });
+    assert.equal(medFleet.anomalyCount, medFleet.anomalies.length, 'anomalyCount must stay synced with anomalies.length');
+    const medAlert = medFleet.anomalies.find(a => a.kind === 'LOW_RULE_PRECISION' && a.rule === 'hardcoding');
+    assert.ok(medAlert, 'expected LOW_RULE_PRECISION for hardcoding');
+    assert.equal(medAlert.severity, 'medium');
+    assert.equal(medAlert.repo, 'global');
+    assert.equal(medAlert.path, null);
+    assert.equal(medAlert.precisionPct, 50);
+    assert.equal(medAlert.approvals, 4);
+    assert.equal(medAlert.caught, 4);
+    assert.equal(medAlert.overrideRate, 0.5);
+    assert.match(medAlert.detail, /rule 'hardcoding' precision dropped to 50% \(4\/8 overrides\)/);
+    assert.deepEqual(medAlert.evidence, [
+      { detail: 'repo-a: approvals=3, caught=1' },
+      { detail: 'repo-b: approvals=1, caught=3' },
+    ]);
+
+    // 3. Escalate approvals to >= 10 with overrideRate >= 0.5 -> high severity
+    for (let i = 0; i < 6; i++) {
+      recordRunStats(repoA, { source: 'cli', approved: 1, approvedRules: ['hardcoding'], homeDir: fakeHome });
+    }
+    const highFleet = collectFleetDiagnostics({ repos: [repoA, repoB], homeDir: fakeHome, fresh: true });
+    const highAlert = highFleet.anomalies.find(a => a.kind === 'LOW_RULE_PRECISION' && a.rule === 'hardcoding');
+    assert.equal(highAlert?.severity, 'high');
+    assert.equal(highAlert?.approvals, 10);
+  });
+});
+
+test('Fleet formatter: renders Guardrail Scorecard even when anomalies.length === 0', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'quiet-scorecard-repo');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, tierMaxLines: {}, maxLines: {} },
+      functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      deadExports: { enabled: false },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    // Record 2 catches (no overrides, no repeated-block threshold >= 3, no bypasses) -> 0 anomalies, non-empty scorecard
+    recordRunStats(repo, { source: 'hook', blocked: true, errors: ['[sync-io] src/index.ts:1'], homeDir: fakeHome });
+    recordRunStats(repo, { source: 'hook', blocked: true, errors: ['[sync-io] src/other.ts:1'], homeDir: fakeHome });
+
+    const fleet = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
+    assert.equal(fleet.anomalies.length, 0);
+    assert.equal(fleet.anomalyCount, 0);
+
+    const rendered = formatFleetDiagnosticsReport(fleet).join('\n');
+    assert.match(rendered, /All quiet across all monitored repos/);
+    assert.match(rendered, /Guardrail Scorecard:/);
+    assert.match(rendered, /sync-io\s+caught=2, approvals=0, 100% prec/);
+  });
+});
