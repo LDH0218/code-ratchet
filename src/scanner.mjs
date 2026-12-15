@@ -309,6 +309,12 @@ function finalizePatternHits(hits, content, lines, directives, rule, stopRe) {
   return hits;
 }
 
+const BASE64_DATA_URI_RE = /data:(?:image|font|audio|video|application)\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{40,}/;
+
+function isSkippedLongLine(rawLine, i, getStripped) {
+  return BASE64_DATA_URI_RE.test(rawLine) || !/[A-Za-z0-9_$]/.test(getStripped()[i] ?? '');
+}
+
 /**
  * Scan a source file against a single pattern rule, honoring comments and inline ignore directives.
  */
@@ -325,6 +331,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const isEmptyCatch = typeof rule.id === 'string' && rule.id.endsWith('-empty-catch');
   const codeOnly = Boolean(rule.codeOnly || getCodeOnlyPatternIds().has(rule.id));
   let stripped = precomputedStripped ?? null;
+  const getStripped = () => (stripped ??= stripCodeByLine(content, ext));
   if (!longLineMinLen && !stopRe && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
     const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/g/g, ''));
     if (!quickRe.test(content)) return finalizePatternHits([], content, null, directives, rule, stopRe);
@@ -332,7 +339,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const hits = [];
   const lines = content.split('\n');
   let commentMarked = null;
-  if (codeOnly) stripped ??= stripCodeByLine(content, ext);
+  if (codeOnly) getStripped();
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
     if (stopRe && stopRe.test(rawLine)) break;
@@ -340,8 +347,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
     if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(rawLine)) continue;
     let scanTarget = codeOnly ? (stripped[i] ?? '') : rawLine;
     if (longLineMinLen) {
-      if (scanTarget.length >= longLineMinLen) {
-        if (skipProse && !/[A-Za-z0-9_$]/.test((stripped ??= stripCodeByLine(content, ext))[i] ?? '')) continue;
+      if (scanTarget.length >= longLineMinLen && !(skipProse && isSkippedLongLine(rawLine, i, getStripped))) {
         hits.push({ line: i + 1, match: scanTarget });
       }
       continue;
@@ -353,7 +359,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
     }
     re.lastIndex = 0;
     for (const m of scanTarget.matchAll(re)) {
-      if (skipProse && !/[A-Za-z0-9_$]/.test((stripped ??= stripCodeByLine(content, ext))[i] ?? '')) continue;
+      if (skipProse && isSkippedLongLine(rawLine, i, getStripped)) continue;
       hits.push({ line: i + 1, match: m[0] });
     }
   }

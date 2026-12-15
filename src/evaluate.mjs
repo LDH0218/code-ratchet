@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import {
+  SMALL_ZERO_DELTA_MAX_LINES, SMALL_ZERO_DELTA_MAX_RATIO,
   computeStepDownRequirement, getFnTouchEntry, getHeadFnMetric, getHeadRatchetConfig, getTouchedFnMapForFile,
 } from './boy-scout.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, matchesPathPattern } from './rules.mjs';
@@ -115,17 +116,23 @@ function checkLegacyFnStepDown(item, stepCtx) {
   const headWatermark = item.metricKind === 'complexity'
     ? headCfg?.complexity?.maxScores?.[item.fnKey]
     : headCfg?.functionSize?.maxLines?.[item.fnKey];
-  const refBaseline = headWatermark !== undefined
-    ? headWatermark
-    : (getHeadFnMetric(touchedMap, entry, item.metricKind) ?? 0);
-  return computeStepDownRequirement({
+  const headMetric = getHeadFnMetric(touchedMap, entry, item.metricKind);
+  const refBaseline = headWatermark !== undefined ? headWatermark : (headMetric ?? 0);
+  const baselineCap = Math.max(item.watermark, refBaseline);
+  const req = computeStepDownRequirement({
     metric: item.metric,
     defaultCap: item.defaultCap,
-    baselineCap: Math.max(item.watermark, refBaseline),
+    baselineCap,
     stepDown: item.stepDown,
     customCap: item.customCap,
     touched: true,
   });
+  if (!req) return null;
+  const changedLines = entry.changedLines ?? Infinity;
+  const bodyLines = entry.oldBodyLines || item.fnObj?.lines || 1;
+  const isZeroDelta = item.metric <= baselineCap && (headMetric === null || item.metric <= headMetric);
+  const isSmallEdit = changedLines <= SMALL_ZERO_DELTA_MAX_LINES && changedLines < bodyLines * SMALL_ZERO_DELTA_MAX_RATIO;
+  return isZeroDelta && isSmallEdit ? { ...req, downgrade: true, changedLines, bodyLines } : req;
 }
 
 export function evaluateComplexityBudgets(m, config, filterRelSet, errors, tightenHints, stepCtx = {}) {
@@ -152,7 +159,12 @@ export function evaluateComplexityBudgets(m, config, filterRelSet, errors, tight
       { relFile, fnName, fnKey, fnObj, metricKind: 'complexity', metric: score, defaultCap: compDefault, watermark, customCap, stepDown, fnsInFile },
       stepCtx
     );
-    if (req) {
+    if (req?.downgrade) {
+      (m.boyScoutWarnings ??= []).push(
+        `[yellow-zone] [boy-scout:complexity] ${fnKey}: zero-delta small edit (${req.changedLines}L/${req.bodyLines}L changed, ` +
+          `score=${score} <= watermark ${watermark}) — deferred step-down; flatten nesting on larger edits`
+      );
+    } else if (req) {
       errors.push(
         `[boy-scout:complexity] ${fnKey}: modified legacy complex fn (score=${score} > step-down cap ${req.requiredCap}, ` +
           `default ${compDefault}, watermark ${watermark}) — flatten nesting by >=${req.minShrink} pts while editing here`
@@ -286,7 +298,12 @@ function evaluateFunctionSizeBudgets(root, m, config, filterRelSet, errors, tigh
       { relFile, fnName, fnKey, fnObj, metricKind: 'lines', metric: lines, defaultCap: fnDefault, watermark, customCap, stepDown, fnsInFile },
       stepCtx
     );
-    if (req) {
+    if (req?.downgrade) {
+      (m.boyScoutWarnings ??= []).push(
+        `[yellow-zone] [boy-scout:function-size] ${fnKey}: zero-delta small edit (${req.changedLines}L/${req.bodyLines}L changed, ` +
+          `${lines}L <= watermark ${watermark}L) — deferred step-down; extract a phase on larger edits`
+      );
+    } else if (req) {
       const content = readTextSafe(path.join(root, relFile));
       const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
       const fnHint = content !== null ? suggestFunctionSplit(content, fnObj) : null;

@@ -2722,17 +2722,40 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     assert.match(peerStop.stderr, /\[boy-scout\] complexity src\/legacy\.ts::legacyBranchy/);
     git('checkout', '--', 'src/legacy.ts');
 
-    // 4b. Editing inside legacyMonolith without shrinking >= 10L is allowed mid-edit (no deadlock) and blocked on Stop hook by default
+    // 4b. Tiny zero-delta edit inside legacyMonolith emits non-blocking [yellow-zone] warning;
+    //     material rewrite (>5 changed lines without shrinking) or net growth hard-blocks!
     const noShrinkPre = runPreEdit('src/legacy.ts', '  return v0;', '  return v0 + 1;');
     assert.equal(noShrinkPre.decision, 'allow');
 
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), oldLegacy.replace('  return v0;', '  return v0 + 1;'));
-    const noShrinkStop = evaluateHookResult(
+    const tinyCheck = runCheck(repo, { changedOnly: true });
+    assert.equal(tinyCheck.ok, true, `1-line zero-delta edit should warn, not hard-block: ${tinyCheck.errors.join('; ')}`);
+    assert.ok(tinyCheck.warnings.some(w => /\[yellow-zone\] \[boy-scout:function-size\] src\/legacy\.ts::legacyMonolith/.test(w)));
+    const tinyStop = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude', disableAutoEvolve: true }
     );
-    assert.equal(JSON.parse(noShrinkStop.stdout).decision, 'block');
-    assert.match(JSON.parse(noShrinkStop.stdout).reason, /\[boy-scout:function-size\] src\/legacy\.ts::legacyMonolith/);
+    assert.equal(tinyStop.stdout, '');
+
+    const materialRewrite = [0, 1, 2, 3, 4, 5, 6].reduce(
+      (txt, i) => txt.replace(`  const v${i} = n + ${i};`, `  const v${i} = n + ${i + 100};`),
+      oldLegacy
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), materialRewrite);
+    const rewriteStop = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude', disableAutoEvolve: true }
+    );
+    assert.equal(JSON.parse(rewriteStop.stdout).decision, 'block');
+    assert.match(JSON.parse(rewriteStop.stdout).reason, /\[boy-scout:function-size\] src\/legacy\.ts::legacyMonolith/);
+
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      oldLegacy.replace('  return v0;', '  const extra = 1;\n  return v0 + extra;')
+    );
+    const grownCheck = runCheck(repo, { changedOnly: true });
+    assert.equal(grownCheck.ok, false, 'net size increase on legacy oversized fn must hard-block');
+    assert.ok(grownCheck.errors.some(e => /\[function-size\] src\/legacy\.ts::legacyMonolith/.test(e)));
 
     // 4c. Shrinking legacyMonolith by >= 10L passes PreToolUse & Stop hook
     git('checkout', '--', 'src/legacy.ts');
@@ -3500,6 +3523,7 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
     const repo = path.join(sandbox, 'app');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
     fs.writeFileSync(
       path.join(repo, 'src', 'config.ts'),
       [
@@ -3517,6 +3541,9 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
         "export const WIN_DRIVE = process.env.SystemDrive || 'C:';",
         "export const HDR_NAME = 'ChatGPT-Account-ID';",
         "export const FLAG_MODE = process.env.MY_FEATURE_FLAG ? 'on' : 'off';",
+        "export const TTS_PORT = process.env.STARMAID_LOCAL_TTS_PORT || '18765';",
+        "export const REQ_TIMEOUT = process.env.REQUEST_TIMEOUT_MS || '5000';",
+        "export const LOG_LVL = process.env.LOG_LEVEL || 'info';",
         '// comment with /Users/alice/secret and http://localhost:3000',
         'export const CUSTOM_SECRET = process.env.APP_API_SECRET;',
         '',
@@ -3574,6 +3601,18 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
         file: path.join(repo, 'src', 'bad.py'),
         content: 'import os\nM = os.getenv("LLM_MODEL", "gpt-4o")\n',
         expect: /\[pre-edit:hardcoding\].*env-fallback.*os\.environ/,
+      },
+      {
+        label: 'JS sensitive API_KEY env fallback',
+        file: path.join(repo, 'src', 'bad.ts'),
+        content: "export const k = process.env.OPENAI_API_KEY || 'sk-fallback';\n",
+        expect: /\[pre-edit:hardcoding\].*env-fallback/,
+      },
+      {
+        label: 'JS DATABASE_URL env fallback',
+        file: path.join(repo, 'src', 'bad.ts'),
+        content: "export const d = process.env.DATABASE_URL || 'postgres://db/app';\n",
+        expect: /\[pre-edit:hardcoding\].*env-fallback/,
       },
       {
         label: 'Rust env::var unwrap_or fallback',
@@ -3744,10 +3783,19 @@ test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcodin
     });
     assert.equal(untouchedDebtEdit.decision, 'allow');
 
-    // Finishing the turn without cleaning fails runCheck (--changed / Stop-hook)
+    // Touching only an unrelated line in a legacy-hardcoding file emits non-blocking [yellow-zone] warning
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
       "export const u = 'http://localhost:4100';\nexport const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n"
+    );
+    const singleWarnOnly = runCheck(repo, { changedOnly: true });
+    assert.equal(singleWarnOnly.ok, true, `unrelated edit must warn, not block: ${singleWarnOnly.errors.join('; ')}`);
+    assert.ok(singleWarnOnly.warnings.some(w => /\[yellow-zone\] \[boy-scout:hardcoding\] src\/legacy\.ts:/.test(w)));
+
+    // Touching an actual legacy hardcoding line without fixing it hard-blocks runCheck
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      "export const u = 'http://localhost:4101';\nexport const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 2;\n"
     );
     const singleBlocked = runCheck(repo, { changedOnly: true });
     assert.equal(singleBlocked.ok, false);
@@ -3763,8 +3811,13 @@ test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcodin
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 3;\n");
     assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
 
-    // 4. Cross-file spread legacy debt: touching src/b.ts without stepping down SHARED_TOKEN (3 -> <=2) blocks Stop-hook/check
+    // 4. Cross-file spread legacy debt: unrelated line appends warn; touching the legacy spread line without fixing hard-blocks
     fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = process.env.SHARED_TOKEN;\nconst extra = 1;\nvoid extra;\n');
+    const spreadWarnOnly = runCheck(repo, { changedOnly: true });
+    assert.equal(spreadWarnOnly.ok, true, `unrelated spread-file edit must warn: ${spreadWarnOnly.errors.join('; ')}`);
+    assert.ok(spreadWarnOnly.warnings.some(w => /\[yellow-zone\] \[boy-scout:hardcoding\] src\/b\.ts:.*SHARED_TOKEN/.test(w)));
+
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = String(process.env.SHARED_TOKEN);\nconst extra = 1;\nvoid extra;\n');
     const spreadBlocked = runCheck(repo, { changedOnly: true });
     assert.equal(spreadBlocked.ok, false);
     assert.ok(spreadBlocked.errors.some(e => /\[boy-scout:hardcoding\] src\/b\.ts:.*SHARED_TOKEN/.test(e)));
@@ -5123,6 +5176,145 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
       ['skills/ratchet/SKILL.md', buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
     ]) {
       assert.ok(md.includes('doc-sync:path') && md.includes('ratchet-ignore:doc-sync'), `${label} must document docSync`);
+    }
+  });
+
+  // 9. Cut #2: doc-sync:path deterministically ignores config.ignore, .gitignore (w/ ! negation), build dirs & non-repo prefixes
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'live.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(repo, 'scripts', 'live.mjs'), 'export const y = 2;\n');
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'generated-out/\n.env.*\n!.env.example\n**/preview.zip\na/**/out.bin\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Clean\nSee `src/live.mjs`.\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.ignore = ['custom-ignored'];
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    const docWithMix = [
+      '# Mix',
+      '- Build artifact: `dist/gmgn-auto-link-preview.zip`',
+      '- Config ignored: `custom-ignored/artifact.json`',
+      '- Gitignored dir & **/ zero-dir globs: `generated-out/report.html`, [ignored](./.env.local), [p](./preview.zip), [a](./a/out.bin)',
+      '- Home/abs path: `~/.ssh/config` and `/Users/alice/notes.md`',
+      '- Negated gitignore & non-matching prefix missing: [env](./.env.example), [ab](./ab/out.bin)',
+      '- Real missing code: `src/deleted.mjs` and `scripts/old.mjs`',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), docWithMix);
+
+    const checkBeforeDist = runCheck(repo, { skipExtraChecks: true, includeMeasurement: true });
+    fs.mkdirSync(path.join(repo, 'dist', 'extension'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'dist', 'extension', 'manifest.json'), '{}');
+    const checkAfterDist = runCheck(repo, { skipExtraChecks: true, includeMeasurement: true });
+
+    assert.equal(checkBeforeDist.ok, false);
+    assert.deepEqual(checkBeforeDist.errors, checkAfterDist.errors, 'doc-sync:path must be 100% deterministic w/ or w/o dist/');
+    assert.deepEqual(
+      checkBeforeDist.measurement.docPathDetails['README.md'].map(h => h.target).sort(),
+      ['.env.example', 'ab/out.bin', 'scripts/old.mjs', 'src/deleted.mjs']
+    );
+    assert.ok(checkBeforeDist.errors.some(e => e.includes('[doc-sync:path] README.md: 4 missing path ref(s)')));
+  });
+});
+
+test('Contract 40: v1.6.1 Cut #5c/#6a/#6b — base64 long-line skip, smart test-runner/helper closure, dynamic spread & slim init', () => {
+  // 1. Cut #5c: long-line skips base64 data URIs while still catching long normal code lines
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'avatars.mjs'), 'export const seed = 1;\n');
+    initConfig(repo);
+    const b64 = `export const AVATAR = "data:image/jpeg;base64,${'A'.repeat(180)}";\n`;
+    fs.writeFileSync(path.join(repo, 'src', 'avatars.mjs'), b64);
+    const okB64 = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(okB64.errors.some(e => e.includes('[long-line]')), false, `base64 data URI must skip long-line: ${okB64.errors.join('; ')}`);
+
+    fs.writeFileSync(path.join(repo, 'src', 'avatars.mjs'), `${b64}export const LONG = "${'x'.repeat(180)}";\n`);
+    const badLong = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(badLong.errors.some(e => /\[long-line\] src\/avatars\.mjs:/.test(e)), true);
+  });
+
+  // 2. Cut #6a: isTestFileContent (node:test vs bare playwright), test-helpers/, transitive test-only infra closure (S1a/S1b/S2) & dynamic spread
+  withTempDir(repo => {
+    for (const d of ['src/utils', 'scripts', 'tools/test-helpers', 'tests']) fs.mkdirSync(path.join(repo, d), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'config.mjs'), 'export const SECRET = process.env.APP_API_SECRET;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'dyn-ext.mjs'), 'export function calculateZoom(n) { return n * 2; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'unused-mod.mjs'), 'export function trulyDeadFn() { return 0; }\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'main.mjs'),
+      "import { SECRET } from './config.mjs';\nconst ext = await import('./dyn-ext.mjs');\nconst R = { ...ext };\nconsole.log(SECRET, R);\n"
+    );
+    fs.writeFileSync(
+      path.join(repo, 'scripts', 'verify_dual_brain.mjs'),
+      "import test from 'node:test';\nexport const probe = process.env.APP_API_SECRET;\ntest('ok', () => void probe);\n"
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'crawler.mjs'),
+      "import { chromium } from 'playwright';\nexport const deadCrawler = () => chromium;\nexport const leaked = process.env.CRAWLER_SECRET || 'hardcoded-secret';\n"
+    );
+    fs.writeFileSync(path.join(repo, 'tools', 'test-helpers', 'mock.mjs'), 'export const mkMock = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'test-infra-leaf.mjs'), 'export const leafHelper = () => 2;\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'test-infra-bridge.mjs'),
+      "import { leafHelper } from './test-infra-leaf.mjs';\nexport const bridgeHelper = () => leafHelper();\nexport const zombieZeroRef = () => 9;\n"
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'utils', 'legacy.mjs'), 'export const usedInTest = () => 4;\nexport const zombieInUtils = () => 5;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'orphan-tested.mjs'), 'export const orphanFn = () => 3;\n');
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'app.test.mjs'),
+      "import { mkMock } from '../tools/test-helpers/mock.mjs';\nimport { bridgeHelper } from '../src/test-infra-bridge.mjs';\n" +
+        "import { usedInTest } from '../src/utils/legacy.mjs';\nimport { orphanFn } from '../src/orphan-tested.mjs';\n" +
+        'void [mkMock(), bridgeHelper(), usedInTest(), orphanFn()];\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'extra.test.mjs'),
+      "import { bridgeHelper } from '../src/test-infra-bridge.mjs';\nvoid bridgeHelper();\n"
+    );
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 21, roots: ['src', 'scripts', 'tools'], extensions: ['.mjs'], ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} }, functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], deadExports: { enabled: true, mode: 'strict', testOnlyMode: 'warn', ignore: [], baseline: {} },
+      hardcoding: { mode: 'error', minEnvFiles: 2, minLiteralFiles: 2, exclude: [], ignore: [], baseline: { files: {}, spread: {} } },
+      thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+    }, null, 2));
+
+    const res = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(res.ok, false);
+    for (const re of [
+      /\[dead-exports\] src\/unused-mod\.mjs:\d+ 'trulyDeadFn'/,
+      /\[dead-exports\] src\/test-infra-bridge\.mjs:\d+ 'zombieZeroRef'/,
+      /\[dead-exports\] src\/utils\/legacy\.mjs:\d+ 'zombieInUtils'/,
+      /\[dead-exports\] src\/crawler\.mjs:\d+ 'deadCrawler'/,
+      /\[hardcoding\] src\/crawler\.mjs:\d+.*env-fallback/,
+    ]) {
+      assert.ok(res.errors.some(e => re.test(e)), `expected ${re}, got:\n${res.errors.join('\n')}`);
+    }
+    assert.ok(!res.errors.some(e => /calculateZoom|verify_dual_brain|APP_API_SECRET|mkMock|leafHelper|bridgeHelper/.test(e)),
+      `unexpected errors: ${res.errors.join('\n')}`);
+    const testOnlyWarns = res.warnings.filter(w => w.includes('[test-only-export]'));
+    assert.ok(testOnlyWarns.some(w => w.includes("'orphanFn'")), 'single unwired prod module must keep test-only-export warning');
+    assert.ok(testOnlyWarns.some(w => w.includes("'usedInTest'")), 'generic src/utils/legacy.mjs must keep test-only-export warning (S1b)');
+    assert.ok(!testOnlyWarns.some(w => /mkMock|leafHelper|bridgeHelper|probe/.test(w)),
+      `test infra must not spam test-only-export warnings: ${testOnlyWarns.join('\n')}`);
+  });
+
+  // 3. Cut #6b: slim detected-language init omits non-present languages; empty repo falls back to all 5 core languages
+  withTempDir(jsOnly => {
+    fs.mkdirSync(path.join(jsOnly, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(jsOnly, 'src', 'app.js'), 'export const ok = 1;\n');
+    const { config } = initConfig(jsOnly);
+    assert.ok(config.extensions.includes('.js') && config.extensions.includes('.ts'));
+    for (const ext of ['.rs', '.go', '.py', '.cpp']) assert.ok(!config.extensions.includes(ext), `JS-only repo must omit ${ext}`);
+    for (const ex of ['_tests.rs', '_test.go', '_test.py']) assert.ok(!config.fileSize.exclude.includes(ex), `JS-only repo must omit ${ex}`);
+    const longLine = config.patterns.find(p => p.id === 'long-line');
+    assert.equal(longLine?.stopAtPattern, undefined, 'JS-only repo must omit Rust cfg(test) stopAtPattern');
+  });
+
+  withTempDir(empty => {
+    const { config } = initConfig(empty);
+    for (const ext of ['.ts', '.py', '.rs', '.go', '.cpp']) {
+      assert.ok(config.extensions.includes(ext), `empty repo fallback must include ${ext}`);
     }
   });
 });
