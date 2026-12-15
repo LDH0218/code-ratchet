@@ -1,0 +1,647 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+
+import {
+  scanCommentSlicesByLine,
+  scanFileLex,
+  scanLinesLex,
+  stripCodeByLine,
+  stripCommentsByLine,
+} from '../src/lexer.mjs';
+import { scanFunctions, scanPattern } from '../src/scanner.mjs';
+import { measureFunctionComplexity } from '../src/complexity.mjs';
+import { scanTestIntegrityInFile } from '../src/test-integrity.mjs';
+import { isInRoots, matchesPathPattern } from '../src/rules.mjs';
+import { reconcileBudgets } from '../src/reconcile.mjs';
+import { parseFileDirectives, parseRatchetConfig } from '../src/contracts.mjs';
+import { extractNamedExports, measureDeadExportsAndShims } from '../src/dead-exports.mjs';
+import { evaluatePreEditHardcoding, measureHardcoding } from '../src/hardcoding.mjs';
+import { measureSlopAndDuplicates, scanPlaceholdersInFile } from '../src/slop.mjs';
+import { measureSyncIo } from '../src/sync-io.mjs';
+import { measureFragmentation } from '../src/fragmentation.mjs';
+import {
+  CURRENT_ENGINE_GEN, maybeAutoEvolveRepo, relPath, runCheck, walkSourceFiles, isSizeExemptPath,
+} from '../src/core.mjs';
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-lp-'));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('B-01 + E-07: language-aware lexer handles JS/TS regex literals, # private fields, SQL --, Rust lifetimes, and O(L) unclosed quotes', () => {
+  // 1. JS regex literals containing backtick or /* must not poison inTick/inBlock
+  const jsRegexSrc = [
+    'const TICK_RUN_STOP_RE = /[\\\\$`]/;',
+    'const SLASH_STAR_RE = /\\/*/g;',
+    'const divResult = a / b + c / d;',
+    'function afterRegex() {',
+    '  const x = /`/.test("a") ? 1 : 2;',
+    '  return x;',
+    '}',
+  ].join('\n');
+
+  const lex = scanFileLex(jsRegexSrc, '.mjs');
+  assert.deepEqual(lex.codeLines, stripCodeByLine(jsRegexSrc, '.mjs'));
+  assert.deepEqual(lex.commentLines, scanLinesLex(jsRegexSrc, { includeHtml: true, ext: '.mjs' }).commentLines);
+  assert.deepEqual(lex.codeWithStringsLines, stripCommentsByLine(jsRegexSrc, '.mjs'));
+  assert.deepEqual(lex.refCodeLines, stripCodeByLine(jsRegexSrc, '.mjs', { keepTemplateInterpolation: true }));
+
+  const fns = scanFunctions(jsRegexSrc, '.mjs', null, lex.codeLines);
+  assert.deepEqual(fns.map(f => [f.name, f.lines]), [['afterRegex', 4]]);
+
+  // Also ensure src/lexer.mjs itself scans scanFileLex properly!
+  const selfLexerPath = path.resolve(process.cwd(), 'src/lexer.mjs');
+  const selfSrc = fs.readFileSync(selfLexerPath, 'utf8');
+  const selfFns = scanFunctions(selfSrc, '.mjs');
+  assert.ok(selfFns.some(f => f.name === 'scanFileLex'), 'scanFunctions must detect scanFileLex in src/lexer.mjs');
+
+  // 2. JSX closing tags must not be treated as regex literals
+  const jsxSrc = [
+    'export function Page() {',
+    '  return (<div>hello</div><span>world</span>);',
+    '}',
+  ].join('\n');
+  const jsxLex = scanFileLex(jsxSrc, '.tsx');
+  assert.ok(jsxLex.codeLines[1].includes('<div>hello</div><span>world</span>'));
+
+  // 3. JS/TS # private fields and -- decrement are NOT comments
+  const privateFieldSrc = [
+    '#!/usr/bin/env node',
+    'class Counter {',
+    '  #ready = false;',
+    '  dec(i) {',
+    '    if (i-- > 0) { this.#ready = true; }',
+    '    return this.#ready;',
+    '  }',
+    '}',
+  ].join('\n');
+  const privLex = scanFileLex(privateFieldSrc, '.js');
+  assert.equal(privLex.commentLines[0], '#!/usr/bin/env node');
+  assert.ok(privLex.codeLines[2].includes('#ready = false;'));
+  assert.ok(privLex.codeLines[4].includes('i-- > 0') && privLex.codeLines[4].includes('this.#ready = true;'));
+  assert.equal(privLex.commentLines[4], '');
+
+  // Unknown ext === '' must not treat .# or CSS hex as comment, and scanCommentSlicesByLine must not treat JS i-- > 0 as SQL comment
+  const unknownExtJs = [
+    'this.#x = "ratchet-ignore-file"; // real comment',
+    'const color = "#fff"; const css = color_#abc123;',
+    'if (i-- > 0) { /* ratchet-ignore:long-line */ }',
+  ].join('\n');
+  const unknownLex = scanFileLex(unknownExtJs, '');
+  assert.ok(unknownLex.codeLines[0].includes('this.#x ='));
+  assert.equal(unknownLex.commentLines[0], '// real comment');
+  const commentSlices = scanCommentSlicesByLine(unknownExtJs.split('\n'));
+  assert.match(commentSlices[2], /ratchet-ignore:long-line/);
+
+  // # comments work in Python/Shell/YAML/etc. and -- works in .sql
+  const pyLex = scanFileLex('x = 1 # python comment\n', '.py');
+  assert.equal(pyLex.commentLines[0], '# python comment');
+  const sqlLex = scanFileLex('SELECT 1 -- sql comment\n', '.sql');
+  assert.equal(sqlLex.commentLines[0], '-- sql comment');
+  assert.equal(scanCommentSlicesByLine(['SELECT 1 -- ratchet-ignore:long-line'], '.sql')[0], '-- ratchet-ignore:long-line');
+
+  // 4. Rust lifetimes vs char literals (and #![allow] at line 0)
+  const rustSrc = [
+    "#![allow(dead_code)]",
+    "pub fn parse<'a, 'b>(x: &'a str, y: &'b str) -> &'a str {",
+    "  let chs = ('a', '\\n', '\\x7f', '\\u{1F600}', '\\'');",
+    "  if x.len() > y.len() { x } else { y }",
+    "}",
+  ].join('\n');
+  const rustLex = scanFileLex(rustSrc, '.rs');
+  assert.equal(rustLex.commentLines[0], '');
+  assert.ok(rustLex.codeLines[1].includes("(x: &'a str, y: &'b str)"), 'lifetimes must remain in codeLines');
+  assert.equal(rustLex.codeLines[2].includes("'a'"), false);
+  const rustFns = scanFunctions(rustSrc, '.rs', null, rustLex.codeLines);
+  assert.deepEqual(rustFns.map(f => [f.name, f.lines]), [['parse', 4]]);
+
+  // 5. E-07 O(L) unclosed quotes on 100 KB line
+  const pathologicalLine = `const s = "${'\\"'.repeat(50000)}`;
+  const t0 = performance.now();
+  const pathoLex = scanFileLex(pathologicalLine, '.js');
+  const pathoLines = scanLinesLex(pathologicalLine, { ext: '.js' });
+  const elapsed = performance.now() - t0;
+  assert.equal(pathoLex.codeLines.length, 1);
+  assert.equal(pathoLines.codeLines.length, 1);
+  assert.ok(elapsed < 250, `Expected < 250ms for 100KB unclosed quote line, got ${elapsed.toFixed(1)}ms`);
+});
+
+test('B-03 + B-07 + S-09 + S-11 + E-08: scanner & complexity boundaries', () => {
+  // B-03: multiline destructured parameters must not truncate function line span
+  const tsComponent = [
+    'export function UserCard({',
+    '  name,',
+    '  role,',
+    '}: Props): {',
+    '  ok: boolean;',
+    '} {',
+    ...Array.from({ length: 40 }, (_, i) => `  const v${i} = ${i};`),
+    '  return { ok: true };',
+    '}',
+  ].join('\n');
+  const fns = scanFunctions(tsComponent, '.ts');
+  assert.deepEqual(fns.map(f => [f.name, f.lines]), [['UserCard', 48]]);
+
+  // B-07: CRLF long-line detection & Rust ? not counted as ternary
+  const longCode = `const x = "${'a'.repeat(170)}";`;
+  const crlfContent = `${longCode}\r\nconst ok = 1;\r\n`;
+  const longHits = scanPattern(crlfContent, {
+    id: 'long-line',
+    pattern: '^.{161,}$',
+    skipCommentLines: true,
+  }, null, null, '.ts');
+  assert.equal(longHits.length, 1);
+  assert.equal(longHits[0].line, 1);
+
+  const rustFn = [
+    'pub fn load(a: Option<i32>, b: Option<i32>) -> Option<i32> {',
+    '  let x = a? + b?;',
+    '  Some(x)',
+    '}',
+  ].join('\n');
+  const rFns = scanFunctions(rustFn, '.rs');
+  const rComp = measureFunctionComplexity(rustFn, rFns[0], '.rs');
+  assert.equal(rComp.score, 0, 'Rust ? operator must not inflate complexity');
+
+  // S-09: JS_ARROW_RE quadratic backtracking guard on 40k whitespace line
+  const longSpaces = `export const foo: Bar${' '.repeat(40000)}`;
+  const t0 = performance.now();
+  const arrowRes = scanFunctions(longSpaces, '.ts');
+  const elapsed = performance.now() - t0;
+  assert.deepEqual(arrowRes, []);
+  assert.ok(elapsed < 100, `Expected < 100ms on 40k space line, got ${elapsed.toFixed(1)}ms`);
+
+  // S-11: scanPattern without 'g' flag must not throw TypeError
+  const noG = scanPattern('const Foo = 1;\nconst foo = 2;\n', {
+    id: 'custom-case',
+    pattern: '\\bfoo\\b',
+    flags: 'i',
+  });
+  assert.equal(noG.length, 2);
+});
+
+test('B-04: test-integrity extractBraceBodySpan handles destructured args, options {}, and expression arrows', () => {
+  const testCode = [
+    "test('playwright destructured', async ({ page }) => {",
+    "  await expect(page).toHaveTitle(/ok/);",
+    '});',
+    "test('options before callback', { timeout: 1000 }, () => {",
+    '  expect(res).toBe(42);',
+    '});',
+    "it('expression arrow with empty object', () => expect(parse({})).toEqual({}));",
+    "test('function keyword destructured', function ({ page }) {",
+    '  expect(page).toBeDefined();',
+    '});',
+    "test('real empty block', () => {});",
+    "test('real missing assert', () => {",
+    '  const x = 1 + 2;',
+    '});',
+  ].join('\n');
+
+  const res = scanTestIntegrityInFile(testCode, '.ts', null, null, { config: true, isTestFile: true });
+  assert.equal(res.hits.length, 1);
+  assert.equal(res.hits[0].kind, 'empty-test');
+  assert.equal(res.hits[0].line, 11);
+  assert.equal(res.warnings.length, 1);
+  assert.equal(res.warnings[0].line, 12);
+});
+
+test('S-09 + B-11: rules.mjs linear-time glob matching & ./ root normalization', () => {
+  // B-11: leading ./ in roots
+  assert.equal(isInRoots('src/a.ts', ['./src']), true);
+  assert.equal(isInRoots('src/a.ts', ['./']), true);
+  assert.equal(isInRoots('other/a.ts', ['./src']), false);
+
+  // Preserve exact glob semantics
+  assert.equal(matchesPathPattern('src/components/ui/card.tsx', 'components/ui/**'), true);
+  assert.equal(matchesPathPattern('src/components/uikit/card.tsx', 'components/ui/**'), false);
+  assert.equal(matchesPathPattern('scripts/templates/math1/generated_v2/q.py', 'scripts/templates/**/generated*/'), true);
+  assert.equal(matchesPathPattern('scripts/templates/generated/q.py', 'scripts/templates/**/generated*/'), true);
+  assert.equal(matchesPathPattern('scripts/templates/math1/generator.py', 'scripts/templates/**/generated*/'), false);
+  assert.equal(matchesPathPattern('generated_out/types.ts', '/generated*/'), true);
+  assert.equal(matchesPathPattern('src/Button.stories.tsx', '*.stories.*'), true);
+
+  // S-09: pathological glob finishes in < 5ms instead of 4.5s
+  const evilGlob = '**/**/**/**/**/*a*a*a*a*a*a*b';
+  const evilPath = 'a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/c';
+  const t0 = performance.now();
+  const matched = matchesPathPattern(evilPath, evilGlob);
+  const elapsed = performance.now() - t0;
+  assert.equal(matched, false);
+  assert.ok(elapsed < 10, `Expected < 10ms for pathological glob, got ${elapsed.toFixed(1)}ms`);
+});
+
+test('B-05 + B-09 + S-11 + E-06: reconcileBudgets shorthand normalization, baselinePending safety, flags validation & directives fast path', () => {
+  // B-05: shorthand configs normalize to object form with baselines on update/tighten
+  const shorthandCfg = parseRatchetConfig({
+    version: 1,
+    thinShim: 'error',
+    duplicateCode: 'warn',
+    testIntegrity: true,
+    fragmentation: 'error',
+    hardcoding: 'error',
+    syncIo: true,
+    noUndef: 'error',
+  });
+  const measurement = {
+    currentMaxLines: {},
+    currentMaxFnLines: {},
+    currentMaxComplexity: {},
+    patternResults: [],
+    currentThinShims: { 'src/a.ts': ['shimFn'] },
+    currentDuplicatePairs: ['src/a.ts::f<==>src/b.ts::g'],
+    currentTestSkips: { 'tests/a.test.ts': 2 },
+    currentSignatureBloat: { 'src/a.ts::big': 9 },
+    currentHardcodingFiles: { 'src/a.ts': 1 },
+    currentHardcodingSpread: { 'env:FOO': 2 },
+    currentSyncIo: { 'src/a.ts': 3 },
+    currentNoUndef: { 'src/a.mjs': 1 },
+    noUndefSkippedReason: null,
+  };
+  const updated = reconcileBudgets(shorthandCfg, measurement, { mode: 'update' });
+  assert.deepEqual(updated.config.thinShim, { mode: 'error', baseline: { 'src/a.ts': ['shimFn'] } });
+  assert.deepEqual(updated.config.duplicateCode, { mode: 'warn', baseline: ['src/a.ts::f<==>src/b.ts::g'] });
+  assert.deepEqual(updated.config.testIntegrity, { enabled: true, baseline: { 'tests/a.test.ts': 2 } });
+  assert.deepEqual(updated.config.fragmentation, { mode: 'error', baseline: { 'src/a.ts::big': 9 } });
+  assert.deepEqual(updated.config.hardcoding, {
+    mode: 'error',
+    baseline: { files: { 'src/a.ts': 1 }, spread: { 'env:FOO': 2 } },
+  });
+  assert.deepEqual(updated.config.syncIo, { mode: 'error', baseline: { 'src/a.ts': 3 } });
+  assert.deepEqual(updated.config.noUndef, { mode: 'error', baseline: { 'src/a.mjs': 1 } });
+  assert.doesNotThrow(() => parseRatchetConfig(updated.config));
+
+  // B-09: baselinePending must NOT clear on skipped or partial measurement
+  const pendingCfg = {
+    fileSize: { defaultMaxLines: 700, maxLines: {} },
+    noUndef: { mode: 'auto', baselinePending: true, exclude: [], baseline: {} },
+  };
+  const skippedReconcile = reconcileBudgets(
+    pendingCfg,
+    { currentNoUndef: {}, noUndefSkippedReason: 'no-target-files' },
+    { mode: 'tighten' }
+  );
+  assert.equal(skippedReconcile.config.noUndef.baselinePending, true);
+
+  const partialReconcile = reconcileBudgets(
+    pendingCfg,
+    { currentNoUndef: { 'src/a.mjs': 1 }, noUndefSkippedReason: null, noUndefPartial: true },
+    { mode: 'tighten' }
+  );
+  assert.equal(partialReconcile.config.noUndef.baselinePending, true);
+
+  const fullReconcile = reconcileBudgets(
+    pendingCfg,
+    { currentNoUndef: { 'src/a.mjs': 1 }, noUndefSkippedReason: null },
+    { mode: 'tighten' }
+  );
+  assert.equal(fullReconcile.config.noUndef.baselinePending, undefined);
+  assert.deepEqual(fullReconcile.config.noUndef.baseline, { 'src/a.mjs': 1 });
+
+  // S-11: flags validation rejects invalid/duplicate flags
+  assert.throws(
+    () => parseRatchetConfig({ patterns: [{ id: 'bad', pattern: 'foo', flags: 'iz' }] }),
+    err => err.code === 'VALIDATION_ERROR'
+  );
+  assert.throws(
+    () => parseRatchetConfig({ patterns: [{ id: 'dup', pattern: 'foo', flags: 'ii' }] }),
+    err => err.code === 'VALIDATION_ERROR'
+  );
+  assert.doesNotThrow(() => parseRatchetConfig({ patterns: [{ id: 'ok', pattern: 'foo', flags: 'i' }] }));
+
+  // E-06: parseFileDirectives fast-path and language-aware comment extraction
+  const bigClean = 'export const x = 1;\n'.repeat(2000);
+  const t0 = performance.now();
+  const emptyDir = parseFileDirectives(bigClean, '.ts');
+  const elapsed = performance.now() - t0;
+  assert.equal(emptyDir.total, 0);
+  assert.ok(elapsed < 5, `Expected < 5ms fast-path, got ${elapsed.toFixed(1)}ms`);
+});
+
+test('B-06 + E-03: dead-exports handles $ symbols and honors wildcard ignore patterns in reference corpus', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'generated'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'store.ts'), [
+      'export const $store = { count: 0 };',
+      'export const stream$ = { next: () => {} };',
+      'export function unused$() { return 1; }',
+      'export function dead$helper() { return 2; }',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'consumer.ts'), [
+      "import { $store, stream$ } from './store';",
+      'export function run() { return $store.count + (stream$ ? 1 : 0); }',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'generated', 'ignored.ts'), [
+      "import { dead$helper } from '../store';",
+      'void dead$helper;',
+    ].join('\n'));
+
+    const exps = extractNamedExports(fs.readFileSync(path.join(repo, 'src', 'store.ts'), 'utf8'));
+    assert.deepEqual(exps.map(e => e.name), ['$store', 'stream$', 'unused$', 'dead$helper']);
+
+    const cfg = {
+      roots: ['src'],
+      extensions: ['.ts'],
+      ignore: ['**/generated/**'],
+      deadExports: { enabled: true, mode: 'strict', exclude: [], ignore: [], baseline: {} },
+    };
+    const m = measureDeadExportsAndShims(repo, cfg, {
+      walkSourceFiles,
+      relPath,
+      isSizeExemptPath,
+      filterRelSet: new Set(['src/store.ts']),
+      deadExportFilterSet: new Set(['src/store.ts']),
+      lexCache: new Map(),
+    });
+    assert.deepEqual(m.currentDeadExports['src/store.ts'], ['dead$helper', 'unused$']);
+  });
+});
+
+test('S-09 + E-03 + E-04 + E-07: hardcoding ReDoS fix, scoped walk avoidance, pre-edit short-circuit & O(L) quotes', () => {
+  // S-09: RUST_ENV_FALLBACK_RE cubic ReDoS eliminated
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const evilRust = `let v = std::env::var("MY_API_KEY").unwrap_or_else(${'1 + '.repeat(600)}0;\n`;
+    fs.writeFileSync(path.join(repo, 'src', 'lib.rs'), evilRust);
+    const t0 = performance.now();
+    const res = measureHardcoding(repo, {
+      roots: ['src'],
+      extensions: ['.rs'],
+      hardcoding: { mode: 'error' },
+    }, {
+      walkSourceFiles,
+      relPath,
+      lexCache: new Map(),
+    });
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 100, `Expected < 100ms on pathological Rust unwrap_or line, got ${elapsed.toFixed(1)}ms`);
+    assert.deepEqual(res.currentHardcodingFiles, {});
+
+    // Real Rust env fallback still detected
+    fs.writeFileSync(
+      path.join(repo, 'src', 'lib.rs'),
+      'let v = std::env::var("MY_API_KEY").unwrap_or_else(|_| "secret".to_string());\n'
+    );
+    const hitRes = measureHardcoding(repo, {
+      roots: ['src'],
+      extensions: ['.rs'],
+      hardcoding: { mode: 'error' },
+    }, {
+      walkSourceFiles,
+      relPath,
+      lexCache: new Map(),
+    });
+    assert.equal(hitRes.currentHardcodingFiles['src/lib.rs'], 1);
+  });
+
+  // E-03: scoped measureHardcoding does not walk entire repo when scopeSet has 0 spread keys
+  let walkCalls = 0;
+  const mockWalk = (root, roots, exts, ignore, filter) => {
+    walkCalls++;
+    assert.ok(filter instanceof Set, 'first walkSourceFiles call must pass scopeSet');
+    return [];
+  };
+  measureHardcoding('/nonexistent', {
+    roots: ['src'],
+    extensions: ['.ts'],
+    hardcoding: { mode: 'error' },
+  }, {
+    walkSourceFiles: mockWalk,
+    relPath: (r, f) => f,
+    filterRelSet: new Set(['src/clean.ts']),
+    lexCache: new Map(),
+  });
+  assert.equal(walkCalls, 1);
+
+  // E-04: evaluatePreEditHardcoding skips getOldCtx() when newHits === 0
+  let oldCtxCalled = false;
+  const denyErrors = [];
+  evaluatePreEditHardcoding({
+    rel: 'src/a.ts',
+    ext: '.ts',
+    oldContent: 'export const x = 1;\n',
+    projectedContent: 'export const x = 2;\n',
+    newDirectives: parseFileDirectives('export const x = 2;\n', '.ts'),
+    newCodeWithStringsLines: ['export const x = 2;', ''],
+    config: { roots: ['src'], extensions: ['.ts'], hardcoding: { mode: 'error' } },
+    getOldCtx: () => {
+      oldCtxCalled = true;
+      return { directives: { ignoreFile: false }, lex: { codeWithStringsLines: [] } };
+    },
+    denyErrors,
+  });
+  assert.equal(oldCtxCalled, false);
+  assert.equal(denyErrors.length, 0);
+});
+
+test('B-12 + E-03 + O-10: slop inline TS object return types, scoped walk avoidance, and disk cache pruning/guard', () => {
+  // B-12: inline TS object return types must not trigger false empty-exported-fn
+  const tsSrc = [
+    'export function buildObj(x: number): {} { return { x }; }',
+    'export function buildObj2(x: number): { a: number } { return { a: x }; }',
+    'export const arrowObj = (x: number): {} => { return { x }; };',
+    'export const realEmpty = (x: number): {} => {};',
+  ].join('\n');
+  const fns = scanFunctions(tsSrc, '.ts');
+  const hits = scanPlaceholdersInFile(tsSrc, '.ts', fns);
+  assert.deepEqual(hits.map(h => h.detail), ["empty body in 'realEmpty'"]);
+
+  // E-03: scoped collectDuplicatePairs with 0 target hashes avoids full-repo walk
+  let dupWalkCount = 0;
+  measureSlopAndDuplicates('/nonexistent', {
+    roots: ['src'],
+    extensions: ['.ts'],
+    placeholder: { enabled: false },
+    duplicateCode: { mode: 'error' },
+  }, {
+    walkSourceFiles: (root, roots, exts, ignore, filter) => {
+      dupWalkCount++;
+      assert.ok(filter instanceof Set);
+      return [];
+    },
+    relPath: (r, f) => f,
+    isSizeExemptPath: () => false,
+    scanFunctions,
+    filterRelSet: new Set(['src/tiny.ts']),
+    lexCache: new Map(),
+  });
+  assert.equal(dupWalkCount, 1);
+
+  // O-10: corrupt/malformed fns in disk cache does not crash and stale deleted entries are pruned
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, '.git', 'objects'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const alivePath = path.join(repo, 'src', 'alive.ts');
+    fs.writeFileSync(alivePath, 'export function ok() { return 1; }\n');
+    const st = fs.statSync(alivePath);
+    const cachePath = path.join(repo, '.git', 'code-ratchet.cache.json');
+    fs.writeFileSync(cachePath, JSON.stringify({
+      v: 1,
+      minLines: 10,
+      minTokens: 40,
+      files: {
+        'src/alive.ts': { m: st.mtimeMs, s: st.size, fns: 'corrupt-not-array' },
+        'src/deleted.ts': { m: 123, s: 45, fns: [] },
+      },
+    }));
+
+    assert.doesNotThrow(() => measureSlopAndDuplicates(repo, {
+      roots: ['src'],
+      extensions: ['.ts'],
+      placeholder: { enabled: false },
+      duplicateCode: { mode: 'error', minLines: 10, minTokens: 40 },
+    }, {
+      walkSourceFiles,
+      relPath,
+      isSizeExemptPath,
+      scanFunctions,
+      lexCache: new Map(),
+    }));
+
+    const pruned = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    assert.equal('src/deleted.ts' in pruned.files, false);
+    assert.ok(Array.isArray(pruned.files['src/alive.ts']?.fns));
+  });
+});
+
+test('E-05 + B-13 + E-12: sync-io pre-filter, intersection/multiline return types, ASI async(x) & fragmentation companion index', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    // 1. E-05: clean file without Sync() skips lexing cleanly
+    const cleanFile = path.join(repo, 'src', 'clean.ts');
+    fs.writeFileSync(cleanFile, 'export async function ok() { return 1; }\n');
+
+    // 2. B-13a: async function & multiline arrow with intersection / inline {} return type catches sync IO inside body
+    const retTypeFile = path.join(repo, 'src', 'ret-type.ts');
+    fs.writeFileSync(retTypeFile, [
+      "import fs from 'node:fs';",
+      'export async function loadA(p: string): Promise<string> & {',
+      '  meta: boolean;',
+      '} {',
+      "  return fs.readFileSync(p, 'utf8');",
+      '}',
+      'export const loadB = async (',
+      '  p: string',
+      '): {',
+      '  data: string;',
+      '} => {',
+      "  return fs.readFileSync(p, 'utf8');",
+      '};',
+    ].join('\n'));
+
+    // 3. B-13b: ASI async(x)\nif (...) must NOT falsely treat if-block as async body
+    const asiFile = path.join(repo, 'src', 'asi.ts');
+    fs.writeFileSync(asiFile, [
+      "import fs from 'node:fs';",
+      'declare function async(x: number): void;',
+      'export function run(x: number, cond: boolean) {',
+      '  async(x)',
+      "  if (cond) { return fs.readFileSync('a.txt', 'utf8'); }",
+      '  return "";',
+      '}',
+    ].join('\n'));
+
+    const syncRes = measureSyncIo(repo, {
+      roots: ['src'],
+      extensions: ['.ts'],
+      syncIo: { mode: 'error', scope: 'async' },
+    }, {
+      walkSourceFiles,
+      relPath,
+      readFileSafe: f => fs.readFileSync(f, 'utf8'),
+      lexCache: new Map(),
+    });
+    assert.equal(syncRes.currentSyncIo['src/clean.ts'], undefined);
+    assert.equal(syncRes.currentSyncIo['src/ret-type.ts'], 2);
+    assert.equal(syncRes.currentSyncIo['src/asi.ts'], undefined);
+
+    // 4. E-12: fragmentation companion split detection works via single-pass index
+    const helperFile = path.join(repo, 'src', 'math_helpers.ts');
+    const callerFile = path.join(repo, 'src', 'math.ts');
+    fs.writeFileSync(helperFile, 'export function computeBonus(a: number) { return a * 2; }\n');
+    fs.writeFileSync(callerFile, "import { computeBonus } from './math_helpers';\nexport const x = computeBonus(5);\n");
+    const sizeFiles = [helperFile, callerFile];
+    const fnsByFile = {
+      'src/math_helpers.ts': scanFunctions(fs.readFileSync(helperFile, 'utf8'), '.ts'),
+      'src/math.ts': [],
+    };
+    const fragRes = measureFragmentation(repo, {
+      roots: ['src'],
+      extensions: ['.ts'],
+      fragmentation: { mode: 'error', companionWarn: true },
+    }, sizeFiles, {
+      walkSourceFiles,
+      relPath,
+      fnsByFile,
+      allLineCounts: { 'src/math_helpers.ts': 1, 'src/math.ts': 2 },
+      lexCache: new Map(),
+    });
+    assert.equal(fragRes.companionSplits.length, 1);
+    assert.equal(fragRes.companionSplits[0].file, 'src/math_helpers.ts');
+    assert.equal(fragRes.companionSplits[0].caller, 'src/math.ts');
+  });
+});
+
+test('Gen 16 -> 17 upgrade freezes newly-unmasked clean legacy functions without freezing dirty regressions', () => {
+  withTempDir(repo => {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    const body200 = Array.from({ length: 195 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const cleanLegacy = [
+      'export function legacyMultiline(',
+      '  opts: {',
+      '    flag: boolean;',
+      '  }',
+      ') {',
+      body200,
+      '  return opts.flag ? v0 : v1;',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), `${cleanLegacy}\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'main.ts'), "import { legacyMultiline } from './legacy';\nlegacyMultiline({ flag: true });\n");
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      `${JSON.stringify({
+        version: 1,
+        engineGen: 16,
+        roots: ['src'],
+        fileSize: { defaultMaxLines: 700, maxLines: {} },
+        functionSize: { enabled: true, defaultMaxLines: 180, maxLines: {} },
+        complexity: { enabled: true, defaultMaxScore: 40, maxScores: {} },
+        patterns: [],
+      }, null, 2)}\n`
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init gen16'], { cwd: repo, stdio: 'ignore' });
+
+    // Add a dirty uncommitted 200-line regression before Gen 16 -> 17 auto-upgrade runs
+    const dirtyNew = `export function brandNewDirty() {\n${body200}\n  return v0;\n}\n`;
+    fs.writeFileSync(path.join(repo, 'src', 'dirty.ts'), dirtyNew);
+
+    const evolved = maybeAutoEvolveRepo(repo);
+    assert.equal(evolved.autoUpgraded, true);
+    const cfgAfter = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(cfgAfter.engineGen, CURRENT_ENGINE_GEN);
+    assert.ok(cfgAfter.functionSize.maxLines['src/legacy.ts::legacyMultiline'] >= 200, 'clean unmasked legacy fn must be frozen');
+    assert.equal(cfgAfter.functionSize.maxLines['src/dirty.ts::brandNewDirty'], undefined, 'dirty new fn must NOT be frozen');
+
+    const chk = runCheck(repo, { readOnly: true });
+    assert.equal(chk.ok, false);
+    assert.ok(chk.errors.some(e => e.includes('src/dirty.ts::brandNewDirty')));
+    assert.ok(!chk.errors.some(e => e.includes('src/legacy.ts::legacyMultiline')));
+  });
+});

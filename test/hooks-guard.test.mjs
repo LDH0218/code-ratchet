@@ -1,0 +1,693 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/commit-guard.mjs';
+import { initConfig } from '../src/core.mjs';
+import {
+  collectUnlinkedImportTargets,
+  getHookBypassReason,
+  shouldBypassHook,
+} from '../src/hook-proto.mjs';
+import { evaluateHookResult } from '../src/hook.mjs';
+import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+import { readRepoStats } from '../src/stats.mjs';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PRE_EDIT_HOOK_PATH = path.join(ROOT_DIR, 'scripts', 'pre-edit-hook.mjs');
+const STOP_HOOK_PATH = path.join(ROOT_DIR, 'scripts', 'stop-hook.mjs');
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-hg-'));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function initGitRepo(repo) {
+  execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'tester@example.com'], { cwd: repo, stdio: 'ignore' });
+}
+
+function commitAll(repo, msg = 'chore(core): initial commit') {
+  execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-qm', msg], { cwd: repo, stdio: 'ignore' });
+}
+
+function runPreEditScript(stdinText, args = [], cwd = os.tmpdir()) {
+  return execFileSync(process.execPath, [PRE_EDIT_HOOK_PATH, ...args], {
+    cwd,
+    input: stdinText,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+function runStopHookScript(stdinText, args = [], cwd = os.tmpdir()) {
+  return execFileSync(process.execPath, [STOP_HOOK_PATH, ...args], {
+    cwd,
+    input: stdinText,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+test('B-02 + E-04 + S-08: pre-edit-hook.mjs fast-path defaults, unconfigured skip, and broadened shell prefilter', () => {
+  withTempDir(unconfigured => {
+    // 1. Omitted --harness with empty or malformed stdin defaults to Antigravity allow JSON
+    assert.deepEqual(JSON.parse(runPreEditScript('', [], unconfigured)), { decision: 'allow' });
+    assert.deepEqual(JSON.parse(runPreEditScript('{broken-json', [], unconfigured)), { decision: 'allow' });
+
+    // 2. Unconfigured directory without .ratchet.json exits with allow immediately
+    const targetFile = path.join(unconfigured, 'src', 'app.ts');
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    const uncfgPayload = JSON.stringify({
+      cwd: unconfigured,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'write_file', args: { Path: targetFile, Content: 'export const x: any = 1;\n' } },
+    });
+    assert.deepEqual(JSON.parse(runPreEditScript(uncfgPayload, [], unconfigured)), { decision: 'allow' });
+
+    // 3. Broadened shell prefilter catches obfuscated git commit forms in configured repo
+    const repo = path.join(unconfigured, 'configured');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = { mode: 'strict', calibrated: true, modules: { src: { paths: ['src/**'], risk: 'business' } } };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo);
+
+    for (const cmd of [
+      'git "com""mit" --no-verify -m "fix(src): bypass quotes"',
+      'git.exe commit --no-verify -m "fix(src): bypass exe"',
+      'sh -c \'git commit --no-verify -m "fix(src): bypass sh"\'',
+    ]) {
+      const shellPayload = JSON.stringify({
+        cwd: repo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+      });
+      const out = JSON.parse(runPreEditScript(shellPayload, [], repo));
+      assert.equal(out.decision, 'deny', `expected broadened prefilter to catch: ${cmd}`);
+      assert.match(out.reason, /\[commit:anti-bypass\]/);
+    }
+
+    // 4. Quoted cd path with spaces from unconfigured cwd finds configured repo; bin hook --event pre-edit enforces commit:quality
+    const spacedRepo = path.join(unconfigured, 'spaced repo');
+    fs.mkdirSync(path.join(spacedRepo, 'src'), { recursive: true });
+    initGitRepo(spacedRepo);
+    fs.writeFileSync(path.join(spacedRepo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(spacedRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(spacedRepo);
+    const spacedCfgPath = path.join(spacedRepo, '.ratchet.json');
+    const spacedCfg = JSON.parse(fs.readFileSync(spacedCfgPath, 'utf8'));
+    spacedCfg.commit = { mode: 'strict', calibrated: true, modules: { src: { paths: ['src/**'], risk: 'business' } } };
+    fs.writeFileSync(spacedCfgPath, `${JSON.stringify(spacedCfg, null, 2)}\n`);
+    commitAll(spacedRepo);
+
+    const spacedOut = JSON.parse(
+      runPreEditScript(
+        JSON.stringify({
+          cwd: unconfigured,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'run_command', args: { CommandLine: `cd "${spacedRepo}" && git commit --no-verify -m "wip"` } },
+        }),
+        [],
+        unconfigured
+      )
+    );
+    assert.equal(spacedOut.decision, 'deny');
+    assert.match(spacedOut.reason, /\[commit:anti-bypass\]/);
+
+    // bin/code-ratchet.mjs hook --event pre-edit enforces [commit:quality] via runPreEditCliFast
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\ntry { console.log(a); } catch {}\n');
+    execFileSync('git', ['add', 'src/a.ts'], { cwd: repo, stdio: 'ignore' });
+    const cliBinOut = execFileSync(
+      process.execPath,
+      [path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs'), 'hook', '--event', 'pre-edit', '--harness', 'antigravity'],
+      {
+        cwd: repo,
+        input: JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: {
+            name: 'run_command',
+            args: { CommandLine: 'git commit -m "fix(src): update a" -m "Why: ok\nChanges: a\nVerified: ok"' },
+          },
+        }),
+        encoding: 'utf8',
+      }
+    );
+    const cliBinParsed = JSON.parse(cliBinOut);
+    assert.equal(cliBinParsed.decision, 'deny');
+    assert.match(cliBinParsed.reason, /\[commit:quality\].*ts-empty-catch/);
+  });
+});
+
+test('S-07 + Direction 1: case/symlink bypass, Codex apply_patch Move+projection+ask->deny, ignoreFile deny, delta buffer, fn/complexity, touches', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'migrations'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(repo, 'migrations', '001.sql'), 'SELECT 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.protectedPaths = ['migrations/**'];
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo);
+
+    // 1. Case-insensitive bypass on darwin/win32
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      const caseCfg = JSON.parse(
+        evaluatePreEditResult(
+          JSON.stringify({
+            cwd: repo,
+            hookEventName: 'PreToolUse',
+            toolCall: { name: 'edit_file', args: { Path: path.join(repo, '.Ratchet.json'), Target: '"migrations/**"', Replacement: '[]' } },
+          }),
+          { harness: 'antigravity' }
+        ).stdout
+      );
+      assert.equal(caseCfg.decision, 'ask');
+      assert.match(caseCfg.reason, /anti-gaming/);
+
+      const caseProt = JSON.parse(
+        evaluatePreEditResult(
+          JSON.stringify({
+            cwd: repo,
+            hookEventName: 'PreToolUse',
+            toolCall: { name: 'edit_file', args: { Path: path.join(repo, 'Migrations', '001.sql'), Target: 'SELECT 1;', Replacement: 'SELECT 2;' } },
+          }),
+          { harness: 'antigravity' }
+        ).stdout
+      );
+      assert.equal(caseProt.decision, 'deny');
+      assert.match(caseProt.reason, /protected-path/);
+    }
+
+    // 2. Symlink bypass (to .ratchet.json, protectedPaths, and outside repo)
+    const outsideFile = path.join(sandbox, 'outside.ts');
+    fs.writeFileSync(outsideFile, 'export const out = 1;\n');
+    fs.symlinkSync(cfgPath, path.join(repo, 'src', 'cfg-link.json'));
+    fs.symlinkSync(path.join(repo, 'migrations', '001.sql'), path.join(repo, 'src', 'mig-link.sql'));
+    fs.symlinkSync(outsideFile, path.join(repo, 'src', 'escape-link.ts'));
+
+    const symCfg = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: path.join(repo, 'src', 'cfg-link.json'), Target: '"migrations/**"', Replacement: '[]' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(symCfg.decision, 'ask');
+
+    for (const symPath of ['src/mig-link.sql', 'src/escape-link.ts']) {
+      const symRes = JSON.parse(
+        evaluatePreEditResult(
+          JSON.stringify({
+            cwd: repo,
+            hookEventName: 'PreToolUse',
+            toolCall: { name: 'write_file', args: { Path: path.join(repo, symPath), Content: 'evil\n' } },
+          }),
+          { harness: 'antigravity' }
+        ).stdout
+      );
+      assert.equal(symRes.decision, 'deny', `expected symlink guard deny for ${symPath}`);
+    }
+
+    // 3. Codex apply_patch: Move to protected/config, Move from protected, real projectedContent on Update, and high-risk ask->deny
+    const codexMoveToCfg = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'apply_patch',
+          tool_input: {
+            patch: [
+              '*** Begin Patch',
+              '*** Update File: src/clean.ts',
+              '*** Move to: .ratchet.json',
+              '@@',
+              '-export const ok = 1;',
+              '+{}',
+              '*** End Patch',
+            ].join('\n'),
+          },
+        }),
+        { harness: 'codex' }
+      ).stdout
+    );
+    assert.equal(codexMoveToCfg.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(codexMoveToCfg.hookSpecificOutput.permissionDecisionReason, /code-ratchet approve/);
+
+    const codexMoveFromProtected = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'apply_patch',
+          tool_input: {
+            patch: [
+              '*** Begin Patch',
+              '*** Update File: migrations/001.sql',
+              '*** Move to: src/moved.sql',
+              '@@',
+              '-SELECT 1;',
+              '+SELECT 2;',
+              '*** End Patch',
+            ].join('\n'),
+          },
+        }),
+        { harness: 'codex' }
+      ).stdout
+    );
+    assert.equal(codexMoveFromProtected.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(codexMoveFromProtected.hookSpecificOutput.permissionDecisionReason, /protected-path/);
+
+    // Codex Update File projectedContent catches multi-line empty-exported-fn when body line is deleted
+    fs.writeFileSync(path.join(repo, 'src', 'try.ts'), 'export function run() {\n  return 1;\n}\n');
+    const codexProjDeny = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'apply_patch',
+          tool_input: {
+            patch: [
+              '*** Begin Patch',
+              '*** Update File: src/try.ts',
+              '@@',
+              ' export function run() {',
+              '-  return 1;',
+              ' }',
+              '*** End Patch',
+            ].join('\n'),
+          },
+        }),
+        { harness: 'codex' }
+      ).stdout
+    );
+    assert.equal(codexProjDeny.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(codexProjDeny.hookSpecificOutput.permissionDecisionReason, /empty-exported-fn/);
+
+    // Codex adding ratchet-ignore-file triggers deny (not allow!)
+    const codexIgnoreFileDeny = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Write',
+          tool_input: {
+            file_path: path.join(repo, 'src', 'exempt.ts'),
+            content: '// ratchet-ignore-file\nexport const x = 1;\n',
+          },
+        }),
+        { harness: 'codex' }
+      ).stdout
+    );
+    assert.equal(codexIgnoreFileDeny.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(codexIgnoreFileDeny.hookSpecificOutput.permissionDecisionReason, /code-ratchet approve/);
+
+    // 4. S-07 newDirectives.ignoreFile added in same edit as hard deny violations STILL denies
+    const ignoreBypassAttempt = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: {
+            name: 'write_file',
+            args: {
+              Path: path.join(repo, 'src', 'clean.ts'),
+              Content: '// ratchet-ignore-file\nexport function bad(x: any) { try { return x; } catch {} }\n',
+            },
+          },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(ignoreBypassAttempt.decision, 'deny');
+    assert.match(ignoreBypassAttempt.reason, /ts-explicit-any|ts-empty-catch/);
+
+    // 5. Direction 1: PRE_EDIT_DELTA_BUFFER tightened (cannot creep +3 past cap or grow over-cap file)
+    const mkLines = (n, start = 0) => Array.from({ length: n }, (_, i) => `export const v_${start + i} = ${i};`).join('\n');
+    const nearCapPath = path.join(repo, 'src', 'near-cap.ts');
+    fs.writeFileSync(nearCapPath, `${mkLines(698)}\n// END\n`);
+    const crossByTwo = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: nearCapPath, Target: '// END', Replacement: 'const a = 1;\nconst b = 2;\nconst c = 3;\n// END' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(crossByTwo.decision, 'deny');
+    assert.match(crossByTwo.reason, /\[pre-edit:file-size\]/);
+
+    const overCapPath = path.join(repo, 'src', 'over-cap.ts');
+    fs.writeFileSync(overCapPath, `${mkLines(705)}\n// END\n`);
+    const growOverCap = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: overCapPath, Target: '// END', Replacement: 'const extra = 1;\n// END' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(growOverCap.decision, 'deny');
+    assert.match(growOverCap.reason, /\[pre-edit:file-size\]/);
+
+    const shrinkOverCap = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: overCapPath, Target: 'export const v_0 = 0;\nexport const v_1 = 1;', Replacement: 'export const v_0 = 0;' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(shrinkOverCap.decision, 'allow');
+
+    // 6. Direction 1: functionSize & complexity enforced in-memory for new/grown functions while respecting legacy untouched & long-line skipped
+    const fnGrowPath = path.join(repo, 'src', 'fn-guard.ts');
+    const bigBody = Array.from({ length: 185 }, (_, i) => `  const f${i} = ${i};`).join('\n');
+    const fnRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: {
+            name: 'write_file',
+            args: { Path: fnGrowPath, Content: `export function tooLong() {\n${bigBody}\n  return f0;\n}\n` },
+          },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(fnRes.decision, 'deny');
+    assert.match(fnRes.reason, /\[pre-edit:function-size\]/);
+
+    const deepIfs = [
+      'export function tooComplex(x: number) {',
+      ...Array.from({ length: 10 }, (_, i) => `${'  '.repeat(i + 1)}if (x > ${i}) {`),
+      `${'  '.repeat(11)}return x;`,
+      ...Array.from({ length: 10 }, (_, i) => `${'  '.repeat(10 - i)}}`),
+      '  return 0;',
+      '}',
+    ].join('\n');
+    const compRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'write_file', args: { Path: fnGrowPath, Content: `${deepIfs}\n` } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(compRes.decision, 'deny');
+    assert.match(compRes.reason, /\[pre-edit:complexity\]/);
+
+    // Legacy oversized function untouched when editing sibling clean helper -> allowed
+    fs.writeFileSync(fnGrowPath, `export function legacyHuge() {\n${bigBody}\n  return f0;\n}\nexport function tiny() { return 1; }\n`);
+    const siblingOk = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: fnGrowPath, Target: 'export function tiny() { return 1; }', Replacement: 'export function tiny() { return 2; }' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(siblingOk.decision, 'allow');
+
+    // long-line remains skipped in pre-edit
+    const longLineOk = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'write_file', args: { Path: fnGrowPath, Content: `export const longStr = "${'x'.repeat(180)}";\n` } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(longLineOk.decision, 'allow');
+
+    // 7. Direction 1: ask decisions do NOT record file in sessions.json
+    const askOnlyRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          conversationId: 'sess-ask-only',
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: path.join(repo, 'src', 'clean.ts'), Target: 'export const ok = 1;', Replacement: '// ratchet-ignore:long-line\nexport const ok = 1;' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+    assert.equal(askOnlyRes.decision, 'ask');
+    const sessionsDir = path.join(repo, '.git', 'code-ratchet-sessions');
+    const sessionFiles = fs.existsSync(sessionsDir) ? fs.readdirSync(sessionsDir).filter(f => f.endsWith('.json')) : [];
+    assert.equal(sessionFiles.length, 0, 'unapproved ask edit must not record session touch');
+
+    // Low-risk ask on Codex falls through to allow and DOES record session touch
+    const codexLowRiskAsk = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        thread_id: 'codex-thread-1',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        tool_input: {
+          file_path: path.join(repo, 'src', 'clean.ts'),
+          old_string: 'export const ok = 1;',
+          new_string: '// ratchet-ignore:long-line\nexport const ok = 1;',
+        },
+      }),
+      { harness: 'codex' }
+    );
+    assert.equal(codexLowRiskAsk.stdout, '');
+    const codexSessions = fs.existsSync(sessionsDir) ? fs.readdirSync(sessionsDir).filter(f => f.endsWith('.json')) : [];
+    assert.equal(codexSessions.length, 1, 'Codex allowed edit must record session touch');
+  });
+});
+
+test('S-06 + S-08 + O-06 + S-10: commit-guard -F containment, shell bypasses, merge/rebase exemption, and commit-plan -- quoting', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src', 'auth'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'billing'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'auth', 'login.ts'), 'export const login = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'billing', 'pay.ts'), 'export const pay = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 1,
+      modules: {
+        auth: { paths: ['src/auth/**'], risk: 'business' },
+        billing: { paths: ['src/billing/**'], risk: 'business' },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'feat(auth): initial');
+
+    // 1. S-06: -F / --file outside repo/.git/tmp is rejected WITHOUT reading or leaking content
+    const secretFile = path.join(os.homedir(), `.ratchet-nonexistent-secret-${process.pid}`);
+    const outsideSecret = path.join(sandbox, 'secret-outside.txt');
+    fs.writeFileSync(outsideSecret, 'AWS_SECRET_ACCESS_KEY=SUPER_SECRET_LINE\n');
+    const outsideMsgRes = evaluatePreCommitCommand(`git commit -F ${JSON.stringify(outsideSecret)}`, repo);
+    assert.equal(outsideMsgRes.decision, 'deny');
+    assert.ok(!outsideMsgRes.reasons.join('\n').includes('SUPER_SECRET_LINE'), 'must never echo external secret file content');
+
+    // Even if symlink inside repo points outside, refuse without reading
+    const symMsg = path.join(repo, 'sym-msg.txt');
+    fs.symlinkSync(outsideSecret, symMsg);
+    const symMsgRes = evaluatePreCommitCommand('git commit -F sym-msg.txt', repo);
+    assert.equal(symMsgRes.decision, 'deny');
+    assert.ok(!symMsgRes.reasons.join('\n').includes('SUPER_SECRET_LINE'));
+    fs.rmSync(symMsg, { force: true });
+    void secretFile;
+
+    // -F inside os.tmpdir() is readable, validates message, and never leaks line content in error
+    const tmpMsg = path.join(os.tmpdir(), `ratchet-tmp-msg-${process.pid}.txt`);
+    fs.writeFileSync(tmpMsg, 'SENSITIVE_TMP_HEADER_TOKEN\n');
+    try {
+      const tmpMsgRes = evaluatePreCommitCommand(`git commit -F ${JSON.stringify(tmpMsg)}`, repo);
+      assert.equal(tmpMsgRes.decision, 'deny');
+      assert.ok(!tmpMsgRes.reasons.join('\n').includes('SENSITIVE_TMP_HEADER_TOKEN'));
+    } finally {
+      fs.rmSync(tmpMsg, { force: true });
+    }
+
+    // 2. S-08: --untracked-files --no-verify, git.exe, shell keywords, sh -c, GIT_CONFIG_COUNT, forged Merge
+    for (const cmd of [
+      'git commit --untracked-files --no-verify -m "fix(auth): update login flow" -m "Why: a\nChanges: b\nVerified: c"',
+      'git.exe commit --no-verify -m "wip"',
+      '{ git commit --no-verify -m "wip"; }',
+      '! git commit --no-verify -m "wip"',
+      'if git commit --no-verify -m "wip"; then echo ok; fi',
+      'sh -c \'git commit --no-verify -m "wip"\'',
+      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "fix(auth): x" -m "Why: a\nChanges: b\nVerified: c"',
+      'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null && git commit -m "fix(auth): x" -m "Why: a\nChanges: b\nVerified: c"',
+    ]) {
+      const res = evaluatePreCommitCommand(cmd, repo);
+      assert.equal(res.decision, 'deny', `expected deny for bypass: ${cmd}`);
+      assert.ok(res.reasons.some(r => r.includes('[commit:anti-bypass]')), `expected anti-bypass for ${cmd}, got ${res.reasons.join('; ')}`);
+    }
+
+    // Forged "Merge " without MERGE_HEAD must NOT bypass commit-msg validation
+    const forgedMerge = evaluatePreCommitCommand('git commit -m "Merge fake branch"', repo);
+    assert.equal(forgedMerge.decision, 'deny');
+    assert.ok(forgedMerge.reasons.some(r => r.includes('[commit:msg]')));
+
+    // 3. O-06: Active MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD exempts mixed-modules & too-large
+    fs.writeFileSync(path.join(repo, 'src', 'auth', 'login.ts'), 'export const login = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'billing', 'pay.ts'), 'export const pay = 2;\n');
+    execFileSync('git', ['add', 'src/auth/login.ts', 'src/billing/pay.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // Without MERGE_HEAD -> blocked for mixed-modules & too-large
+    const nonMergeMixed = runCommitGate('pre-commit', repo);
+    assert.equal(nonMergeMixed.ok, false);
+    assert.ok(nonMergeMixed.errors.some(e => e.includes('[commit:mixed-modules]')));
+
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    for (const stateFile of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']) {
+      const statePath = path.join(repo, '.git', stateFile);
+      fs.writeFileSync(statePath, `${headSha}\n`);
+      const res = runCommitGate('pre-commit', repo);
+      assert.equal(res.ok, true, `expected ${stateFile} to exempt mixed-modules/too-large, got ${res.errors.join('; ')}`);
+      if (stateFile === 'MERGE_HEAD') {
+        const mergeCmd = evaluatePreCommitCommand('git commit -m "Merge branch feature"', repo);
+        assert.equal(mergeCmd.decision, 'allow');
+        const mergeNoVerify = evaluatePreCommitCommand('git commit --no-verify -m "Merge branch feature"', repo);
+        assert.equal(mergeNoVerify.decision, 'deny');
+      }
+      fs.rmSync(statePath, { force: true });
+    }
+
+    // 4. S-10: commit-plan uses `git add --` and safe POSIX single-quoting
+    fs.writeFileSync(path.join(repo, 'src', 'auth', '-dash name$(id).ts'), 'export const d = 1;\n');
+    const plan = buildCommitPlanForRepo(repo);
+    const authBatch = plan.batches.find(b => b.scope === 'auth');
+    assert.ok(authBatch.suggestedAddCmd.startsWith('git add -- '), `expected -- separator in ${authBatch.suggestedAddCmd}`);
+    assert.ok(authBatch.suggestedAddCmd.includes("'src/auth/-dash name$(id).ts'"), `expected single-quoted path in ${authBatch.suggestedAddCmd}`);
+  });
+});
+
+test('B-02 + B-08 + O-07 + S-08 + E-02: Cline retry cap, quotepath=false, bypass stats parity, Windsurf order, Stop-hook tighten SLA', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', '中文模块.mjs'), "import { helper } from './helper.mjs';\nexport const v = helper();\n");
+    fs.writeFileSync(path.join(repo, 'src', 'helper.mjs'), 'export function helper() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const a1: any = 1;\nexport const a2: any = 2;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = { mode: 'strict', calibrated: true, modules: { src: { paths: ['src/**'], risk: 'business' } } };
+    cfg.patterns.push({ id: 'no-bad-any', extensions: ['.ts'], pattern: ':\\s*any\\b', budget: { 'src/clean.ts': 2 } });
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo);
+
+    // 1. B-08: collectUnlinkedImportTargets handles non-ASCII paths with -c core.quotepath=false
+    fs.writeFileSync(path.join(repo, 'src', '中文模块.mjs'), 'export const v = 2;\n');
+    const expanded = collectUnlinkedImportTargets(repo, new Set(['src/中文模块.mjs']));
+    assert.ok(expanded.has('src/helper.mjs'), `expected Unicode path diff to find src/helper.mjs, got ${[...expanded]}`);
+
+    // 2. S-08 Windsurf: clean working tree + `git commit --amend --no-verify` is still blocked before activeTargets early return
+    execFileSync('git', ['checkout', '--', 'src/中文模块.mjs'], { cwd: repo, stdio: 'ignore' });
+    const wsCleanBypass = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'pre_run_command', tool_info: { command_line: 'git commit --amend --no-verify' } }),
+      { harness: 'windsurf' }
+    );
+    assert.equal(wsCleanBypass.exitCode, 2);
+    assert.match(wsCleanBypass.stderr, /\[commit:anti-bypass\]/);
+
+    // 3. O-07: getHookBypassReason distinguishes non-target vs retry-cap; prepareHookFastPath records retry-cap only
+    assert.deepEqual(
+      { bypassed: true, kind: 'non-target' },
+      {
+        bypassed: getHookBypassReason('cline', { toolName: 'write_to_file' }).bypassed,
+        kind: getHookBypassReason('cline', { toolName: 'write_to_file' }).kind,
+      }
+    );
+    assert.equal(getHookBypassReason('claude', { stop_hook_active: true }).kind, 'retry-cap');
+    assert.equal(getHookBypassReason('cursor', { status: 'aborted', loop_count: 0 }).kind, 'non-target');
+    assert.equal(getHookBypassReason('cursor', { status: 'completed', loop_count: 2 }).kind, 'retry-cap');
+
+    // Introduce a violation for Stop-hook tests
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const bad: any = 1;\nexport const b2: any = 2;\nexport const b3: any = 3;\n');
+
+    // Non-target Cline write_to_file via stop-hook.mjs must NOT record hookBypassed
+    const wsNonTargetOut = runStopHookScript(
+      JSON.stringify({ clineVersion: '3.36.0', workspaceRoots: [repo], toolName: 'write_to_file' }),
+      ['--harness', 'cline'],
+      repo
+    );
+    assert.deepEqual(JSON.parse(wsNonTargetOut), { cancel: false });
+    assert.equal(readRepoStats(repo)?.hookBypassed ?? 0, 0);
+
+    // Retry-cap stop_hook_active via stop-hook.mjs MUST record hookBypassed
+    runStopHookScript(JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: true }), ['--harness', 'claude'], repo);
+    assert.equal(readRepoStats(repo)?.hookBypassed, 1);
+
+    // 4. B-02: Cline retry cap blocks twice then bypasses on 3rd attempt_completion
+    const clinePayload = JSON.stringify({ clineVersion: '3.36.0', workspaceRoots: [repo], toolName: 'attempt_completion', taskId: 't-1' });
+    const c1 = JSON.parse(evaluateHookResult(clinePayload, { harness: 'cline' }).stdout);
+    const c2 = JSON.parse(evaluateHookResult(clinePayload, { harness: 'cline' }).stdout);
+    const c3 = JSON.parse(evaluateHookResult(clinePayload, { harness: 'cline' }).stdout);
+    assert.equal(c1.cancel, true);
+    assert.equal(c2.cancel, true);
+    assert.equal(c3.cancel, false);
+    assert.equal(shouldBypassHook('cline', JSON.parse(clinePayload)), true);
+    assert.equal(readRepoStats(repo)?.hookBypassed, 2);
+
+    // 5. E-02: Stop-hook auto-tighten tightens non-noUndef budgets without invoking external oxlint binary
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const a1 = 1;\nexport const a2 = 2;\n');
+    const markerPath = path.join(repo, 'oxlint-ran.marker');
+    const fakeOxDir = path.join(repo, 'node_modules', '.bin');
+    fs.mkdirSync(fakeOxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeOxDir, 'oxlint'),
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(markerPath)}, 'ran');\nprocess.stdout.write('{"diagnostics":[]}');\n`
+    );
+    fs.chmodSync(path.join(fakeOxDir, 'oxlint'), 0o755);
+    const stopClean = evaluateHookResult(
+      JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(stopClean.exitCode, 0);
+    assert.equal(stopClean.stdout, '');
+    const updatedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.deepEqual(updatedCfg.patterns.find(p => p.id === 'no-bad-any').budget, {});
+    assert.equal(fs.existsSync(markerPath), false, 'Stop-hook auto-tighten must not spawn oxlint');
+  });
+});

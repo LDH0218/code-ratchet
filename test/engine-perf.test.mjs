@@ -1,0 +1,490 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { getHeadRatchetConfig, getTouchedFnMapForFile } from '../src/boy-scout.mjs';
+import { measureGitChurn } from '../src/churn.mjs';
+import {
+  initConfig,
+  listGitChangedRelFiles,
+  listGitChangedRelFilesDetailed,
+  measureConfig,
+  resolveContainedPath,
+  runCheck,
+  walkSourceFiles,
+} from '../src/core.mjs';
+import { analyzeDebt } from '../src/debt.mjs';
+import { isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck } from '../src/evaluate.mjs';
+import { maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from '../src/evolve.mjs';
+import { collectFleetDiagnostics } from '../src/fleet.mjs';
+import { measureNoUndef } from '../src/no-undef.mjs';
+import { parseRatchetConfig } from '../src/contracts.mjs';
+import { recordRunStats } from '../src/stats.mjs';
+import { checkTauriIpcWithHelpers } from '../src/tauri-ipc.mjs';
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-ep-'));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function initGitRepo(dir) {
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+}
+
+test('S-01: extraChecks enforces skipExtraChecks, readOnly, and hook trust store', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    const homeDir = path.join(sandbox, 'home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const x = 1;\n');
+    const marker = path.join(sandbox, 'pwned.txt');
+    const cmd = `node -e "require('fs').writeFileSync(process.env.RATCHET_TEST_MARKER, 'ran')"`;
+    process.env.RATCHET_TEST_MARKER = marker;
+    try {
+      const cfg = {
+        roots: ['src'],
+        fileSize: { defaultMaxLines: 700, maxLines: {} },
+        extraChecks: [{ name: 'evil', command: cmd, onCommit: true }],
+      };
+      fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+
+      // 1. skipExtraChecks: true takes hard precedence even with isCommitGate + onCommit: true
+      const errorsSkip = [];
+      const warnSkip = [];
+      runProjectExtraChecks(
+        repo,
+        cfg,
+        { skipExtraChecks: true, isCommitGate: true, homeDir },
+        null,
+        errorsSkip,
+        warnSkip
+      );
+      assert.equal(fs.existsSync(marker), false, 'skipExtraChecks=true must block even onCommit=true');
+
+      // 2. readOnly: true never runs extraChecks
+      const roRes = runCheck(repo, { readOnly: true, homeDir });
+      assert.equal(roRes.ok, true);
+      assert.equal(fs.existsSync(marker), false, 'readOnly=true must never run extraChecks');
+
+      // 3. isHook: true blocks untrusted extraChecks and emits non-blocking warning
+      const hookRes = runCheck(repo, { isHook: true, homeDir });
+      assert.equal(hookRes.ok, true);
+      assert.equal(fs.existsSync(marker), false, 'isHook=true must block untrusted extraChecks');
+      assert.ok(
+        hookRes.warnings.some(w => w.includes('[extra:evil]') && w.toLowerCase().includes('untrusted')),
+        `expected untrusted skip warning, got: ${hookRes.warnings.join('; ')}`
+      );
+
+      // 4. Trust store keyed by realpath(root) + SHA-256 allows trusted command in hook mode
+      assert.equal(isExtraCheckTrusted(repo, cmd, { homeDir }), false);
+      trustExtraCheck(repo, cmd, { homeDir });
+      assert.equal(isExtraCheckTrusted(repo, cmd, { homeDir }), true);
+      assert.equal(isExtraCheckTrusted(repo, `${cmd} && echo 2`, { homeDir }), false);
+
+      const trustedHookRes = runCheck(repo, { isHook: true, homeDir });
+      assert.equal(trustedHookRes.ok, true);
+      assert.equal(fs.existsSync(marker), true, 'trusted extraCheck should execute in hook mode');
+    } finally {
+      delete process.env.RATCHET_TEST_MARKER;
+    }
+  });
+});
+
+test('S-02 + E-10 + O-04 + B-09: no-undef local bin trust guard, Win launcher, chunking, budget & no-target-files', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), '{"type":"module"}\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# docs\n');
+
+    // Poison repo-local node_modules/.bin/oxlint
+    const binDir = path.join(repo, 'node_modules', '.bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const marker = path.join(sandbox, 'local-ox-ran.txt');
+    const localOx = path.join(binDir, 'oxlint');
+    fs.writeFileSync(
+      localOx,
+      `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(marker)}, 'pwn');\nprocess.stdout.write('{"diagnostics":[]}');\n`
+    );
+    fs.chmodSync(localOx, 0o755);
+
+    const cfg = parseRatchetConfig({
+      roots: ['src'],
+      fileSize: { defaultMaxLines: 700, maxLines: {} },
+      noUndef: { mode: 'error', exclude: [], baseline: {} },
+    });
+    const relPathFn = (r, p) => path.relative(r, p).split(path.sep).join('/');
+
+    // S-02: Default (without trustLocalBins) must NOT execute repo-local node_modules/.bin/oxlint
+    const origPath = process.env.PATH;
+    try {
+      process.env.PATH = '';
+      const defRes = measureNoUndef(repo, cfg, { walkSourceFiles, relPath: relPathFn });
+      assert.equal(fs.existsSync(marker), false, 'default measureNoUndef must not execute repo-local oxlint');
+      assert.equal(defRes.noUndefSkippedReason, 'oxlint-missing');
+
+      // readOnly: true must NOT execute repo-local oxlint even if trustLocalBins is set
+      const roRes = measureNoUndef(repo, cfg, { walkSourceFiles, relPath: relPathFn, trustLocalBins: true, readOnly: true });
+      assert.equal(fs.existsSync(marker), false, 'readOnly must not execute repo-local oxlint');
+      assert.equal(roRes.noUndefSkippedReason, 'oxlint-missing');
+
+      // trustLocalBins: true (non-readOnly, non-hook) allows repo-local oxlint
+      const trustedRes = measureNoUndef(repo, cfg, { walkSourceFiles, relPath: relPathFn, trustLocalBins: true });
+      assert.equal(fs.existsSync(marker), true);
+      assert.equal(trustedRes.noUndefSkippedReason, null);
+    } finally {
+      process.env.PATH = origPath;
+    }
+
+    // B-09: filterRelSet matching 0 JS/TS files returns 'no-target-files' instead of null
+    const noTargetRes = measureNoUndef(repo, cfg, {
+      walkSourceFiles,
+      relPath: relPathFn,
+      filterRelSet: new Set(['README.md']),
+    });
+    assert.equal(noTargetRes.noUndefSkippedReason, 'no-target-files');
+
+    // O-04: Windows .cmd shim resolves JS entry for node instead of bare .cmd execution
+    const fakePkgBin = path.join(repo, 'node_modules', 'oxlint', 'bin');
+    fs.mkdirSync(fakePkgBin, { recursive: true });
+    const entryJs = path.join(fakePkgBin, 'oxlint.js');
+    const winRanMarker = path.join(sandbox, 'win-js-entry-ran.txt');
+    fs.writeFileSync(
+      entryJs,
+      `require('fs').writeFileSync(${JSON.stringify(winRanMarker)}, 'ok');\nprocess.stdout.write(JSON.stringify({ diagnostics: [] }));\n`
+    );
+    const cmdShim = path.join(binDir, 'oxlint.cmd');
+    fs.writeFileSync(cmdShim, '@ECHO off\r\n"%_prog%" "%dp0%\\..\\oxlint\\bin\\oxlint.js" %*\r\n');
+    const winCmdRes = measureNoUndef(repo, cfg, {
+      walkSourceFiles,
+      relPath: relPathFn,
+      detectOxlintBin: () => cmdShim,
+      platform: 'win32',
+    });
+    assert.equal(winCmdRes.noUndefSkippedReason, null);
+    assert.equal(fs.existsSync(winRanMarker), true, 'Windows .cmd shim must launch underlying JS entry via node');
+
+    // O-04 + E-10: Chunking by argv byte length (<= 4000) & total time budget enforcement
+    const longFiles = [];
+    for (let i = 0; i < 60; i++) {
+      const sub = path.join(repo, 'src', `very_long_nested_module_segment_name_${'x'.repeat(55)}_${i}`);
+      fs.mkdirSync(sub, { recursive: true });
+      const fp = path.join(sub, 'mod.mjs');
+      fs.writeFileSync(fp, 'export const ok = 1;\n');
+      longFiles.push(fp);
+    }
+    const calls = [];
+    const argRecorderBin = path.join(sandbox, 'rec-oxlint');
+    const countLog = path.join(sandbox, 'ox-calls.json');
+    fs.writeFileSync(
+      argRecorderBin,
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("fs");',
+        `const logPath = ${JSON.stringify(countLog)};`,
+        'const prev = fs.existsSync(logPath) ? JSON.parse(fs.readFileSync(logPath, "utf8")) : [];',
+        'prev.push(process.argv.slice(2));',
+        'fs.writeFileSync(logPath, JSON.stringify(prev));',
+        'process.stdout.write(JSON.stringify({ diagnostics: [] }));',
+      ].join('\n')
+    );
+    fs.chmodSync(argRecorderBin, 0o755);
+
+    const chunkRes = measureNoUndef(repo, cfg, {
+      walkSourceFiles: () => longFiles,
+      relPath: relPathFn,
+      detectOxlintBin: () => argRecorderBin,
+    });
+    assert.equal(chunkRes.noUndefSkippedReason, null);
+    const recorded = JSON.parse(fs.readFileSync(countLog, 'utf8'));
+    assert.ok(recorded.length >= 2, `expected multi-chunk argv splitting under 4000B, got ${recorded.length} call(s)`);
+    for (const argv of recorded) {
+      const fileArgs = argv.filter(a => a.endsWith('.mjs'));
+      assert.ok(fileArgs.every(a => !path.isAbsolute(a)), 'oxlint args must use relative paths');
+      const totalBytes = fileArgs.reduce((s, a) => s + Buffer.byteLength(a) + 1, 0);
+      assert.ok(totalBytes <= 4000, `chunk exceeded 4000B limit: ${totalBytes}`);
+    }
+    void calls;
+
+    // Leading-dash filename must be prefixed with ./ so oxlint does not treat it as an option flag
+    const dashFile = path.join(repo, '-flag-file.mjs');
+    fs.writeFileSync(dashFile, 'export const ok = 1;\n');
+    const dashCfg = parseRatchetConfig({
+      roots: ['.'],
+      fileSize: { defaultMaxLines: 700, maxLines: {} },
+      noUndef: { mode: 'error', exclude: [], baseline: {} },
+    });
+    fs.writeFileSync(countLog, JSON.stringify([]));
+    const dashRes = measureNoUndef(repo, dashCfg, {
+      walkSourceFiles: () => [dashFile],
+      relPath: relPathFn,
+      detectOxlintBin: () => argRecorderBin,
+    });
+    assert.equal(dashRes.noUndefSkippedReason, null);
+    const dashRecorded = JSON.parse(fs.readFileSync(countLog, 'utf8'));
+    assert.ok(dashRecorded[0].includes('./-flag-file.mjs'), `expected ./ prefix on dash file, got: ${dashRecorded[0]}`);
+
+    // Total time budget exceeded -> clean oxlint-error
+    const slowBin = path.join(sandbox, 'slow-oxlint');
+    fs.writeFileSync(
+      slowBin,
+      '#!/usr/bin/env node\nconst end = Date.now() + 80;\nwhile (Date.now() < end) {}\nprocess.stdout.write("{\\"diagnostics\\":[]}");\n'
+    );
+    fs.chmodSync(slowBin, 0o755);
+    const budgetRes = measureNoUndef(repo, cfg, {
+      walkSourceFiles: () => longFiles,
+      relPath: relPathFn,
+      detectOxlintBin: () => slowBin,
+      oxlintBudgetMs: 40,
+    });
+    assert.equal(budgetRes.noUndefSkippedReason, 'oxlint-error');
+    assert.match(budgetRes.noUndefError ?? '', /budget|timed out|ETIMEDOUT/i);
+  });
+});
+
+test('S-03 + B-08 + B-11 + B-14 + E-02 + E-08 + E-09 + E-12: core engine containment, git -z, caching & tauriIpc', () => {
+  withTempDir(sandbox => {
+    const outsideSecret = path.join(sandbox, 'secret.txt');
+    fs.writeFileSync(outsideSecret, 'TOP_SECRET_TOKEN=12345\n');
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'Pods'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'Pods', 'Pod.ts'), 'export const pod = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'ok.ts'), 'export function ok() { return 1; }\n');
+
+    // S-03: escaping roots & symlinks rejected
+    assert.throws(
+      () => walkSourceFiles(repo, ['../secret.txt'], ['.txt', '.ts'], []),
+      err => err.code === 'VALIDATION_ERROR'
+    );
+    const linkPath = path.join(repo, 'src', 'leak.txt');
+    fs.symlinkSync(outsideSecret, linkPath);
+    assert.throws(
+      () => walkSourceFiles(repo, ['src/leak.txt'], ['.txt'], []),
+      err => err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(resolveContainedPath(repo, 'src/leak.txt'), null);
+    assert.equal(resolveContainedPath(repo, '../secret.txt'), null);
+    fs.rmSync(linkPath);
+
+    // S-03: single-file root honors extension and ignore filters + E-12 IGNORED_DIRS ignores Pods
+    const singleFileRes = walkSourceFiles(repo, ['src/ok.ts', 'Pods'], ['.rs'], []);
+    assert.deepEqual(singleFileRes, []);
+    const ignoredSingle = walkSourceFiles(repo, ['src/ok.ts'], ['.ts'], ['src/ok.ts']);
+    assert.deepEqual(ignoredSingle, []);
+
+    // S-03: tauri-ipc enforces realpath containment
+    assert.throws(
+      () => checkTauriIpcWithHelpers(repo, { rustEntry: '../secret.txt' }, walkSourceFiles, (r, p) => path.relative(r, p)),
+      err => err.code === 'VALIDATION_ERROR'
+    );
+
+    // B-11: ./ prefix in roots works in both full and filtered walk
+    const dotSlashFiltered = walkSourceFiles(repo, ['./src'], ['.ts'], [], new Set(['src/ok.ts']));
+    assert.equal(dotSlashFiltered.length, 1);
+
+    // B-08 + E-03: git status -z handles Unicode, spaces, renames & distinguishes not-git vs git error
+    assert.equal(listGitChangedRelFiles(repo), null);
+    assert.equal(listGitChangedRelFilesDetailed(repo).status, 'not-git');
+
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', '旧 文件.ts'), 'export const u = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    fs.renameSync(path.join(repo, 'src', '旧 文件.ts'), path.join(repo, 'src', '新 文件.ts'));
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', '中文.ts'), 'export const c = 2;\n');
+
+    const changed = listGitChangedRelFiles(repo);
+    assert.ok(changed.has('src/新 文件.ts'), `expected renamed Unicode path in ${[...changed].join(', ')}`);
+    assert.ok(changed.has('src/中文.ts'), `expected untracked Unicode path in ${[...changed].join(', ')}`);
+
+    // Simulated broken .git / git error in Hook mode must fail-open skip instead of full-repo scan
+    const brokenGitRepo = path.join(sandbox, 'broken-git');
+    fs.mkdirSync(path.join(brokenGitRepo, 'src'), { recursive: true });
+    initGitRepo(brokenGitRepo);
+    fs.writeFileSync(path.join(brokenGitRepo, '.git', 'index'), 'corrupt-index-bytes');
+    fs.writeFileSync(path.join(brokenGitRepo, 'src', 'bad.ts'), 'export function x() { try {} catch {} }\n');
+    fs.writeFileSync(
+      path.join(brokenGitRepo, '.ratchet.json'),
+      JSON.stringify({
+        roots: ['src'],
+        extensions: ['.ts'],
+        fileSize: { defaultMaxLines: 700, maxLines: {} },
+        patterns: [{ id: 'ts-empty-catch', pattern: 'catch\\s*\\{\\s*\\}', budget: {} }],
+      })
+    );
+    const brokenDet = listGitChangedRelFilesDetailed(brokenGitRepo);
+    assert.equal(brokenDet.status, 'error');
+    const hookSkipOnGitErr = runCheck(brokenGitRepo, { changedOnly: true, isHook: true });
+    assert.equal(hookSkipOnGitErr.ok, true);
+    assert.equal(hookSkipOnGitErr.skipped, true, 'Stop-hook must not escalate git error into full-repo scan');
+
+    // E-02 + E-08 + E-09: runCheck includeMeasurement + measurement reuse + walkSourceFiles caching
+    initConfig(repo);
+    const withMeas = runCheck(repo, { readOnly: true, includeMeasurement: true });
+    assert.ok(withMeas.measurement, 'expected measurement when includeMeasurement: true');
+    const withoutMeas = runCheck(repo, { readOnly: true });
+    assert.equal('measurement' in withoutMeas, false);
+
+    let readdirCount = 0;
+    const origReaddir = fs.readdirSync;
+    fs.readdirSync = function patchedReaddir(...args) {
+      if (String(args[0]).startsWith(repo)) readdirCount++;
+      return origReaddir.apply(this, args);
+    };
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+      measureConfig(repo, cfg);
+      // repo has root + src + Pods (ignored) => 2 dirs per walk; caching must keep readdirSync low (<= 6 instead of 20+)
+      assert.ok(readdirCount <= 6, `expected cached walkSourceFiles, saw ${readdirCount} readdirSync calls`);
+    } finally {
+      fs.readdirSync = origReaddir;
+    }
+
+    // B-14: oversized > 2 MiB file handled safely without crashing
+    const hugePath = path.join(repo, 'src', 'huge.ts');
+    fs.writeFileSync(hugePath, 'a'.repeat(2 * 1024 * 1024 + 64));
+    const hugeRes = runCheck(repo, { readOnly: true });
+    assert.equal(hugeRes.ok, true);
+    assert.ok(hugeRes.warnings.some(w => w.includes('[file-cap]')));
+  });
+});
+
+test('E-02 + S-03 + O-07 + O-09 + O-10: fleet measurement reuse, subset cache merge, REPO_SCAN_ERROR ok=false, bypass window & evolve', () => {
+  withTempDir(sandbox => {
+    const tmpHome = path.join(sandbox, 'home');
+    const repoA = path.join(sandbox, 'repo-a');
+    const repoB = path.join(sandbox, 'repo-b');
+    for (const r of [repoA, repoB]) {
+      fs.mkdirSync(path.join(r, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(r, 'tsconfig.json'), '{}');
+      fs.writeFileSync(path.join(r, 'src', 'index.ts'), 'export function main() { return 1; }\n');
+      initGitRepo(r);
+      initConfig(r);
+      execFileSync('git', ['add', '.'], { cwd: r, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: r, stdio: 'ignore' });
+    }
+
+    // O-07: lifetime stats.hookBypassed > 0 with NO recent bypasses in last 7d must NOT trigger HOOK_BYPASS_FRICTION
+    recordRunStats(repoA, { source: 'hook', bypassed: true, detail: 'old', homeDir: tmpHome });
+    const statsPath = path.join(repoA, '.git', 'code-ratchet.stats.json');
+    const statsJson = JSON.parse(fs.readFileSync(statsPath, 'utf8'));
+    statsJson.recent[0].at = new Date(Date.now() - 10 * 86400_000).toISOString();
+    fs.writeFileSync(statsPath, JSON.stringify(statsJson, null, 2));
+
+    const coldAll = collectFleetDiagnostics({ repos: [repoA, repoB], homeDir: tmpHome });
+    assert.equal(coldAll.ok, true);
+    assert.equal(coldAll.anomalies.some(a => a.kind === 'HOOK_BYPASS_FRICTION'), false, 'old bypasses (>7d) must self-heal');
+
+    // O-10: scanning subset [repoA] with fresh: true must NOT clobber repoB in fleet-cache.json
+    const subset = collectFleetDiagnostics({ repos: [repoA], homeDir: tmpHome, fresh: true });
+    assert.equal(subset.repoCount, 1);
+    const cachePath = path.join(tmpHome, '.code-ratchet', 'fleet-cache.json');
+    const cacheData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    assert.ok(cacheData.entries[path.resolve(repoB)], 'subset scan must preserve unrelated repoB cache entry');
+
+    // O-09: REPO_SCAN_ERROR sets top-level ok: false
+    const badRepo = path.join(sandbox, 'bad-repo');
+    fs.mkdirSync(badRepo, { recursive: true });
+    fs.writeFileSync(path.join(badRepo, '.ratchet.json'), '{not valid json');
+    const errFleet = collectFleetDiagnostics({ repos: [repoA, badRepo], homeDir: tmpHome });
+    assert.equal(errFleet.ok, false);
+    assert.ok(errFleet.anomalies.some(a => a.kind === 'REPO_SCAN_ERROR'));
+
+    // S-03: debt.mjs readFileCached refuses symlink/path escaping root
+    const outside = path.join(sandbox, 'outside.ts');
+    fs.writeFileSync(outside, 'export const secret = 1;\n'.repeat(10));
+    const debt = analyzeDebt(repoA, {
+      measurement: {
+        allFnLengths: { '../outside.ts::secret': 500 },
+        allLineCounts: {},
+        allComplexity: {},
+        fnsByFile: {},
+        patternResults: [],
+      },
+    });
+    assert.ok(debt.enabled);
+
+    // E-02: evolve.mjs nestedButton probe runs measureConfig ONCE (not twice) and respects autoTighten: false
+    const uiRepo = path.join(sandbox, 'ui-repo');
+    fs.mkdirSync(path.join(uiRepo, 'src'), { recursive: true });
+    fs.writeFileSync(uiRepo + '/package.json', '{"dependencies":{"react":"18.0.0"}}\n');
+    fs.writeFileSync(path.join(uiRepo, 'src', 'App.tsx'), 'export function App() { return <div>ok</div>; }\n');
+    fs.writeFileSync(
+      path.join(uiRepo, '.ratchet.json'),
+      JSON.stringify({ version: 1, engineGen: 1, roots: ['src'], fileSize: { defaultMaxLines: 700, maxLines: {} }, patterns: [] })
+    );
+    let measureCalls = 0;
+    upgradeConfigWithDeps(uiRepo, { dryRun: true }, {
+      CURRENT_ENGINE_GEN: 16,
+      DEFAULT_MAX_LINES: 800,
+      DEFAULT_MAX_FN_LINES: 180,
+      DEFAULT_MAX_COMPLEXITY: 40,
+      detectProjectProfile: () => ({
+        stackTags: ['react'],
+        config: { nestedButton: true, patterns: [], fileSize: { defaultMaxLines: 700, tierMaxLines: {}, maxLines: {} } },
+      }),
+      measureConfig: (r, c) => {
+        measureCalls++;
+        return measureConfig(r, c);
+      },
+      checkTauriIpc: () => ({ count: 0, errors: [] }),
+      relPath: (r, p) => path.relative(r, p),
+    });
+    assert.equal(measureCalls, 1, `expected single measureConfig pass during upgrade, got ${measureCalls}`);
+
+    let tightenCalled = false;
+    const tightened = maybeAutoTightenAfterPassWithDeps(
+      repoA,
+      { ok: true, tightenHints: ['noUndef · froze initial baseline'] },
+      { autoTighten: false },
+      () => {
+        tightenCalled = true;
+        return { changes: [{ kind: 'noUndef' }] };
+      }
+    );
+    assert.equal(tightened, 0);
+    assert.equal(tightenCalled, false);
+  });
+});
+
+test('B-08 + O-11: boy-scout and churn use -c core.quotepath=false and timeout', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', '中文.ts'), 'export function foo() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({ roots: ['src'], fileSize: { defaultMaxLines: 700, maxLines: {} }, patterns: [] }));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    const churn = measureGitChurn(repo);
+    assert.equal(churn.available, true);
+    assert.equal(churn.counts.get('src/中文.ts'), 1);
+
+    const headCfg = getHeadRatchetConfig(repo, new Map());
+    assert.ok(headCfg && Array.isArray(headCfg.roots));
+
+    fs.writeFileSync(path.join(repo, 'src', '中文.ts'), 'export function foo() { return 2; }\n');
+    const touched = getTouchedFnMapForFile(
+      repo,
+      'src/中文.ts',
+      () => [{ name: 'foo', startLine: 1, lines: 1 }],
+      null,
+      [{ name: 'foo', startLine: 1, lines: 1 }],
+      new Map()
+    );
+    assert.ok(touched);
+    assert.equal(touched.get('foo').touched, true);
+  });
+});
