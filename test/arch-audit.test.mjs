@@ -8,7 +8,12 @@ import { fileURLToPath } from 'node:url';
 import {
   approveConfig, parseRatchetConfig, runCheck, tightenConfig,
 } from '../src/core.mjs';
-import { analyzeArchitecture, formatArchitectureReport } from '../src/arch/index.mjs';
+import {
+  analyzeArchitecture,
+  buildArchitectureBrief,
+  formatArchitectureBrief,
+  formatArchitectureReport,
+} from '../src/arch/index.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
@@ -307,5 +312,99 @@ test('Arch Contract 4: Crash Early schema validation, anti-gaming config diff, a
     assert.ok(debt.arch, 'debt report must include arch triage snapshot');
     const lines = formatDebtReport(debt);
     assert.ok(lines.length > 0);
+  });
+});
+
+test('Arch Contract 5: X-Ray signals (mutualFolders, sparseCrossLinks, mixedRoleDirs) and CLI audit --brief packet', () => {
+  // 5A. Repo with mixed-role root dir, sparse cross-drawer leak, and healthy stable foundation leaf
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'xray-demo', type: 'module', main: 'src/core.mjs' }),
+      // Stable leaf foundation (src/leaf/base.mjs): I=0 -> must NOT be flagged as sparse cross-drawer leak
+      'src/leaf/base.mjs': 'export const LEAF = 1;\n',
+      // Layer-0 hub inside src/ root (Ca >= 4, I <= 0.3)
+      'src/hub.mjs': 'export const HUB = 1;\n',
+      // Telemetry domain with misplaced helper (Ca=1 from arch, Ce=3 -> I=0.75 > 0.25)
+      'src/telemetry/stats.mjs': [
+        'import { HUB } from "../hub.mjs";',
+        'import { g1 } from "../guards/g1.mjs";',
+        'import { g2 } from "../guards/g2.mjs";',
+        'export const resolveGit = () => HUB + g1 + g2;',
+      ].join('\n'),
+      // Arch domain leaking into telemetry via misplaced helper (sparse cross-drawer leak!)
+      'src/arch/graph.mjs': [
+        'import { HUB } from "../hub.mjs";',
+        'import { LEAF } from "../leaf/base.mjs";',
+        'import { resolveGit } from "../telemetry/stats.mjs";',
+        'export const g = () => HUB + LEAF + resolveGit();',
+      ].join('\n'),
+      // Guards domain depending on hub + leaf (healthy)
+      'src/guards/g1.mjs': 'import { HUB } from "../hub.mjs";\nimport { LEAF } from "../leaf/base.mjs";\nexport const g1 = HUB + LEAF;\n',
+      'src/guards/g2.mjs': 'import { HUB } from "../hub.mjs";\nimport { LEAF } from "../leaf/base.mjs";\nexport const g2 = HUB + LEAF;\n',
+      'src/guards/g3.mjs': 'import { HUB } from "../hub.mjs";\nexport const g3 = HUB;\n',
+      'src/guards/g4.mjs': 'import { HUB } from "../hub.mjs";\nexport const g4 = HUB;\n',
+      'src/guards/g5.mjs': 'import { HUB } from "../hub.mjs";\nexport const g5 = HUB;\n',
+      'src/guards/g6.mjs': 'import { HUB } from "../hub.mjs";\nexport const g6 = HUB;\n',
+      'src/guards/g7.mjs': 'import { HUB } from "../hub.mjs";\nexport const g7 = HUB;\n',
+      // Top orchestrator parked in the SAME src/ root (Ce >= 8, I >= 0.65) -> triggers mixedRoleDirs + mutualFolders(src <-> src/guards)
+      'src/core.mjs': [
+        'import { g } from "./arch/graph.mjs";',
+        'import { g1 } from "./guards/g1.mjs";',
+        'import { g2 } from "./guards/g2.mjs";',
+        'import { g3 } from "./guards/g3.mjs";',
+        'import { g4 } from "./guards/g4.mjs";',
+        'import { g5 } from "./guards/g5.mjs";',
+        'import { g6 } from "./guards/g6.mjs";',
+        'import { g7 } from "./guards/g7.mjs";',
+        'export const run = () => g() + g1 + g2 + g3 + g4 + g5 + g6 + g7;',
+      ].join('\n'),
+    });
+
+    const arch = analyzeArchitecture(repo);
+    assert.ok(
+      arch.graph.mutualFolders.some(m => (m.a === 'src' && m.b === 'src/guards')),
+      `expected mutualFolders src <-> src/guards, got ${JSON.stringify(arch.graph.mutualFolders)}`
+    );
+    assert.ok(
+      arch.graph.sparseCrossLinks.some(l => l.from === 'src/arch' && l.to === 'src/telemetry'),
+      `expected sparseCrossLinks src/arch -> src/telemetry, got ${JSON.stringify(arch.graph.sparseCrossLinks)}`
+    );
+    assert.ok(
+      !arch.graph.sparseCrossLinks.some(l => l.to === 'src/leaf'),
+      `stable leaf foundation src/leaf must NOT trigger sparseCrossLinks: ${JSON.stringify(arch.graph.sparseCrossLinks)}`
+    );
+    assert.ok(
+      arch.graph.mixedRoleDirs.some(m => m.folder === 'src'),
+      `expected mixedRoleDirs for src/, got ${JSON.stringify(arch.graph.mixedRoleDirs)}`
+    );
+
+    // Brief object & CLI text/json modes
+    const brief = buildArchitectureBrief(arch);
+    assert.ok(brief.focalFiles.length >= 2 && brief.focalFiles.length <= 8);
+    assert.equal(brief.rubric.length, 4);
+    const briefText = formatArchitectureBrief(arch).join('\n');
+    assert.match(briefText, /Architecture X-Ray Brief/);
+    assert.match(briefText, /Must-Read Focal Files/);
+    assert.match(briefText, /src\/arch -> src\/telemetry/);
+    assert.ok(briefText.length < 5000, `brief packet must stay compact (<5KB), got ${briefText.length}`);
+
+    const cliJson = JSON.parse(execFileSync('node', [CLI, 'audit', repo, '--brief', '--json'], { encoding: 'utf8' }));
+    assert.equal(cliJson.verdict, arch.verdict);
+    assert.ok(Array.isArray(cliJson.focalFiles) && cliJson.focalFiles.length > 0);
+    assert.ok(cliJson.sparseCrossLinks.some(l => l.from === 'src/arch' && l.to === 'src/telemetry'));
+  });
+
+  // 5B. Clean strictly layered acyclic repo has 0 mutualFolders, 0 sparseCrossLinks, 0 mixedRoleDirs
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'layered-demo', type: 'module', main: 'src/app/index.mjs' }),
+      'src/core/base.mjs': 'export const BASE = 1;\n',
+      'src/domain/svc.mjs': 'import { BASE } from "../core/base.mjs";\nexport const svc = () => BASE;\n',
+      'src/app/index.mjs': 'import { svc } from "../domain/svc.mjs";\nexport const main = () => svc();\n',
+    });
+    const arch = analyzeArchitecture(repo);
+    assert.equal(arch.graph.mutualFolders.length, 0);
+    assert.equal(arch.graph.sparseCrossLinks.length, 0);
+    assert.equal(arch.graph.mixedRoleDirs.length, 0);
   });
 });

@@ -5,6 +5,7 @@ import { readValidatedConfig } from '../config-io.mjs';
 import { CONFIG_NAME } from '../config-io.mjs';
 import { analyzeGraphHealth, GOD_MODULE_FANOUT_THRESHOLD } from './graph-health.mjs';
 import { analyzeTopology } from './topology.mjs';
+export { buildArchitectureBrief, formatArchitectureBrief } from './brief.mjs';
 
 const SEVERITY_RANK = { high: 0, medium: 1, info: 2 };
 

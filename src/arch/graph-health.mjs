@@ -146,6 +146,105 @@ function folderBucketForRel(rel) {
   return parts.length === 2 ? parts[0] : `${parts[0]}/${parts[1]}`;
 }
 
+const ENTRY_FOLDER_SET = new Set(['bin', 'scripts', 'tools', 'cmd', 'ops', 'app', 'cli', 'pages', 'routes']);
+
+function computeFolderCoupling(prodFiles, internalOut, folderInstability) {
+  const edgeMap = new Map();
+  const folderTotalOut = new Map();
+  for (const src of prodFiles) {
+    const from = folderBucketForRel(src);
+    const targets = internalOut.get(src);
+    if (!targets || from === '.') continue;
+    for (const dst of targets) {
+      const to = folderBucketForRel(dst);
+      if (to === '.' || to === from) continue;
+      folderTotalOut.set(from, (folderTotalOut.get(from) ?? 0) + 1);
+      const key = `${from}\0${to}`;
+      let entry = edgeMap.get(key);
+      if (!entry) {
+        entry = { from, to, count: 0, samples: [] };
+        edgeMap.set(key, entry);
+      }
+      entry.count += 1;
+      if (entry.samples.length < 3) entry.samples.push(`${src} -> ${dst}`);
+    }
+  }
+  const allEdges = [...edgeMap.values()];
+  const folderEdges = allEdges
+    .sort((a, b) => b.count - a.count || a.from.localeCompare(b.from) || a.to.localeCompare(b.to))
+    .slice(0, 12);
+
+  const mutualFolders = [];
+  const seenPairs = new Set();
+  for (const e of allEdges) {
+    const rev = edgeMap.get(`${e.to}\0${e.from}`);
+    if (!rev) continue;
+    const [a, b] = e.from < e.to ? [e.from, e.to] : [e.to, e.from];
+    const pairKey = `${a}\0${b}`;
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+    const fwd = edgeMap.get(`${a}\0${b}`);
+    const bwd = edgeMap.get(`${b}\0${a}`);
+    mutualFolders.push({
+      a, b, ab: fwd.count, ba: bwd.count,
+      samplesAtoB: fwd.samples.slice(0, 2),
+      samplesBtoA: bwd.samples.slice(0, 2),
+    });
+  }
+  mutualFolders.sort((x, y) => Math.min(y.ab, y.ba) - Math.min(x.ab, x.ba) || (y.ab + y.ba) - (x.ab + x.ba));
+
+  const sparseCrossLinks = [];
+  for (const e of allEdges) {
+    const fromLeaf = e.from.split('/').pop();
+    if (e.count > 2 || ENTRY_FOLDER_SET.has(e.from) || ENTRY_FOLDER_SET.has(fromLeaf)) continue;
+    const revCount = edgeMap.get(`${e.to}\0${e.from}`)?.count ?? 0;
+    const toInstability = folderInstability.get(e.to) ?? 1;
+    if (revCount === 0 && (toInstability <= 0.25 || (folderTotalOut.get(e.from) ?? 0) <= 2)) continue;
+    const sameParent = e.from.includes('/') && e.to.includes('/') && e.from.split('/')[0] === e.to.split('/')[0];
+    const weakBackEdge = revCount >= 4;
+    if (!sameParent && !weakBackEdge) continue;
+    sparseCrossLinks.push({ from: e.from, to: e.to, count: e.count, reverseCount: revCount, samples: e.samples });
+  }
+  sparseCrossLinks.sort((a, b) => a.count - b.count || b.reverseCount - a.reverseCount || a.from.localeCompare(b.from));
+
+  return {
+    folderEdges,
+    mutualFolders: mutualFolders.slice(0, 8),
+    sparseCrossLinks: sparseCrossLinks.slice(0, 8),
+  };
+}
+
+function computeMixedRoleDirs(prodFiles, fanInMap, internalOut) {
+  const byFolder = new Map();
+  for (const file of prodFiles) {
+    const folder = folderBucketForRel(file);
+    if (folder === '.') continue;
+    const ca = fanInMap.get(file) ?? 0;
+    const ce = internalOut.get(file)?.size ?? 0;
+    if (ca + ce === 0) continue;
+    const i = Number((ce / (ca + ce)).toFixed(2));
+    if (!byFolder.has(folder)) byFolder.set(folder, { hubs: [], orchestrators: [] });
+    const bucket = byFolder.get(folder);
+    if (ca >= 4 && i <= 0.3) bucket.hubs.push({ file, ca, ce, i });
+    if (ce >= 8 && i >= 0.65) bucket.orchestrators.push({ file, ca, ce, i });
+  }
+  const mixed = [];
+  for (const [folder, bucket] of byFolder.entries()) {
+    if (bucket.hubs.length === 0 || bucket.orchestrators.length === 0) continue;
+    bucket.hubs.sort((a, b) => b.ca - a.ca || a.file.localeCompare(b.file));
+    bucket.orchestrators.sort((a, b) => b.ce - a.ce || a.file.localeCompare(b.file));
+    mixed.push({
+      folder,
+      stableHubs: bucket.hubs.slice(0, 3),
+      orchestrators: bucket.orchestrators.slice(0, 3),
+    });
+  }
+  return mixed.sort(
+    (a, b) => (b.stableHubs.length + b.orchestrators.length) - (a.stableHubs.length + a.orchestrators.length) ||
+      a.folder.localeCompare(b.folder)
+  );
+}
+
 function computeFolderInstability(prodFiles, internalOut) {
   const folderCa = new Map();
   const folderCe = new Map();
@@ -163,15 +262,22 @@ function computeFolderInstability(prodFiles, internalOut) {
     }
   }
   const allFolders = new Set([...folderCa.keys(), ...folderCe.keys()]);
+  const instabilityByFolder = new Map();
   const list = [];
   for (const folder of allFolders) {
     if (folder === '.') continue;
     const ca = folderCa.get(folder)?.size ?? 0;
     const ce = folderCe.get(folder)?.size ?? 0;
+    if (ca + ce === 0) continue;
+    const instability = Number((ce / (ca + ce)).toFixed(2));
+    instabilityByFolder.set(folder, instability);
     if (ca + ce < 3) continue;
-    list.push({ folder, ca, ce, instability: Number((ce / (ca + ce)).toFixed(2)) });
+    list.push({ folder, ca, ce, instability });
   }
-  return list.sort((a, b) => (b.ca + b.ce) - (a.ca + a.ce) || a.folder.localeCompare(b.folder)).slice(0, 10);
+  return {
+    folderMetrics: list.sort((a, b) => (b.ca + b.ce) - (a.ca + a.ce) || a.folder.localeCompare(b.folder)).slice(0, 10),
+    instabilityByFolder,
+  };
 }
 
 /**
@@ -245,7 +351,9 @@ export function analyzeGraphHealth(root, options = {}) {
     .sort((a, b) => b.fanOut - a.fanOut || a.file.localeCompare(b.file))
     .slice(0, 6);
   const godModules = topFanOut.filter(item => item.fanOut >= GOD_MODULE_FANOUT_THRESHOLD);
-  const folderMetrics = computeFolderInstability(prodFiles, internalOut);
+  const { folderMetrics, instabilityByFolder } = computeFolderInstability(prodFiles, internalOut);
+  const { folderEdges, mutualFolders, sparseCrossLinks } = computeFolderCoupling(prodFiles, internalOut, instabilityByFolder);
+  const mixedRoleDirs = computeMixedRoleDirs(prodFiles, fanInMap, internalOut);
 
   return {
     scannedModules: prodFiles.length,
@@ -253,6 +361,10 @@ export function analyzeGraphHealth(root, options = {}) {
     topFanOut,
     godModules,
     folderMetrics,
+    folderEdges,
+    mutualFolders,
+    sparseCrossLinks,
+    mixedRoleDirs,
     ioSpread: { totalFiles: ioFileSet.size, byLayer: ioByLayer },
     orphans,
   };
