@@ -1,7 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
-import { recordRunStats } from './stats.mjs';
+import { recordRunStats, resolveGitDir } from './stats.mjs';
 import {
   buildCommitPlan,
   classifyFileModule,
@@ -20,19 +21,71 @@ const VALID_COMMIT_TYPES = new Set([
 
 const BANNED_SUBJECT_RE =
   /^(?:wip|fix(?:\s+bugs?)?|update(?:\s+files?)?|cleanup|clean\s+up|misc|changes?|stuff|tmp|temp|test|\.+)$/i;
-const BYPASS_MSG_RE = /^(?:Merge\s+|Revert\s+"|fixup!\s+|squash!\s+|amend!\s+)/;
+const ALWAYS_BYPASS_MSG_RE = /^(?:Revert\s+"|fixup!\s+|squash!\s+|amend!\s+)/;
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const CMD_WRAPPERS = new Set(['env', 'command', 'sudo', 'time', 'nohup']);
+const SHELL_PREFIX_KEYWORDS = new Set(['{', '!', 'if', 'then', 'else', 'elif', 'do']);
+const CMD_WRAPPERS = new Set(['env', 'command', 'sudo', 'time', 'nohup', 'exec']);
+const SUBSHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh']);
 const GIT_TWO_ARG_OPTS = new Set([
   '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--exec-path', '--config-env',
 ]);
 const COMMIT_TWO_ARG_OPTS = new Set([
-  '--author', '--date', '--template', '--cleanup', '--untracked-files', '--trailer', '--fixup', '--squash',
+  '--author', '--date', '--template', '--cleanup', '--trailer', '--fixup', '--squash',
   '-C', '-c', '-t',
 ]);
 const CORE_HOOKS_PATH_RE = /(?:^|[\s=:])core\.hooksPath(?:=|\s|$)/i;
 const HEREDOC_QUOTED_RE = /^\$\(\s*cat\s+<<-?\s*\\?(['"])([A-Za-z0-9_]+)\\?\1[^\n]*\n([\s\S]*?)\n[ \t]*\2\s*\)/;
 const HEREDOC_BARE_RE = /^\$\(\s*cat\s+<<-?\s*\\?([A-Za-z0-9_]+)[^\n]*\n([\s\S]*?)\n[ \t]*\1\s*\)/;
+const MAX_COMMIT_MSG_BYTES = 65536;
+
+function realpathSafe(target) {
+  if (!target) return null;
+  try { return (fs.realpathSync.native ?? fs.realpathSync)(target); } catch { return null; }
+}
+
+function isWithinRealDir(realTarget, realBase) {
+  if (!realTarget || !realBase) return false;
+  const rel = path.relative(realBase, realTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function hasGitStateMarker(root, name) {
+  const gitDir = root ? resolveGitDir(root) : null;
+  return Boolean(gitDir && fs.existsSync(path.join(gitDir, name)));
+}
+
+function isGitInMergeOrRebase(root) {
+  return hasGitStateMarker(root, 'MERGE_HEAD') || hasGitStateMarker(root, 'REBASE_HEAD') || hasGitStateMarker(root, 'CHERRY_PICK_HEAD');
+}
+
+function isBypassCommitMessage(text, root) {
+  return ALWAYS_BYPASS_MSG_RE.test(text) || (/^Merge\s+/.test(text) && hasGitStateMarker(root, 'MERGE_HEAD'));
+}
+
+function readSafeCommitMsgFile(root, targetDir, rawMsgFile) {
+  if (!rawMsgFile || rawMsgFile === '-') return { status: 'skip', text: null, isExternal: false };
+  const candidate = path.resolve(targetDir, rawMsgFile);
+  let lst;
+  try { lst = fs.lstatSync(candidate); } catch { return { status: 'missing', text: null, isExternal: false }; }
+  const realTarget = realpathSafe(candidate);
+  if (!realTarget) return { status: 'blocked', text: null, isExternal: true };
+  let st = lst;
+  if (lst.isSymbolicLink()) {
+    try { st = fs.statSync(realTarget); } catch { return { status: 'blocked', text: null, isExternal: true }; }
+  }
+  if (!st.isFile() || st.size > MAX_COMMIT_MSG_BYTES) return { status: 'blocked', text: null, isExternal: true };
+  const realRoot = realpathSafe(root);
+  const realGitDir = realpathSafe(resolveGitDir(root));
+  const inRepo = isWithinRealDir(realTarget, realRoot) || isWithinRealDir(realTarget, realGitDir);
+  if (!inRepo && !isWithinRealDir(realTarget, realpathSafe(os.tmpdir()))) {
+    return { status: 'blocked', text: null, isExternal: true };
+  }
+  try {
+    return { status: 'ok', text: fs.readFileSync(realTarget, 'utf8'), isExternal: !inRepo };
+  } catch {
+    return { status: 'missing', text: null, isExternal: !inRepo };
+  }
+}
 
 function matchCatHeredoc(slice) {
   const qm = slice.match(HEREDOC_QUOTED_RE);
@@ -68,6 +121,7 @@ function checkScopeParity(scope, stagedEntries, commitCfg, errors, root = null) 
     return;
   }
   const stagedScopes = [...modules.keys()];
+  if (isGitInMergeOrRebase(root) && stagedScopes.includes(scope)) return;
   const mismatches = stagedScopes.filter(s => s !== scope && !(scope === 'ratchet' && s === 'chore'));
   if (mismatches.length > 0) {
     const offending = mismatches.flatMap(s => modules.get(s).slice(0, 3).map(f => `${f} (${s})`));
@@ -78,7 +132,7 @@ function checkScopeParity(scope, stagedEntries, commitCfg, errors, root = null) 
   }
 }
 
-function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null) {
+function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null, options = {}) {
   const errors = [];
   const text = String(rawMessage ?? '').replace(/\r\n/g, '\n');
   const cleanLines = text.split('\n').filter(l => !l.trim().startsWith('#'));
@@ -87,12 +141,13 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
   if (!header) {
     return ['[commit:msg] Empty commit message — FIX: use `<type>(<scope>): <subject>` with Why/Changes/Verified body'];
   }
-  if (BYPASS_MSG_RE.test(header)) return [];
+  if (isBypassCommitMessage(header, root)) return [];
 
   const m = header.match(/^([a-z]+)(?:\(([a-z0-9._/-]+)\))?:\s+(.+)$/);
   if (!m || !VALID_COMMIT_TYPES.has(m[1])) {
+    const shown = options.redactHeader ? '<external message file>' : header;
     errors.push(
-      `[commit:msg] Header '${header}' must follow '<type>(<scope>): <subject>' ` +
+      `[commit:msg] Header '${shown}' must follow '<type>(<scope>): <subject>' ` +
       `(types: ${[...VALID_COMMIT_TYPES].join(', ')})`
     );
     return errors;
@@ -100,8 +155,9 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
 
   const [, type, scope, subject] = m;
   if (BANNED_SUBJECT_RE.test(subject.trim()) || subject.trim().length < 6) {
+    const shownSubj = options.redactHeader ? '<redacted>' : subject.trim();
     errors.push(
-      `[commit:msg] Vague commit subject '${subject.trim()}'` +
+      `[commit:msg] Vague commit subject '${shownSubj}'` +
       ' — FIX: state the concrete module behavior or boundary fixed'
     );
   }
@@ -133,33 +189,36 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   if (staged.length === 0) return { ok: true, errors: [], stagedCount: 0 };
 
   const errors = [];
-  const { modules } = summarizeModules(staged, commitCfg, root);
-  const activeScopes = [...modules.keys()];
+  const inVcsOp = isGitInMergeOrRebase(root);
+  if (!inVcsOp) {
+    const { modules } = summarizeModules(staged, commitCfg, root);
+    const activeScopes = [...modules.keys()];
 
-  if (activeScopes.length > 1) {
-    const breakdown = activeScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
-    const plan = buildCommitPlan(root, commitCfg, {
-      entries: staged.map(s => ({ file: s.file, xy: `${s.status} `, lines: s.total, isUntracked: s.status === 'A' })),
-    });
-    const planPreview = plan.batches.slice(0, 4).map((b, i) => `  Batch ${i + 1} [${b.scope}]: ${b.suggestedAddCmd}`).join('\n');
-    errors.push(
-      `[commit:mixed-modules] Staged files span ${activeScopes.length} modules [${breakdown}]` +
-      ` — FIX: split into atomic module commits:\n${planPreview}`
-    );
-  }
+    if (activeScopes.length > 1) {
+      const breakdown = activeScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
+      const plan = buildCommitPlan(root, commitCfg, {
+        entries: staged.map(s => ({ file: s.file, xy: `${s.status} `, lines: s.total, isUntracked: s.status === 'A' })),
+      });
+      const planPreview = plan.batches.slice(0, 4).map((b, i) => `  Batch ${i + 1} [${b.scope}]: ${b.suggestedAddCmd}`).join('\n');
+      errors.push(
+        `[commit:mixed-modules] Staged files span ${activeScopes.length} modules [${breakdown}]` +
+        ` — FIX: split into atomic module commits:\n${planPreview}`
+      );
+    }
 
-  const nonExempt = staged.filter(s => !classifyFileModule(s.file, commitCfg, root).isExempt);
-  const totalLines = nonExempt.reduce((sum, s) => sum + (s.total ?? 0), 0);
-  const allNewOrDeleted = nonExempt.length > 0 && nonExempt.every(s => s.status === 'A' || s.status === 'D');
-  if (!allNewOrDeleted && nonExempt.length > commitCfg.maxFiles) {
-    errors.push(
-      `[commit:too-large] Staged ${nonExempt.length} files > cap ${commitCfg.maxFiles} — FIX: split into smaller commits`
-    );
-  } else if (!allNewOrDeleted && totalLines > commitCfg.maxLines) {
-    errors.push(
-      `[commit:too-large] Staged ${totalLines} changed lines > cap ${commitCfg.maxLines}` +
-      ' — FIX: separate pure refactors from behavior changes'
-    );
+    const nonExempt = staged.filter(s => !classifyFileModule(s.file, commitCfg, root).isExempt);
+    const totalLines = nonExempt.reduce((sum, s) => sum + (s.total ?? 0), 0);
+    const allNewOrDeleted = nonExempt.length > 0 && nonExempt.every(s => s.status === 'A' || s.status === 'D');
+    if (!allNewOrDeleted && nonExempt.length > commitCfg.maxFiles) {
+      errors.push(
+        `[commit:too-large] Staged ${nonExempt.length} files > cap ${commitCfg.maxFiles} — FIX: split into smaller commits`
+      );
+    } else if (!allNewOrDeleted && totalLines > commitCfg.maxLines) {
+      errors.push(
+        `[commit:too-large] Staged ${totalLines} changed lines > cap ${commitCfg.maxLines}` +
+        ' — FIX: separate pure refactors from behavior changes'
+      );
+    }
   }
 
   if (typeof options.runCheckFn === 'function') {
@@ -282,6 +341,7 @@ function extractCommitFlags(commitSeg) {
     else if (t.startsWith('--message=')) flags.msgParts.push(t.slice('--message='.length));
     else if (t === '--file' && commitSeg[idxRef.i + 1]) flags.msgFile = commitSeg[++idxRef.i];
     else if (t.startsWith('--file=')) flags.msgFile = t.slice('--file='.length);
+    else if (t === '--untracked-files' && /^(?:no|normal|all)$/.test(commitSeg[idxRef.i + 1] ?? '')) idxRef.i++;
     else if (COMMIT_TWO_ARG_OPTS.has(t) && commitSeg[idxRef.i + 1] !== undefined) idxRef.i++;
     else if ((/^-[A-Za-z]+$/.test(t) || /^-[A-Za-z]*[mF]/.test(t)) && !t.startsWith('-C') && !t.startsWith('-c') && !t.startsWith('-t')) {
       consumeCommitShortCluster(t, commitSeg, idxRef, flags);
@@ -301,11 +361,15 @@ function resolveShellDir(baseDir, rawTarget) {
   return path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseDir, rawTarget);
 }
 
-function findGitCommandHead(tokens) {
+function scanCommandPrefix(tokens) {
   let envHooksBypass = false;
   let i = 0;
   while (i < tokens.length) {
     const tok = tokens[i];
+    if (SHELL_PREFIX_KEYWORDS.has(tok)) {
+      i++;
+      continue;
+    }
     if (ENV_ASSIGN_RE.test(tok)) {
       if (CORE_HOOKS_PATH_RE.test(tok)) envHooksBypass = true;
       i++;
@@ -320,10 +384,27 @@ function findGitCommandHead(tokens) {
       }
       continue;
     }
-    const base = path.posix.basename(tok.replace(/\\/g, '/'));
-    return base === 'git' ? { gitIdx: i, envHooksBypass } : { gitIdx: -1, envHooksBypass: false };
+    const base = path.posix.basename(tok.replace(/\\/g, '/')).toLowerCase();
+    return { cmdIdx: i, base, envHooksBypass };
   }
-  return { gitIdx: -1, envHooksBypass: false };
+  return { cmdIdx: -1, base: '', envHooksBypass };
+}
+
+function extractNestedShellScript(tokens, prefix) {
+  if (prefix.cmdIdx === -1) return null;
+  if (prefix.base === 'eval' && prefix.cmdIdx + 1 < tokens.length) {
+    return tokens.slice(prefix.cmdIdx + 1).join(' ');
+  }
+  if (!SUBSHELL_BINS.has(prefix.base)) return null;
+  for (let j = prefix.cmdIdx + 1; j < tokens.length; j++) {
+    const arg = tokens[j];
+    if (arg === '--') break;
+    if ((arg === '-c' || /^-[A-Za-z]*c$/.test(arg)) && tokens[j + 1] !== undefined) {
+      return tokens[j + 1];
+    }
+    if (!arg.startsWith('-')) break;
+  }
+  return null;
 }
 
 function parseGitSubcommand(tokens, gitIdx, initialDir) {
@@ -348,58 +429,56 @@ function parseGitSubcommand(tokens, gitIdx, initialDir) {
   return { sub: tokens[i], rest: tokens.slice(i + 1), cmdDir, hookPathBypass };
 }
 
-function parseGitTransactions(commandLine, baseCwd) {
-  const cmd = String(commandLine ?? '');
-  if (!/\bgit\b[\s\S]*\bcommit\b/.test(cmd)) return null;
+function applyGitAddArgs(rest, cmdDir, state) {
+  let afterDash = false;
+  for (const arg of rest) {
+    if (!afterDash && arg === '--') { afterDash = true; continue; }
+    if (!afterDash && (arg === '-A' || arg === '--all')) { state.bulkAdd = true; continue; }
+    if (!afterDash && (arg === '-u' || arg === '--update')) { state.updateTrackedAdd = true; continue; }
+    if (!afterDash && arg.startsWith('-')) continue;
+    state.chainedAdds.push({ dir: cmdDir, target: arg });
+  }
+}
 
-  const segments = splitShellSegments(cmd);
+function parseGitTransactions(commandLine, baseCwd, depth = 0, inheritedBypass = false) {
+  const cmd = String(commandLine ?? '');
+  const norm = cmd.replace(/["'\\]/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ' ');
+  if (!/\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(norm)) return null;
+
   let cwdDir = baseCwd;
-  let bulkAdd = false;
-  let updateTrackedAdd = false;
-  let sawReset = false;
-  let chainedAdds = [];
+  let sessionHooksBypass = inheritedBypass;
+  const state = { bulkAdd: false, updateTrackedAdd: false, sawReset: false, chainedAdds: [] };
+  const resetState = () => { state.bulkAdd = false; state.updateTrackedAdd = false; state.chainedAdds = []; };
   const txs = [];
 
-  for (const tokens of segments) {
-    if (tokens[0] === 'cd' && tokens[1]) {
-      cwdDir = resolveShellDir(cwdDir, tokens[1]);
+  for (const tokens of splitShellSegments(cmd)) {
+    if (tokens[0] === 'export' || tokens.every(t => ENV_ASSIGN_RE.test(t))) {
+      if (tokens.some(t => CORE_HOOKS_PATH_RE.test(t))) sessionHooksBypass = true;
       continue;
     }
-    const { gitIdx, envHooksBypass } = findGitCommandHead(tokens);
-    if (gitIdx === -1) continue;
-    const { sub, rest, cmdDir, hookPathBypass } = parseGitSubcommand(tokens, gitIdx, cwdDir);
-    if (sub === 'reset') {
-      sawReset = true;
-      bulkAdd = false;
-      updateTrackedAdd = false;
-      chainedAdds = [];
-    } else if (sub === 'add') {
-      let afterDash = false;
-      for (const arg of rest) {
-        if (!afterDash && arg === '--') { afterDash = true; continue; }
-        if (!afterDash && (arg === '-A' || arg === '--all')) { bulkAdd = true; continue; }
-        if (!afterDash && (arg === '-u' || arg === '--update')) { updateTrackedAdd = true; continue; }
-        if (!afterDash && arg.startsWith('-')) continue;
-        chainedAdds.push({ dir: cmdDir, target: arg });
-      }
-    } else if (sub === 'commit') {
+    if (tokens[0] === 'cd' && tokens[1]) { cwdDir = resolveShellDir(cwdDir, tokens[1]); continue; }
+    const prefix = scanCommandPrefix(tokens);
+    if (prefix.cmdIdx === -1) continue;
+    const nested = depth < 4 ? extractNestedShellScript(tokens, prefix) : null;
+    if (nested) {
+      const nestedTxs = parseGitTransactions(nested, cwdDir, depth + 1, sessionHooksBypass || prefix.envHooksBypass);
+      if (nestedTxs) txs.push(...nestedTxs);
+      continue;
+    }
+    if (prefix.base !== 'git' && prefix.base !== 'git.exe') continue;
+    const { sub, rest, cmdDir, hookPathBypass } = parseGitSubcommand(tokens, prefix.cmdIdx, cwdDir);
+    if (sub === 'reset') { state.sawReset = true; resetState(); }
+    else if (sub === 'add') applyGitAddArgs(rest, cmdDir, state);
+    else if (sub === 'commit') {
       const flags = extractCommitFlags(rest);
       txs.push({
-        targetDir: cmdDir,
-        sawReset,
-        bulkAdd,
-        updateTrackedAdd,
-        chainedAdds,
-        ...flags,
-        noVerify: flags.noVerify || envHooksBypass || hookPathBypass,
+        targetDir: cmdDir, ...state, ...flags,
+        noVerify: flags.noVerify || sessionHooksBypass || prefix.envHooksBypass || hookPathBypass,
       });
-      sawReset = false;
-      bulkAdd = false;
-      updateTrackedAdd = false;
-      chainedAdds = [];
+      state.sawReset = false;
+      resetState();
     }
   }
-
   return txs.length > 0 ? txs : null;
 }
 
@@ -492,15 +571,18 @@ function evaluateSingleTx(tx, state) {
   }
 
   let msgText = tx.message;
+  let redactHeader = false;
   if (!msgText && tx.msgFile) {
-    try {
-      msgText = fs.readFileSync(path.resolve(tx.targetDir, tx.msgFile), 'utf8');
-    } catch {
-      msgText = null;
+    const msgRes = readSafeCommitMsgFile(root, tx.targetDir, tx.msgFile);
+    if (msgRes.status === 'blocked') {
+      reasons.push('[commit:msg] Refusing to read commit message file outside repo/.git/tmp or non-regular/oversized file');
+    } else if (msgRes.status === 'ok') {
+      msgText = msgRes.text;
+      redactHeader = msgRes.isExternal;
     }
   }
-  if (msgText !== null && !BYPASS_MSG_RE.test(msgText.trim())) {
-    reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg, root));
+  if (msgText !== null && !isBypassCommitMessage(msgText.trim(), root)) {
+    reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg, root, { redactHeader }));
   }
 
   for (const s of stagedEntries) committedInChain.add(s.file);

@@ -340,13 +340,21 @@ export function getWorkingTreeEntries(root, cachedStagedNumstat = null) {
   const staged = cachedStagedNumstat ?? parseNumstatMap(root, ['diff', '--cached', '--numstat']);
   const unstaged = parseNumstatMap(root, ['diff', '--numstat']);
   const entries = [];
-  for (const raw of runGitLines(root, ['status', '--porcelain', '-uall'])) {
-    if (raw.length < 4) continue;
+  let rawOut = '';
+  try {
+    rawOut = execFileSync('git', ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], {
+      cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, maxBuffer: 16 * 1024 * 1024,
+    }).toString('utf8');
+  } catch {
+    return [];
+  }
+  const parts = rawOut.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const raw = parts[i];
+    if (!raw || raw.length < 4) continue;
     const xy = raw.slice(0, 2);
-    let file = raw.slice(3).trim();
-    const arrow = file.indexOf(' -> ');
-    if (arrow !== -1) file = file.slice(arrow + 4).trim();
-    file = toPosix(file);
+    const file = toPosix(raw.slice(3));
+    if (xy[0] === 'R' || xy[0] === 'C') i++;
     const s1 = staged.get(file);
     const s2 = unstaged.get(file);
     entries.push({ file, xy, lines: (s1?.total ?? 0) + (s2?.total ?? 0), isUntracked: xy === '??' });
@@ -364,7 +372,8 @@ function suggestTypeForBatch(scope, risk, entries) {
 }
 
 function quoteShellArg(arg) {
-  return /[\s"'$`\\]/.test(arg) ? `'${arg.replace(/'/g, `'\\''`)}'` : arg;
+  if (!arg) return "''";
+  return /[^A-Za-z0-9_./:@=+-]/.test(arg) ? `'${arg.replace(/'/g, `'\\''`)}'` : arg;
 }
 
 export function buildCommitPlan(root, commitCfg, options = {}) {
@@ -417,7 +426,7 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       estLines: g.estLines,
       suggestedType,
       suggestedHeader: `${suggestedType}(${g.scope}): <describe boundary change in ${g.scope}>`,
-      suggestedAddCmd: `git add ${allFiles.map(quoteShellArg).join(' ')}`,
+      suggestedAddCmd: `git add -- ${allFiles.map(quoteShellArg).join(' ')}`,
       warnings,
     });
   }
@@ -431,7 +440,7 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       estLines: 0,
       suggestedType: 'chore',
       suggestedHeader: 'chore(ratchet): update ratchet config or calibrated module boundaries',
-      suggestedAddCmd: `git add ${exemptFiles.map(quoteShellArg).join(' ')}`,
+      suggestedAddCmd: `git add -- ${exemptFiles.map(quoteShellArg).join(' ')}`,
       warnings: [],
     });
   } else if (exemptFiles.length > 0 && batches.length > 0 && !exemptMerged) {
