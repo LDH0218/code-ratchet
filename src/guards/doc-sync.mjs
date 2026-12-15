@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
-import { isIgnoredRelPath } from '../repo-walk.mjs';
+import { hasPyvenvMarker, isIgnoredRelPath, isPythonEnvDirName } from '../repo-walk.mjs';
 import { matchesPathPattern } from '../rules.mjs';
 
 export const DEFAULT_MAX_AGENT_DOC_LINES = 150;
@@ -81,7 +81,7 @@ function listTopDirs(root) {
   try {
     for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
-      if (BUILD_OUTPUT_DIRS.has(ent.name)) continue;
+      if (BUILD_OUTPUT_DIRS.has(ent.name) || isPythonEnvDirName(ent.name)) continue;
       dirs.add(ent.name);
     }
   } catch {
@@ -91,7 +91,7 @@ function listTopDirs(root) {
 }
 
 function isBuildArtifactPath(rel) {
-  return rel.split('/').some(seg => BUILD_OUTPUT_DIRS.has(seg));
+  return rel.split('/').some(seg => BUILD_OUTPUT_DIRS.has(seg) || isPythonEnvDirName(seg));
 }
 
 function globToRegexSource(glob) {
@@ -179,11 +179,12 @@ function walkMarkdownDir(absDir, root, out, ignorePatterns = []) {
   } catch {
     return;
   }
+  if (hasPyvenvMarker(entries)) return;
   for (const ent of entries) {
     const full = path.join(absDir, ent.name);
     const rel = toPosix(path.relative(root, full));
     if (ent.isDirectory()) {
-      if (BUILD_OUTPUT_DIRS.has(ent.name)) continue;
+      if (BUILD_OUTPUT_DIRS.has(ent.name) || isPythonEnvDirName(ent.name)) continue;
       if (ignorePatterns.some(pat => matchesPathPattern(rel, pat))) continue;
       walkMarkdownDir(full, root, out, ignorePatterns);
     } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {

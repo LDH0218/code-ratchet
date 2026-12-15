@@ -8,12 +8,23 @@ import { matchesPathPattern } from './rules.mjs';
 const GIT_STATUS_TIMEOUT_MS = 3000;
 const GIT_STATUS_MAX_BUFFER = 16 * 1024 * 1024;
 
+const PYTHON_VENDOR_DIRS = new Set(['site-packages', 'dist-packages']);
+const PYTHON_VENV_DIR_RE = /(?:^|[-_.])venv$/i;
+
 const IGNORED_DIRS = new Set([
   '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', 'bin', 'obj',
-  '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'venv', '.venv', '__pycache__',
-  '.pytest_cache', '.mypy_cache', '.ruff_cache', 'vendor',
+  '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'venv', '.venv', ...PYTHON_VENDOR_DIRS,
+  '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'vendor',
   '.build', '.gradle', '.mvn', '.dart_tool', 'cmake-build-debug', 'cmake-build-release', 'Pods',
 ]);
+
+export function isPythonEnvDirName(name) {
+  return PYTHON_VENDOR_DIRS.has(name) || PYTHON_VENV_DIR_RE.test(name);
+}
+
+export function hasPyvenvMarker(entries) {
+  return entries.some(e => e.isFile() && e.name === 'pyvenv.cfg');
+}
 
 function toPosix(p) {
   return p.split(path.sep).join('/');
@@ -143,10 +154,18 @@ function isRelInRoots(rel, roots) {
   });
 }
 
+function hasPythonEnvDirSegment(rel) {
+  const parts = toPosix(rel).split('/');
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (isPythonEnvDirName(parts[i])) return true;
+  }
+  return false;
+}
+
 function resolveFilteredFiles(root, roots, extSet, ignorePaths, filterRelSet) {
   const out = [];
   for (const rel of filterRelSet) {
-    if (!isRelInRoots(rel, roots) || isIgnoredRelPath(rel, ignorePaths)) continue;
+    if (!isRelInRoots(rel, roots) || isIgnoredRelPath(rel, ignorePaths) || hasPythonEnvDirSegment(rel)) continue;
     if (extSet.size > 0 && !extSet.has(path.extname(rel))) continue;
     if (!resolveContainedPath(root, rel)) continue;
     const abs = path.resolve(root, rel);
@@ -174,11 +193,13 @@ export function walkSourceFiles(root, roots, exts, ignorePaths = [], filterRelSe
     } catch {
       return;
     }
+    if (hasPyvenvMarker(entries)) return;
     for (const entry of entries) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
+      const isDir = entry.isDirectory();
+      if (IGNORED_DIRS.has(entry.name) || (isDir && isPythonEnvDirName(entry.name))) continue;
       const full = path.join(dir, entry.name);
       if (isIgnoredRelPath(relPath(root, full), ignorePaths)) continue;
-      if (entry.isDirectory()) visit(full);
+      if (isDir) visit(full);
       else if (entry.isFile() && (extSet.size === 0 || extSet.has(path.extname(entry.name)))) out.push(full);
     }
   }

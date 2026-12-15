@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
 import { scanFileLex, stripCodeByLine } from '../lexer.mjs';
+import { hasPyvenvMarker, isPythonEnvDirName } from '../repo-walk.mjs';
 import { JS_TS_EXTS, isTestFileContent, isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
 import { partitionCorpusFiles, resolveJsTsCandidatesByGraph } from './dead-exports-graph.mjs';
@@ -280,12 +281,14 @@ function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn, corpusExt
     } catch {
       return;
     }
+    if (hasPyvenvMarker(entries)) return;
     for (const entry of entries) {
-      if (CORPUS_IGNORED_DIRS.has(entry.name)) continue;
+      const isDir = entry.isDirectory();
+      if (CORPUS_IGNORED_DIRS.has(entry.name) || (isDir && isPythonEnvDirName(entry.name))) continue;
       const full = path.join(dir, entry.name);
       const rel = relPathFn(root, full);
       if (isIgnored(rel)) continue;
-      if (entry.isDirectory()) visit(full);
+      if (isDir) visit(full);
       else if (entry.isFile() && corpusExts.has(path.extname(entry.name))) out.push(full);
     }
   }

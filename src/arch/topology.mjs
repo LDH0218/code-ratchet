@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { scanFileLex } from '../lexer.mjs';
-import { isIgnoredRelPath } from '../repo-walk.mjs';
+import { hasPyvenvMarker, isIgnoredRelPath, isPythonEnvDirName } from '../repo-walk.mjs';
 import { isTestFilePath } from '../rules.mjs';
 import { extractRepoPathRefs } from './path-refs.mjs';
 
@@ -149,10 +149,11 @@ function walkRepoTree(root, trackedSet, ignorePaths) {
   function visit(absDir, relDir) {
     let entries;
     try { entries = fs.readdirSync(absDir, { withFileTypes: true }); } catch { return; }
+    if (hasPyvenvMarker(entries)) return;
     for (const ent of entries) {
       if (OS_JUNK_FILES.has(ent.name)) continue;
       if (ent.isDirectory()) {
-        if (SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
+        if (SKIP_DIRS.has(ent.name) || isPythonEnvDirName(ent.name) || ent.name.startsWith('.')) continue;
         visit(path.join(absDir, ent.name), relDir === '.' ? ent.name : `${relDir}/${ent.name}`);
       } else if (ent.isFile() && !(relDir === '.' && ent.name.startsWith('.'))) {
         recordWalkedFile(path.join(absDir, ent.name), relDir, ent.name, state);

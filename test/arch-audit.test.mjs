@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  approveConfig, detectProjectProfile, parseRatchetConfig, runCheck, tightenConfig,
+  approveConfig, detectProjectProfile, parseRatchetConfig, relPath, runCheck, tightenConfig, walkSourceFiles,
 } from '../src/core.mjs';
 import {
   analyzeArchitecture,
@@ -805,5 +805,88 @@ test('Arch Contract 8: Tarjan SCC X-Ray, adaptive workspace bucketing, Rust mod 
     const strictArch = analyzeArchitecture(repo);
     assert.equal(strictArch.graph.sccs.length, 1);
     assert.equal(strictArch.graph.sccs[0].size, 2);
+  });
+});
+
+test('Arch Contract 9: Python venv, site-packages/dist-packages, and pyvenv.cfg directories are skipped across all walkers while normal env/ dirs remain scanned', () => {
+  withTempDir(repo => {
+    writeFiles(repo, {
+      // Normal production code (MUST stay scanned)
+      'src/main.py': 'from src.env.config import LOAD_KEY\nfrom src.revenue.calc import total\nprint(LOAD_KEY, total())\n',
+      'src/env/config.py': 'LOAD_KEY = "ok"\n',
+      'src/revenue/calc.py': 'def total():\n    return 42\n',
+      'src/unused_api.py': '__all__ = ["orphan_sym"]\ndef orphan_sym():\n    return 1\n',
+      // 1. *-venv / *_venv name-matched dirs (even without pyvenv.cfg)
+      'runtime/verify-venv/app.py': 'from runtime import orphan_sym\n',
+      'runtime/verify-venv/lib/python3.9/site-packages/sympy/a.py': 'import b\nUSE = orphan_sym\n',
+      'runtime/verify-venv/lib/python3.9/site-packages/sympy/b.py': 'import a\n',
+      'tools/dev_venv/helper.py': 'def h():\n    return 1\n',
+      // 2. Direct site-packages / dist-packages dirs
+      'vendor_py/site-packages/pkg/a.py': 'import b\n',
+      'vendor_py/site-packages/pkg/b.py': 'import a\n',
+      'vendor_py/dist-packages/pkg/c.py': 'def c():\n    return 1\n',
+      // 3. Arbitrarily named Python virtualenv marked only by pyvenv.cfg
+      'runtime/py-env/pyvenv.cfg': 'home = /usr/bin\ninclude-system-site-packages = false\n',
+      'runtime/py-env/lib/custom/x.py': 'import y\nUSE = orphan_sym\n',
+      'runtime/py-env/lib/custom/y.py': 'import x\n',
+      'runtime/py-env/README.md': '# Venv readme\nSee [broken](./does-not-exist.py).\n',
+      // 4. Doc-sync target checking venv build paths vs real env/ path
+      'README.md': [
+        '# Demo',
+        '- Venv bin: `runtime/verify-venv/bin/python`',
+        '- Site pkg: `vendor_py/site-packages/missing.py`',
+        '- Dist pkg: `vendor_py/dist-packages/missing.py`',
+        '- Valid env: `src/env/config.py`',
+        '- Broken env: `src/env/missing_cfg.py`',
+      ].join('\n'),
+    });
+
+    // A. walkSourceFiles (full walk + filtered walk)
+    const walked = walkSourceFiles(repo, ['.'], ['.py'], []).map(f => relPath(repo, f));
+    assert.deepEqual(walked, [
+      'src/env/config.py',
+      'src/main.py',
+      'src/revenue/calc.py',
+      'src/unused_api.py',
+    ]);
+    const filtered = walkSourceFiles(repo, ['.'], ['.py'], [], new Set([
+      'runtime/verify-venv/app.py',
+      'vendor_py/site-packages/pkg/a.py',
+      'vendor_py/dist-packages/pkg/c.py',
+      'src/env/config.py',
+    ])).map(f => relPath(repo, f));
+    assert.deepEqual(filtered, ['src/env/config.py']);
+
+    // B. analyzeArchitecture (topology walkRepoTree + graph-health walkSourceFiles)
+    const arch = analyzeArchitecture(repo);
+    assert.equal(arch.stats.codeFiles, 4, `expected 4 codeFiles, got ${arch.stats.codeFiles}`);
+    assert.equal(arch.graph.scannedModules, 4, `expected 4 scannedModules, got ${arch.graph.scannedModules}`);
+    assert.deepEqual(arch.graph.sccs, [], `venv cycles must not produce SCCs: ${JSON.stringify(arch.graph.sccs)}`);
+    assert.deepEqual(arch.graph.orphans, ['src/unused_api.py']);
+
+    // C. runCheck: deadExports corpus & docSync skip venv/pyvenv.cfg/site-packages/dist-packages while checking src/env/
+    writeConfig(repo, makeBaseConfig({
+      roots: ['.'],
+      extensions: ['.py'],
+      deadExports: { enabled: true, mode: 'strict', testOnlyMode: 'off', baseline: {} },
+      docSync: { mode: 'error', docs: ['**/*.md'], checkScripts: false, checkPaths: true, baseline: { paths: {}, scripts: {}, handoff: {} } },
+    }));
+    const res = runCheck(repo, { skipExtraChecks: true, includeMeasurement: true });
+    assert.equal(res.ok, false);
+    assert.deepEqual(
+      res.measurement.currentDeadExports,
+      { 'src/unused_api.py': ['orphan_sym'] },
+      `venv references must not mask real dead exports or add venv dead exports: ${JSON.stringify(res.measurement.currentDeadExports)}`
+    );
+    assert.deepEqual(
+      Object.keys(res.measurement.docPathDetails),
+      ['README.md'],
+      `runtime/py-env/README.md must be skipped by doc-sync walker: ${JSON.stringify(res.measurement.docPathDetails)}`
+    );
+    assert.deepEqual(
+      res.measurement.docPathDetails['README.md'].map(h => h.target),
+      ['src/env/missing_cfg.py'],
+      `only real missing src/env/ path should be flagged: ${JSON.stringify(res.measurement.docPathDetails['README.md'])}`
+    );
   });
 });
