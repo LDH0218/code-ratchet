@@ -1,0 +1,643 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  approveConfig, initConfig, parseRatchetConfig, reconcileBudgets, runCheck, tightenConfig,
+} from '../src/core.mjs';
+import { analyzeDebt } from '../src/debt.mjs';
+import { formatDebtReport } from '../src/debt-format.mjs';
+import { evaluateHookResult } from '../src/hook.mjs';
+import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-poly-'));
+  try { return fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+function writeFiles(root, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(root, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  }
+}
+
+const writeConfig = (root, cfg) => fs.writeFileSync(path.join(root, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+
+function initGitRepo(repo) {
+  execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'tester@example.com'], { cwd: repo, stdio: 'ignore' });
+}
+
+function commitAll(repo, msg = 'init') {
+  execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-qm', msg], { cwd: repo, stdio: 'ignore' });
+}
+
+function assertErrors(errors, expect = [], forbid = [], label = '') {
+  for (const re of expect) {
+    assert.ok(errors.some(e => re.test(e)), `${label}: expected ${re}, got:\n${errors.join('\n')}`);
+  }
+  for (const re of forbid) {
+    assert.ok(!errors.some(e => re.test(e)), `${label}: unexpected ${re}, got:\n${errors.join('\n')}`);
+  }
+}
+
+function makeBoundaryConfig(boundaries, overrides = {}) {
+  return {
+    version: 1, roots: overrides.roots ?? ['src'],
+    extensions: overrides.extensions ?? ['.ts', '.py', '.go', '.rs', '.c', '.cpp', '.h', '.hpp'], ignore: [],
+    fileSize: { defaultMaxLines: 800, maxLines: {} },
+    functionSize: { enabled: false, defaultMaxLines: 180, maxLines: {} },
+    complexity: { enabled: false, defaultMaxScore: 40, maxScores: {} },
+    patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+    boundaries, ...overrides,
+  };
+}
+
+function makeNestedIfBody(depth = 9, leaf = 'n += 1;') {
+  const open = Array.from({ length: depth }, (_, i) => `${'  '.repeat(i + 2)}if (n > ${i}) {`);
+  const close = Array.from({ length: depth }, (_, i) => `${'  '.repeat(depth + 1 - i)}}`);
+  return [...open, `${'  '.repeat(depth + 2)}${leaf}`, ...close].join('\n');
+}
+
+const makeLongBody = (lines = 185, stmt = 'n += 1;') => Array.from({ length: lines }, () => `  ${stmt}`).join('\n');
+
+test('Contract 33: Language Adapter Registry & Polyglot Patterns', async () => {
+  const { createLanguageRegistry, getLanguageByExt, getDefaultSourceExts, getTierCaps } =
+    await import('../src/languages/registry.mjs');
+
+  const badAdapters = [
+    ['missing id', [{ extensions: ['.foo'], lex: {}, caps: { maxLines: 800 } }]],
+    ['empty extensions', [{ id: 'foo', extensions: [], lex: {}, caps: { maxLines: 800 } }]],
+    ['missing lex', [{ id: 'foo', extensions: ['.foo'], caps: { maxLines: 800 } }]],
+    ['missing caps', [{ id: 'foo', extensions: ['.foo'], lex: {} }]],
+    ['duplicate ext', [
+      { id: 'alpha', extensions: ['.dup'], lex: {}, caps: { maxLines: 800 } },
+      { id: 'beta', extensions: ['.dup'], lex: {}, caps: { maxLines: 800 } },
+    ]],
+  ];
+  for (const [name, adapters] of badAdapters) {
+    assert.throws(() => createLanguageRegistry(adapters), err => err?.code === 'VALIDATION_ERROR', name);
+  }
+
+  const defaultExts = getDefaultSourceExts();
+  for (const ext of ['.ts', '.tsx', '.py', '.rs', '.go', '.c', '.cpp', '.h', '.hpp']) {
+    assert.ok(defaultExts.includes(ext), `defaultExts should include ${ext}`);
+  }
+  for (const ext of ['.java', '.kt', '.cs', '.swift', '.dart', '.sh', '.sql', '.html']) {
+    assert.ok(!defaultExts.includes(ext), `defaultExts should exclude ${ext}`);
+  }
+  for (const dropped of ['.java', '.kt', '.cs', '.swift', '.dart']) {
+    assert.equal(getLanguageByExt(dropped), null, `dropped ext ${dropped} must return null`);
+  }
+  const tierCaps = getTierCaps();
+  for (const ext of ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']) {
+    assert.equal(getLanguageByExt(ext)?.id, 'c-cpp');
+    assert.equal(tierCaps.tierMaxLines[ext], 900);
+  }
+
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.20)\nproject(demo)\n',
+      'src/engine.cpp': 'int ok_cpp(int n) { return n; }\n',
+    });
+    const { stackTags } = initConfig(repo);
+    assert.ok(stackTags.includes('c-cpp'), `expected c-cpp stack tag, got ${JSON.stringify(stackTags)}`);
+    assert.equal(runCheck(repo).ok, true, 'C/C++ clean seed must pass');
+
+    writeFiles(repo, {
+      'src/engine.cpp': `int big_cpp(int n) {\n${makeLongBody(185, 'n += 1;')}\n  return n;\n}\n` +
+        `int complex_cpp(int n) {\n  try { work(); } catch (...) {}\n` +
+        `  try { work(); } catch (...) { /* intentional */ }\n  const char* lit = "catch (...) {}";\n` +
+        `${makeNestedIfBody(9, 'n += 1;')}\n  return n;\n}\n`,
+    });
+    const res = runCheck(repo);
+    assert.equal(res.ok, false, 'C/C++ mutated fixture must fail');
+    assertErrors(res.errors, [
+      /\[cpp-empty-catch\] src\/engine\.cpp: 1 > baseline 0/,
+      /\[function-size\] src\/engine\.cpp::big_cpp:/,
+      /\[complexity\] src\/engine\.cpp::complex_cpp:/,
+    ], [], 'C/C++ polyglot check');
+  });
+});
+
+test('Contract 34: Polyglot Static Imports & boundaries Rule Engine + Crash Early', () => {
+  const invalidBoundaries = [
+    ['invalid shorthand mode', { version: 1, boundaries: 'strict' }],
+    ['invalid object mode', { version: 1, boundaries: { mode: 'bogus', rules: [] } }],
+    ['empty rule id', { version: 1, boundaries: { rules: [{ id: '', from: 'src/**', deny: ['fs'] }] } }],
+    ['duplicate rule id', {
+      version: 1,
+      boundaries: { rules: [{ id: 'dup', from: 'src/**', deny: ['fs'] }, { id: 'dup', from: 'src/**', deny: ['os'] }] },
+    }],
+    ['missing from', { version: 1, boundaries: { rules: [{ id: 'r1', deny: ['fs'] }] } }],
+    ['missing deny & allow', { version: 1, boundaries: { rules: [{ id: 'r1', from: 'src/**' }] } }],
+    ['invalid re: in from', { version: 1, boundaries: { rules: [{ id: 'r1', from: 're:[unclosed', deny: ['fs'] }] } }],
+    ['invalid re: in deny', { version: 1, boundaries: { rules: [{ id: 'r1', from: 'src/**', deny: ['re:[unclosed'] }] } }],
+    ['invalid noCycles string', { version: 1, boundaries: { noCycles: 'always' } }],
+    ['invalid noCycles.mode', { version: 1, boundaries: { noCycles: { enabled: true, mode: 'fatal' } } }],
+    ['invalid noCycles.ignoreTypeImports', { version: 1, boundaries: { noCycles: { enabled: true, ignoreTypeImports: 'yes' } } }],
+    ['invalid fromNot type', { version: 1, boundaries: { rules: [{ id: 'r1', from: 'app/**', fromNot: 123, deny: ['fs'] }] } }],
+    ['invalid re: in fromNot', { version: 1, boundaries: { rules: [{ id: 'r1', from: 'app/**', fromNot: ['re:[bad'], deny: ['fs'] }] } }],
+    ['invalid baseline.edges', { version: 1, boundaries: { baseline: { edges: { r1: 'bad' } } } }],
+    ['invalid baseline.cycles', { version: 1, boundaries: { baseline: { cycles: 'bad' } } }],
+  ];
+  for (const [name, raw] of invalidBoundaries) {
+    assert.throws(() => parseRatchetConfig(raw, name), err => err?.code === 'VALIDATION_ERROR', name);
+  }
+  assert.ok(parseRatchetConfig({
+    version: 1,
+    boundaries: {
+      mode: 'error', noCycles: true,
+      rules: [{ id: 'core-pure', from: 'src/core/**', deny: ['src/services/**', 'fs'] }],
+      baseline: { edges: { 'core-pure': ['src/core/a.ts -> src/services/b.ts'] }, cycles: [] },
+    },
+  }));
+
+  const boundaryMatrix = [
+    {
+      name: 'TS tsconfig paths, node:fs/fs normalization, import type default-blocked & uncreated targets',
+      files: {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } } }),
+        'src/services/db.ts': 'export const db = 1;\nexport type User = { id: string };\n',
+        'src/core/domain.ts': [
+          "import { db } from '@/services/db';",
+          "import fs from 'node:fs';",
+          "import { readFileSync } from 'fs';",
+          "import type { User } from '../services/db';",
+          "import { ghost } from '../services/not-created';",
+          "import { phantom } from '@/services/future';",
+          'void db; void fs; void readFileSync; void ghost; void phantom; export type U = User;',
+        ].join('\n'),
+      },
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'no-svc', from: 'src/core/**', deny: ['src/services/**'] },
+          { id: 'no-fs-bare', from: 'src/core/**', deny: ['fs'] },
+          { id: 'no-fs-node', from: 'src/core/**', deny: ['node:fs'] },
+        ],
+      },
+      expectOk: false,
+      expect: [
+        /\[boundaries:no-svc\] src\/core\/domain\.ts:1 -> src\/services\/db\.ts/,
+        /\[boundaries:no-fs-bare\] src\/core\/domain\.ts:2 -> node:fs/,
+        /\[boundaries:no-fs-node\] src\/core\/domain\.ts:3 -> node:fs/,
+        /\[boundaries:no-svc\] src\/core\/domain\.ts:4 -> src\/services\/db\.ts/,
+        /\[boundaries:no-svc\] src\/core\/domain\.ts:5 -> src\/services\/not-created/,
+        /\[boundaries:no-svc\] src\/core\/domain\.ts:6 -> src\/services\/future/,
+      ],
+    },
+    {
+      name: 'TS ignoreTypeImports: true + comments & multiline templates yield 0 false positives',
+      files: {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } } }),
+        'src/services/db.ts': 'export type User = { id: string };\n',
+        'src/core/clean.ts': "import type { User } from '@/services/db';\n// import fs from 'fs';\n" +
+          "/* import { db } from '../services/db'; */\nconst doc = `\nimport fs from 'node:fs';\n" +
+          "import { x } from '../services/db';\n`;\nexport type U = User; export const s = doc;\n",
+      },
+      boundaries: {
+        mode: 'error', ignoreTypeImports: true,
+        rules: [{ id: 'core-pure', from: 'src/core/**', deny: ['src/services/**', 'node:fs'] }],
+      },
+      expectOk: true,
+    },
+    {
+      name: 'Python pyproject.toml source root, relative import, pathlib deny & triple-quote docstring ignored',
+      files: {
+        'pyproject.toml': '[tool.setuptools.packages.find]\nwhere = ["src"]\n',
+        'src/services/db.py': 'def connect(): return 1\n',
+        'src/services/repo.py': 'def fetch(): return 2\n',
+        'src/core/logic.py': '"""\nimport pathlib\nfrom ..services import db\n"""\n' +
+          'from ..services import db\nfrom services import repo\nimport pathlib\nx = (db, repo, pathlib)\n',
+        'src/core/doc_only.py': '"""\nimport pathlib\nfrom ..services import db\n"""\nVALUE = 1\n',
+      },
+      boundaries: { mode: 'error', rules: [{ id: 'py-pure', from: 'src/core/**', deny: ['src/services/**', 'pathlib'] }] },
+      expectOk: false,
+      expect: [
+        /\[boundaries:py-pure\] src\/core\/logic\.py:5 -> src\/services\/db/,
+        /\[boundaries:py-pure\] src\/core\/logic\.py:6 -> src\/services\/repo/,
+        /\[boundaries:py-pure\] src\/core\/logic\.py:7 -> pathlib/,
+      ],
+      forbid: [/doc_only\.py/, /logic\.py:[23]\b/],
+    },
+    {
+      name: 'Go go.mod prefix matches internal/infra & internal/infra/** + os/exec stdlib deny',
+      roots: ['internal'],
+      files: {
+        'go.mod': 'module example.com/demo\n\ngo 1.22\n',
+        'internal/infra/store.go': 'package infra\nfunc Save() {}\n',
+        'internal/core/calc.go': 'package core\nimport (\n  "example.com/demo/internal/infra"\n  "os/exec"\n)\n' +
+          'func Run() { infra.Save(); _ = exec.Command("true") }\n',
+      },
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'go-exact', from: 'internal/core/**', deny: ['internal/infra'] },
+          { id: 'go-glob', from: 'internal/core/**', deny: ['internal/infra/**'] },
+          { id: 'go-exec', from: 'internal/core/**', deny: ['os/exec'] },
+        ],
+      },
+      expectOk: false,
+      expect: [
+        /\[boundaries:go-exact\] internal\/core\/calc\.go:3 -> internal\/infra/,
+        /\[boundaries:go-glob\] internal\/core\/calc\.go:3 -> internal\/infra/,
+        /\[boundaries:go-exec\] internal\/core\/calc\.go:4 -> os\/exec/,
+      ],
+    },
+    {
+      name: 'Rust Cargo.toml nested use crate::{...}, mod, std::fs deny & #[cfg(test)] ignored',
+      files: {
+        'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
+        'src/domain/a.rs': 'pub fn a() {}\n',
+        'src/infra/b.rs': 'pub fn b() {}\n',
+        'src/infra/c.rs': 'pub fn c() {}\n',
+        'src/core/secret.rs': 'pub fn s() {}\n',
+        'src/core/mod.rs': 'mod secret;\nuse crate::{domain::a, infra::{b, c}};\nuse std::fs;\n' +
+          '#[cfg(test)]\nmod tests {\n  use std::fs;\n  use crate::infra::b;\n}\n',
+      },
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'rs-no-infra', from: 'src/core/**', deny: ['src/infra/**', 'src/core/secret**'] },
+          { id: 'rs-no-fs', from: 'src/core/**', deny: ['std::fs'] },
+        ],
+      },
+      expectOk: false,
+      expect: [
+        /\[boundaries:rs-no-infra\] src\/core\/mod\.rs:1 -> src\/core\/secret/,
+        /\[boundaries:rs-no-infra\] src\/core\/mod\.rs:2 -> src\/infra\/b/,
+        /\[boundaries:rs-no-infra\] src\/core\/mod\.rs:2 -> src\/infra\/c/,
+        /\[boundaries:rs-no-fs\] src\/core\/mod\.rs:3 -> std::fs/,
+      ],
+      forbid: [/domain\/a/, /mod\.rs:[67]\b/],
+    },
+    {
+      name: 'C/C++ local & uncreated #include, fstream/sys/socket.h stdlib deny; comments & string literals ignored',
+      files: {
+        'src/infra/db.h': '#pragma once\nint db_connect(void);\n',
+        'src/core/calc.cpp': '#include "../infra/db.h"\n#include "../infra/uncreated.h"\n#include <fstream>\n' +
+          '#include <sys/socket.h>\n// #include <fstream>\n/* #include "../infra/db.h" */\n' +
+          'const char* lit = "#include <stdio.h>";\nint calc() { return 0; }\n',
+        'src/core/clean.cpp': '// #include <fstream>\nconst char* s = "#include <stdio.h>";\nint ok() { return 1; }\n',
+      },
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'cpp-infra', from: 'src/core/**', deny: ['src/infra/**'] },
+          { id: 'cpp-std', from: 'src/core/**', deny: ['fstream', 'sys/socket.h', 'stdio.h'] },
+        ],
+      },
+      expectOk: false,
+      expect: [
+        /\[boundaries:cpp-infra\] src\/core\/calc\.cpp:1 -> src\/infra\/db\.h/,
+        /\[boundaries:cpp-infra\] src\/core\/calc\.cpp:2 -> src\/infra\/uncreated\.h/,
+        /\[boundaries:cpp-std\] src\/core\/calc\.cpp:3 -> fstream/,
+        /\[boundaries:cpp-std\] src\/core\/calc\.cpp:4 -> sys\/socket\.h/,
+      ],
+      forbid: [/clean\.cpp/, /calc\.cpp:[567]\b/],
+    },
+    {
+      name: 'Sibling isolation (*)/$1, pure allowlist (denyExternal false vs true) & inline ratchet-ignore',
+      files: {
+        'src/features/auth/helper.ts': 'export const ok = 1;\n',
+        'src/features/billing/charge.ts': 'export const bill = 2;\n',
+        'src/features/auth/view.ts': "import { ok } from './helper';\nimport { bill } from '../billing/charge';\n" +
+          "// ratchet-ignore:boundaries\nimport { bill as exempt } from '../billing/charge';\nvoid ok; void bill; void exempt;\n",
+        'src/domain/a.ts': "import { x } from './b';\nimport lodash from 'lodash';\nvoid x; void lodash;\n",
+        'src/domain/b.ts': 'export const x = 1;\n',
+        'src/strict/a.ts': "import lodash from 'lodash';\nvoid lodash;\n",
+      },
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'feature-iso', from: 'src/features/(*)/**', deny: ['src/features/**'], allow: ['src/features/$1/**'] },
+          { id: 'domain-allow', from: 'src/domain/**', allow: ['src/domain/**'], denyExternal: false },
+          { id: 'strict-allow', from: 'src/strict/**', allow: ['src/strict/**'], denyExternal: true },
+        ],
+      },
+      expectOk: false,
+      expect: [
+        /\[boundaries:feature-iso\] src\/features\/auth\/view\.ts:2 -> src\/features\/billing\/charge\.ts/,
+        /\[boundaries:strict-allow\] src\/strict\/a\.ts:1 -> lodash/,
+      ],
+      forbid: [/helper\.ts/, /view\.ts:4\b/, /src\/domain\/a\.ts/],
+    },
+    {
+      name: 'Per-rule fromNot excludes app/api/** while blocking app/page.ts',
+      roots: ['app'],
+      files: {
+        'app/api/route.ts': "import fs from 'node:fs';\nexport const ok = fs;\n",
+        'app/page.ts': "import fs from 'node:fs';\nexport const bad = fs;\n",
+      },
+      boundaries: { mode: 'error', rules: [{ id: 'app-no-fs', from: 'app/**', fromNot: ['app/api/**'], deny: ['node:fs'] }] },
+      expectOk: false,
+      expect: [/\[boundaries:app-no-fs\] app\/page\.ts:1 -> node:fs/],
+      forbid: [/app\/api\/route\.ts/],
+    },
+  ];
+
+  for (const tc of boundaryMatrix) {
+    withTempDir(repo => {
+      writeFiles(repo, tc.files);
+      writeConfig(repo, makeBoundaryConfig(tc.boundaries, tc.roots ? { roots: tc.roots } : {}));
+      const res = runCheck(repo);
+      assert.equal(res.ok, tc.expectOk, `${tc.name}: expected ok=${tc.expectOk}, errors:\n${res.errors.join('\n')}`);
+      assertErrors(res.errors, tc.expect, tc.forbid, tc.name);
+    });
+  }
+});
+
+test('Contract 35: Two-Stage Hooks, Tarjan Cycles, Ratchet Tighten, P1 Debt & Auto-Init', () => {
+  // 1. PreToolUse: allows editing legacy file with baseline edge; denies NEW violation (even uncreated target)
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'src/infra/db.ts': 'export const db = 1;\n',
+      'src/core/legacy.ts': "import { db } from '../infra/db';\nexport const v = db;\n",
+    });
+    writeConfig(repo, makeBoundaryConfig({
+      mode: 'error',
+      rules: [{ id: 'core-no-infra', from: 'src/core/**', deny: ['src/infra/**'] }],
+      baseline: { edges: { 'core-no-infra': ['src/core/legacy.ts -> src/infra/db.ts'] }, cycles: [] },
+    }));
+    const legacyPath = path.join(repo, 'src/core/legacy.ts');
+    const preEdit = Replacement => JSON.parse(evaluatePreEditResult(JSON.stringify({
+      cwd: repo, hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: legacyPath, Target: 'export const v = db;', Replacement } },
+    }), { harness: 'antigravity' }).stdout);
+
+    assert.equal(preEdit('export const v = db + 1;').decision, 'allow');
+    const denied = preEdit("import { ghost } from '../infra/uncreated-client';\nexport const v = db + ghost;");
+    assert.equal(denied.decision, 'deny');
+    assert.match(denied.reason, /\[pre-edit:boundaries:core-no-infra\].*src\/core\/legacy\.ts/);
+  });
+
+  // 2. Stop Hook & runCheck: TS 3-file cycle + Go cross-package cycle (and same-package Go non-cycle)
+  const cycleCases = [
+    {
+      name: 'TS cross-file cycle a -> b -> c -> a',
+      roots: ['src'], extensions: ['.ts'],
+      seed: {
+        'src/a.ts': "import { b } from './b';\nexport const a = b + 1;\n",
+        'src/b.ts': "import { c } from './c';\nexport const b = c + 1;\n",
+        'src/c.ts': 'export const c = 1;\n',
+      },
+      closeCycle: { 'src/c.ts': "import { a } from './a';\nexport const c = a + 1;\n" },
+      expectCycle: /\[boundaries:cycle\].*src\/a\.ts -> src\/b\.ts -> src\/c\.ts -> src\/a\.ts/,
+    },
+    {
+      name: 'Go cross-package cycle pkgA -> pkgB -> pkgA (same-package non-cycle passes)',
+      roots: ['internal'], extensions: ['.go'],
+      seed: {
+        'go.mod': 'module example.com/cyc\n\ngo 1.22\n',
+        'internal/same/one.go': 'package same\nfunc One() int { return Two() }\n',
+        'internal/same/two.go': 'package same\nfunc Two() int { return 1 }\n',
+        'internal/pkga/a.go': 'package pkga\nimport "example.com/cyc/internal/pkgb"\nfunc A() int { return pkgb.B() }\n',
+        'internal/pkgb/b.go': 'package pkgb\nfunc B() int { return 1 }\n',
+      },
+      closeCycle: { 'internal/pkgb/b.go': 'package pkgb\nimport "example.com/cyc/internal/pkga"\nfunc B() int { return pkga.A() }\n' },
+      expectCycle: /\[boundaries:cycle\].*internal\/pkga -> internal\/pkgb -> internal\/pkga/,
+    },
+    {
+      name: 'C/C++ header cycle src/a.h -> src/b.h -> src/a.h',
+      roots: ['src'], extensions: ['.h', '.cpp'],
+      seed: { 'src/a.h': '#include "b.h"\nint a(void);\n', 'src/b.h': 'int b(void);\n' },
+      closeCycle: { 'src/b.h': '#include "a.h"\nint b(void);\n' },
+      expectCycle: /\[boundaries:cycle\].*src\/a\.h -> src\/b\.h -> src\/a\.h/,
+    },
+  ];
+  for (const tc of cycleCases) {
+    withTempDir(repo => {
+      initGitRepo(repo);
+      writeFiles(repo, tc.seed);
+      writeConfig(repo, makeBoundaryConfig(
+        { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+        { roots: tc.roots, extensions: tc.extensions }
+      ));
+      commitAll(repo);
+      assert.equal(runCheck(repo).ok, true, `${tc.name}: acyclic seed must pass`);
+
+      writeFiles(repo, tc.closeCycle);
+      const chk = runCheck(repo);
+      assert.equal(chk.ok, false);
+      assertErrors(chk.errors, [tc.expectCycle], [], tc.name);
+
+      const stopOut = evaluateHookResult(
+        JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
+        { harness: 'claude', disableAutoEvolve: true }
+      );
+      assert.ok(stopOut.stdout.trim().length > 0, `${tc.name}: Stop hook must block cycle`);
+      assert.match(JSON.parse(stopOut.stdout).reason, /\[boundaries:cycle\]/);
+    });
+  }
+
+  // 2b. noCycles.ignoreTypeImports (default true vs explicit false) + Rust parent mod child 0-cycle
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'src/a.ts': "import type { B } from './b';\nexport type A = { b?: B };\n",
+      'src/b.ts': "import type { A } from './a';\nexport type B = { a?: A };\n",
+    });
+    writeConfig(repo, makeBoundaryConfig({ mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } }));
+    assert.equal(runCheck(repo).ok, true, 'default noCycles (ignoreTypeImports: true) must ignore type-only TS cycle');
+
+    writeConfig(repo, makeBoundaryConfig({
+      mode: 'error', noCycles: { enabled: true, ignoreTypeImports: false }, rules: [], baseline: { edges: {}, cycles: [] },
+    }));
+    const typeChk = runCheck(repo);
+    assert.equal(typeChk.ok, false, 'explicit ignoreTypeImports: false must catch type-only TS cycle');
+    assertErrors(typeChk.errors, [/\[boundaries:cycle\].*src\/a\.ts -> src\/b\.ts -> src\/a\.ts/], [], 'type-only cycle');
+  });
+
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
+      'src/lib.rs': 'pub mod child;\npub struct Thing;\n',
+      'src/child.rs': 'use crate::Thing;\npub fn make() -> Thing { Thing }\n',
+    });
+    writeConfig(repo, makeBoundaryConfig(
+      { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+      { roots: ['src'], extensions: ['.rs'] }
+    ));
+    assert.equal(runCheck(repo).ok, true, 'Rust lib.rs mod child + child use crate::Thing must produce 0 cycles');
+  });
+
+  // 3. Ratchet lifecycle (legacy config without boundaries, reconcileBudgets, approveConfig, tightenConfig) + P1 debt
+  assert.equal(parseRatchetConfig({ version: 1, roots: ['src'], extensions: ['.ts'], patterns: [] }).boundaries, undefined);
+
+  const recCfg = parseRatchetConfig(makeBoundaryConfig({
+    mode: 'error', noCycles: true,
+    rules: [{ id: 'r1', from: 'src/core/**', deny: ['src/infra/**'] }],
+    baseline: { edges: { r1: ['src/core/a.ts -> src/infra/old.ts', 'src/core/a.ts -> src/infra/gone.ts'] }, cycles: ['a -> b -> a'] },
+  }));
+  const recM = {
+    currentMaxLines: {}, currentMaxFnLines: {}, patternResults: [],
+    currentBoundaryEdges: { r1: ['src/core/a.ts -> src/infra/old.ts', 'src/core/a.ts -> src/infra/new.ts'] },
+    currentBoundaryCycles: ['m -> n -> m'],
+  };
+  assert.deepEqual(reconcileBudgets(recCfg, recM, { mode: 'tighten' }).config.boundaries.baseline, {
+    edges: { r1: ['src/core/a.ts -> src/infra/old.ts'] }, cycles: [],
+  });
+  assert.deepEqual(reconcileBudgets(recCfg, recM, { mode: 'update' }).config.boundaries.baseline, {
+    edges: { r1: ['src/core/a.ts -> src/infra/new.ts', 'src/core/a.ts -> src/infra/old.ts'] }, cycles: ['m -> n -> m'],
+  });
+
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'src/core/a.ts': "import { b } from '../infra/b';\nexport const a = b;\n",
+      'src/infra/b.ts': "import { a } from '../core/a';\nexport const b = a;\n",
+    });
+    writeConfig(repo, makeBoundaryConfig({
+      mode: 'error', noCycles: true,
+      rules: [{ id: 'core-no-infra', from: 'src/core/**', deny: ['src/infra/**'] }],
+      baseline: { edges: {}, cycles: [] },
+    }));
+    assert.equal(runCheck(repo).ok, false);
+    approveConfig(repo);
+    assert.equal(runCheck(repo).ok, true, 'approveConfig freezes legacy edge & cycle');
+
+    const debt = analyzeDebt(repo);
+    assert.ok(debt.tiers.P1.items.some(i => /boundar/i.test(`${i.kind ?? ''} ${i.ruleId ?? ''}`) && /src\/core\/a\.ts/.test(`${i.file ?? ''} ${i.target ?? ''}`)));
+    assert.ok(debt.tiers.P1.items.some(i => /cycle/i.test(`${i.kind ?? ''} ${i.ruleId ?? ''} ${i.target ?? ''}`)));
+    const formatted = formatDebtReport(debt).join('\n');
+    assert.match(formatted, /P1 \[High ROI/);
+    assert.match(formatted, /boundar/i);
+    assert.match(formatted, /cycle/i);
+
+    writeFiles(repo, { 'src/core/a.ts': 'export const a = 1;\n', 'src/infra/b.ts': 'export const b = 2;\n' });
+    assert.deepEqual(tightenConfig(repo).config.boundaries.baseline, { edges: {}, cycles: [] });
+  });
+
+  // 4. Auto-init: layered repo auto-presets boundaries & freezes legacy edges; flat repo does NOT
+  withTempDir(layered => {
+    writeFiles(layered, {
+      'tsconfig.json': '{}',
+      'src/services/api.ts': 'export const api = () => 1;\n',
+      'src/core/domain.ts': "import { api } from '../services/api';\nexport const run = () => api();\n",
+    });
+    const { config } = initConfig(layered);
+    assert.equal(config.boundaries?.mode, 'error');
+    assert.ok(config.boundaries.noCycles === true || config.boundaries.noCycles?.enabled === true);
+    assert.ok((config.boundaries.rules?.length ?? 0) >= 1);
+    assert.ok(Object.values(config.boundaries.baseline?.edges ?? {}).flat().some(e => e.includes('src/core/domain.ts -> src/services/api.ts')));
+    assert.equal(runCheck(layered).ok, true);
+
+    writeFiles(layered, { 'src/core/new_file.ts': "import { api } from '../services/api';\nvoid api;\n" });
+    const nextRes = runCheck(layered);
+    assert.equal(nextRes.ok, false);
+    assertErrors(nextRes.errors, [/\[boundaries:/], [], 'auto-init blocks new violation');
+  });
+
+  withTempDir(flat => {
+    writeFiles(flat, { 'tsconfig.json': '{}', 'src/index.ts': 'export const main = 1;\n', 'src/utils.ts': 'export const util = 2;\n' });
+    assert.equal(initConfig(flat).config.boundaries, undefined, 'flat src/ repo must not inject boundaries');
+  });
+});
+
+test('Contract 36: Polyglot deadExports & thinShim Conservative Matrix', () => {
+  const cases = [
+    {
+      name: 'Python dead def, __all__ dead export & 1-line shim; exempts @app.route, __init__.py, scripts/, __main__ & local helpers',
+      roots: ['src', 'scripts'], extensions: ['.py'],
+      files: {
+        'src/__init__.py': 'def pkg_public_api():\n    return 42\n',
+        'scripts/tool.py': 'def cli_step():\n    return 1\n',
+        'src/cli_entry.py': 'def helper():\n    return 1\nif __name__ == "__main__":\n    helper()\n',
+        'src/helpers.py': 'def real_work(x, y):\n    return x + y\n',
+        'src/worker.py': 'from .helpers import real_work\ndef unused_py_fn(x):\n    return x * 2\n' +
+          'def _internal_step():\n    return 1\ndef used_locally():\n    return _internal_step()\n' +
+          'def run_local():\n    return used_locally()\ndef shim_work(x, y):\n    return real_work(x, y)\n' +
+          '@app.route("/health")\ndef health_handler():\n    return "ok"\n',
+        'src/explicit_all.py': '__all__ = ["exported_ghost", "exported_live"]\ndef exported_ghost():\n    return 1\n' +
+          'def exported_live():\n    return 2\ndef unlisted_helper():\n    return 3\n',
+        'src/caller.py': 'from .worker import run_local, shim_work\nfrom .explicit_all import exported_live\n' +
+          'from .helpers import real_work\ndef _entry():\n    return run_local() + shim_work(1, 2) + exported_live() + real_work(3, 4)\n',
+      },
+      expect: [
+        /\[dead-exports\] src\/worker\.py:\d+ 'unused_py_fn'/,
+        /\[dead-exports\] src\/explicit_all\.py:\d+ 'exported_ghost'/,
+        /\[thin-shim\] src\/worker\.py:\d+ 'shim_work'/,
+      ],
+      forbid: [
+        /health_handler/, /pkg_public_api/, /__init__\.py/, /unlisted_helper/, /exported_live/,
+        /cli_step/, /scripts\/tool\.py/, /cli_entry\.py/, /helper/, /used_locally/, /_internal_step/,
+      ],
+    },
+    {
+      name: 'Rust dead/local-only pub fn, format!("{IDENT}") ref & shim; exempts FFI/test/lib.rs',
+      roots: ['src'], extensions: ['.rs'],
+      files: {
+        'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
+        'src/core.rs': 'pub const API_URL: &str = "https://example.com";\npub fn real_compute(a: i32, b: i32) -> i32 { a + b }\n',
+        'src/service.rs': 'use crate::core::real_compute;\nuse crate::core::*;\n' +
+          'pub fn local_only_rust() -> i32 { 9 }\npub fn build_url() -> String { format!("{API_URL}/v1/{}", local_only_rust()) }\n' +
+          'pub fn unused_rust_fn(x: i32) -> i32 { x + 1 }\npub fn shim_compute(a: i32, b: i32) -> i32 { real_compute(a, b) }\n' +
+          '#[tauri::command]\npub fn tauri_cmd() -> i32 { 1 }\n#[no_mangle]\npub fn c_abi_hook() -> i32 { 2 }\n' +
+          '#[cfg(test)]\nmod tests {\n  pub fn test_only_helper() -> i32 { 3 }\n}\n',
+        'src/lib.rs': 'pub mod core;\npub mod service;\n' +
+          'pub fn crate_root_api() -> i32 { let _ = service::build_url(); service::shim_compute(1, 2) + core::real_compute(3, 4) }\n',
+      },
+      expect: [
+        /\[dead-exports\] src\/service\.rs:\d+ 'unused_rust_fn'/,
+        /\[dead-exports\] src\/service\.rs:\d+ 'local_only_rust'.*drop 'pub'/,
+        /\[thin-shim\] src\/service\.rs:\d+ 'shim_compute'/,
+      ],
+      forbid: [/API_URL/, /tauri_cmd/, /c_abi_hook/, /test_only_helper/, /crate_root_api/, /lib\.rs/],
+    },
+    {
+      name: 'Go dead exported func & forwarding shim; exempts receiver methods, //export, main.go, cmd/',
+      roots: ['.'], extensions: ['.go'],
+      files: {
+        'go.mod': 'module example.com/demo\n\ngo 1.22\n',
+        'internal/core/core.go': 'package core\nfunc RealAdd(a int, b int) int { return a + b }\n',
+        'internal/svc/svc.go': 'package svc\nimport "example.com/demo/internal/core"\nfunc UnusedGoFn(x int) int { return x + 1 }\n' +
+          'func ShimAdd(a int, b int) int { return core.RealAdd(a, b) }\ntype Svc struct{}\nfunc (s *Svc) Foo() int { return 1 }\n' +
+          '//export CgoCallback\nfunc CgoCallback() int { return 2 }\n',
+        'main.go': 'package main\nimport ("example.com/demo/internal/core"; "example.com/demo/internal/svc")\n' +
+          'func MainHelper() int { var _ svc.Svc; return svc.ShimAdd(1, 2) + core.RealAdd(3, 4) }\n',
+        'cmd/tool/cli.go': 'package main\nfunc CmdEntry() int { return 7 }\n',
+      },
+      expect: [/\[dead-exports\] internal\/svc\/svc\.go:\d+ 'UnusedGoFn'/, /\[thin-shim\] internal\/svc\/svc\.go:\d+ 'ShimAdd'/],
+      forbid: [/Foo/, /CgoCallback/, /MainHelper/, /main\.go/, /CmdEntry/, /cmd\/tool\/cli\.go/],
+    },
+  ];
+
+  for (const tc of cases) {
+    withTempDir(repo => {
+      writeFiles(repo, tc.files);
+      writeConfig(repo, makeBoundaryConfig(undefined, {
+        engineGen: 20, roots: tc.roots, extensions: tc.extensions,
+        deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
+        thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+      }));
+      const res = runCheck(repo);
+      assert.equal(res.ok, false, `${tc.name}: expected violations, got ok=true`);
+      assertErrors(res.errors, tc.expect, tc.forbid, tc.name);
+    });
+  }
+
+  // Legacy gen-19 read-only compatibility: un-upgraded repos do not false-fail on .rs/.py symbols
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'Cargo.toml': '[package]\nname = "legacy"\nversion = "0.1.0"\n',
+      'src/old.rs': 'pub fn legacy_rs_dead() -> i32 { 1 }\n',
+      'src/old.py': 'def legacy_py_dead():\n    return 1\n',
+    });
+    const base = {
+      roots: ['src'], extensions: ['.rs', '.py'],
+      deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
+      thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+    };
+    writeConfig(repo, makeBoundaryConfig(undefined, { ...base, engineGen: 19 }));
+    assert.equal(runCheck(repo, { readOnly: true }).ok, true, 'gen-19 read-only scan must stay green');
+    writeConfig(repo, makeBoundaryConfig(undefined, { ...base, engineGen: 20 }));
+    const gen20 = runCheck(repo, { readOnly: true });
+    assert.equal(gen20.ok, false, 'gen-20 scan must catch polyglot dead exports');
+    assertErrors(gen20.errors, [/legacy_rs_dead/, /legacy_py_dead/], [], 'gen-20 polyglot gate');
+  });
+});

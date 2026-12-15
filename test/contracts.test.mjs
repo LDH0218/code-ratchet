@@ -1891,6 +1891,7 @@ test('Contract 13: anti-fragmentation counter-metrics (prop/param bloat + single
     fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { ParentView } from './contacts';\n");
     fs.writeFileSync(path.join(repo, 'src', 'contacts.tsx'), 'export function ParentView() { return <div />; }\n');
     fs.writeFileSync(path.join(repo, 'src', 'workspace.rs'), 'pub fn init() {}\n');
+    fs.writeFileSync(path.join(repo, 'src', 'lib.rs'), 'pub mod workspace;\npub use workspace::{Repo, init, call_helper};\n');
     initConfig(repo);
 
     // 2a. Valid Rust method with &mut self + 7 params (=7 effective) & constructor with 9 params -> allowed

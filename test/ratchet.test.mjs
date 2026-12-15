@@ -58,7 +58,9 @@ test('polyglot init freezes legacy debt, blocks new violations, and respects Rus
       ].join('\n') + '\n'
     );
     fs.writeFileSync(path.join(root, 'src', 'svc.go'), 'package src\nfunc Ok() error { return nil }\n');
+    fs.writeFileSync(path.join(root, 'src', 'main.go'), 'package src\nfunc main() { _ = Ok(); Boom() }\n');
     fs.writeFileSync(path.join(root, 'src', 'job.py'), 'def ok():\n    return True\n');
+    fs.writeFileSync(path.join(root, 'src', '__init__.py'), 'from .job import ok, bad\n');
 
     const { stackTags, config } = initConfig(root);
     assert.ok(stackTags.includes('rust'));
