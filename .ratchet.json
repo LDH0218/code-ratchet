@@ -334,6 +334,26 @@
       "handoff": {}
     }
   },
+  "layout": {
+    "mode": "error",
+    "rules": [
+      {
+        "id": "src-domain-grouped",
+        "dir": "src",
+        "allowSubdirs": [
+          "arch",
+          "guards",
+          "hooks",
+          "imports",
+          "languages",
+          "telemetry"
+        ],
+        "maxEntries": 25,
+        "message": "Keep src/ organized by domain subdirs (arch, guards, hooks, imports, languages, telemetry) instead of piling flat files at src/ root"
+      }
+    ],
+    "baseline": {}
+  },
   "boundaries": {
     "mode": "error",
     "includeTests": false,
@@ -353,6 +373,10 @@
         "deny": [
           "src/*",
           "src/imports/**",
+          "src/arch/**",
+          "src/guards/**",
+          "src/hooks/**",
+          "src/telemetry/**",
           "bin/**",
           "node:child_process"
         ],
@@ -363,12 +387,10 @@
         "from": "src/languages/symbols.mjs",
         "deny": [
           "src/core.mjs",
-          "src/hook*.mjs",
-          "src/pre-edit*.mjs",
-          "src/boundaries*.mjs",
-          "src/dead-exports*.mjs",
-          "src/thin-shim.mjs",
-          "src/installer*.mjs",
+          "src/hooks/**",
+          "src/arch/**",
+          "src/guards/**",
+          "src/telemetry/**",
           "src/imports/**",
           "bin/**"
         ],
@@ -376,38 +398,38 @@
       },
       {
         "id": "schema-leaf",
-        "from": "src/boundaries-schema.mjs",
+        "from": [
+          "src/arch/boundaries-schema.mjs",
+          "src/arch/layout-schema.mjs"
+        ],
         "deny": [
           "src/**",
-          "bin/**",
-          "node:*"
+          "bin/**"
         ],
-        "message": "boundaries-schema must remain a zero-dependency leaf module"
+        "message": "Architecture schema validators must remain leaf modules independent of engine/CLI"
       },
       {
         "id": "imports-no-engine",
         "from": "src/imports/**",
         "deny": [
           "src/core.mjs",
-          "src/hook*.mjs",
-          "src/pre-edit*.mjs",
-          "src/boundaries*.mjs",
-          "src/dead-exports*.mjs",
-          "src/installer*.mjs",
-          "src/fleet*.mjs",
+          "src/hooks/**",
+          "src/arch/**",
+          "src/guards/**",
+          "src/telemetry/**",
           "bin/**"
         ],
         "message": "Static import extractors must not depend upward on engine, boundaries, hooks, or CLI"
       },
       {
         "id": "hook-proto-no-engine",
-        "from": "src/hook-proto.mjs",
+        "from": "src/hooks/hook-proto.mjs",
         "deny": [
-          "src/hook.mjs",
-          "src/hook-cli.mjs",
+          "src/hooks/hook.mjs",
+          "src/hooks/hook-cli.mjs",
+          "src/hooks/pre-edit*.mjs",
           "src/core.mjs",
-          "src/pre-edit*.mjs",
-          "src/boundaries*.mjs",
+          "src/arch/**",
           "bin/**"
         ],
         "message": "Hook protocol layer must stay decoupled from hook runtime/CLI to keep hooks acyclic and fast"

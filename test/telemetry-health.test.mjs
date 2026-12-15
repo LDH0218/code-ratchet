@@ -6,14 +6,15 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { initConfig } from '../src/core.mjs';
-import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
-import { evaluateHookResult } from '../src/hook.mjs';
-import { installHarness } from '../src/installer.mjs';
-import { evaluatePreEditResult } from '../src/pre-edit.mjs';
-import { recordSessionTouch } from '../src/sessions.mjs';
+import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
+import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
+import { evaluateHookResult } from '../src/hooks/hook.mjs';
+import { installHarness } from '../src/hooks/installer.mjs';
+import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
+import { recordSessionTouch } from '../src/hooks/sessions.mjs';
 import {
   readGlobalInternalErrors, readRepoStats, recordInternalError, recordRunStats,
-} from '../src/stats.mjs';
+} from '../src/telemetry/stats.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STOP_HOOK = path.join(ROOT, 'scripts', 'stop-hook.mjs');

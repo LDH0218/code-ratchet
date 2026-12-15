@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { getHeadRatchetConfig, getTouchedFnMapForFile } from '../src/boy-scout.mjs';
-import { measureGitChurn } from '../src/churn.mjs';
+import { getHeadRatchetConfig, getTouchedFnMapForFile } from '../src/guards/boy-scout.mjs';
+import { measureGitChurn } from '../src/telemetry/churn.mjs';
 import {
   initConfig,
   listGitChangedRelFiles,
@@ -15,14 +15,14 @@ import {
   runCheck,
   walkSourceFiles,
 } from '../src/core.mjs';
-import { analyzeDebt } from '../src/debt.mjs';
+import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck } from '../src/evaluate.mjs';
 import { maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from '../src/evolve.mjs';
-import { collectFleetDiagnostics } from '../src/fleet.mjs';
-import { measureNoUndef } from '../src/no-undef.mjs';
+import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
+import { measureNoUndef } from '../src/guards/no-undef.mjs';
 import { parseRatchetConfig } from '../src/contracts.mjs';
-import { recordRunStats } from '../src/stats.mjs';
-import { checkTauriIpcWithHelpers } from '../src/tauri-ipc.mjs';
+import { recordRunStats } from '../src/telemetry/stats.mjs';
+import { checkTauriIpcWithHelpers } from '../src/guards/tauri-ipc.mjs';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-ep-'));

@@ -125,7 +125,7 @@ try {
 } catch (err) {
   emitAllow(explicit ?? 'antigravity');
   try {
-    const { recordInternalError } = await import('../src/stats.mjs');
+    const { recordInternalError } = await import('../src/telemetry/stats.mjs');
     recordInternalError(null, { source: 'pre-edit', harness: explicit ?? 'antigravity', error: err });
   } catch {
     /* fail-open: telemetry failure must never break host session */
@@ -149,7 +149,7 @@ if (!candidateDirs.some(findRatchetConfigDir)) {
 }
 
 try {
-  const { evaluatePreEditResult } = await import('../src/pre-edit.mjs');
+  const { evaluatePreEditResult } = await import('../src/hooks/pre-edit.mjs');
   let runCheckFn;
   if (isGitCommitShell) {
     ({ runCheck: runCheckFn } = await import('../src/core.mjs'));
@@ -161,7 +161,7 @@ try {
   const fallbackHarness = resolveFallbackHarness(payload);
   emitAllow(fallbackHarness);
   try {
-    const { recordInternalError } = await import('../src/stats.mjs');
+    const { recordInternalError } = await import('../src/telemetry/stats.mjs');
     const errRoot = candidateDirs.map(findRatchetConfigDir).find(Boolean) ?? null;
     recordInternalError(errRoot, { source: 'pre-edit', harness: fallbackHarness, error: err });
   } catch {

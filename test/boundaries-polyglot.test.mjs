@@ -7,10 +7,10 @@ import test from 'node:test';
 import {
   approveConfig, initConfig, parseRatchetConfig, reconcileBudgets, runCheck, tightenConfig,
 } from '../src/core.mjs';
-import { analyzeDebt } from '../src/debt.mjs';
-import { formatDebtReport } from '../src/debt-format.mjs';
-import { evaluateHookResult } from '../src/hook.mjs';
-import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+import { analyzeDebt } from '../src/telemetry/debt.mjs';
+import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
+import { evaluateHookResult } from '../src/hooks/hook.mjs';
+import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-poly-'));

@@ -7,7 +7,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { initConfig, runCheck } from '../src/core.mjs';
-import { evaluateHookResult } from '../src/hook.mjs';
+import { evaluateHookResult } from '../src/hooks/hook.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STOP_HOOK = path.join(ROOT, 'scripts', 'stop-hook.mjs');

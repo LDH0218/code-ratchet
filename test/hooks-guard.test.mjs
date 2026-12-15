@@ -5,17 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/commit-guard.mjs';
-import { classifyFileModule, detectCommitModules, resolveCommitConfig } from '../src/commit-plan.mjs';
+import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
+import { classifyFileModule, detectCommitModules, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
 import { initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,
   getHookBypassReason,
   shouldBypassHook,
-} from '../src/hook-proto.mjs';
-import { evaluateHookResult } from '../src/hook.mjs';
-import { evaluatePreEditResult } from '../src/pre-edit.mjs';
-import { readRepoStats } from '../src/stats.mjs';
+} from '../src/hooks/hook-proto.mjs';
+import { evaluateHookResult } from '../src/hooks/hook.mjs';
+import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
+import { readRepoStats } from '../src/telemetry/stats.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PRE_EDIT_HOOK_PATH = path.join(ROOT_DIR, 'scripts', 'pre-edit-hook.mjs');
@@ -1037,6 +1037,18 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     const resolvedCfg = resolveCommitConfig(cfg.commit);
     assert.equal(classifyFileModule('test/platform-loader.test.ts', resolvedCfg, repo).scope, 'platform');
     assert.equal(classifyFileModule('test/user-data.test.ts', resolvedCfg, repo).scope, 'test');
+    const anchoredCfg = resolveCommitConfig({
+      mode: 'strict',
+      calibrated: true,
+      modules: {
+        engine: { paths: ['src/**'], risk: 'business' },
+        plugin: { paths: ['hooks/**', 'hooks.json'], risk: 'infra' },
+      },
+    });
+    assert.equal(classifyFileModule('src/hooks/hook.mjs', anchoredCfg).scope, 'engine');
+    assert.equal(classifyFileModule('hooks/hooks.json', anchoredCfg).scope, 'plugin');
+    assert.equal(classifyFileModule('hooks.json', anchoredCfg).scope, 'plugin');
+    assert.equal(classifyFileModule('src/hooks/hooks.json', anchoredCfg).scope, 'engine');
     const platformWithFixtureTest = evaluatePreCommitCommand(
       'git add src/platform/loader.ts test/platform-loader.test.ts && git commit -m "harden(platform): update loader" -m "Why: fix\nChanges: loader + test\nVerified: npm test"',
       repo

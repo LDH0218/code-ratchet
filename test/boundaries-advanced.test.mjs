@@ -6,7 +6,7 @@ import test from 'node:test';
 import {
   approveConfig, initConfig, parseRatchetConfig, runCheck, tightenConfig,
 } from '../src/core.mjs';
-import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-adv-'));

@@ -14,16 +14,16 @@ import {
   stripCommentsByLine,
 } from '../src/lexer.mjs';
 import { scanFunctions, scanPattern } from '../src/scanner.mjs';
-import { measureFunctionComplexity } from '../src/complexity.mjs';
-import { scanTestIntegrityInFile } from '../src/test-integrity.mjs';
+import { measureFunctionComplexity } from '../src/guards/complexity.mjs';
+import { scanTestIntegrityInFile } from '../src/guards/test-integrity.mjs';
 import { isInRoots, matchesPathPattern } from '../src/rules.mjs';
 import { reconcileBudgets } from '../src/reconcile.mjs';
 import { parseFileDirectives, parseRatchetConfig } from '../src/contracts.mjs';
-import { extractNamedExports, measureDeadExportsAndShims } from '../src/dead-exports.mjs';
-import { evaluatePreEditHardcoding, measureHardcoding } from '../src/hardcoding.mjs';
-import { measureSlopAndDuplicates, scanPlaceholdersInFile } from '../src/slop.mjs';
-import { measureSyncIo } from '../src/sync-io.mjs';
-import { measureFragmentation } from '../src/fragmentation.mjs';
+import { extractNamedExports, measureDeadExportsAndShims } from '../src/guards/dead-exports.mjs';
+import { evaluatePreEditHardcoding, measureHardcoding } from '../src/guards/hardcoding.mjs';
+import { measureSlopAndDuplicates, scanPlaceholdersInFile } from '../src/guards/slop.mjs';
+import { measureSyncIo } from '../src/guards/sync-io.mjs';
+import { measureFragmentation } from '../src/guards/fragmentation.mjs';
 import {
   CURRENT_ENGINE_GEN, maybeAutoEvolveRepo, relPath, runCheck, walkSourceFiles, isSizeExemptPath,
 } from '../src/core.mjs';

@@ -31,19 +31,20 @@ import {
   formatAllowResult,
   formatBlockResult,
   shouldBypassHook,
-} from '../src/hook.mjs';
+} from '../src/hooks/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
-import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/commit-guard.mjs';
-import { detectCommitModules } from '../src/commit-plan.mjs';
-import { analyzeDebt } from '../src/debt.mjs';
-import { buildCodexSkillMarkdown, buildSlashCommandMarkdown, installGitHook } from '../src/installer.mjs';
-import { formatDebtReport } from '../src/debt-format.mjs';
-import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
-import { buildFleetScorecard } from '../src/fleet-scorecard.mjs';
-import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
+import { detectCommitModules } from '../src/hooks/commit-plan.mjs';
+import { analyzeDebt } from '../src/telemetry/debt.mjs';
+import { buildCodexSkillMarkdown, buildSlashCommandMarkdown, installGitHook } from '../src/hooks/installer.mjs';
+import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
+import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
+import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
+import { buildFleetScorecard } from '../src/telemetry/fleet-scorecard.mjs';
+import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { scanFileLex, scanLinesLex, stripCodeByLine, stripCommentsByLine } from '../src/lexer.mjs';
-import { evaluateNoUndef, measureNoUndef } from '../src/no-undef.mjs';
-import { readKnownRepos, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
+import { evaluateNoUndef, measureNoUndef } from '../src/guards/no-undef.mjs';
+import { readKnownRepos, readRepoStats, recordRunStats, registerKnownRepo } from '../src/telemetry/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
 const PRE_EDIT_HOOK_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'pre-edit-hook.mjs');

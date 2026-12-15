@@ -10,10 +10,10 @@ import {
 } from '../src/core.mjs';
 import { analyzeArchitecture, formatArchitectureReport } from '../src/arch/index.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
-import { analyzeDebt } from '../src/debt.mjs';
-import { formatDebtReport } from '../src/debt-format.mjs';
-import { evaluateHookResult } from '../src/hook.mjs';
-import { evaluatePreEditResult } from '../src/pre-edit.mjs';
+import { analyzeDebt } from '../src/telemetry/debt.mjs';
+import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
+import { evaluateHookResult } from '../src/hooks/hook.mjs';
+import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'code-ratchet.mjs');

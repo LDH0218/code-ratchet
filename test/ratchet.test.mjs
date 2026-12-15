@@ -19,7 +19,7 @@ import {
 } from '../src/core.mjs';
 import { scanFunctions } from '../src/scanner.mjs';
 import { parseArgs } from '../bin/code-ratchet.mjs';
-import { detectHarness, evaluateHookResult } from '../src/hook.mjs';
+import { detectHarness, evaluateHookResult } from '../src/hooks/hook.mjs';
 import {
   GLOBAL_HARNESSES,
   detectInstalledHarnesses,
@@ -29,7 +29,7 @@ import {
   uninstallCopilotRepoHook,
   uninstallGitHook,
   uninstallHarness,
-} from '../src/installer.mjs';
+} from '../src/hooks/installer.mjs';
 
 async function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-test-'));
