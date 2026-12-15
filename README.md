@@ -67,7 +67,8 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 - **`/ratchet`** (`code-ratchet check --debt`) — Daily gate & active Hard Cutover debt clearer: blocks new regressions first, then presents an ROI-ordered **P0–P3** legacy + `[yellow-zone]` debt board (P2/P3 ranked by 30-day git churn `HOT`/`COLD`) so you clear `HOT` debt in verified batches, keep cohesive `COLD` files exempt, and auto-tighten `.ratchet.json`.
 - **`/ratchet approve`** — Human sign-off: blesses intentional `ratchet-*` directives and re-samples baselines.
 - **`/ratchet status [--debt]`** — Inspects repo health, P0–P3 ROI debt tiers (`--debt`), cross-repo fleet audit (`--all`), and local harness installation.
-- **`/ratchet review`** (`code-ratchet audit --brief`) — Generates a compact (`< 4 KB`) Architecture X-Ray packet (mutual folder coupling, sparse cross-drawer leaks, mixed-role dirs, Top 8 focal files) so your AI agent audits real design flaws and locks accepted fixes into `.ratchet.json`.
+- **`/ratchet review`** (`code-ratchet audit --brief`) — Generates a compact (`< 4 KB`) Architecture X-Ray packet (mutual folder coupling, sparse cross-drawer leaks, mixed-role dirs, Top 8 focal files) so your AI agent audits real design flaws and locks accepted fixes into `.ratchet.json`—or escalates to `/ratchet recast` when structural rot exceeds incremental patching ROI.
+- **`/ratchet recast`** (`code-ratchet recast`) — Read-only Kernel Recast Dossier + bundled 5-stage microkernel rebuild playbook (internalized inside `skills/ratchet/` with zero extra global skill overhead): separates true pathologies from stable hard-asset candidates, locks 5 top-level nails before coding, and enforces Day-1 guards + external read-only migration.
 
 > Repositories **without** `.ratchet.json` are skipped silently in **0.01 ms** in-proc (**< 6 ms** net above bare Node spawn)—zero interference with other projects.
 

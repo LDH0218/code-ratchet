@@ -67,7 +67,8 @@ codex plugin add ratchet@code-ratchet
 - **`/ratchet`**（`code-ratchet check --debt`）—— 日常门禁 + 主动 Hard Cutover 分级清债：先消新增红错，再输出按 ROI 排序的 **P0–P3** 老债/`[yellow-zone]` 榜单（P2/P3 附 30 天 Git 修改热度 `HOT`/`COLD`），优先重构 `HOT` 热点、豁免高内聚 `COLD` 模块，并自动锁紧 `.ratchet.json`。
 - **`/ratchet approve`** —— 人工盖章：你亲手加了 `ratchet-*` 豁免注释后，登记放行并重采基线。
 - **`/ratchet status [--debt]`** —— 查看仓库健康度、P0–P3 ROI 债务榜单（`--debt`）、跨仓巡检（`--all`）与本机各 Harness 挂载状态。
-- **`/ratchet review`**（`code-ratchet audit --brief`）—— 毫秒级生成 `< 4 KB` 架构 X 光包（双向目录耦合、跨抽屉漏边、混层目录、Top 8 必读热点文件），引导 AI 精准审出语义级架构病并把落锁规则写进 `.ratchet.json`。
+- **`/ratchet review`**（`code-ratchet audit --brief`）—— 毫秒级生成 `< 4 KB` 架构 X 光包（双向目录耦合、跨抽屉漏边、混层目录、Top 8 必读热点文件），引导 AI 精准审出语义级架构病并把落锁规则写进 `.ratchet.json`；若判定架构已烂到修补 ROI 为负，则停手提供「局部止血 vs `/ratchet recast` 重铸」二选一。
+- **`/ratchet recast`**（`code-ratchet recast`）—— 只读输出 Kernel Recast 病灶档案并加载内置五阶段微内核重铸剧本（沉淀在 `skills/ratchet/` 内部，零全局 Skill 污染）：拆分真病灶与稳态硬资产候选、先五钉拍板再冻结 Layer-0 契约、立 Day-1 守卫并走外部只读单向迁移。
 
 > **零打扰**：没有 `.ratchet.json` 的其他仓库纯引擎跳过仅 **0.01 ms**（相对裸 Node 启动净开销 **< 6 ms**），绝不擅自写入任何文件。
 

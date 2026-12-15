@@ -4,12 +4,12 @@ Zero-dependency architecture boundaries, topology audit & quality ratchet (`.rat
 
 ## Commands
 - Full verification (meta + SLA + unit tests): `npm test` (`npm run check:meta` · `npm run check:sla`)
-- Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief]`
+- Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief]` · `node bin/code-ratchet.mjs recast .`
 - Refresh local live-linked runtime & hooks: `node bin/code-ratchet.mjs install --all --link`
 
 ## Non-Obvious Gotchas
 - **Never add standalone `gemini` CLI**: `GLOBAL_HARNESSES` covers 9 targets (`antigravity` included); tests assert standalone `gemini` is absent.
-- **Single-source `/ratchet` templates**: Edit only `commands/ratchet.md` and `skills/ratchet/SKILL.md` (`src/hooks/installer.mjs` specializes them at install time).
+- **Single-source `/ratchet` templates**: Edit only `commands/ratchet.md`, `skills/ratchet/SKILL.md`, and `skills/ratchet/recast-playbook.md` (`src/hooks/installer.mjs` specializes them at install time; keep `skills/` to one `SKILL.md` so no extra global skill leaks).
 - **Visual self-check on `assets/logo.svg`**: Rasterize to PNG and inspect dark/light contrast after any SVG edit.
 - **Harnesses, dual `hooks.json`, & 4-manifest version sync**: Load `.agents/skills/harness-release-sync/SKILL.md`.
 
