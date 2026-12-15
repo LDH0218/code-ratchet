@@ -216,6 +216,7 @@ codex plugin add ratchet@code-ratchet
 
 ```bash
 code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
+code-ratchet audit [dir] [--verbose] [--json] [--out <file>]
 code-ratchet status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet commit-plan [dir] [--json]
 code-ratchet approve [dir] [--dry-run] [--json]

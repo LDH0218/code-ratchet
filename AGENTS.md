@@ -1,21 +1,19 @@
 # code-ratchet — Agent Context
 
-Zero-dependency architecture boundaries & quality ratchet (`.ratchet.json`) for JS/TS, Python, Go, Rust & C/C++ across AI coding agents.
+Zero-dependency architecture boundaries, topology audit & quality ratchet (`.ratchet.json`) for JS/TS, Python, Go, Rust & C/C++ across AI coding harnesses.
 
 ## Commands
-- Full verification (metadata + SLA benchmark + unit tests): `npm test`
-- Metadata / SLA gates individually: `npm run check:meta` · `npm run check:sla`
+- Full verification (meta + SLA + unit tests): `npm test` (`npm run check:meta` · `npm run check:sla`)
+- Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit .`
 - Refresh local live-linked runtime & hooks: `node bin/code-ratchet.mjs install --all --link`
-- Local CLI dogfooding: `node bin/code-ratchet.mjs check .` (pass `--out <file>` when inspecting large JSON reports)
 
 ## Non-Obvious Gotchas
-- **Never add a `gemini` CLI harness target**: `GLOBAL_HARNESSES` covers 9 global targets (including `antigravity`); `test/ratchet.test.mjs` explicitly asserts standalone `gemini` is absent.
-- **Dual `hooks.json` files are both required**: Root `hooks.json` is loaded by Antigravity native plugins (`plugin.json`, `cwd = pluginDir`), while `hooks/hooks.json` (`${CLAUDE_PLUGIN_ROOT}`) serves Claude Code and Codex plugins. Do not delete or merge them.
-- **4 manifests must share the exact version**: Bump `package.json`, `plugin.json`, `.claude-plugin/plugin.json`, and `.codex-plugin/plugin.json` together (`npm run check:meta` enforces this).
-- **Single-source prompt templates**: Edit `/ratchet` instructions only in `commands/ratchet.md` and `skills/ratchet/SKILL.md`; `src/installer.mjs` reads and specializes those files at install time.
-- **Visual asset self-check**: After editing `assets/logo.svg` (used as both marketplace logo and 24px `composerIcon`), rasterize to PNG and visually inspect stroke clarity and dark/light contrast via multimodal file read.
+- **Never add standalone `gemini` CLI**: `GLOBAL_HARNESSES` covers 9 targets (`antigravity` included); tests assert standalone `gemini` is absent.
+- **Single-source `/ratchet` templates**: Edit only `commands/ratchet.md` and `skills/ratchet/SKILL.md` (`src/installer.mjs` specializes them at install time).
+- **Visual self-check on `assets/logo.svg`**: Rasterize to PNG and inspect dark/light contrast after any SVG edit.
+- **Harnesses, dual `hooks.json`, & 4-manifest version sync**: Load `.agents/skills/harness-release-sync/SKILL.md`.
 
 ## Safety & Architectural Boundaries
-- **Zero npm dependencies**: Never add `dependencies` in `package.json`; the runtime is copied raw into `~/.code-ratchet/runtime/` and must run offline on Node `>=18` built-ins only.
-- **Hooks must fail-open with loop guards**: `src/hook.mjs` must return allow on malformed stdin or unexpected errors and enforce retry caps (`stop_hook_active`, `executionNum >= 2`, `loop_count >= 2`, OpenCode `retries >= 2`) so broken hooks never brick host sessions or cause infinite billing loops.
-- **Test home isolation**: Every `installHarness` / `uninstallHarness` test must pass a temporary `homeDir`—never touch real `~/.claude`, `~/.codex`, or `~/.gemini` configs.
+- **Zero npm dependencies**: Never add `dependencies`; runtime copies raw into `~/.code-ratchet/runtime/` (Node `>=18` built-ins only).
+- **Stop Hook stays sub-10ms & fail-open**: Never run whole-repo topology `audit` or `layout` checks inside `Stop Hook`; `src/hook.mjs` must fail-open with retry loop guards.
+- **Test home isolation**: Every `installHarness` / `uninstallHarness` test must pass a temp `homeDir`—never touch real `~/.claude`, `~/.codex`, or `~/.gemini`.
