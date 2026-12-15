@@ -1,6 +1,6 @@
 # code-ratchet — Agent Context
 
-Zero-dependency polyglot quality ratchet (`.ratchet.json`) and cross-harness completion-hook guardrails for AI coding agents.
+Zero-dependency architecture boundaries & quality ratchet (`.ratchet.json`) for JS/TS, Python, Go, Rust & C/C++ across AI coding agents.
 
 ## Commands
 - Full verification (metadata + SLA benchmark + unit tests): `npm test`

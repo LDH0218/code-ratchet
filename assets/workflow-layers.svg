@@ -18,7 +18,7 @@
 
   <!-- Header -->
   <text x="32" y="40" fill="#FAFAFA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="18" font-weight="700">Passive vs. Active Boundary &amp; Toolchain Division of Labor</text>
-  <text x="32" y="61" fill="#A1A1AA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12.5">What runs automatically on every AI turn vs. what stays human-led or CI-only</text>
+  <text x="32" y="61" fill="#A1A1AA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12.5">What runs automatically on every AI turn vs. what stays human-led or CI-only (JS/TS · Python · Go · Rust · C/C++)</text>
 
   <!-- Top Band Labels: PASSIVE (Automatic) vs ACTIVE (On-Demand / CI) -->
   <rect x="28" y="78" width="466" height="24" rx="6" fill="#064E3B" fill-opacity="0.45" stroke="#10B981" stroke-opacity="0.45"/>
@@ -42,9 +42,9 @@
     <text x="42" y="246">• Single-file lint rules</text>
     <text x="42" y="266">• Local unused vars</text>
   </g>
-  <g fill="#71717A" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">
-    <text x="42" y="294">Misses: legacy baselines,</text>
-    <text x="42" y="310">1-line shims, AI cheating</text>
+  <g fill="#71717A" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">
+    <text x="42" y="294">Misses: layer boundaries,</text>
+    <text x="42" y="310">cycles, legacy baselines</text>
   </g>
   <rect x="42" y="328" width="92" height="20" rx="5" fill="#1E293B"/>
   <text x="88" y="342" fill="#93C5FD" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">~50–100 ms</text>
@@ -54,22 +54,22 @@
 
   <!-- STAGE 2: code-ratchet PASSIVE Pre-Edit + Stop Hook (HERO) -->
   <rect x="238" y="114" width="256" height="248" rx="12" fill="url(#ratchetGlow)" stroke="#10B981" stroke-width="2"/>
-  <rect x="252" y="128" width="138" height="20" rx="5" fill="#064E3B"/>
-  <text x="321" y="142" fill="#6EE7B7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">2 · PRE-EDIT + STOP</text>
-  <rect x="396" y="128" width="84" height="20" rx="5" fill="#10B981"/>
-  <text x="438" y="142" fill="#052E16" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">~20ms engine</text>
+  <rect x="252" y="128" width="136" height="20" rx="5" fill="#064E3B"/>
+  <text x="320" y="142" fill="#6EE7B7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">2 · PRE-EDIT + STOP</text>
+  <rect x="394" y="128" width="86" height="20" rx="5" fill="#10B981"/>
+  <text x="437" y="142" fill="#052E16" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" text-anchor="middle">&lt;1ms / ~22ms</text>
 
   <text x="252" y="172" fill="#FAFAFA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="15" font-weight="700">code-ratchet (Passive)</text>
-  <text x="252" y="190" fill="#A7F3D0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">10+ Harnesses · Git pre-commit</text>
+  <text x="252" y="190" fill="#A7F3D0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">5 Languages · 10+ Harnesses · Git</text>
   <line x1="252" y1="204" x2="480" y2="204" stroke="#10B981" stroke-opacity="0.35"/>
 
   <g fill="#FAFAFA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">
-    <text x="252" y="222">✓ PreToolUse write &amp; stub gate</text>
-    <text x="252" y="240">✓ placeholder &amp; // ... existing</text>
-    <text x="252" y="258">✓ deadExports &amp; 1-line thinShim</text>
-    <text x="252" y="276">✓ duplicateCode (.git/ cache)</text>
-    <text x="252" y="294">✓ fragmentation (params / props)</text>
-    <text x="252" y="312">✓ anti-gaming + caps + tighten ↓</text>
+    <text x="252" y="222">✓ boundaries &amp; noCycles (&lt;1ms)</text>
+    <text x="252" y="240">✓ deadExports (Gen-21) &amp; thinShim</text>
+    <text x="252" y="258">✓ placeholder &amp; testIntegrity</text>
+    <text x="252" y="276">✓ hardcoding &amp; duplicateCode</text>
+    <text x="252" y="294">✓ fragmentation &amp; docSync</text>
+    <text x="252" y="312">✓ semantic anti-gaming + tighten ↓</text>
   </g>
   <rect x="252" y="326" width="228" height="24" rx="6" fill="#052E16" stroke="#10B981" stroke-opacity="0.5"/>
   <text x="366" y="342" fill="#6EE7B7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">↻ Auto-bounces regressions with FIX:</text>
@@ -86,12 +86,12 @@
   <line x1="532" y1="204" x2="706" y2="204" stroke="#27272A"/>
 
   <g fill="#E4E4E7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">
-    <text x="532" y="224">• /ratchet (opt-in auto-init;</text>
-    <text x="541" y="239" fill="#A1A1AA">never pollutes other repos)</text>
+    <text x="532" y="224">• /ratchet (slim lang init +</text>
+    <text x="541" y="239" fill="#A1A1AA">layered boundaries presets)</text>
     <text x="532" y="260">• --debt (P0–P3 ROI board +</text>
-    <text x="541" y="275" fill="#A1A1AA">30d git HOT/COLD ranking)</text>
-    <text x="532" y="296">• approve &amp; [yellow-zone]</text>
-    <text x="541" y="311" fill="#A1A1AA">bless ratchet-* &amp; 90% hints</text>
+    <text x="541" y="275" fill="#A1A1AA">P1 cycles &amp; HOT/COLD churn)</text>
+    <text x="532" y="296">• commit-plan &amp; approve</text>
+    <text x="541" y="311" fill="#A1A1AA">atomic commits &amp; sign-offs</text>
   </g>
   <rect x="532" y="332" width="114" height="20" rx="5" fill="#1E1B4B"/>
   <text x="589" y="346" fill="#C7D2FE" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">Explicit / opt-in</text>
@@ -120,5 +120,5 @@
   <text x="799" y="342" fill="#FDA4AF" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="600" text-anchor="middle">2 s – 30 s+</text>
 
   <!-- Bottom takeaway bar -->
-  <text x="32" y="408" fill="#A1A1AA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">Design rule: <tspan fill="#FAFAFA" font-weight="600">fast, high-determinism regression gates run passively</tspan>; <tspan fill="#C7D2FE" font-weight="600">repo init, human approvals, and multi-second full-graph audits stay active.</tspan></text>
+  <text x="32" y="408" fill="#A1A1AA" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">Design rule: <tspan fill="#FAFAFA" font-weight="600">fast, high-determinism boundaries &amp; regression gates run passively</tspan>; <tspan fill="#C7D2FE" font-weight="600">repo init, approvals &amp; deep CI audits stay active.</tspan></text>
 </svg>
