@@ -81,10 +81,11 @@ function checkProjectedPlaceholders(ctx) {
     return;
   }
 
-  const hits = scanPlaceholdersInFile(projectedContent, ext, newFns, newDirectives, newLex);
+  const isTest = isTestFilePath(rel);
+  const hits = scanPlaceholdersInFile(projectedContent, ext, newFns, newDirectives, newLex, isTest);
   if (hits.length === 0) return;
   const old = oldContent ? getOldCtx() : null;
-  const oldCount = old ? scanPlaceholdersInFile(oldContent, ext, old.fns, old.directives, old.lex).length : 0;
+  const oldCount = old ? scanPlaceholdersInFile(oldContent, ext, old.fns, old.directives, old.lex, isTest).length : 0;
   const allowed = Math.max(config.placeholder?.baseline?.[rel] ?? 0, oldCount);
   if (hits.length > allowed) {
     const preview = hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
@@ -248,7 +249,7 @@ export function checkAddedTextHygiene(target, addedLines, config, state) {
       !(config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex));
 
     if (inPlaceholderScope) {
-      const hits = scanPlaceholdersInFile(addedText, ext, scanFunctions(addedText, ext));
+      const hits = scanPlaceholdersInFile(addedText, ext, scanFunctions(addedText, ext), undefined, undefined, isTestFilePath(rel));
       if (hits.length > 0) {
         const preview = hits.slice(0, 3).map(h => `[${h.kind}] ${h.detail}`).join('; ');
         denyErrors.push(

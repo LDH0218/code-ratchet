@@ -419,6 +419,21 @@ test('Arch Contract 5: X-Ray signals (mutualFolders, sparseCrossLinks, mixedRole
     assert.equal(arch.graph.sparseCrossLinks.length, 0);
     assert.equal(arch.graph.mixedRoleDirs.length, 0);
   });
+
+  // 5C. Multiline importScripts() & bundler build scripts (entryPoints) must not false-flag orphans
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'ext-and-bundler', type: 'module' }),
+      'service-worker.js': 'importScripts(\n  "worker-a.js",\n  "worker-b.js"\n);\n',
+      'worker-a.js': 'globalThis.A = 1;\n',
+      'worker-b.js': 'globalThis.B = 2;\n',
+      'plugins/demo/scripts/build.mjs': 'export const opts = { entryPoints: [join(srcDir, "app-client.mjs")] };\n',
+      'plugins/demo/src/app-client.mjs': 'console.log("bundle");\n',
+      'plugins/demo/src/truly-dead.mjs': 'export const dead = 1;\n',
+    });
+    const arch = analyzeArchitecture(repo);
+    assert.deepEqual(arch.graph.orphans, ['plugins/demo/src/truly-dead.mjs']);
+  });
 });
 
 test('Arch Contract 6: JS/TS monorepo workspace resolution (@scope/pkg + subpaths) and barrel/dirname mixedRoleDirs accuracy', () => {

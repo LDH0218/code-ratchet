@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
 import { findMatchingDelim, scanFileLex, scanLinesLex } from '../lexer.mjs';
-import { JS_TS_EXTS, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from '../rules.mjs';
+import { JS_TS_EXTS, isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from '../rules.mjs';
 import { resolveGitDir } from '../repo-walk.mjs';
 
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
@@ -17,11 +17,17 @@ const MAX_CACHE_ENTRIES = 10000;
 const RUST_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
 const PLACEHOLDER_THROW_RE =
   /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bstub\b|\bfixme\b)/i;
+const PLACEHOLDER_THROW_TEST_RE =
+  /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bfixme\b)/i;
 const RUST_TODO_RE = /\b(?:todo|unimplemented)!\s*\(/;
 const GO_TODO_PANIC_RE =
   /\bpanic\s*\(\s*["'`][^"'`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bstub\b)/i;
+const GO_TODO_PANIC_TEST_RE =
+  /\bpanic\s*\(\s*["'`][^"'`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b)/i;
 const PY_TODO_RAISE_RE =
   /\braise\s+NotImplementedError\s*\(\s*['"][^'"]*(?:\btodo\b|\bplaceholder\b|\bstub\b|\bfixme\b)/i;
+const PY_TODO_RAISE_TEST_RE =
+  /\braise\s+NotImplementedError\s*\(\s*['"][^'"]*(?:\btodo\b|\bplaceholder\b|\bfixme\b)/i;
 const LAZY_COMMENT_RE = new RegExp(
   '(?:\\.\\.\\.\\s*(?:existing|rest\\s+of|remaining|unchanged|omitted|same\\s+as|implement\\s+here|' +
     'insert\\s+[\\w\\s]+here)|(?:existing\\s+code|rest\\s+of\\s+(?:the\\s+)?(?:file|code|implementation)|' +
@@ -123,11 +129,18 @@ function extractBraceFunctionBody(bodyLines, ext) {
   return closeBrace === -1 ? null : joined.slice(openBrace + 1, closeBrace);
 }
 
-function detectCodePlaceholderOnLine(raw, code, ext) {
+function detectCodePlaceholderOnLine(raw, code, ext, isTestFile = false) {
   if (ext === '.rs') return RUST_TODO_RE.test(code) ? 'rust-todo-macro' : null;
-  if (ext === '.go') return GO_TODO_PANIC_RE.test(raw) && /\bpanic\s*\(/.test(code) ? 'go-todo-panic' : null;
-  if (ext === '.py') return PY_TODO_RAISE_RE.test(raw) && /\braise\b/.test(code) ? 'py-todo-raise' : null;
-  if (JS_TS_EXT_SET.has(ext) && PLACEHOLDER_THROW_RE.test(raw) && /\bthrow\b/.test(code)) {
+  if (ext === '.go') {
+    const re = isTestFile ? GO_TODO_PANIC_TEST_RE : GO_TODO_PANIC_RE;
+    return re.test(raw) && /\bpanic\s*\(/.test(code) ? 'go-todo-panic' : null;
+  }
+  if (ext === '.py') {
+    const re = isTestFile ? PY_TODO_RAISE_TEST_RE : PY_TODO_RAISE_RE;
+    return re.test(raw) && /\braise\b/.test(code) ? 'py-todo-raise' : null;
+  }
+  const jsRe = isTestFile ? PLACEHOLDER_THROW_TEST_RE : PLACEHOLDER_THROW_RE;
+  if (JS_TS_EXT_SET.has(ext) && jsRe.test(raw) && /\bthrow\b/.test(code)) {
     return 'js-todo-throw';
   }
   return null;
@@ -144,7 +157,7 @@ function isEmptyExportedStub(codeLines, fn, ext, directives) {
   return inner !== null && inner.trim() === '';
 }
 
-export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives, precomputedLex) {
+export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives, precomputedLex, isTestFile = false) {
   const directives = precomputedDirectives ?? parseFileDirectives(content, ext);
   if (directives.ignoreFile) return [];
   const rawLines = content.split('\n');
@@ -163,7 +176,7 @@ export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives,
       hits.push({ line: lineNum, kind: 'lazy-omission-comment', detail: comment.trim().slice(0, 72) });
       continue;
     }
-    const kind = detectCodePlaceholderOnLine(raw, lex.codeLines[i] ?? '', ext);
+    const kind = detectCodePlaceholderOnLine(raw, lex.codeLines[i] ?? '', ext, isTestFile);
     if (kind) hits.push({ line: lineNum, kind, detail: raw.trim().slice(0, 72) });
   }
 
@@ -505,7 +518,7 @@ export function measureSlopAndDuplicates(root, config, options) {
       const ext = path.extname(rel);
       const entry = getOrBuildFullEntry(file, rel, ext, cache, scanFunctions);
       if (!entry) continue;
-      const hits = scanPlaceholdersInFile(entry.content, ext, entry.fns, entry.directives, entry.lex);
+      const hits = scanPlaceholdersInFile(entry.content, ext, entry.fns, entry.directives, entry.lex, isTestFilePath(rel));
       if (hits.length > 0) {
         currentPlaceholders[rel] = hits.length;
         placeholderDetails[rel] = hits;

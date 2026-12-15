@@ -33,7 +33,8 @@ const NEXT_PAGES_RE = /(?:^|\/)pages\/.+$/i;
 const CONFIG_OR_DECL_RE = /(?:\.d\.[cm]?ts$|\.config\.[mc]?[jt]sx?$|rc\.[mc]?js$)/i;
 const MOCK_OR_FIXTURE_RE = /(?:^|\/)(?:mock[-_]|.*[-_]mock\.[^/]+$|fixtures?\/)/i;
 const HTML_SCRIPT_SRC_RE = /<script\b[^>]*\bsrc\s*=\s*['"]([^'"?#]+)['"]/gi;
-const IMPORT_SCRIPTS_RE = /\bimportScripts\s*\(([^)\n]{1,240})\)/g;
+const IMPORT_SCRIPTS_RE = /\bimportScripts\s*\(([^)]{1,1200})\)/g;
+const BUILD_ENTRY_FILE_RE = /['"]([^'"\n]+\.(?:[mc]?[jt]sx?|vue|svelte))['"]/g;
 
 function readTextSafe(absPath) {
   try {
@@ -130,6 +131,22 @@ function collectImportScriptTargets(rel, lines, importedAny) {
     for (const s of m[1].matchAll(/['"]([^'"\n]+)['"]/g)) {
       const joined = path.posix.normalize(fromDir === '.' ? s[1] : path.posix.join(fromDir, s[1])).replace(/^\.\//, '');
       if (joined && !joined.startsWith('..')) importedAny.add(joined);
+    }
+  }
+}
+
+function collectBuildEntryTargets(rel, lines, allRelSet, importedAny) {
+  const fromDir = path.posix.dirname(rel);
+  const parentDir = path.posix.dirname(fromDir);
+  const baseDirs = [...new Set([fromDir, parentDir, parentDir === '.' ? 'src' : `${parentDir}/src`])];
+  const joinedText = lines.join('\n');
+  BUILD_ENTRY_FILE_RE.lastIndex = 0;
+  for (const m of joinedText.matchAll(BUILD_ENTRY_FILE_RE)) {
+    const raw = m[1].replace(/\\/g, '/').replace(/^\.\//, '');
+    if (allRelSet.has(raw)) { importedAny.add(raw); continue; }
+    for (const dir of baseDirs) {
+      const cand = path.posix.normalize(dir === '.' ? raw : path.posix.join(dir, raw)).replace(/^\.\//, '');
+      if (cand && !cand.startsWith('..') && allRelSet.has(cand)) importedAny.add(cand);
     }
   }
 }
@@ -295,6 +312,7 @@ export function analyzeGraphHealth(root, options = {}) {
   const aliases = config?.boundaries?.aliases ?? {};
   const scanRoots = Array.isArray(config?.roots) && config.roots.length > 0 ? [...new Set(['.', ...config.roots])] : ['.'];
   const allFiles = walkSourceFiles(root, scanRoots, IMPORT_EXTS, ignore);
+  const allRelSet = new Set(allFiles.map(f => relPath(root, f)));
   const resolver = createProjectResolver(root, { aliases });
 
   const prodFiles = [];
@@ -316,6 +334,9 @@ export function analyzeGraphHealth(root, options = {}) {
     const lex = cached?.lex ?? scanFileLex(content, ext);
     const edges = extractFileImports(content, rel, ext, resolver, lex);
     if (content.includes('importScripts')) collectImportScriptTargets(rel, lex.codeWithStringsLines, importedAny);
+    if ((ENTRY_DIR_RE.test(rel) || CONFIG_OR_DECL_RE.test(rel)) && /\b(?:entryPoints?|input)\b/.test(content)) {
+      collectBuildEntryTargets(rel, lex.codeWithStringsLines, allRelSet, importedAny);
+    }
 
     const uniqueTargets = new Set();
     const internalTargets = new Set();

@@ -506,4 +506,30 @@ test('Contract 39: Lightweight Import-Graph JS/TS deadExports (#6-Lite)', () => 
       'TS companion types & monorepo contracts/workspace entries'
     );
   });
+
+  // 6. Test-double fail-loud stubs in *.test.ts must not false-trigger placeholder (while TODO/prod stubs still block)
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'src/prod.ts': 'export function bad() { throw new Error("stub impl"); }\n',
+      'src/service.test.ts': [
+        'function unusedStubMethod() { throw new Error("Unused method in telemetry stub"); }',
+        'function lazyTest() { throw new Error("TODO: finish assertion"); }',
+        'void unusedStubMethod; void lazyTest;',
+      ].join('\n'),
+    });
+    writeConfig(repo, makeConfig({
+      engineGen: 22,
+      roots: ['src'],
+      extensions: ['.ts'],
+      placeholder: { enabled: true, exclude: [], baseline: {} },
+    }));
+    const res = runCheck(repo);
+    assert.equal(res.ok, false);
+    assertErrors(
+      res.errors,
+      [/\[placeholder\] src\/prod\.ts: 1 > baseline 0 \(L1 /, /\[placeholder\] src\/service\.test\.ts: 1 > baseline 0 \(L2 /],
+      [/unusedStubMethod|telemetry stub/],
+      'test-double stub vs real TODO placeholder'
+    );
+  });
 });
