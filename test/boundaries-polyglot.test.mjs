@@ -645,8 +645,8 @@ test('Contract 36: Polyglot deadExports & thinShim Conservative Matrix', () => {
 });
 
 test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-Tamper, Gen 23 & re: raw)', async () => {
-  // 1. Pure SCC primitive (findTarjanSccs + summarizeTarjanSccs)
-  const { findTarjanSccs, summarizeTarjanSccs } = await import('../src/arch/scc.mjs');
+  // 1. Pure SCC primitive (public summarizeTarjanSccs boundary)
+  const { summarizeTarjanSccs } = await import('../src/arch/scc.mjs');
   const adj = new Map([
     ['b/x.ts', ['b/y.ts', 'b/x.ts']],
     ['b/y.ts', ['b/x.ts']],
@@ -655,14 +655,14 @@ test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-
     ['a/3.ts', ['a/1.ts']],
     ['solo.ts', ['a/1.ts']],
   ]);
-  assert.deepEqual(findTarjanSccs(adj), [
-    ['a/1.ts', 'a/2.ts', 'a/3.ts'],
-    ['b/x.ts', 'b/y.ts'],
-  ]);
   const summaries = summarizeTarjanSccs(adj, {
     folderForNode: n => (n.includes('/') ? n.split('/')[0] : '.'),
     maxHubs: 2,
   });
+  assert.deepEqual(summaries.map(s => s.nodes), [
+    ['a/1.ts', 'a/2.ts', 'a/3.ts'],
+    ['b/x.ts', 'b/y.ts'],
+  ]);
   assert.equal(summaries.length, 2);
   assert.equal(summaries[0].size, 3);
   assert.equal(summaries[0].internalEdges, 5);

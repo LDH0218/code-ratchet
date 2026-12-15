@@ -15,7 +15,7 @@ function popTarjanComponent(sccStack, onStack, root) {
   return comp;
 }
 
-export function findTarjanSccs(adj) {
+function findTarjanSccs(adj) {
   const nodes = [...adj.keys()].sort();
   let nextIndex = 0;
   const indices = new Map();
