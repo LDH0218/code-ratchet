@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
+import { isIgnoredRelPath } from './repo-walk.mjs';
 import { matchesPathPattern } from './rules.mjs';
 
 export const DEFAULT_MAX_AGENT_DOC_LINES = 150;
 const MAX_DOC_FILE_BYTES = 512 * 1024;
-const DOC_WALK_SKIP_DIRS = new Set([
-  '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', '.next', '.nuxt', 'coverage',
-  '.venv', 'venv', 'vendor', '.turbo', '.cache', 'tmp',
+const BUILD_OUTPUT_DIRS = new Set([
+  '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', 'obj',
+  '.next', '.nuxt', '.svelte-kit', '.turbo', '.cache', 'coverage', 'tmp',
+  '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
+  'vendor', '.build', '.gradle', '.mvn', 'cmake-build-debug', 'cmake-build-release', 'Pods',
 ]);
 const ROOT_DOC_RE = /^(?:README(?:\.[A-Za-z0-9_-]+)?|AGENTS|CLAUDE|GEMINI|CONTRIBUTING|ARCHITECTURE|HANDOFF)\.md$/i;
 const AGENT_DOC_RE = /^(?:AGENTS|CLAUDE|GEMINI)\.md$/i;
@@ -78,13 +81,84 @@ function listTopDirs(root) {
   try {
     for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
-      if (ent.name === '.git' || ent.name === 'node_modules') continue;
+      if (BUILD_OUTPUT_DIRS.has(ent.name)) continue;
       dirs.add(ent.name);
     }
   } catch {
     /* ignore */
   }
   return dirs;
+}
+
+function isBuildArtifactPath(rel) {
+  return rel.split('/').some(seg => BUILD_OUTPUT_DIRS.has(seg));
+}
+
+function globToRegexSource(glob) {
+  let out = '';
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === '*') {
+      if (glob.startsWith('**/', i)) {
+        out += '(?:.*/)?';
+        i += 2;
+      } else if (glob[i + 1] === '*') {
+        out += '.*';
+        i++;
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function compileGitignoreRule(rawLine) {
+  const trimmed = rawLine.replace(/\r$/, '').replace(/(?<!\\)\s+$/, '');
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  let pat = trimmed;
+  let negated = false;
+  if (pat.startsWith('!')) {
+    negated = true;
+    pat = pat.slice(1);
+  } else if (pat.startsWith('\\#') || pat.startsWith('\\!')) {
+    pat = pat.slice(1);
+  }
+  if (!pat) return null;
+  const anchored = pat.startsWith('/') || pat.replace(/\/+$/, '').includes('/');
+  pat = pat.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!pat) return null;
+  const body = globToRegexSource(pat);
+  const re = new RegExp(anchored ? `^${body}(?:/.*)?$` : `(?:^|/)${body}(?:/.*)?$`);
+  return { negated, re };
+}
+
+function loadGitignoreMatcher(root) {
+  const content = readDocTextSafe(path.join(root, '.gitignore'));
+  if (content === null) return null;
+  const rules = [];
+  for (const line of content.split('\n')) {
+    const rule = compileGitignoreRule(line);
+    if (rule) rules.push(rule);
+  }
+  if (rules.length === 0) return null;
+  return rel => {
+    let ignored = false;
+    for (const rule of rules) {
+      if (rule.negated) {
+        if (ignored && rule.re.test(rel)) ignored = false;
+      } else if (!ignored && rule.re.test(rel)) {
+        ignored = true;
+      }
+    }
+    return ignored;
+  };
 }
 
 function readPackageScripts(root) {
@@ -109,7 +183,7 @@ function walkMarkdownDir(absDir, root, out, ignorePatterns = []) {
     const full = path.join(absDir, ent.name);
     const rel = toPosix(path.relative(root, full));
     if (ent.isDirectory()) {
-      if (DOC_WALK_SKIP_DIRS.has(ent.name)) continue;
+      if (BUILD_OUTPUT_DIRS.has(ent.name)) continue;
       if (ignorePatterns.some(pat => matchesPathPattern(rel, pat))) continue;
       walkMarkdownDir(full, root, out, ignorePatterns);
     } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {
@@ -164,28 +238,42 @@ function collectTargetDocFiles(root, config, docCfg) {
   return [...found].filter(rel => !isExcludedDoc(rel, config, docCfg)).sort();
 }
 
-function normalizeCandidateRepoPath(root, docRel, rawTarget, topDirs, requireExplicitPrefix) {
+const NON_REPO_PREFIX_RE = /^(?:[#~/%\-]|[A-Za-z]:[\\/]|[a-z][a-z0-9+.-]*:\/\/|(?:mailto|tel|data|javascript):)/i;
+
+function isIgnoredDocTarget(rel, pathCtx) {
+  if (isBuildArtifactPath(rel)) return true;
+  if (pathCtx.ignorePaths.length > 0 && isIgnoredRelPath(rel, pathCtx.ignorePaths)) return true;
+  return Boolean(pathCtx.isGitignored && pathCtx.isGitignored(rel));
+}
+
+function cleanRawDocTarget(rawTarget, requireExplicitPrefix) {
   let target = String(rawTarget ?? '').trim();
-  if (!target) return null;
-  if (requireExplicitPrefix && INLINE_MD_LINK_RE.test(target)) return null;
+  if (!target || (requireExplicitPrefix && INLINE_MD_LINK_RE.test(target))) return null;
   if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1).trim();
   target = target.split(/\s+/)[0].replace(/^["']|["']$/g, '');
   target = target.split('#')[0].split('?')[0].replace(/:\d+(?:-\d+)?$/, '');
-  if (!target || target.startsWith('#') || target.startsWith('~') || target.startsWith('/') || target.startsWith('-')) {
-    return null;
-  }
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(target) || /^(?:mailto|tel|data|javascript):/i.test(target)) return null;
-  if (/[*?<>"{}$|;`]/.test(target) || target.includes('...')) return null;
-  if (PLACEHOLDER_PATH_RE.test(target)) return null;
+  if (!target || NON_REPO_PREFIX_RE.test(target)) return null;
+  if (/[*?<>"{}$|;`]/.test(target) || target.includes('...') || PLACEHOLDER_PATH_RE.test(target)) return null;
   if (target.includes('%')) {
     try { target = decodeURIComponent(target); } catch { /* keep raw */ }
   }
+  return target;
+}
+
+function checkMissingRepoTarget(candidateRel, pathCtx) {
+  if (isIgnoredDocTarget(candidateRel, pathCtx)) return null;
+  return fs.existsSync(path.join(pathCtx.root, candidateRel)) ? null : candidateRel;
+}
+
+function normalizeCandidateRepoPath(pathCtx, docRel, rawTarget, requireExplicitPrefix) {
+  const target = cleanRawDocTarget(rawTarget, requireExplicitPrefix);
+  if (!target) return null;
 
   const isRelDot = target.startsWith('./') || target.startsWith('../');
   const firstSeg = target.split('/')[0];
   if (requireExplicitPrefix) {
     if (!target.includes('/') || VERSION_SEG_RE.test(target)) return null;
-    if (!isRelDot && !topDirs.has(firstSeg)) return null;
+    if (!isRelDot && !pathCtx.topDirs.has(firstSeg)) return null;
     if (!PATH_EXT_RE.test(target) && !target.endsWith('/')) return null;
   }
 
@@ -193,16 +281,15 @@ function normalizeCandidateRepoPath(root, docRel, rawTarget, topDirs, requireExp
   const resolved = path.posix.normalize(docDir === '.' ? target : path.posix.join(docDir, target)).replace(/\/+$/, '');
   if (!resolved || resolved === '.' || resolved.startsWith('..')) return null;
   if (requireExplicitPrefix && !isRelDot) {
-    // Backticked `src/foo.ts` in any nested doc refers to repo root when root/<firstSeg> exists
     const rootRel = path.posix.normalize(target).replace(/\/+$/, '');
-    if (rootRel && !rootRel.startsWith('..') && topDirs.has(rootRel.split('/')[0])) {
-      return fs.existsSync(path.join(root, rootRel)) ? null : rootRel;
+    if (rootRel && !rootRel.startsWith('..') && pathCtx.topDirs.has(rootRel.split('/')[0])) {
+      return checkMissingRepoTarget(rootRel, pathCtx);
     }
   }
-  return fs.existsSync(path.join(root, resolved)) ? null : resolved;
+  return checkMissingRepoTarget(resolved, pathCtx);
 }
 
-function scanLinePaths(root, docRel, line, lineNum, topDirs, pathHits) {
+function scanLinePaths(pathCtx, docRel, line, lineNum, pathHits) {
   const inlineCodeSpans = [];
   const proseWithoutCode = line.replace(INLINE_CODE_RE, (full, _ticks, inner) => {
     inlineCodeSpans.push(inner);
@@ -211,14 +298,14 @@ function scanLinePaths(root, docRel, line, lineNum, topDirs, pathHits) {
   const seenOnLine = new Set();
   MD_LINK_RE.lastIndex = 0;
   for (const m of proseWithoutCode.matchAll(MD_LINK_RE)) {
-    const missing = normalizeCandidateRepoPath(root, docRel, m[1], topDirs, false);
+    const missing = normalizeCandidateRepoPath(pathCtx, docRel, m[1], false);
     if (missing && !seenOnLine.has(missing)) {
       seenOnLine.add(missing);
       pathHits.push({ line: lineNum, target: missing, detail: missing });
     }
   }
   for (const inner of inlineCodeSpans) {
-    const missing = normalizeCandidateRepoPath(root, docRel, inner, topDirs, true);
+    const missing = normalizeCandidateRepoPath(pathCtx, docRel, inner, true);
     if (missing && !seenOnLine.has(missing)) {
       seenOnLine.add(missing);
       pathHits.push({ line: lineNum, target: missing, detail: missing });
@@ -268,7 +355,7 @@ function scanLineScripts(line, lineNum, pkgScripts, fenceInSubdir, scriptHits) {
   }
 }
 
-function scanDocContent(root, docRel, content, docCfg, pkgScripts, topDirs) {
+function scanDocContent(pathCtx, docRel, content, docCfg, pkgScripts) {
   const directives = parseFileDirectives(content, '.md');
   if (directives.ignoreFile) return { pathHits: [], scriptHits: [], lines: 0 };
   const lines = content.split('\n');
@@ -299,7 +386,7 @@ function scanDocContent(root, docRel, content, docCfg, pkgScripts, topDirs) {
       continue;
     }
     if (!fence && docCfg.checkPaths) {
-      scanLinePaths(root, docRel, line, lineNum, topDirs, pathHits);
+      scanLinePaths(pathCtx, docRel, line, lineNum, pathHits);
     }
     if (docCfg.checkScripts && pkgScripts && (!fence || SHELL_FENCE_LANGS.has(fence.lang))) {
       scanLineScripts(line, lineNum, pkgScripts, fence ? fenceInSubdir : false, scriptHits);
@@ -335,7 +422,12 @@ export function measureDocSync(root, config, opts = {}) {
   const docFiles = opts.isCommitGate ? selectCommitGateDocFiles(root, allDocFiles, opts.filterRelSet) : allDocFiles;
   if (docFiles.length === 0) return empty;
 
-  const topDirs = listTopDirs(root);
+  const pathCtx = {
+    root,
+    topDirs: listTopDirs(root),
+    ignorePaths: config.ignore ?? [],
+    isGitignored: loadGitignoreMatcher(root),
+  };
   const pkgScripts = docCfg.checkScripts ? readPackageScripts(root) : null;
   const readFn = opts.readFileSafe ?? readDocTextSafe;
 
@@ -348,7 +440,7 @@ export function measureDocSync(root, config, opts = {}) {
     }
     const content = readFn(abs);
     if (content === null) continue;
-    const scanned = scanDocContent(root, rel, content, docCfg, pkgScripts, topDirs);
+    const scanned = scanDocContent(pathCtx, rel, content, docCfg, pkgScripts);
     if (scanned.pathHits.length > 0) {
       empty.currentDocPaths[rel] = scanned.pathHits.length;
       empty.docPathDetails[rel] = scanned.pathHits;

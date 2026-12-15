@@ -349,3 +349,50 @@ test('latency peaks, 7d internal-error auto-heal, Fleet isolation, and unconfigu
     assert.equal(readGlobalInternalErrors({ homeDir: emptyHome }).length, 0);
   });
 });
+
+test('Cut #3: initial approve baseline onboarding tracks onboardingApprovals without lowering Fleet scorecard precisionPct', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'repo');
+    const cli = path.join(ROOT, 'bin', 'code-ratchet.mjs');
+    const env = { ...process.env, CODE_RATCHET_HOME: fakeHome };
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), "import { b } from './b';\nexport const a = b + 1;\n");
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), "import { a } from './a';\nexport const b = a + 1;\n");
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 21, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} }, functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      boundaries: { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    // 1. First-time onboarding approve (null -> baseline) must record onboardingApprovals, NOT precision-lowering overrides
+    execFileSync(process.execPath, [cli, 'approve', repo], { env, stdio: 'pipe' });
+    const afterOnboard = readRepoStats(repo);
+    assert.ok(afterOnboard.onboardingApprovals >= 1, `expected onboardingApprovals >= 1, got ${JSON.stringify(afterOnboard)}`);
+    assert.equal(afterOnboard.approvals, 0);
+    assert.ok(afterOnboard.recent.some(e => e.kind === 'onboarded'));
+
+    recordRunStats(repo, { source: 'hook', blocked: true, errors: ['[boundaries:cycle] src/x.ts -> src/y.ts -> src/x.ts'], homeDir: fakeHome });
+    const fleetOnboarded = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
+    const bRule1 = fleetOnboarded.scorecard.rulesById.boundaries;
+    assert.equal(bRule1.caught, 1);
+    assert.equal(bRule1.approvals, 0);
+    assert.ok(bRule1.onboarded >= 1);
+    assert.equal(bRule1.precisionPct, 100);
+
+    // 2. Subsequent relaxation override (new cycle approved after baseline/catch) MUST count as override & lower precisionPct
+    fs.writeFileSync(path.join(repo, 'src', 'c.ts'), "import { d } from './d';\nexport const c = d + 1;\n");
+    fs.writeFileSync(path.join(repo, 'src', 'd.ts'), "import { c } from './c';\nexport const d = c + 1;\n");
+    execFileSync(process.execPath, [cli, 'approve', repo], { env, stdio: 'pipe' });
+    const afterOverride = readRepoStats(repo);
+    assert.equal(afterOverride.approvals, 1);
+    const fleetOverridden = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
+    const bRule2 = fleetOverridden.scorecard.rulesById.boundaries;
+    assert.equal(bRule2.approvals, 1);
+    assert.equal(bRule2.precisionPct, 50);
+  });
+});

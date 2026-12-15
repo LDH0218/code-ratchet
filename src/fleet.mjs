@@ -461,6 +461,8 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     maxPreEditMs: stats.maxPreEditMs ?? 0,
     approvals: stats.approvals ?? 0,
     approvalsByRule: stats.approvalsByRule ?? {},
+    onboardingApprovals: stats.onboardingApprovals ?? 0,
+    onboardingByRule: stats.onboardingByRule ?? {},
     tightenedByRule: stats.tightenedByRule ?? {},
     baselineInitial: stats.baselineInitial ?? {},
     autoTightens: stats.autoTightens ?? 0,

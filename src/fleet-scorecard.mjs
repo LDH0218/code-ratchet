@@ -24,6 +24,20 @@ const SCORECARD_RULE_GROUPS = [
   },
 ];
 
+const KIND_TO_SCORECARD_GROUP = {
+  syncIo: 'sync-io',
+  noUndef: 'no-undef',
+  hardcoding: 'hardcoding',
+  hardcodingSpread: 'hardcoding',
+  deadExports: 'dead-exports',
+  testIntegrity: 'test-integrity',
+  docSyncPaths: 'doc-sync',
+  docSyncScripts: 'doc-sync',
+  docSyncHandoff: 'doc-sync',
+  boundaries: 'boundaries',
+  boundariesCycle: 'boundaries',
+};
+
 function sumObjectCounts(obj) {
   let total = 0;
   for (const val of Object.values(obj ?? {})) {
@@ -69,9 +83,51 @@ function sumGroupCaught(byRule, group) {
   return total;
 }
 
+function isOnboardingApproveChange(c, prevCfg, prevCounts, prevStats) {
+  if (c.from != null && !(c.kind === 'pattern' && c.from === 0)) return false;
+  const byRule = prevStats?.byRule ?? {};
+  if (c.kind === 'boundariesCycle') {
+    return (prevCfg?.boundaries?.baseline?.cycles?.length ?? 0) === 0 && !(byRule['boundaries:cycle'] > 0);
+  }
+  if (c.kind === 'boundaries') {
+    const ruleId = String(c.key ?? '').split('::')[0];
+    return (prevCfg?.boundaries?.baseline?.edges?.[ruleId]?.length ?? 0) === 0 &&
+      !(byRule[`boundaries:${ruleId}`] > 0) && !(byRule[`pre-edit:boundaries:${ruleId}`] > 0);
+  }
+  if (c.kind === 'pattern') {
+    const prevPat = (prevCfg?.patterns ?? []).find(p => p?.id === c.ruleId);
+    return Object.keys(prevPat?.budget ?? {}).length === 0 &&
+      !(byRule[c.ruleId] > 0) && !(byRule[`pre-edit:${c.ruleId}`] > 0);
+  }
+  const groupId = KIND_TO_SCORECARD_GROUP[c.kind];
+  if (!groupId) return false;
+  const group = SCORECARD_RULE_GROUPS.find(g => g.id === groupId);
+  return (prevCounts[groupId] ?? 0) === 0 &&
+    !(groupId in (prevStats?.baselineInitial ?? {})) &&
+    (!group || sumGroupCaught(byRule, group) === 0);
+}
+
+/**
+ * Partition `approveConfig` changes into initial baseline onboarding freezes, true relaxation overrides, and tightenings.
+ */
+export function classifyApproveChanges(changes, prevCfg, prevStats) {
+  const prevCounts = extractBaselineCountsFromConfig(prevCfg);
+  const onboardingChanges = [];
+  const overrideChanges = [];
+  const tightenedChanges = [];
+  for (const c of changes ?? []) {
+    const isRaise = c.to === 'baseline' || (typeof c.to === 'number' && (c.from == null || c.to > c.from));
+    if (!isRaise) { tightenedChanges.push(c); continue; }
+    if (isOnboardingApproveChange(c, prevCfg, prevCounts, prevStats)) onboardingChanges.push(c);
+    else overrideChanges.push(c);
+  }
+  return { onboardingChanges, overrideChanges, tightenedChanges };
+}
+
 function aggregateRuleMetrics(repos, group) {
   let caught = 0;
   let approvals = 0;
+  let onboarded = 0;
   let current = 0;
   let initial = 0;
   let tightened = 0;
@@ -84,6 +140,7 @@ function aggregateRuleMetrics(repos, group) {
       caught += sumGroupCaught(s.byRule, group);
       for (const k of keys) {
         approvals += s.approvalsByRule?.[k] ?? 0;
+        onboarded += s.onboardingByRule?.[k] ?? 0;
         repoTightened += s.tightenedByRule?.[k] ?? 0;
       }
       tightened += repoTightened;
@@ -106,6 +163,7 @@ function aggregateRuleMetrics(repos, group) {
     label: group.label,
     caught,
     approvals,
+    onboarded,
     overrideRate,
     precisionPct,
     baseline: { initial, current, reduced, tightened, burnPct },
@@ -174,13 +232,14 @@ export function formatFleetScorecardLines(scorecard) {
       `SeamChecks=${t.seamChecks} (48h=${t.seamChecks48h}) · Coverage=${oxNote}`,
   ];
   for (const r of scorecard.rules) {
-    if (r.caught === 0 && r.approvals === 0 && r.baseline.initial === 0 && r.baseline.current === 0) continue;
+    if (r.caught === 0 && r.approvals === 0 && !(r.onboarded > 0) && r.baseline.initial === 0 && r.baseline.current === 0) continue;
     const prec = r.precisionPct !== null ? `${r.precisionPct}% prec` : 'n/a prec';
     const ovr = r.overrideRate !== null ? ` (${r.approvals}/${r.caught + r.approvals} override)` : '';
     const debtNote = r.baseline.initial > 0 || r.baseline.current > 0
       ? ` · debt ${r.baseline.initial}->${r.baseline.current} (-${r.baseline.reduced})`
       : '';
-    lines.push(`    - ${r.label.padEnd(15)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${debtNote}`);
+    const onboardNote = r.onboarded > 0 ? ` · onboarded=${r.onboarded}` : '';
+    lines.push(`    - ${r.label.padEnd(15)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${debtNote}${onboardNote}`);
   }
   return lines;
 }

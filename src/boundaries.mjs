@@ -3,7 +3,7 @@ import path from 'node:path';
 import {
   analyzeRepoGraph, compileGlobBody, computeManifestFingerprint, edgeMatchesDenyTransitive,
   getGlobRegex, getRegex, IMPORT_EXTS, IMPORT_EXT_SET, inspectLineIgnoreTokens,
-  matchesTargetPattern, matchRulesForFile,
+  isAmbiguousBareRootPattern, matchesTargetPattern, matchRulesForFile,
 } from './boundaries-graph.mjs';
 import { parseFileDirectives } from './contracts.mjs';
 import { createProjectResolver, extractFileImports } from './imports/index.mjs';
@@ -295,8 +295,34 @@ function measureDirectRuleEdges(root, config, bCfg, ctx, edgeKeysByRule, details
   }
 }
 
+function isExistingFile(root, relFile) {
+  try { return fs.statSync(path.join(root, relFile)).isFile(); } catch { return false; }
+}
+
+function collectBoundaryConfigWarnings(root, bCfg) {
+  const warnings = [];
+  const seen = new Set();
+  for (const rule of bCfg.rules) {
+    if (rule.mode === 'off' || rule.kind === 'encapsulate') continue;
+    for (const rawPat of [...rule.deny, ...rule.allow, ...rule.denyTransitive]) {
+      if (!isAmbiguousBareRootPattern(rawPat)) continue;
+      const key = `${rule.id}::${rawPat}`;
+      if (seen.has(key) || !isExistingFile(root, rawPat)) continue;
+      seen.add(key);
+      warnings.push(
+        `[boundaries:config-warn] rule '${rule.id}' pattern '${rawPat}' matches external packages only, ` +
+          `but '${rawPat}' exists at repo root — use 'path:${rawPat}' for internal imports or 'ext:${rawPat}' to silence`
+      );
+    }
+  }
+  return warnings;
+}
+
 export function measureBoundaries(root, config, options = {}) {
-  const empty = { currentBoundaryEdges: {}, boundaryEdgeDetails: {}, currentBoundaryCycles: [], boundaryCycleDetails: [] };
+  const empty = {
+    currentBoundaryEdges: {}, boundaryEdgeDetails: {},
+    currentBoundaryCycles: [], boundaryCycleDetails: [], boundaryConfigWarnings: [],
+  };
   const bCfg = resolveBoundariesConfig(config?.boundaries);
   if (!bCfg.enabled) return empty;
 
@@ -341,7 +367,8 @@ export function measureBoundaries(root, config, options = {}) {
     };
   }
 
-  return { ...finalizeEdgeMaps(edgeKeysByRule, detailsByRule), ...cycleRes, skippedTransitiveRuleIds };
+  const boundaryConfigWarnings = options.skipWarnings ? [] : collectBoundaryConfigWarnings(root, bCfg);
+  return { ...finalizeEdgeMaps(edgeKeysByRule, detailsByRule), ...cycleRes, skippedTransitiveRuleIds, boundaryConfigWarnings };
 }
 
 function cycleTouchesScope(cycleKey, scopeSet) {
@@ -394,6 +421,7 @@ export function evaluateBoundaries(m, config, scopeSet, errors, tightenHints, wa
   const bCfg = resolveBoundariesConfig(config?.boundaries);
   if (!bCfg.enabled) return;
 
+  for (const w of m.boundaryConfigWarnings ?? []) warnings?.push(w);
   evaluateEdgeRules(m, bCfg, scopeSet, errors, tightenHints, warnings);
 
   if (!bCfg.noCycles.enabled || bCfg.noCycles.mode === 'off' || m.cyclesSkipped) return;

@@ -104,6 +104,21 @@ function substituteCaptures(pattern, captures, escapeForRegex) {
   });
 }
 
+function isBareSourceFilePattern(pat) {
+  if (!pat || pat.includes('/') || pat.includes('*') || pat.startsWith('node:') || pat.startsWith('@') || pat.includes('::')) {
+    return false;
+  }
+  const ext = path.posix.extname(pat).toLowerCase();
+  return ext.length > 0 && IMPORT_EXT_SET.has(ext);
+}
+
+export function isAmbiguousBareRootPattern(rawPat) {
+  if (!rawPat || rawPat.startsWith('re:') || rawPat.startsWith('ext:') || rawPat.startsWith('path:')) return false;
+  if (rawPat.startsWith('node:') || rawPat.startsWith('@') || rawPat.includes('/') || rawPat.includes('*')) return false;
+  if (rawPat.includes('::') || rawPat.includes('$') || isBareSourceFilePattern(rawPat)) return false;
+  return normalizeNodeBuiltin(rawPat) === null && !isKnownGoStdlib(rawPat) && !isKnownCCppStdlib(rawPat);
+}
+
 function isExternalPattern(pat) {
   if (pat.startsWith('node:') || pat.includes('::') || SCOPED_NPM_RE.test(pat) || POSIX_HEADER_PREFIX_RE.test(pat)) {
     return true;
@@ -164,6 +179,9 @@ export function matchesTargetPattern(rawPat, captures, edge) {
     return matchesInternalPath(substituteCaptures(rawPat.slice(5), captures, false), edge);
   }
   const pat = substituteCaptures(rawPat, captures, false);
+  if (isBareSourceFilePattern(pat)) {
+    return edge.kind === 'internal' ? matchesInternalPath(pat, edge) : matchesExternalPattern(pat, edge);
+  }
   return isExternalPattern(pat) ? matchesExternalPattern(pat, edge) : matchesInternalPath(pat, edge);
 }
 

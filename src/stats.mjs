@@ -80,7 +80,7 @@ function createEmptyStats(nowIso) {
     runs: { hook: 0, preEdit: 0, commitGate: 0, cli: 0 },
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     commitGatePass: 0, commitGateBlocked: 0, preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
-    approvals: 0, approvalsByRule: {}, tightenedByRule: {}, baselineInitial: {},
+    approvals: 0, approvalsByRule: {}, onboardingApprovals: 0, onboardingByRule: {}, tightenedByRule: {}, baselineInitial: {},
     seamChecks: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
     internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0, maxPreEditMs: 0, slowPreEditCount: 0,
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
@@ -269,6 +269,8 @@ const KIND_TO_CANONICAL_RULE = {
   fileSize: 'file-size',
   functionSize: 'function-size',
   complexity: 'complexity',
+  boundaries: 'boundaries',
+  boundariesCycle: 'boundaries',
 };
 
 function toCanonicalRule(rawKind) {
@@ -310,13 +312,35 @@ function recordTightenDetails(stats, nowIso, source, event) {
   }
 }
 
-function applyApprovalRuleCounts(stats, event) {
-  if (!stats.approvalsByRule || typeof stats.approvalsByRule !== 'object') stats.approvalsByRule = {};
-  const list = Array.isArray(event.approvedRules) ? event.approvedRules : Array.isArray(event.kinds) ? event.kinds : [];
+function applyRuleCountList(stats, field, list) {
+  if (!stats[field] || typeof stats[field] !== 'object') stats[field] = {};
+  if (!Array.isArray(list)) return;
   for (const item of list) {
     const rule = toCanonicalRule(item);
-    stats.approvalsByRule[rule] = (stats.approvalsByRule[rule] ?? 0) + 1;
+    stats[field][rule] = (stats[field][rule] ?? 0) + 1;
   }
+}
+
+function recordApprovalOutcome(stats, source, nowIso, event, isOnboarding) {
+  if (isOnboarding) {
+    stats.onboardingApprovals = (stats.onboardingApprovals ?? 0) + Number(event.onboarded);
+    applyRuleCountList(stats, 'onboardingByRule', Array.isArray(event.onboardedRules) ? event.onboardedRules : event.kinds);
+  } else {
+    stats.approvals = (stats.approvals ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'approvals');
+    applyRuleCountList(stats, 'approvalsByRule', Array.isArray(event.approvedRules) ? event.approvedRules : event.kinds);
+  }
+  const kinds = Array.isArray(event.kinds) ? event.kinds.slice(0, 6) : [];
+  const samples = Array.isArray(event.samples) ? event.samples.slice(0, 5) : [];
+  const kindsNote = kinds.length > 0 ? ` (${kinds.join(', ')})` : '';
+  appendRecent(stats, {
+    at: nowIso, source, kind: isOnboarding ? 'onboarded' : 'approved',
+    detail: isOnboarding
+      ? `onboarded ${event.onboarded} initial baseline(s)${kindsNote}`
+      : `approved ${event.approved} baseline change(s)${kindsNote}`,
+    ...(kinds.length > 0 ? { kinds } : {}),
+    ...(samples.length > 0 ? { samples } : {}),
+  });
 }
 
 function tallyErrorsByRule(stats, errors, countHints) {
@@ -399,21 +423,8 @@ function applyOutcome(stats, source, nowIso, event) {
     });
     return;
   }
-  if (event.approved) {
-    stats.approvals = (stats.approvals ?? 0) + 1;
-    bumpDailyBucket(stats, nowIso, 'approvals');
-    applyApprovalRuleCounts(stats, event);
-    const kinds = Array.isArray(event.kinds) ? event.kinds.slice(0, 6) : [];
-    const samples = Array.isArray(event.samples) ? event.samples.slice(0, 5) : [];
-    const kindsNote = kinds.length > 0 ? ` (${kinds.join(', ')})` : '';
-    appendRecent(stats, {
-      at: nowIso, source, kind: 'approved',
-      detail: `approved ${event.approved} baseline change(s)${kindsNote}`,
-      ...(kinds.length > 0 ? { kinds } : {}),
-      ...(samples.length > 0 ? { samples } : {}),
-    });
-    return;
-  }
+  if (event.approved) return recordApprovalOutcome(stats, source, nowIso, event, false);
+  if (event.onboarded) return recordApprovalOutcome(stats, source, nowIso, event, true);
   const isWholeSkip = Boolean(event.skipped) || (
     !('blocked' in event) &&
     typeof event.skipReason === 'string' &&
@@ -621,7 +632,7 @@ export function recordRunStats(root, event = {}) {
 
   const lastRegMs = stats.lastRegistryAt ? Date.parse(stats.lastRegistryAt) : 0;
   const needsRegSync = !lastRegMs || (Date.now() - lastRegMs > REGISTRY_SYNC_INTERVAL_MS) ||
-    (source !== 'pre-edit' && Boolean(event.blocked || event.approved || event.autoUpgraded || event.bypassed));
+    (source !== 'pre-edit' && Boolean(event.blocked || event.approved || event.onboarded || event.autoUpgraded || event.bypassed));
   if (needsRegSync && registerKnownRepo(root, nowIso, { homeDir: event.homeDir })) {
     stats.lastRegistryAt = nowIso;
   }

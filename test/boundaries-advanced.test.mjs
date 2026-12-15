@@ -310,6 +310,47 @@ test('Contract 38: denyTransitive, encapsulate & Smarter Layered Auto-Init', () 
     writeFiles(flat, { 'tsconfig.json': '{}', 'src/a.ts': 'export const a = 1;\n', 'src/b.ts': 'export const b = 2;\n' });
     assert.equal(initConfig(flat).config.boundaries, undefined, 'flat src/ repo must not inject boundaries');
   });
+
+  // 5. Cut #1: flat-root bare filenames (`content.js`, `content-*.js`) match internal root files + external `highlight.js` + config-warn
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'content.js': 'export const content = 1;\n',
+      'content-panel.js': 'export const panel = 2;\n',
+      'other.js': 'export const other = 3;\n',
+      'config.json': '{"ok":true}\n',
+      'helper.js': "import { content } from './content.js';\nexport const h = content;\n",
+      'popup.js': "import { content } from './content.js';\nimport { panel } from './content-panel.js';\nimport hljs from 'highlight.js';\nvoid [content, panel, hljs];\n",
+      'alerts.js': "import { h } from './helper.js';\nimport { other } from './other.js';\nvoid [h, other];\n",
+    });
+    writeConfig(repo, makeConfig({
+      roots: ['.'], extensions: ['.js'],
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'no-content', from: ['popup*.js'], deny: ['content.js', 'content-*.js'] },
+          { id: 'no-hljs', from: ['popup.js'], deny: ['highlight.js'] },
+          { id: 'allow-root', from: ['alerts.js'], allow: ['helper.js'] },
+          { id: 'tr-root', from: ['alerts.js'], denyTransitive: ['content.js'] },
+          { id: 'bare-json', from: ['popup.js'], deny: ['config.json'] },
+        ],
+        baseline: { edges: {}, cycles: [] },
+      },
+    }));
+    const res = runCheck(repo);
+    assert.equal(res.ok, false);
+    assertErrors(res.errors, [
+      /\[boundaries:no-content\] popup\.js:1 -> content\.js/,
+      /\[boundaries:no-content\] popup\.js:2 -> content-panel\.js/,
+      /\[boundaries:no-hljs\] popup\.js:3 -> highlight\.js/,
+      /\[boundaries:allow-root\] alerts\.js:2 -> other\.js/,
+      /\[boundaries:tr-root\] alerts\.js:1 -> helper\.js -> content\.js \(transitive\)/,
+    ], [/\[boundaries:allow-root\] alerts\.js:1 -> helper\.js/], 'flat-root bare targets');
+    assertErrors(res.warnings, [/\[boundaries:config-warn\].*bare-json.*config\.json/], [], 'bare root non-code config-warn');
+
+    const pre = preEdit(repo, 'write_file', { Path: path.join(repo, 'popup-new.js'), Content: "import './content.js';\n" });
+    assert.equal(pre.decision, 'deny');
+    assert.match(pre.reason, /\[pre-edit:boundaries:no-content\]/);
+  });
 });
 
 test('Contract 39: Lightweight Import-Graph JS/TS deadExports (#6-Lite)', () => {

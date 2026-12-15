@@ -18,7 +18,7 @@ import { makeContractError } from '../src/contracts.mjs';
 import { analyzeDebt } from '../src/debt.mjs';
 import { formatDebtReport } from '../src/debt-format.mjs';
 import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
-import { extractBaselineCountsFromConfig } from '../src/fleet-scorecard.mjs';
+import { classifyApproveChanges, extractBaselineCountsFromConfig } from '../src/fleet-scorecard.mjs';
 import { HARNESS_NAMES } from '../src/hook-proto.mjs';
 import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/stats.mjs';
 
@@ -386,19 +386,30 @@ function handleCommitGate(positional, flags) {
 
 function handleApprove(root, flags) {
   const dryRun = Boolean(flags['dry-run']);
-  const { cfgPath, changes } = approveConfig(root, { dryRun });
+  let prevCfg = null;
+  if (!dryRun) {
+    try { prevCfg = JSON.parse(fs.readFileSync(path.join(root, CONFIG_NAME), 'utf8')); } catch { prevCfg = null; }
+  }
+  const prevStats = dryRun ? null : readRepoStats(root);
+  const { cfgPath, config: nextCfg, changes } = approveConfig(root, { dryRun });
   if (!dryRun && changes.length > 0) {
-    const raisedChanges = changes.filter(
-      c => c.to === 'baseline' || (typeof c.to === 'number' && (c.from == null || c.to > c.from))
-    );
-    const tightenedChanges = changes.filter(c => !raisedChanges.includes(c));
-    if (raisedChanges.length > 0) {
+    const { onboardingChanges, overrideChanges, tightenedChanges } = classifyApproveChanges(changes, prevCfg, prevStats);
+    const toSamples = list => list.slice(0, 5).map(c => `${c.kind}:${c.key} (${c.from ?? 'null'} -> ${c.to ?? 'null'})`);
+    if (onboardingChanges.length > 0) {
       recordRunStats(root, {
-        source: 'cli',
-        approved: raisedChanges.length,
-        kinds: [...new Set(raisedChanges.map(c => c.kind).filter(Boolean))],
-        approvedRules: raisedChanges.map(c => c.ruleId ?? c.kind).filter(Boolean),
-        samples: raisedChanges.slice(0, 5).map(c => `${c.kind}:${c.key} (${c.from ?? 'null'} -> ${c.to ?? 'null'})`),
+        source: 'cli', onboarded: onboardingChanges.length,
+        kinds: [...new Set(onboardingChanges.map(c => c.kind).filter(Boolean))],
+        onboardedRules: onboardingChanges.map(c => c.ruleId ?? c.kind).filter(Boolean),
+        samples: toSamples(onboardingChanges),
+        baselineSnapshot: extractBaselineCountsFromConfig(nextCfg),
+      });
+    }
+    if (overrideChanges.length > 0) {
+      recordRunStats(root, {
+        source: 'cli', approved: overrideChanges.length,
+        kinds: [...new Set(overrideChanges.map(c => c.kind).filter(Boolean))],
+        approvedRules: overrideChanges.map(c => c.ruleId ?? c.kind).filter(Boolean),
+        samples: toSamples(overrideChanges),
       });
     }
     if (tightenedChanges.length > 0) {
