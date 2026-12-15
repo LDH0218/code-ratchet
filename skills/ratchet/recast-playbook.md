@@ -47,11 +47,15 @@ Core thesis: **Separate true structural pathologies from validated hard assets f
      - Verify static/compiled SVGs render with transparent adaptive styling in both light and dark themes (zero harsh white boxes or overlapping text).
 4. **Independent read-only verification**: Run full `check:all` (arch guards + typecheck + lint + contract test matrix + `code-ratchet check`) + real CLI E2E + real 1440x900 browser visual inspection; bounce any defect back to authors and re-verify.
 
-### Stage 5 · External Read-Only Migration Compiler + Layered Atomic Commits
+### Stage 5 · External Read-Only Migration Compiler + Layered Atomic Commits + Cutover Archival
 1. Place the **external migration compiler** in the standalone data directory (never inside the engine repo), operating strictly **read-only** on the legacy repo. Validate all outputs through the new kernel CLI + full index rebuild, emit an exact **source-vs-migrated reconciliation table**, and prove idempotency on a second run (`0` duplicate user state events).
 2. When real legacy data exposes a missing capability (e.g., static media passthrough, pagination/FTS5), backport **only 100% domain-agnostic primitives** to the kernel—never weaken red lines for one domain; normalize migrated images/SVGs for light/dark themes.
 3. Add `.gitignore` inside the external data directory to exclude user DBs, caches, and audit logs.
 4. **Layered atomic local commits**: Split commits along the unidirectional dependency hierarchy (root config -> Layer-0 contracts -> Day-1 guards -> core storage/logic -> gateway/runtime -> workflow/eval/CLI -> synthetic test packs -> thin Web UI & polish). Never bulk `git add . && commit "init"`; never `git push` without explicit authorization.
+5. **Final Cutover Rename & Legacy Archival (explicit user sign-off required)**:
+   - Only after migration reconciliation passes and both repos have clean git status with no active dev servers, background jobs, or concurrent agent sessions:
+   - Rename the legacy directory `<project>` -> `<project>-archive` (if `<project>-archive` already exists, never overwrite—confirm a timestamped name such as `<project>-archive-YYYYMMDD` with the user first), then promote the recast repo into `<project>`.
+   - Re-bind any external path references (`.env` / data-dir pointers, symlinks, `code-ratchet install --git-hook .`, and `git remote` only if explicitly requested) and re-run `check:all` + `code-ratchet check` inside the renamed `<project>` to verify zero broken paths.
 
 ---
 
@@ -61,3 +65,4 @@ Core thesis: **Separate true structural pathologies from validated hard assets f
 - [ ] Frontend verified in a real browser (light & dark themes): zero decorative icon clutter, zero leaked internal IDs/labels, crisp typography and interactions.
 - [ ] External migration made 0 edits to the legacy repo, reconciled with zero data loss, and proved 100% idempotent on re-run.
 - [ ] Git history uses layered atomic local commits, clean working tree, zero leftover scratch files or orphan processes.
+- [ ] Final cutover confirmed with user (when replacing in-place): legacy repo archived as `<project>-archive` (without clobbering existing archives), recast repo promoted to `<project>`, external path/hook bindings refreshed, and post-rename `check:all` + `code-ratchet check` pass.
