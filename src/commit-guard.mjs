@@ -11,6 +11,7 @@ import {
   getHeadCommitFiles,
   getStagedFilesInfo,
   getWorkingTreeEntries,
+  isStandardLockfile,
   resolveCommitConfig,
   toPosix,
 } from './commit-plan.mjs';
@@ -207,7 +208,10 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
     }
 
     const nonExempt = staged.filter(s => !classifyFileModule(s.file, commitCfg, root).isExempt);
-    const totalLines = nonExempt.reduce((sum, s) => sum + (s.total ?? 0), 0);
+    const totalLines = nonExempt.reduce(
+      (sum, s) => sum + (isStandardLockfile(s.file) ? 0 : (s.total ?? 0)),
+      0
+    );
     const allNewOrDeleted = nonExempt.length > 0 && nonExempt.every(s => s.status === 'A' || s.status === 'D');
     if (!allNewOrDeleted && nonExempt.length > commitCfg.maxFiles) {
       errors.push(

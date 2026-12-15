@@ -6,7 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/commit-guard.mjs';
-import { initConfig } from '../src/core.mjs';
+import { isStandardLockfile } from '../src/commit-plan.mjs';
+import { initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,
   getHookBypassReason,
@@ -689,5 +690,132 @@ test('B-02 + B-08 + O-07 + S-08 + E-02: Cline retry cap, quotepath=false, bypass
     const updatedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     assert.deepEqual(updatedCfg.patterns.find(p => p.id === 'no-bad-any').budget, {});
     assert.equal(fs.existsSync(markerPath), false, 'Stop-hook auto-tighten must not spawn oxlint');
+  });
+});
+
+test('commit:too-large excludes standard dependency lockfiles from commit.maxLines without relaxing other gates', () => {
+  const lockfiles = [
+    'Cargo.lock',
+    'package-lock.json',
+    'npm-shrinkwrap.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+    'bun.lock',
+    'bun.lockb',
+    'uv.lock',
+    'poetry.lock',
+    'Pipfile.lock',
+    'Gemfile.lock',
+    'composer.lock',
+    'Podfile.lock',
+    'flake.lock',
+    'go.sum',
+  ];
+  for (const name of lockfiles) {
+    assert.equal(isStandardLockfile(name), true, `root ${name} should match`);
+    assert.equal(isStandardLockfile(`packages/app/${name}`), true, `nested ${name} should match`);
+  }
+  for (const nonLock of ['Cargo.toml', 'package.json', 'src/lock.ts', 'custom.lock', 'go.mod', '']) {
+    assert.equal(isStandardLockfile(nonLock), false, `${nonLock} must not match`);
+  }
+
+  const repeatLines = (prefix, count) =>
+    Array.from({ length: count }, (_, i) => `${prefix}${i}`).join('\n') + '\n';
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'packages', 'web'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'Cargo.lock'), '[[package]]\nname = "a"\n');
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'package-lock.json'), '{"lockfileVersion":3}\n');
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'app.ts'), 'export const v = 0;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['packages'];
+    cfg.fileSize.roots = ['packages'];
+    cfg.fileSize.defaultMaxLines = 600;
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxLines: 600,
+      modules: {
+        web: { paths: ['packages/web/**'], risk: 'business' },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(web): initial');
+
+    // 1. Modifying only Cargo.lock with > 600 changed lines passes commit:too-large
+    fs.writeFileSync(path.join(repo, 'Cargo.lock'), repeatLines('[[package]]\nname = "dep-', 350));
+    execFileSync('git', ['add', 'Cargo.lock'], { cwd: repo, stdio: 'ignore' });
+    const lockOnlyGate = runCommitGate('pre-commit', repo);
+    assert.equal(lockOnlyGate.ok, true, `Cargo.lock only should pass, got: ${lockOnlyGate.errors.join('; ')}`);
+
+    const validLockCmd = evaluatePreCommitCommand(
+      'git commit -m "chore(chore): bump cargo dependencies" -m "Why: security patch\nChanges: update Cargo.lock\nVerified: cargo test"',
+      repo
+    );
+    assert.equal(validLockCmd.decision, 'allow', `expected allow, got: ${validLockCmd.reasons.join('; ')}`);
+
+    // Other commit guards still enforce blockNoVerify, requireBody, and scope parity on lockfiles
+    const noVerifyLock = evaluatePreCommitCommand(
+      'git commit --no-verify -m "chore(chore): bump cargo dependencies" -m "Why: a\nChanges: b\nVerified: c"',
+      repo
+    );
+    assert.equal(noVerifyLock.decision, 'deny');
+    assert.ok(noVerifyLock.reasons.some(r => r.includes('[commit:anti-bypass]')));
+
+    const missingBodyLock = evaluatePreCommitCommand('git commit -m "chore(chore): bump cargo dependencies"', repo);
+    assert.equal(missingBodyLock.decision, 'deny');
+    assert.ok(missingBodyLock.reasons.some(r => r.includes('[commit:msg]')));
+
+    const badScopeLock = evaluatePreCommitCommand(
+      'git commit -m "feat(web): bump cargo dependencies" -m "Why: a\nChanges: b\nVerified: c"',
+      repo
+    );
+    assert.equal(badScopeLock.decision, 'deny');
+    assert.ok(badScopeLock.reasons.some(r => r.includes('[commit:scope-mismatch]')));
+
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'Cargo.lock'], { cwd: repo, stdio: 'ignore' });
+
+    // 2. Subdirectory lockfile > 600 lines + small source change (<= 600 lines) passes
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'package-lock.json'), repeatLines('  "dep_', 720));
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'app.ts'), repeatLines('export const line_', 25));
+    execFileSync('git', ['add', 'packages/web/package-lock.json', 'packages/web/app.ts'], { cwd: repo, stdio: 'ignore' });
+
+    const mixedSmallGate = runCommitGate('pre-commit', repo);
+    assert.equal(mixedSmallGate.ok, true, `lockfile + small src should pass, got: ${mixedSmallGate.errors.join('; ')}`);
+    const mixedSmallCmd = evaluatePreCommitCommand(
+      'git commit -m "chore(web): update npm dependencies and wire client" -m "Why: bump pkg\nChanges: lockfile + app\nVerified: npm test"',
+      repo
+    );
+    assert.equal(mixedSmallCmd.decision, 'allow', `expected allow, got: ${mixedSmallCmd.reasons.join('; ')}`);
+    const plan = buildCommitPlanForRepo(repo);
+    const webBatch = plan.batches.find(b => b.scope === 'web');
+    assert.ok(webBatch && !webBatch.warnings.some(w => w.includes('> cap 600')), 'commit-plan must not warn on lockfile lines');
+
+    // 3. Source > 600 lines is still blocked by commit:too-large (both with and without lockfile)
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'app.ts'), repeatLines('export const big_', 650));
+    execFileSync('git', ['add', 'packages/web/package-lock.json', 'packages/web/app.ts'], { cwd: repo, stdio: 'ignore' });
+    const bigWithLockGate = runCommitGate('pre-commit', repo);
+    assert.equal(bigWithLockGate.ok, false);
+    assert.ok(
+      bigWithLockGate.errors.some(e => e.includes('[commit:too-large]') && e.includes('65')),
+      `expected [commit:too-large] with source line count, got: ${bigWithLockGate.errors.join('; ')}`
+    );
+
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'packages/web/package-lock.json'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['add', 'packages/web/app.ts'], { cwd: repo, stdio: 'ignore' });
+    const bigSrcOnlyGate = runCommitGate('pre-commit', repo);
+    assert.equal(bigSrcOnlyGate.ok, false);
+    assert.ok(bigSrcOnlyGate.errors.some(e => e.includes('[commit:too-large]')));
+
+    // Ordinary source file size limit (600 lines) remains enforced
+    const fileSizeCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(fileSizeCheck.ok, false);
+    assert.ok(fileSizeCheck.errors.some(e => e.includes('packages/web/app.ts') && e.includes('600')));
   });
 });

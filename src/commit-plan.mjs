@@ -40,6 +40,32 @@ const CHORE_FILE_RE = new RegExp(
   'hooks(?:\\.json|/)|plugin\\.json|\\.(?:claude|codex)-plugin/)'
 );
 
+/** Standard auto-generated dependency lockfiles exempt from commit.maxLines counting only. */
+const STANDARD_LOCKFILE_NAMES = new Set([
+  'Cargo.lock',
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+  'uv.lock',
+  'poetry.lock',
+  'Pipfile.lock',
+  'Gemfile.lock',
+  'composer.lock',
+  'Podfile.lock',
+  'flake.lock',
+  'go.sum',
+]);
+
+/** Return true if the path's basename is a standard auto-generated lockfile. */
+export function isStandardLockfile(filePath) {
+  if (!filePath) return false;
+  const norm = toPosix(String(filePath)).replace(/\\/g, '/');
+  return STANDARD_LOCKFILE_NAMES.has(path.posix.basename(norm));
+}
+
 export function toPosix(p) {
   return p.split(path.sep).join('/');
 }
@@ -389,14 +415,16 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
     }
     if (!groups.has(info.scope)) {
       groups.set(info.scope, {
-        scope: info.scope, risk: info.risk, files: [], testFiles: [], entries: [], estLines: 0,
+        scope: info.scope, risk: info.risk, files: [], testFiles: [], entries: [], estLines: 0, cappedLines: 0,
       });
     }
     const g = groups.get(info.scope);
     g.files.push(info.file);
     if (info.isTest) g.testFiles.push(info.file);
     g.entries.push(entry);
-    g.estLines += entry.lines ?? 0;
+    const entryLines = entry.lines ?? 0;
+    g.estLines += entryLines;
+    if (!isStandardLockfile(info.file)) g.cappedLines += entryLines;
   }
 
   const batches = [];
@@ -415,8 +443,8 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
     if (g.files.length > commitCfg.maxFiles) {
       warnings.push(`Batch has ${g.files.length} files (> cap ${commitCfg.maxFiles}); split by sub-feature`);
     }
-    if (g.estLines > commitCfg.maxLines) {
-      warnings.push(`Batch has ~${g.estLines} lines (> cap ${commitCfg.maxLines}); split refactor vs behavior`);
+    if (g.cappedLines > commitCfg.maxLines) {
+      warnings.push(`Batch has ~${g.cappedLines} lines (> cap ${commitCfg.maxLines}); split refactor vs behavior`);
     }
     batches.push({
       scope: g.scope,
