@@ -1,20 +1,11 @@
 import { getFnDirectiveCap, isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
+import { findEqualsAtDepthZero } from './languages/builtin-web.mjs';
+import { getCodeOnlyPatternIds, getLanguageByExt } from './languages/registry.mjs';
 import { stripCodeByLine } from './lexer.mjs';
-import { JS_TS_EXTS } from './rules.mjs';
 
-const BRACE_FN_EXTS = new Set([...JS_TS_EXTS, '.rs', '.go']);
-const CODE_ONLY_PATTERN_IDS = new Set([
-  'ts-explicit-any', 'ts-empty-catch', 'rust-unwrap', 'rust-silent-discard', 'go-panic', 'python-bare-except',
-]);
-
-const RUST_FN_RE = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/;
-const GO_FN_RE = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
-const JS_FN_RE = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/;
-const JS_CONST_HEAD_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)/;
 const LONG_LINE_RE = /^\^\.\{(\d+),\}\$$/;
 const SVG_PRIMITIVE_TAG_RE = /<(?:path|rect|circle|ellipse|polygon|polyline|line|text)\b/g;
 const SVG_INLINE_BLOCK_PRIMITIVE_CAP = 25;
-const MAX_ARROW_LINE_LEN = 4096;
 const REGEX_CACHE_MAX = 256;
 const regexCache = new Map();
 
@@ -28,93 +19,6 @@ function getCachedRegExp(pattern, flags = '') {
   }
   regexCache.set(key, re);
   return re;
-}
-
-function skipBalancedDelim(str, idx, openCh, closeCh) {
-  let depth = 0;
-  for (let i = idx; i < str.length; i++) {
-    if (str[i] === openCh) depth++;
-    else if (str[i] === closeCh) {
-      depth--;
-      if (depth === 0) return i + 1;
-    }
-  }
-  return -1;
-}
-
-function skipWs(str, i) {
-  while (i < str.length && /\s/.test(str[i])) i++;
-  return i;
-}
-
-function findEqualsAtDepthZero(str, start) {
-  let angle = 0;
-  let paren = 0;
-  let bracket = 0;
-  let brace = 0;
-  for (let i = start; i < str.length; i++) {
-    const ch = str[i];
-    if (ch === '<') angle++;
-    else if (ch === '>' && angle > 0) angle--;
-    else if (ch === '(') paren++;
-    else if (ch === ')' && paren > 0) paren--;
-    else if (ch === '[') bracket++;
-    else if (ch === ']' && bracket > 0) bracket--;
-    else if (ch === '{') brace++;
-    else if (ch === '}' && brace > 0) brace--;
-    else if (ch === '=' && str[i + 1] !== '>' && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function matchJsArrowFn(trimmed) {
-  if (trimmed.length > MAX_ARROW_LINE_LEN || !trimmed.includes('=>')) return null;
-  const m = trimmed.match(JS_CONST_HEAD_RE);
-  if (!m) return null;
-  const eqIdx = findEqualsAtDepthZero(trimmed, m[0].length);
-  if (eqIdx === -1) return null;
-  let i = skipWs(trimmed, eqIdx + 1);
-  if (trimmed.startsWith('async', i) && /\s/.test(trimmed[i + 5] ?? '')) i = skipWs(trimmed, i + 5);
-  if (trimmed[i] === '<') {
-    i = skipBalancedDelim(trimmed, i, '<', '>');
-    if (i === -1) return null;
-    i = skipWs(trimmed, i);
-  }
-  if (trimmed[i] === '(') {
-    i = skipBalancedDelim(trimmed, i, '(', ')');
-    if (i === -1) return null;
-  } else {
-    const idMatch = trimmed.slice(i).match(/^[A-Za-z_$][\w$]*/);
-    if (!idMatch) return null;
-    i += idMatch[0].length;
-  }
-  i = skipWs(trimmed, i);
-  if (trimmed.startsWith('=>', i)) return m[1];
-  if (trimmed[i] !== ':') return null;
-  return hasArrowAfterReturnType(trimmed, i + 1) ? m[1] : null;
-}
-
-function hasArrowAfterReturnType(str, start) {
-  let depth = 0;
-  for (let i = start; i < str.length; i++) {
-    const ch = str[i];
-    if (ch === '(' || ch === '{' || ch === '[' || ch === '<') depth++;
-    else if ((ch === ')' || ch === '}' || ch === ']' || ch === '>') && depth > 0) depth--;
-    else if (depth === 0) {
-      if (ch === '=' && str[i + 1] === '>') return true;
-      if (ch === ';') return false;
-    }
-  }
-  return false;
-}
-
-function detectBraceFnName(trimmed, ext) {
-  const m = ext === '.rs' ? trimmed.match(RUST_FN_RE) : ext === '.go' ? trimmed.match(GO_FN_RE) : trimmed.match(JS_FN_RE);
-  if (m) return m[1];
-  if (ext === '.rs' || ext === '.go') return null;
-  return matchJsArrowFn(trimmed);
 }
 
 function countParens(str) {
@@ -191,15 +95,54 @@ function findArrowExprEndLine(stripped, arrowLine, arrowCol, maxEnd, isJsxExt) {
   return -1;
 }
 
-function findFnOpenBraceLoc(stripped, startIdx, maxEnd, isConstArrow, isJsxExt) {
-  let startedSig = false;
-  let parenDepth = 0;
-  let sawParamClose = false;
-  let afterArrow = false;
-  let skipBraceDepth = 0;
-  let prevNonWs = '';
+function stepOpenBraceState(st, ch, next, fnOpts) {
+  if (st.skipBraceDepth > 0) {
+    if (ch === '{') st.skipBraceDepth++;
+    else if (ch === '}') { st.skipBraceDepth--; st.prevNonWs = '}'; }
+    return 'continue';
+  }
+  if (!st.startedSig && st.parenDepth === 0) {
+    if (ch === '(') { st.startedSig = true; st.parenDepth = 1; st.prevNonWs = '('; return 'continue'; }
+    if (fnOpts.isConstArrow && ch === '=' && next === '>') {
+      st.startedSig = true; st.sawParamClose = true; st.afterArrow = true; st.prevNonWs = '>';
+      return 'skip2';
+    }
+    if (ch === ';') return 'abort';
+    st.prevNonWs = ch;
+    return 'continue';
+  }
+  if (st.parenDepth > 0) {
+    if (ch === '(') st.parenDepth++;
+    else if (ch === ')' && --st.parenDepth === 0) st.sawParamClose = true;
+    st.prevNonWs = ch;
+    return 'continue';
+  }
+  if (ch === '=' && next === '>') { st.afterArrow = true; st.prevNonWs = '>'; return 'skip2'; }
+  if (ch === ';' || ch === '}') return 'abort';
+  if (ch === '{') {
+    const isTypeBrace = st.sawParamClose && (st.prevNonWs === ':' || st.prevNonWs === '|' || st.prevNonWs === '&');
+    if (isTypeBrace || (fnOpts.isConstArrow && !st.afterArrow)) {
+      st.skipBraceDepth = 1;
+      return 'continue';
+    }
+    return 'brace';
+  }
+  if (st.afterArrow) return 'expr';
+  st.prevNonWs = ch;
+  return 'continue';
+}
+
+function findFnOpenBraceLoc(stripped, startIdx, maxEnd, fnOpts) {
+  const st = {
+    startedSig: false,
+    parenDepth: 0,
+    sawParamClose: false,
+    afterArrow: false,
+    skipBraceDepth: 0,
+    prevNonWs: '',
+  };
   const startLineText = stripped[startIdx] ?? '';
-  const eqPos = isConstArrow ? findEqualsAtDepthZero(startLineText, 0) : -1;
+  const eqPos = fnOpts.isConstArrow ? findEqualsAtDepthZero(startLineText, 0) : -1;
 
   for (let k = startIdx; k < maxEnd; k++) {
     const seg = stripped[k] ?? '';
@@ -207,56 +150,27 @@ function findFnOpenBraceLoc(stripped, startIdx, maxEnd, isConstArrow, isJsxExt) 
     for (; c < seg.length; c++) {
       const ch = seg[c];
       if (/\s/.test(ch)) continue;
-      if (skipBraceDepth > 0) {
-        if (ch === '{') skipBraceDepth++;
-        else if (ch === '}') { skipBraceDepth--; prevNonWs = '}'; }
-        continue;
-      }
-      if (!startedSig && parenDepth === 0) {
-        if (ch === '(') { startedSig = true; parenDepth = 1; prevNonWs = '('; continue; }
-        if (isConstArrow && ch === '=' && seg[c + 1] === '>') {
-          startedSig = true; sawParamClose = true; afterArrow = true; c++; prevNonWs = '>'; continue;
-        }
-        if (ch === ';') return null;
-        prevNonWs = ch;
-        continue;
-      }
-      if (parenDepth > 0) {
-        if (ch === '(') parenDepth++;
-        else if (ch === ')' && --parenDepth === 0) sawParamClose = true;
-        prevNonWs = ch;
-        continue;
-      }
-      if (ch === '=' && seg[c + 1] === '>') { afterArrow = true; c++; prevNonWs = '>'; continue; }
-      if (ch === ';') return null;
-      if (ch === '{') {
-        if (sawParamClose && (prevNonWs === ':' || prevNonWs === '|' || prevNonWs === '&')) {
-          skipBraceDepth = 1;
-          continue;
-        }
-        if (isConstArrow && !afterArrow) {
-          skipBraceDepth = 1;
-          continue;
-        }
-        return { kind: 'brace', line: k, col: c };
-      }
-      if (afterArrow) {
-        const exprEnd = findArrowExprEndLine(stripped, k, c, maxEnd, isJsxExt);
+      const action = stepOpenBraceState(st, ch, seg[c + 1], fnOpts);
+      if (action === 'abort') return null;
+      if (action === 'skip2') { c++; continue; }
+      if (action === 'brace') return { kind: 'brace', line: k, col: c };
+      if (action === 'expr') {
+        const exprEnd = findArrowExprEndLine(stripped, k, c, maxEnd, Boolean(fnOpts.isJsxExt));
         return exprEnd !== -1 ? { kind: 'expr', line: exprEnd } : null;
       }
-      prevNonWs = ch;
     }
   }
   return null;
 }
 
-function findBraceFnEndLine(lines, stripped, startIdx, _sigDepth, rustTestStop, isConstArrow = false, isJsxExt = false) {
-  const openLoc = findFnOpenBraceLoc(stripped, startIdx, Math.min(lines.length, startIdx + 30), isConstArrow, isJsxExt);
+function findBraceFnEndLine(lines, stripped, startIdx, fnOpts) {
+  const openLoc = findFnOpenBraceLoc(stripped, startIdx, Math.min(lines.length, startIdx + 30), fnOpts);
   if (!openLoc) return -1;
   if (openLoc.kind === 'expr') return openLoc.line;
+  const testStop = fnOpts.testStop ?? null;
   let depth = 0;
   for (let k = openLoc.line; k < lines.length; k++) {
-    if (rustTestStop && k > openLoc.line && rustTestStop.test(lines[k])) return openLoc.line;
+    if (testStop && k > openLoc.line && testStop.test(lines[k])) return openLoc.line;
     const seg = stripped[k] ?? '';
     const startCol = k === openLoc.line ? openLoc.col : 0;
     for (let c = startCol; c < seg.length; c++) {
@@ -268,39 +182,47 @@ function findBraceFnEndLine(lines, stripped, startIdx, _sigDepth, rustTestStop, 
 }
 
 /**
- * Scan function definitions and line spans across JS/TS, Rust, Go, and Python sources.
+ * Scan function definitions and line spans across registered polyglot sources.
  */
 export function scanFunctions(content, ext, precomputedDirectives, precomputedStripped) {
   const directives = precomputedDirectives ?? parseFileDirectives(content, ext);
   if (directives.ignoreFile) return [];
-  const lines = content.split('\n');
-  const rustTestStop = ext === '.rs' ? /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/ : null;
+  const lang = getLanguageByExt(ext);
+  if (!lang || lang.fnStyle === 'none') return [];
 
+  const lines = content.split('\n');
   const stripped = precomputedStripped ?? stripCodeByLine(content, ext);
 
-  if (ext === '.py') return scanPythonFunctions(lines, stripped, directives);
+  if (lang.fnStyle === 'indent') return scanPythonFunctions(lines, stripped, directives);
+  if (lang.fnStyle !== 'brace' || typeof lang.detectFnName !== 'function') return [];
 
-  if (!BRACE_FN_EXTS.has(ext)) return [];
+  const testStop = lang.testStopPattern ?? null;
+  const maxBraceDepth = lang.maxFnBraceDepth ?? 1;
+  const normExt = typeof ext === 'string' ? ext.toLowerCase() : '';
+  const isJsxExt = Boolean(lang.markupExts?.includes(normExt));
 
   const fns = [];
   let braceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (rustTestStop && rustTestStop.test(lines[i])) break;
+    if (testStop && testStop.test(lines[i])) break;
     const cleaned = stripped[i] ?? '';
     const trimmed = cleaned.trim();
     if (!trimmed) continue;
 
     const lineNum = i + 1;
-    const candidateName = braceDepth <= 1 ? detectBraceFnName(trimmed, ext) : null;
+    const candidateName = braceDepth <= maxBraceDepth ? lang.detectFnName(trimmed) : null;
 
     if (
       candidateName &&
       !isLineIgnoredByDirective(directives, lineNum, 'function-size') &&
       !isLineIgnoredByDirective(directives, lineNum - 1, 'function-size')
     ) {
-      const isConstArrow = ext !== '.rs' && ext !== '.go' && JS_CONST_HEAD_RE.test(trimmed);
-      const isJsxExt = ext === '.tsx' || ext === '.jsx';
-      const endLine = findBraceFnEndLine(lines, stripped, i, braceDepth, rustTestStop, isConstArrow, isJsxExt);
+      const isConstArrow = Boolean(lang.isConstArrow?.(trimmed));
+      const endLine = findBraceFnEndLine(lines, stripped, i, {
+        testStop,
+        isConstArrow,
+        isJsxExt,
+      });
       if (endLine !== -1) {
         const customCap = getFnDirectiveCap(directives, lineNum);
         fns.push({
@@ -400,8 +322,8 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const re = longLineMinLen ? null : getCachedRegExp(rule.pattern, globalFlags);
   const stopRe = rule.stopAtPattern ? getCachedRegExp(rule.stopAtPattern) : null;
   const skipProse = rule.id === 'long-line';
-  const isEmptyCatch = rule.id === 'ts-empty-catch';
-  const codeOnly = Boolean(rule.codeOnly || CODE_ONLY_PATTERN_IDS.has(rule.id));
+  const isEmptyCatch = typeof rule.id === 'string' && rule.id.endsWith('-empty-catch');
+  const codeOnly = Boolean(rule.codeOnly || getCodeOnlyPatternIds().has(rule.id));
   let stripped = precomputedStripped ?? null;
   if (!longLineMinLen && !stopRe && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
     const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/g/g, ''));

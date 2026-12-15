@@ -1,11 +1,5 @@
-const HASH_COMMENT_EXTS = new Set([
-  '.py', '.sh', '.bash', '.zsh', '.rb', '.yml', '.yaml', '.toml', '.ex', '.exs',
-]);
-const NON_REGEX_EXTS = new Set([
-  '.py', '.sh', '.bash', '.zsh', '.rb', '.yml', '.yaml', '.toml', '.ex', '.exs',
-  '.rs', '.go', '.java', '.kt', '.kts', '.scala', '.cs', '.c', '.cc', '.cpp', '.cxx',
-  '.h', '.hpp', '.php', '.swift', '.dart', '.zig', '.css', '.scss', '.sql', '.html',
-]);
+import { getLexConfig } from './languages/registry.mjs';
+
 const REGEX_PREV_KW = new Set([
   'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
   'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else', 'do',
@@ -66,7 +60,19 @@ function canStartRegex(state, line, i) {
   return false;
 }
 
-function findRegexLiteralEnd(line, slashPos) {
+export function findMatchingDelim(str, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i++) {
+    if (str[i] === openCh) depth++;
+    else if (str[i] === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+export function findRegexLiteralEnd(line, slashPos) {
   let j = slashPos + 1;
   let inClass = false;
   while (j < line.length) {
@@ -113,10 +119,10 @@ function updatePrevTokenFromSegment(seg, state) {
   state.prevVal = two === '++' || two === '--' ? two : ch;
 }
 
-function isHashCommentStart(line, i, lineIdx, ext) {
+function isHashCommentStart(line, i, lineIdx, opts) {
   if (lineIdx === 0 && i === 0 && line[1] === '!' && line[2] !== '[') return true;
-  if (HASH_COMMENT_EXTS.has(ext)) return true;
-  if (ext !== '') return false;
+  if (opts.hashComment) return true;
+  if (opts.ext !== '') return false;
   if (line[i + 1] === '[') return false;
   if (i > 0 && line[i - 1] === '.') return false;
   if (i > 0 && CSS_HEX_RE.test(line.slice(i))) return false;
@@ -127,7 +133,7 @@ function isLineCommentStart(line, i, lineIdx, opts) {
   const ch = line[i];
   const next = line[i + 1];
   if (ch === '/' && next === '/') return true;
-  if (ch === '#') return isHashCommentStart(line, i, lineIdx, opts.ext);
+  if (ch === '#') return isHashCommentStart(line, i, lineIdx, opts);
   return Boolean(opts.includeSql && ch === '-' && next === '-' && /\s/.test(line[i + 2] ?? ' '));
 }
 
@@ -305,21 +311,23 @@ function consumePlainToken(line, i, state, opts, inExpr) {
 
 function createLexOptions(lines, options = {}) {
   const ext = options.ext ?? '';
-  const isRust = ext === '.rs' || Boolean(options.rustRawStrings);
-  const rustRawStrings = isRust || !ext;
+  const lexCfg = getLexConfig(ext);
+  const isRust = (Boolean(ext) && lexCfg.rustRawStrings) || Boolean(options.rustRawStrings);
+  const rustRawStrings = lexCfg.rustRawStrings || Boolean(options.rustRawStrings);
   const allowZeroHashRaw = isRust;
-  const includeSql = ext === '.sql' || Boolean(options.includeSql && !ext);
+  const includeSql = lexCfg.sqlComment || Boolean(options.includeSql && !ext);
   return {
     ext,
     isRust,
+    hashComment: lexCfg.hashComment,
     includeHtml: Boolean(options.includeHtml),
     includeSql,
-    tickEscapes: ext !== '.go',
-    templateInterpolation: Boolean(options.keepTemplateInterpolation) && ext !== '.go' && ext !== '.rs' && ext !== '.py',
+    tickEscapes: lexCfg.tickEscapes,
+    templateInterpolation: Boolean(options.keepTemplateInterpolation) && lexCfg.templateInterpolation,
     keepBlockCommentMarker: Boolean(options.keepBlockCommentMarker),
     keepStrings: Boolean(options.keepStrings),
-    tripleQuotes: ext === '.py' || !ext,
-    regexLiterals: !NON_REGEX_EXTS.has(ext),
+    tripleQuotes: lexCfg.tripleQuotes,
+    regexLiterals: lexCfg.regexLiterals,
     rustRawStrings,
     allowZeroHashRaw,
     fullText: rustRawStrings && !allowZeroHashRaw ? lines.join('\n') : '',

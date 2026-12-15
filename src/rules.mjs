@@ -1,34 +1,27 @@
 import path from 'node:path';
 import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
+import { getDefaultTestPathExcludes, getLanguageById, getTierCaps } from './languages/registry.mjs';
 
 export const DEFAULT_MAX_LINES = 800;
 export const DEFAULT_MAX_FN_LINES = 180;
 
-export const TS_ONLY_EXTS = ['.ts', '.tsx', '.mts', '.cts'];
-export const JS_TS_LOGIC_EXTS = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'];
-export const JS_TS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
-export const TS_DECL_EXCLUDES = ['.d.ts', '.d.mts', '.d.cts'];
+const tsLang = getLanguageById('typescript');
+const jsLang = getLanguageById('javascript');
+
+export const TS_ONLY_EXTS = [...tsLang.extensions];
+export const JS_TS_EXTS = [...TS_ONLY_EXTS, ...jsLang.extensions];
+export const TS_DECL_EXCLUDES = [...tsLang.declExcludes];
 
 // Cliff file-size caps by responsibility: catch true monoliths without forcing UI/backend fragmentation
-export const DEFAULT_TIER_MAX_LINES = {
-  '.tsx': 750, '.jsx': 750, '.vue': 750, '.svelte': 750,
-  '.ts': 700, '.mts': 700, '.cts': 700, '.js': 700, '.mjs': 700, '.cjs': 700, '.css': 800, '.scss': 800,
-  '.rs': 1100, '.go': 1100, '.py': 1100,
-};
+const {
+  tierMaxLines: DEFAULT_TIER_MAX_LINES,
+  tierMaxFnLines: DEFAULT_TIER_MAX_FN_LINES,
+  tierMaxComplexity: DEFAULT_TIER_MAX_COMPLEXITY,
+} = getTierCaps();
 
-// Relaxed function & complexity caps for JSX/TSX components (JSX trees & conditional rendering naturally inflate metrics)
-export const DEFAULT_TIER_MAX_FN_LINES = {
-  '.tsx': 300, '.jsx': 300,
-};
+export { DEFAULT_TIER_MAX_LINES, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_COMPLEXITY };
 
-export const DEFAULT_TIER_MAX_COMPLEXITY = {
-  '.tsx': 65, '.jsx': 65,
-};
-
-const TEST_PATH_EXCLUDES = [
-  '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.',
-  '/tests/', '/Tests/', '/__tests__/',
-];
+const TEST_PATH_EXCLUDES = getDefaultTestPathExcludes();
 
 const NON_TEST_SIZE_EXCLUDES = [
   'dto.rs', 'dto.ts', 'dto.mts', 'dto.cts', 'dto.py', 'dto.go',

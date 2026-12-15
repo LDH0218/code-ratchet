@@ -1,3 +1,4 @@
+import { getLanguageByExt } from './languages/registry.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 
 export { stripCodeByLine };
@@ -149,7 +150,7 @@ function isTernaryQuestion(line, idx) {
   return true;
 }
 
-function measureBraceComplexity(slice, startLine, ext = '') {
+function measureBraceComplexity(slice, startLine, questionIsTernary = true) {
   const ctx = {
     score: 0,
     maxNesting: 0,
@@ -170,7 +171,7 @@ function measureBraceComplexity(slice, startLine, ext = '') {
     let m;
     while ((m = BRACE_TOKEN_RE.exec(line)) !== null) {
       const tok = m[0];
-      if (tok === '?' && (ext === '.rs' || !isTernaryQuestion(line, m.index))) continue;
+      if (tok === '?' && (!questionIsTernary || !isTernaryQuestion(line, m.index))) continue;
       handleBraceToken(tok, ctx, lineNum);
     }
   }
@@ -185,6 +186,8 @@ export function measureFunctionComplexity(contentOrLines, fn, ext) {
   const startIdx = Math.max(0, fn.startLine - 1);
   const slice = codeLines.slice(startIdx, startIdx + fn.lines);
   if (slice.length === 0) return { score: 0, maxNesting: 0, deepestLine: fn.startLine };
-  if (ext === '.py') return measurePythonComplexity(slice, fn.startLine);
-  return measureBraceComplexity(slice, fn.startLine, ext);
+  const lang = getLanguageByExt(ext);
+  if (lang?.complexityStyle === 'indent') return measurePythonComplexity(slice, fn.startLine);
+  const questionIsTernary = lang ? lang.questionIsTernary !== false : true;
+  return measureBraceComplexity(slice, fn.startLine, questionIsTernary);
 }
