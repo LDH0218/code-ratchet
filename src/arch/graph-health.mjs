@@ -1,0 +1,258 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { IMPORT_EXTS } from '../boundaries-graph.mjs';
+import { createProjectResolver, extractFileImports } from '../imports/index.mjs';
+import { scanFileLex } from '../lexer.mjs';
+import { relPath, walkSourceFiles } from '../repo-walk.mjs';
+import { isTestFilePath } from '../rules.mjs';
+
+const MAX_SCAN_BYTES = 2 * 1024 * 1024;
+export const GOD_MODULE_FANOUT_THRESHOLD = 25;
+
+const IO_STDLIB_TARGETS = new Set([
+  'node:fs', 'node:fs/promises', 'fs', 'fs/promises',
+  'node:child_process', 'child_process',
+  'std::fs', 'std::process', 'os/exec',
+  'pathlib', 'shutil', 'subprocess', 'sqlite3',
+  'fstream', 'stdio.h', 'cstdio', 'sys/socket.h',
+]);
+
+const ENTRY_DIR_RE = /(?:^|\/)(?:bin|scripts|tools|cmd|ops|migrations|examples|benchmarks)\//;
+const SCRATCH_SKIP_RE = /(?:^|\/)(?:tmp|temp|outputs|output|scratch)\//;
+const ENTRY_BASENAME_RE = new RegExp(
+  '^(?:index|main|cli|server|app|worker|sw|service-worker|middleware|instrumentation|' +
+    'proxy|setup|bootstrap|lib|mod|__init__|__main__|vite-env|next-env|env|global|globals)\\.[^/]+$',
+  'i'
+);
+const NEXT_APP_ROUTE_RE = new RegExp(
+  '(?:^|/)app/(?:.*/)?(?:page|layout|route|loading|error|global-error|not-found|' +
+    'template|default|opengraph-image|twitter-image|sitemap|robots|icon|apple-icon|manifest)\\.[^/]+$',
+  'i'
+);
+const NEXT_PAGES_RE = /(?:^|\/)pages\/.+$/i;
+const CONFIG_OR_DECL_RE = /(?:\.d\.[cm]?ts$|\.config\.[mc]?[jt]sx?$|rc\.[mc]?js$)/i;
+const MOCK_OR_FIXTURE_RE = /(?:^|\/)(?:mock[-_]|.*[-_]mock\.[^/]+$|fixtures?\/)/i;
+const HTML_SCRIPT_SRC_RE = /<script\b[^>]*\bsrc\s*=\s*['"]([^'"?#]+)['"]/gi;
+const IMPORT_SCRIPTS_RE = /\bimportScripts\s*\(([^)\n]{1,240})\)/g;
+
+function readTextSafe(absPath) {
+  try {
+    const st = fs.statSync(absPath);
+    if (!st.isFile() || st.size > MAX_SCAN_BYTES) return null;
+    return fs.readFileSync(absPath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function readJsonSafe(absPath) {
+  const txt = readTextSafe(absPath);
+  if (!txt) return null;
+  try { return JSON.parse(txt); } catch { return null; }
+}
+
+function addNormHint(hints, raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return;
+  const norm = path.posix.normalize(raw.replace(/\\/g, '/').replace(/^\.\//, ''));
+  if (norm && !norm.startsWith('..')) hints.add(norm);
+}
+
+function walkExportTargets(hints, val) {
+  if (typeof val === 'string') return addNormHint(hints, val);
+  if (Array.isArray(val)) return val.forEach(item => walkExportTargets(hints, item));
+  if (val && typeof val === 'object') Object.values(val).forEach(item => walkExportTargets(hints, item));
+}
+
+function collectPackageEntryHints(pkg, hints) {
+  if (!pkg) return;
+  for (const k of ['main', 'module', 'browser', 'types', 'typings', 'source']) addNormHint(hints, pkg[k]);
+  walkExportTargets(hints, pkg.bin);
+  walkExportTargets(hints, pkg.exports);
+  if (!pkg.scripts || typeof pkg.scripts !== 'object') return;
+  for (const cmd of Object.values(pkg.scripts)) {
+    if (typeof cmd !== 'string') continue;
+    for (const m of cmd.matchAll(/\b([A-Za-z0-9_./-]+\.(?:[mc]?[jt]sx?|py|sh))\b/g)) addNormHint(hints, m[1]);
+  }
+}
+
+function collectHtmlScriptHints(root, htmlRel, hints) {
+  if (!htmlRel || typeof htmlRel !== 'string') return;
+  const normHtml = path.posix.normalize(htmlRel.replace(/\\/g, '/').replace(/^\.\//, ''));
+  const html = readTextSafe(path.join(root, normHtml));
+  if (!html) return;
+  const htmlDir = path.posix.dirname(normHtml);
+  HTML_SCRIPT_SRC_RE.lastIndex = 0;
+  for (const m of html.matchAll(HTML_SCRIPT_SRC_RE)) {
+    const src = m[1].trim();
+    if (!src || /^[a-z][a-z0-9+.-]*:/i.test(src)) continue;
+    addNormHint(hints, htmlDir === '.' ? src : path.posix.join(htmlDir, src));
+  }
+}
+
+function collectChromeManifestHints(root, manifest, hints) {
+  if (!manifest) return;
+  addNormHint(hints, manifest.background?.service_worker);
+  for (const s of manifest.background?.scripts ?? []) addNormHint(hints, s);
+  for (const cs of manifest.content_scripts ?? []) {
+    for (const f of cs?.js ?? []) addNormHint(hints, f);
+  }
+  for (const wr of manifest.web_accessible_resources ?? []) {
+    for (const r of wr?.resources ?? []) addNormHint(hints, r);
+  }
+  const htmlRefs = [manifest.action?.default_popup, manifest.browser_action?.default_popup, manifest.options_page, manifest.options_ui?.page];
+  for (const htmlRel of htmlRefs) collectHtmlScriptHints(root, htmlRel, hints);
+}
+
+function collectManifestEntryHints(root) {
+  const hints = new Set();
+  collectPackageEntryHints(readJsonSafe(path.join(root, 'package.json')), hints);
+  collectChromeManifestHints(root, readJsonSafe(path.join(root, 'manifest.json')), hints);
+  try {
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.endsWith('.html')) collectHtmlScriptHints(root, ent.name, hints);
+    }
+  } catch { /* ignore unreadable root */ }
+  return hints;
+}
+
+function isKnownEntrypoint(rel, manifestHints) {
+  if (manifestHints.has(rel) || CONFIG_OR_DECL_RE.test(rel) || MOCK_OR_FIXTURE_RE.test(rel)) return true;
+  if (ENTRY_DIR_RE.test(rel)) return true;
+  if (ENTRY_BASENAME_RE.test(path.posix.basename(rel))) return true;
+  if (NEXT_APP_ROUTE_RE.test(rel) || NEXT_PAGES_RE.test(rel)) return true;
+  return rel.startsWith('src-tauri/') || rel.includes('/src/bin/') || rel.endsWith('/build.rs');
+}
+
+function collectImportScriptTargets(rel, lines, importedAny) {
+  const fromDir = path.posix.dirname(rel);
+  IMPORT_SCRIPTS_RE.lastIndex = 0;
+  for (const m of lines.join('\n').matchAll(IMPORT_SCRIPTS_RE)) {
+    for (const s of m[1].matchAll(/['"]([^'"\n]+)['"]/g)) {
+      const joined = path.posix.normalize(fromDir === '.' ? s[1] : path.posix.join(fromDir, s[1])).replace(/^\.\//, '');
+      if (joined && !joined.startsWith('..')) importedAny.add(joined);
+    }
+  }
+}
+
+function isIoEdge(edge) {
+  if (edge.kind !== 'stdlib' && edge.kind !== 'external') return false;
+  if (IO_STDLIB_TARGETS.has(edge.target) || IO_STDLIB_TARGETS.has(edge.raw)) return true;
+  return edge.target.startsWith('node:fs/') || edge.target.startsWith('std::fs::') || edge.target.startsWith('std::process::');
+}
+
+function folderBucketForRel(rel) {
+  const parts = rel.split('/');
+  if (parts.length <= 1) return '.';
+  return parts.length === 2 ? parts[0] : `${parts[0]}/${parts[1]}`;
+}
+
+function computeFolderInstability(prodFiles, internalOut) {
+  const folderCa = new Map();
+  const folderCe = new Map();
+  for (const src of prodFiles) {
+    const srcFolder = folderBucketForRel(src);
+    const targets = internalOut.get(src);
+    if (!targets) continue;
+    for (const dst of targets) {
+      const dstFolder = folderBucketForRel(dst);
+      if (dstFolder === srcFolder) continue;
+      if (!folderCe.has(srcFolder)) folderCe.set(srcFolder, new Set());
+      folderCe.get(srcFolder).add(dst);
+      if (!folderCa.has(dstFolder)) folderCa.set(dstFolder, new Set());
+      folderCa.get(dstFolder).add(src);
+    }
+  }
+  const allFolders = new Set([...folderCa.keys(), ...folderCe.keys()]);
+  const list = [];
+  for (const folder of allFolders) {
+    if (folder === '.') continue;
+    const ca = folderCa.get(folder)?.size ?? 0;
+    const ce = folderCe.get(folder)?.size ?? 0;
+    if (ca + ce < 3) continue;
+    list.push({ folder, ca, ce, instability: Number((ce / (ca + ce)).toFixed(2)) });
+  }
+  return list.sort((a, b) => (b.ca + b.ce) - (a.ca + a.ce) || a.folder.localeCompare(b.folder)).slice(0, 10);
+}
+
+/**
+ * Compute 5-language dependency graph health metrics (hubs, god-modules, folder instability,
+ * cross-layer IO spread, and orphan production modules) for active CLI audit.
+ */
+export function analyzeGraphHealth(root, options = {}) {
+  const config = options.config ?? null;
+  const ignore = config?.ignore ?? [];
+  const lexCache = options.lexCache ?? null;
+  const aliases = config?.boundaries?.aliases ?? {};
+  const allFiles = walkSourceFiles(root, ['.'], IMPORT_EXTS, ignore);
+  const resolver = createProjectResolver(root, { aliases });
+
+  const prodFiles = [];
+  const internalOut = new Map();
+  const fanInMap = new Map();
+  const fanOutMap = new Map();
+  const ioByLayer = {};
+  const ioFileSet = new Set();
+  const importedAny = new Set();
+
+  for (const absFile of allFiles) {
+    const rel = relPath(root, absFile);
+    if (SCRATCH_SKIP_RE.test(rel)) continue;
+    const isTest = isTestFilePath(rel);
+    const ext = path.posix.extname(rel).toLowerCase();
+    const cached = lexCache?.get(rel);
+    const content = cached?.content ?? readTextSafe(absFile);
+    if (content === null) continue;
+    const lex = cached?.lex ?? scanFileLex(content, ext);
+    const edges = extractFileImports(content, rel, ext, resolver, lex);
+    if (content.includes('importScripts')) collectImportScriptTargets(rel, lex.codeWithStringsLines, importedAny);
+
+    const uniqueTargets = new Set();
+    const internalTargets = new Set();
+    for (const edge of edges) {
+      if (edge.kind === 'internal' && edge.target !== rel) {
+        importedAny.add(edge.target);
+        internalTargets.add(edge.target);
+        uniqueTargets.add(edge.target);
+      } else if (edge.kind === 'stdlib' || edge.kind === 'external') {
+        uniqueTargets.add(edge.target);
+        if (!isTest && isIoEdge(edge)) ioFileSet.add(rel);
+      }
+    }
+    if (isTest) continue;
+    prodFiles.push(rel);
+    internalOut.set(rel, internalTargets);
+    fanOutMap.set(rel, uniqueTargets.size);
+    for (const tgt of internalTargets) fanInMap.set(tgt, (fanInMap.get(tgt) ?? 0) + 1);
+  }
+
+  for (const rel of ioFileSet) {
+    const layer = rel.includes('/') ? rel.split('/')[0] : '<root>';
+    ioByLayer[layer] = (ioByLayer[layer] ?? 0) + 1;
+  }
+
+  const manifestHints = collectManifestEntryHints(root);
+  const orphans = prodFiles
+    .filter(rel => !importedAny.has(rel) && !isKnownEntrypoint(rel, manifestHints) && !rel.endsWith('_tests.rs'))
+    .sort();
+
+  const topFanIn = [...fanInMap.entries()]
+    .map(([file, fanIn]) => ({ file, fanIn }))
+    .sort((a, b) => b.fanIn - a.fanIn || a.file.localeCompare(b.file))
+    .slice(0, 6);
+  const topFanOut = [...fanOutMap.entries()]
+    .map(([file, fanOut]) => ({ file, fanOut }))
+    .sort((a, b) => b.fanOut - a.fanOut || a.file.localeCompare(b.file))
+    .slice(0, 6);
+  const godModules = topFanOut.filter(item => item.fanOut >= GOD_MODULE_FANOUT_THRESHOLD);
+  const folderMetrics = computeFolderInstability(prodFiles, internalOut);
+
+  return {
+    scannedModules: prodFiles.length,
+    topFanIn,
+    topFanOut,
+    godModules,
+    folderMetrics,
+    ioSpread: { totalFiles: ioFileSet.size, byLayer: ioByLayer },
+    orphans,
+  };
+}
