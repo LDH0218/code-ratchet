@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createProjectResolver, extractFileImports } from './imports/index.mjs';
-import { scanFileLex } from './lexer.mjs';
-import { isTestFileContent, isTestFilePath } from './rules.mjs';
+import { createProjectResolver, extractFileImports } from '../imports/index.mjs';
+import { scanFileLex } from '../lexer.mjs';
+import { isTestFileContent, isTestFilePath } from '../rules.mjs';
 
 const JS_TS_GRAPH_EXTS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.vue', '.svelte']);
 const JS_TS_CAND_EXTS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx']);

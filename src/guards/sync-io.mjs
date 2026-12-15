@@ -1,8 +1,8 @@
 import path from 'node:path';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { isIgnoredRelPath } from './repo-walk.mjs';
-import { findRegexLiteralEnd, scanFileLex } from './lexer.mjs';
-import { isInRoots, isTestFilePath, JS_TS_EXTS, matchesPathPattern, TS_DECL_EXCLUDES } from './rules.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { isIgnoredRelPath } from '../repo-walk.mjs';
+import { findRegexLiteralEnd, scanFileLex } from '../lexer.mjs';
+import { isInRoots, isTestFilePath, JS_TS_EXTS, matchesPathPattern, TS_DECL_EXCLUDES } from '../rules.mjs';
 
 const JS_TS_SET = new Set(JS_TS_EXTS);
 const SYNC_IO_TEST_RE =

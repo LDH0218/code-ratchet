@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { stripCodeByLine } from './lexer.mjs';
-import { JS_TS_EXTS, defaultCapForFile, isSizeExemptPath, matchesPathPattern } from './rules.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { stripCodeByLine } from '../lexer.mjs';
+import { JS_TS_EXTS, defaultCapForFile, isSizeExemptPath, matchesPathPattern } from '../rules.mjs';
 
 export const DEFAULT_MAX_PARAMS = 7;
 export const DEFAULT_MAX_PROPS = 12;

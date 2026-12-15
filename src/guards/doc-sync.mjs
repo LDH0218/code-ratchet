@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { isIgnoredRelPath } from './repo-walk.mjs';
-import { matchesPathPattern } from './rules.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { isIgnoredRelPath } from '../repo-walk.mjs';
+import { matchesPathPattern } from '../rules.mjs';
 
 export const DEFAULT_MAX_AGENT_DOC_LINES = 150;
 const MAX_DOC_FILE_BYTES = 512 * 1024;

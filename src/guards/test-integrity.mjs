@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { scanLinesLex } from './lexer.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { scanLinesLex } from '../lexer.mjs';
 import {
   JS_TS_EXTS, isInRoots, isSizeExemptPath, isTestFilePath,
   matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots,
-} from './rules.mjs';
+} from '../rules.mjs';
 
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
 const TEST_INTEGRITY_EXT_SET = new Set([...JS_TS_EXTS, '.py', '.rs', '.go']);

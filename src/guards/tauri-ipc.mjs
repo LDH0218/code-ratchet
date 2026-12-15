@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeContractError } from './contracts.mjs';
+import { makeContractError } from '../contracts.mjs';
 
 function isWithinBase(baseDir, target) {
   const rel = path.relative(baseDir, target);

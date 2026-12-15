@@ -2,8 +2,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { measureFunctionComplexity } from './complexity.mjs';
-import { parseFileDirectives } from './contracts.mjs';
-import { stripCodeByLine } from './lexer.mjs';
+import { parseFileDirectives } from '../contracts.mjs';
+import { stripCodeByLine } from '../lexer.mjs';
 
 const DEFAULT_STEP_DOWN_LINES = 10;
 const DEFAULT_STEP_DOWN_COMPLEXITY = 2;

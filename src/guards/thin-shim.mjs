@@ -1,6 +1,6 @@
 import path from 'node:path';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { findMatchingDelim, stripCodeByLine } from './lexer.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { findMatchingDelim, stripCodeByLine } from '../lexer.mjs';
 
 const EXPORT_FN_DECL_RE = /^export\s+(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/;
 const EXPORT_ARROW_RE = /^export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?/;

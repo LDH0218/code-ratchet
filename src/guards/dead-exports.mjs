@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { scanFileLex, stripCodeByLine } from './lexer.mjs';
-import { JS_TS_EXTS, isTestFileContent, isTestFilePath, matchesPathPattern } from './rules.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { scanFileLex, stripCodeByLine } from '../lexer.mjs';
+import { JS_TS_EXTS, isTestFileContent, isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
 import { partitionCorpusFiles, resolveJsTsCandidatesByGraph } from './dead-exports-graph.mjs';
 import {
@@ -12,7 +12,7 @@ import {
   isPolyglotDeadExportExemptPath,
   isPolyglotThinShimExemptPath,
   scanPolyglotThinShims,
-} from './languages/symbols.mjs';
+} from '../languages/symbols.mjs';
 
 const POLYGLOT_EXTRA_SET = new Set(POLYGLOT_EXTRA_SYMBOL_EXTS);
 const SYMBOL_TARGET_EXTS = [...JS_TS_EXTS, ...POLYGLOT_EXTRA_SYMBOL_EXTS];

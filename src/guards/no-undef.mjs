@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { matchesPathPattern, TS_DECL_EXCLUDES } from './rules.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { matchesPathPattern, TS_DECL_EXCLUDES } from '../rules.mjs';
 
 export const JS_ESM_UNCHECKED_EXTS = ['.js', '.mjs', '.cjs', '.jsx'];
 const JS_ESM_SET = new Set(JS_ESM_UNCHECKED_EXTS);

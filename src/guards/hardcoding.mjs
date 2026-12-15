@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getChangedLineSetForFile, getHeadRatchetConfig, resolveBoyScoutConfig } from './boy-scout.mjs';
-import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { scanFileLex, stripCommentsByLine } from './lexer.mjs';
+import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { scanFileLex, stripCommentsByLine } from '../lexer.mjs';
 import {
   DEFAULT_SIZE_EXCLUDES, JS_TS_EXTS, isInRoots, isSizeExemptPath, isTestFileContent, isTestFilePath, matchesPathPattern,
-} from './rules.mjs';
+} from '../rules.mjs';
 
 export const DEFAULT_MIN_ENV_FILES = 2;
 export const DEFAULT_MIN_LITERAL_FILES = 2;
