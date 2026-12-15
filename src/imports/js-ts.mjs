@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { builtinModules, isBuiltin } from 'node:module';
 import path from 'node:path';
 import { findRegexLiteralEnd, scanFileLex } from '../lexer.mjs';
@@ -87,10 +88,142 @@ function collectConditionTargets(val, out) {
   if (typeof val === 'string') out.push(val);
   else if (Array.isArray(val)) val.forEach(v => collectConditionTargets(v, out));
   else if (val && typeof val === 'object') {
-    const preferred = ['default', 'import', 'node', 'require'];
+    const preferred = ['source', 'import', 'default', 'node', 'require', 'types'];
     for (const k of preferred) if (k in val) collectConditionTargets(val[k], out);
     for (const [k, v] of Object.entries(val)) if (!preferred.includes(k)) collectConditionTargets(v, out);
   }
+}
+
+function readPnpmWorkspacePatterns(resolver) {
+  const txt = resolver.readText(path.join(resolver.root, 'pnpm-workspace.yaml'));
+  if (!txt) return [];
+  const patterns = [];
+  let inPackages = false;
+  for (const rawLine of txt.split('\n')) {
+    const clean = resolver.stripHashComment(rawLine).trimEnd();
+    if (!clean.trim()) continue;
+    if (/^packages\s*:/.test(clean)) { inPackages = true; continue; }
+    if (inPackages && /^[^\s-]/.test(clean)) break;
+    if (!inPackages) continue;
+    const m = /^\s*-\s*(['"]?)([^'"]+)\1\s*$/.exec(clean);
+    if (m?.[2]?.trim()) patterns.push(m[2].trim());
+  }
+  return patterns;
+}
+
+function readWorkspacePatterns(resolver) {
+  const patterns = [];
+  const rootPkg = resolver.readJsonc(path.join(resolver.root, 'package.json'));
+  const rawWs = Array.isArray(rootPkg?.workspaces) ? rootPkg.workspaces : rootPkg?.workspaces?.packages;
+  if (Array.isArray(rawWs)) {
+    for (const item of rawWs) if (typeof item === 'string' && item.trim()) patterns.push(item.trim());
+  }
+  patterns.push(...readPnpmWorkspacePatterns(resolver));
+  return [...new Set(patterns.filter(p => !p.startsWith('!')))];
+}
+
+function expandJsWorkspaceDirs(resolver, pattern) {
+  const norm = resolver.normalizePosix(pattern);
+  if (!norm || norm.startsWith('..')) return [];
+  if (!norm.includes('*')) {
+    const pkgPath = norm === '.' ? path.join(resolver.root, 'package.json') : path.join(resolver.root, norm, 'package.json');
+    return resolver.isFile(pkgPath) ? [norm] : [];
+  }
+  const starIdx = norm.indexOf('*');
+  const parentRel = norm.slice(0, starIdx).replace(/\/$/, '') || '.';
+  const suffix = norm.slice(starIdx + 1).replace(/^\*+/, '').replace(/^\//, '');
+  const parentAbs = parentRel === '.' ? resolver.root : path.join(resolver.root, parentRel);
+  if (!resolver.isDir(parentAbs)) return [];
+  const dirs = [];
+  try {
+    for (const ent of fs.readdirSync(parentAbs, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+      const baseRel = parentRel === '.' ? ent.name : `${parentRel}/${ent.name}`;
+      const candRel = suffix ? `${baseRel}/${suffix}` : baseRel;
+      if (resolver.isFile(path.join(resolver.root, candRel, 'package.json'))) dirs.push(candRel);
+    }
+  } catch {
+    /* unreadable workspace parent dir */
+  }
+  return dirs.sort();
+}
+
+function expandDistSourceFallbacks(resolver, relTargets) {
+  const out = [];
+  for (const rel of relTargets) {
+    out.push(rel);
+    if (/(?:^|\/)(?:dist|build)\//.test(rel) && !resolver.isFile(rel)) {
+      out.push(rel.replace(/(^|\/)(?:dist|build)\//, '$1src/'));
+    }
+  }
+  return [...new Set(out)];
+}
+
+function resolveExportValueTargets(resolver, dirAbs, val) {
+  const rawTargets = [];
+  collectConditionTargets(val, rawTargets);
+  return expandDistSourceFallbacks(resolver, resolveTargets(resolver, dirAbs, rawTargets.filter(t => t.startsWith('.'))));
+}
+
+function collectWorkspaceExports(resolver, dirAbs, pkgName, rawExports, entries) {
+  if (!rawExports || Array.isArray(rawExports)) return false;
+  if (typeof rawExports === 'string') {
+    const targets = resolveExportValueTargets(resolver, dirAbs, rawExports);
+    if (targets.length === 0) return false;
+    entries.push({ key: pkgName, targets });
+    return true;
+  }
+  if (typeof rawExports !== 'object') return false;
+  const keys = Object.keys(rawExports);
+  if (!keys.some(k => k === '.' || k.startsWith('./'))) {
+    const targets = resolveExportValueTargets(resolver, dirAbs, rawExports);
+    if (targets.length === 0) return false;
+    entries.push({ key: pkgName, targets });
+    return true;
+  }
+  let hasRoot = false;
+  for (const [subKey, val] of Object.entries(rawExports)) {
+    if (subKey !== '.' && !subKey.startsWith('./')) continue;
+    const targets = resolveExportValueTargets(resolver, dirAbs, val);
+    if (targets.length === 0) continue;
+    entries.push({ key: subKey === '.' ? pkgName : `${pkgName}/${subKey.slice(2)}`, targets });
+    if (subKey === '.') hasRoot = true;
+  }
+  return hasRoot;
+}
+
+function addWorkspaceMemberEntries(resolver, pkgDirRel, entries) {
+  const dirAbs = pkgDirRel === '.' ? resolver.root : path.join(resolver.root, pkgDirRel);
+  const pkg = resolver.readJsonc(path.join(dirAbs, 'package.json'));
+  if (!pkg || typeof pkg.name !== 'string' || !pkg.name.trim()) return;
+  const pkgName = pkg.name.trim();
+  const hasRoot = collectWorkspaceExports(resolver, dirAbs, pkgName, pkg.exports, entries);
+
+  if (!hasRoot) {
+    const fallbacks = [pkg.source, pkg.module, pkg.main, pkg.types, './src/index', './index'].filter(t => typeof t === 'string' && t.trim());
+    const targets = expandDistSourceFallbacks(resolver, resolveTargets(resolver, dirAbs, fallbacks));
+    if (targets.length > 0) entries.push({ key: pkgName, targets });
+  }
+  if (!pkg.exports && pkgDirRel !== '.') {
+    entries.push({ key: `${pkgName}/*`, targets: [`${pkgDirRel}/*`, `${pkgDirRel}/src/*`] });
+  }
+}
+
+function getJsTsWorkspaceEntries(resolver) {
+  if (resolver.cache.jsTsWorkspace !== undefined) return resolver.cache.jsTsWorkspace;
+  const patterns = readWorkspacePatterns(resolver);
+  if (patterns.length === 0) {
+    resolver.cache.jsTsWorkspace = [];
+    return resolver.cache.jsTsWorkspace;
+  }
+  const memberDirs = new Set();
+  for (const pat of patterns) {
+    for (const dir of expandJsWorkspaceDirs(resolver, pat)) memberDirs.add(dir);
+  }
+  const entries = [];
+  for (const dir of [...memberDirs].sort()) addWorkspaceMemberEntries(resolver, dir, entries);
+  resolver.cache.jsTsWorkspace = sortPatternEntries(entries);
+  return resolver.cache.jsTsWorkspace;
 }
 
 function loadPkgSubpathImports(resolver, pkgAbs) {
@@ -193,7 +326,8 @@ function resolveJsTsSpecifier(resolver, fromDirRel, raw) {
 
   const cfg = getJsTsDirConfig(resolver, fromDirRel);
   const mapped = (clean.startsWith('#') && matchAndResolve(resolver, clean, cfg.pkgImports))
-    || matchAndResolve(resolver, clean, cfg.paths);
+    || matchAndResolve(resolver, clean, cfg.paths)
+    || matchAndResolve(resolver, clean, getJsTsWorkspaceEntries(resolver));
   if (mapped) return { kind: 'internal', target: mapped };
   if (cfg.baseUrlRel !== null) {
     const cand = cfg.baseUrlRel === '.' ? clean : path.posix.join(cfg.baseUrlRel, clean);

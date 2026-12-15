@@ -214,19 +214,23 @@ function computeFolderCoupling(prodFiles, internalOut, folderInstability) {
   };
 }
 
+const BARREL_BASENAME_RE = /^(?:index|mod|__init__|public)\.[^/]+$/i;
+
 function computeMixedRoleDirs(prodFiles, fanInMap, internalOut) {
   const byFolder = new Map();
   for (const file of prodFiles) {
-    const folder = folderBucketForRel(file);
-    if (folder === '.') continue;
+    const dir = path.posix.dirname(file);
+    if (!dir || dir === '.') continue;
     const ca = fanInMap.get(file) ?? 0;
     const ce = internalOut.get(file)?.size ?? 0;
     if (ca + ce === 0) continue;
     const i = Number((ce / (ca + ce)).toFixed(2));
-    if (!byFolder.has(folder)) byFolder.set(folder, { hubs: [], orchestrators: [] });
-    const bucket = byFolder.get(folder);
+    if (!byFolder.has(dir)) byFolder.set(dir, { hubs: [], orchestrators: [] });
+    const bucket = byFolder.get(dir);
     if (ca >= 4 && i <= 0.3) bucket.hubs.push({ file, ca, ce, i });
-    if (ce >= 8 && i >= 0.65) bucket.orchestrators.push({ file, ca, ce, i });
+    if (ce >= 8 && i >= 0.65 && !BARREL_BASENAME_RE.test(path.posix.basename(file))) {
+      bucket.orchestrators.push({ file, ca, ce, i });
+    }
   }
   const mixed = [];
   for (const [folder, bucket] of byFolder.entries()) {

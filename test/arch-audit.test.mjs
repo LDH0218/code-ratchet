@@ -408,3 +408,85 @@ test('Arch Contract 5: X-Ray signals (mutualFolders, sparseCrossLinks, mixedRole
     assert.equal(arch.graph.mixedRoleDirs.length, 0);
   });
 });
+
+test('Arch Contract 6: JS/TS monorepo workspace resolution (@scope/pkg + subpaths) and barrel/dirname mixedRoleDirs accuracy', () => {
+  withTempDir(repo => {
+    const files = {
+      'package.json': JSON.stringify({
+        name: 'mono-demo',
+        private: true,
+        workspaces: ['packages/*', 'apps/*'],
+      }),
+      'packages/contracts/package.json': JSON.stringify({
+        name: '@mono/contracts',
+        exports: {
+          '.': { types: './src/index.ts', default: './src/index.ts' },
+          './user': { types: './src/user.ts', default: './src/user.ts' },
+        },
+      }),
+      'packages/contracts/src/common.ts': 'export const C = 1;\n',
+      'packages/contracts/src/user.ts': 'import { C } from "./common.ts";\nexport const U = C + 1;\n',
+      // Barrel re-exporting >= 8 local modules must NOT false-trigger mixedRoleDirs
+      'packages/contracts/src/index.ts': [
+        'export { C } from "./common.ts";',
+        'export { a1 } from "./m1.ts";',
+        'export { a2 } from "./m2.ts";',
+        'export { a3 } from "./m3.ts";',
+        'export { a4 } from "./m4.ts";',
+        'export { a5 } from "./m5.ts";',
+        'export { a6 } from "./m6.ts";',
+        'export { a7 } from "./m7.ts";',
+      ].join('\n'),
+      'packages/storage/package.json': JSON.stringify({
+        name: '@mono/storage',
+        exports: {
+          '.': './dist/index.js', // unbuilt dist -> must fallback to ./src/index.ts
+        },
+      }),
+      'packages/storage/src/index.ts': 'import { C } from "@mono/contracts";\nexport const load = () => C;\n',
+      'apps/web/package.json': JSON.stringify({ name: '@app/web' }),
+      // Separate subdirs inside apps/web/src/ (shared/ vs client/) must NOT false-trigger mixedRoleDirs
+      'apps/web/src/shared/api-types.ts': 'import { C } from "@mono/contracts";\nexport type T = typeof C;\n',
+      'apps/web/src/client/page.ts': [
+        'import { load } from "@mono/storage";',
+        'import { U } from "@mono/contracts/user";',
+        'import type { T } from "../shared/api-types.ts";',
+        'import { c1 } from "./c1.ts";',
+        'import { c2 } from "./c2.ts";',
+        'import { c3 } from "./c3.ts";',
+        'import { c4 } from "./c4.ts";',
+        'import { c5 } from "./c5.ts";',
+        'import { c6 } from "./c6.ts";',
+        'export const run = (): T => (load() + U + c1 + c2 + c3 + c4 + c5 + c6) as T;',
+      ].join('\n'),
+    };
+    for (let i = 1; i <= 7; i++) files[`packages/contracts/src/m${i}.ts`] = `import { C } from "./common.ts";\nexport const a${i} = C + ${i};\n`;
+    for (let i = 1; i <= 6; i++) files[`apps/web/src/client/c${i}.ts`] = `import type { T } from "../shared/api-types.ts";\nexport const c${i} = ${i} as T;\n`;
+    writeFiles(repo, files);
+
+    const arch = analyzeArchitecture(repo);
+    const fmByName = new Map(arch.graph.folderMetrics.map(m => [m.folder, m]));
+    assert.ok(fmByName.has('packages/contracts'), `expected packages/contracts in folderMetrics: ${JSON.stringify(arch.graph.folderMetrics)}`);
+    assert.equal(fmByName.get('packages/contracts').instability, 0, 'Layer 0 contracts package must have I=0');
+    assert.ok(fmByName.get('packages/contracts').ca >= 2, 'contracts must receive cross-package Ca from storage & web');
+    assert.ok(fmByName.has('apps/web'), `expected apps/web in folderMetrics: ${JSON.stringify(arch.graph.folderMetrics)}`);
+    assert.equal(fmByName.get('apps/web').instability, 1, 'Layer 3 web app must have I=1');
+    assert.equal(arch.graph.mixedRoleDirs.length, 0, `barrels & separated subdirs must not trigger mixedRoleDirs: ${JSON.stringify(arch.graph.mixedRoleDirs)}`);
+
+    // Boundaries engine must ALSO enforce cross-package workspace rules via @mono/* imports!
+    writeConfig(repo, makeBaseConfig({
+      roots: ['packages', 'apps'],
+      boundaries: {
+        mode: 'error',
+        rules: [
+          { id: 'web-no-storage', from: 'apps/web/**', deny: ['packages/storage/**'] },
+          { id: 'web-no-user-subpath', from: 'apps/web/**', deny: ['packages/contracts/src/user.ts'] },
+        ],
+      },
+    }));
+    const check = runCheck(repo, { readonly: true });
+    assert.equal(check.ok, false, 'boundaries must catch cross-package @mono/storage and @mono/contracts/user imports');
+    assert.ok(check.errors.some(e => e.includes('web-no-storage')), `got: ${check.errors.join('\n')}`);
+    assert.ok(check.errors.some(e => e.includes('web-no-user-subpath')), `got: ${check.errors.join('\n')}`);
+  });
+});

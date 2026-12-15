@@ -212,6 +212,7 @@ export function createProjectResolver(root, options = {}) {
     resolveAlias,
     cache: {
       jsTs: undefined,
+      jsTsWorkspace: undefined,
       python: undefined,
       go: new Map(),
       rust: new Map(),

@@ -7,7 +7,7 @@ import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { resolveGitDir } from '../repo-walk.mjs';
 
 const CACHE_FILENAME = 'code-ratchet.imports.cache.json';
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 const MAX_CACHE_ENTRIES = 10000;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SCC_BFS_STARTS = 200;
@@ -17,7 +17,7 @@ const REGEX_CACHE_MAX = 512;
 
 const MANIFEST_FILES = [
   'tsconfig.json', 'tsconfig.base.json', 'jsconfig.json',
-  'package.json', 'pyproject.toml', 'go.mod', 'Cargo.toml',
+  'package.json', 'pnpm-workspace.yaml', 'pyproject.toml', 'go.mod', 'Cargo.toml',
 ];
 const SCOPED_NPM_RE = /^@[A-Za-z0-9._-]+\//;
 const POSIX_HEADER_PREFIX_RE = /^(?:sys|arpa|netinet)\//;
