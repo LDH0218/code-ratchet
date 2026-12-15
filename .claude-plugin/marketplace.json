@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "ratchet",
-      "description": "Freeze legacy file/function sizes and anti-patterns in .ratchet.json and block regressions automatically.",
+      "description": "Zero-dependency architecture boundaries, topology triage (audit), and shrink-only .ratchet.json baselines across AI coding harnesses.",
       "source": "./",
       "category": "productivity"
     }

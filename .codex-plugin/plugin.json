@@ -21,7 +21,7 @@
   "interface": {
     "displayName": "Code Ratchet",
     "shortDescription": "Freeze legacy debt & block AI regressions",
-    "longDescription": "Snapshots legacy file/function sizes and anti-pattern counts into .ratchet.json so untouched code passes while any new bloat or regression is blocked before completion.",
+    "longDescription": "Zero-dependency architecture boundaries, read-only topology triage (audit), and shrink-only .ratchet.json baselines so untouched legacy code passes while new regressions and data-layer leaks are blocked.",
     "developerName": "juzi",
     "category": "Developer Tools",
     "capabilities": [

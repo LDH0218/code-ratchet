@@ -1,13 +1,15 @@
 ---
 name: harness-release-sync
-description: Protocol matrix and release checklist for adding or modifying AI coding harnesses, Stop-hook schemas, or bumping code-ratchet versions.
+description: Protocol matrix and release checklist for adding or modifying AI coding harnesses, PreToolUse/Stop hook schemas, or bumping code-ratchet versions.
 ---
 
 # Harness Protocol & Release Sync Reference
 
-Load this skill when modifying hook adapters (`src/hook.mjs`), installer targets (`src/installer.mjs`), plugin manifests, or cutting a release.
+Load this skill when modifying hook adapters (`src/hook.mjs`, `src/pre-edit.mjs`), installer targets (`src/installer.mjs`), plugin manifests, or cutting a release.
 
 ## 1. Enforcement Protocol Matrix
+
+### Stop / Idle Hooks (`src/hook.mjs`, `src/hook-proto.mjs`)
 
 | Target | Trigger Event | Allow Output | Block Output | Loop Guard |
 | :--- | :--- | :--- | :--- | :--- |
@@ -22,23 +24,27 @@ Load this skill when modifying hook adapters (`src/hook.mjs`), installer targets
 | `windsurf` | `pre_run_command` (`~/.codeium/windsurf/hooks.json`) | empty (`exit 0`) | `stderr` + `exit 2` | Only gates commands matching `\bgit\s+commit\b` |
 | `kiro` | `Stop` (`~/.kiro/hooks/code-ratchet.json`) | empty (`exit 0`) | `stderr` + `exit 2` | `stop_hook_active === true` |
 
+### PreToolUse Write-Gate (`scripts/pre-edit-hook.mjs`, `src/pre-edit.mjs`)
+
+| Target | Matched Tools | Allow Output | Deny / Ask Output |
+| :--- | :--- | :--- | :--- |
+| `antigravity` | `edit_file\|write_file\|call_mcp_tool\|run_command` | `{"decision":"allow"}` | `{"decision":"deny"\|"ask","reason":"..."}` |
+| `claude` | `Edit\|Write\|MultiEdit\|Bash` | empty (`exit 0`) | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"\|"ask","permissionDecisionReason":"..."}}` |
+| `codex` | `apply_patch\|Bash` | empty (`exit 0`) | `deny` via `hookSpecificOutput` (`ask` maps to `allow` on Codex) |
+
 ## 2. Dual Hook Manifests (Do Not Consolidate)
 
-- `hooks.json` (repo root): Required by Antigravity native plugin loader (`plugin.json` disables extension staging; executes with `cwd` = plugin directory).
+- `hooks.json` (repo root): Loaded by Antigravity native plugin loader (`plugin.json`, `cwd` = plugin directory).
 - `hooks/hooks.json`: Referenced by `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json` using `${CLAUDE_PLUGIN_ROOT}`.
 
 ## 3. Checklist for Adding / Updating a Harness
 
-1. `src/hook-proto.mjs` & `src/hook.mjs`: Update `HARNESS_PROTOCOLS` (and `DETECT_ORDER` if payload-detected) in `src/hook-proto.mjs`; verify re-exports and `evaluateHookResult()` in `src/hook.mjs`. Never add standalone `gemini` CLI.
-2. `src/installer.mjs`: Update `GLOBAL_HARNESSES` (if global), `installHarness()`, `uninstallHarness()`, and `detectInstalledHarnesses()`. Reuse `buildSlashCommandMarkdown()` / `buildCodexSkillMarkdown()` instead of inline prompt strings.
-3. `bin/code-ratchet.mjs`: Update `GLOBAL_HARNESS_FLAGS`, `COMMAND_FLAGS`, and `printHelp()` if a new install/uninstall flag is added.
-4. `test/contracts.test.mjs` & `test/ratchet.test.mjs`: Add 10-harness protocol matrix assertions in `test/contracts.test.mjs` and isolated `homeDir` install/uninstall assertions in `test/ratchet.test.mjs`.
+1. `src/hook-proto.mjs`, `src/hook.mjs` & `src/pre-edit.mjs`: Update `HARNESS_PROTOCOLS` / `DETECT_ORDER` and pre-edit formatters; never add standalone `gemini` CLI.
+2. `src/installer.mjs`: Update `GLOBAL_HARNESSES`, `installHarness()`, `uninstallHarness()`, and `detectInstalledHarnesses()`. Reuse `buildSlashCommandMarkdown()` / `buildCodexSkillMarkdown()`.
+3. `bin/code-ratchet.mjs`: Update `GLOBAL_HARNESS_FLAGS`, `COMMAND_FLAGS`, and `printHelp()`.
+4. `test/contracts.test.mjs` & `test/ratchet.test.mjs`: Add protocol assertions and isolated `homeDir` install/uninstall tests.
 
 ## 4. Release & Version Sync Checklist
 
-1. Bump `"version"` identically in all 4 manifests:
-   - `package.json`
-   - `plugin.json`
-   - `.claude-plugin/plugin.json`
-   - `.codex-plugin/plugin.json`
-2. Run `npm test` (runs `scripts/check-meta.mjs` + full `node:test` suite) and `node bin/code-ratchet.mjs check .`.
+1. Bump `"version"` identically in all 4 manifests: `package.json`, `plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`.
+2. Run `npm test` (runs `check:meta`, `check:sla`, and full `node:test` suite) and `node bin/code-ratchet.mjs check .`.
