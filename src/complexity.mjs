@@ -149,7 +149,7 @@ function isTernaryQuestion(line, idx) {
   return true;
 }
 
-function measureBraceComplexity(slice, startLine) {
+function measureBraceComplexity(slice, startLine, ext = '') {
   const ctx = {
     score: 0,
     maxNesting: 0,
@@ -170,7 +170,7 @@ function measureBraceComplexity(slice, startLine) {
     let m;
     while ((m = BRACE_TOKEN_RE.exec(line)) !== null) {
       const tok = m[0];
-      if (tok === '?' && !isTernaryQuestion(line, m.index)) continue;
+      if (tok === '?' && (ext === '.rs' || !isTernaryQuestion(line, m.index))) continue;
       handleBraceToken(tok, ctx, lineNum);
     }
   }
@@ -186,5 +186,5 @@ export function measureFunctionComplexity(contentOrLines, fn, ext) {
   const slice = codeLines.slice(startIdx, startIdx + fn.lines);
   if (slice.length === 0) return { score: 0, maxNesting: 0, deepestLine: fn.startLine };
   if (ext === '.py') return measurePythonComplexity(slice, fn.startLine);
-  return measureBraceComplexity(slice, fn.startLine);
+  return measureBraceComplexity(slice, fn.startLine, ext);
 }

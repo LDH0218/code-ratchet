@@ -44,42 +44,90 @@ export const DEFAULT_SIZE_EXCLUDES = [...TEST_PATH_EXCLUDES, ...NON_TEST_SIZE_EX
 
 const TEST_PATH_SET = new Set(TEST_PATH_EXCLUDES);
 
-const globRegexCache = new Map();
+const GLOB_CACHE_MAX = 256;
+const globPatternCache = new Map();
 
 function compileGlobPattern(pattern) {
-  const cached = globRegexCache.get(pattern);
+  const cached = globPatternCache.get(pattern);
   if (cached) return cached;
   const leadingSlash = pattern.startsWith('/');
   const clean = pattern.replace(/^\.\//, '');
-  let reStr = '';
+  const tokens = [];
   let i = 0;
   while (i < clean.length) {
     if (clean.startsWith('/**/', i)) {
-      reStr += '(?:/|/.+/)';
+      tokens.push({ kind: 'char', ch: '/' }, { kind: 'anyDirs' });
       i += 4;
     } else if (i === 0 && clean.startsWith('**/', i)) {
-      reStr += '(?:^|.*/)';
+      tokens.push({ kind: 'anyDirs' });
       i += 3;
     } else if (clean.startsWith('/**', i) && i + 3 === clean.length) {
-      reStr += '(?:/.*)?$';
+      tokens.push({ kind: 'slashOptEnd' }, { kind: 'star2' });
       i += 3;
     } else if (clean.startsWith('**', i)) {
-      reStr += '.*';
+      if (tokens[tokens.length - 1]?.kind !== 'star2') tokens.push({ kind: 'star2' });
       i += 2;
     } else if (clean[i] === '*') {
-      reStr += '[^/]*';
+      const prev = tokens[tokens.length - 1]?.kind;
+      if (prev !== 'star1' && prev !== 'star2') tokens.push({ kind: 'star1' });
       i += 1;
     } else {
-      reStr += clean[i].replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+      tokens.push({ kind: 'char', ch: clean[i] });
       i += 1;
     }
   }
-  const hasEndAnchor = reStr.endsWith('$') || clean.endsWith('/');
-  const prefix = leadingSlash ? '' : '(?:^|/)';
-  const suffix = hasEndAnchor ? '' : '$';
-  const compiled = { regex: new RegExp(`${prefix}${reStr}${suffix}`), leadingSlash };
-  globRegexCache.set(pattern, compiled);
+  const hasEndAnchor = clean.endsWith('/**') || clean.endsWith('/');
+  const compiled = { tokens, leadingSlash, requireEndAnchor: !hasEndAnchor };
+  if (globPatternCache.size >= GLOB_CACHE_MAX) {
+    globPatternCache.delete(globPatternCache.keys().next().value);
+  }
+  globPatternCache.set(pattern, compiled);
   return compiled;
+}
+
+function closeGlobEpsilon(dp, tokens, atEnd) {
+  const len = tokens.length;
+  for (let t = 0; t < len; t++) {
+    if (!dp[t]) continue;
+    const kind = tokens[t].kind;
+    if (kind === 'star1' || kind === 'star2' || kind === 'anyDirs') dp[t + 1] = 1;
+    else if (atEnd && kind === 'slashOptEnd') dp[len] = 1;
+  }
+}
+
+function stepGlobNfa(cur, next, tokens, ch) {
+  next.fill(0);
+  for (let t = 0; t < tokens.length; t++) {
+    if (!cur[t]) continue;
+    const tok = tokens[t];
+    if (tok.kind === 'char' && tok.ch === ch) next[t + 1] = 1;
+    else if (tok.kind === 'star1' && ch !== '/') next[t] = 1;
+    else if (tok.kind === 'star2') next[t] = 1;
+    else if (tok.kind === 'anyDirs') {
+      next[t] = 1;
+      if (ch === '/') next[t + 1] = 1;
+    } else if (tok.kind === 'slashOptEnd' && ch === '/') {
+      next[t + 1] = 1;
+    }
+  }
+}
+
+function matchGlobNfa(compiled, str) {
+  const { tokens, leadingSlash, requireEndAnchor } = compiled;
+  const len = tokens.length;
+  let cur = new Uint8Array(len + 1);
+  let next = new Uint8Array(len + 1);
+  for (let pos = 0; pos <= str.length; pos++) {
+    if (leadingSlash || pos === 0 || str[pos - 1] === '/') cur[0] = 1;
+    closeGlobEpsilon(cur, tokens, pos === str.length);
+    if (!requireEndAnchor && cur[len]) return true;
+    if (pos === str.length) return Boolean(cur[len]);
+    stepGlobNfa(cur, next, tokens, str[pos]);
+    const tmp = cur;
+    cur = next;
+    next = tmp;
+  }
+  return false;
 }
 
 export function matchesPathPattern(rel, pattern) {
@@ -88,8 +136,8 @@ export function matchesPathPattern(rel, pattern) {
   if (!pattern.includes('*')) {
     return pattern.startsWith('/') ? norm.includes(pattern) : rel.includes(pattern);
   }
-  const { regex, leadingSlash } = compileGlobPattern(pattern);
-  return regex.test(leadingSlash ? norm : rel);
+  const compiled = compileGlobPattern(pattern);
+  return matchGlobNfa(compiled, compiled.leadingSlash ? norm : rel);
 }
 
 export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
@@ -98,8 +146,9 @@ export function isSizeExemptPath(rel, excludeList = DEFAULT_SIZE_EXCLUDES) {
 
 export function isInRoots(rel, roots) {
   return roots.some(r => {
-    const clean = r.replace(/\\/g, '/').replace(/\/$/, '');
-    return clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
+    const norm = r.replace(/\\/g, '/').replace(/\/+$/, '');
+    const clean = norm === '.' || norm === './' ? '.' : norm.replace(/^(?:\.\/)+/, '');
+    return clean === '.' || clean === '' || rel === clean || rel.startsWith(`${clean}/`);
   });
 }
 

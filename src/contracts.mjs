@@ -92,11 +92,17 @@ function validatePatternRule(rule, idx, prefix) {
   assertPlainObject(rule, label);
   assertNonEmptyString(rule.id, `${label}.id`);
   assertNonEmptyString(rule.pattern, `${label}.pattern`);
-  if (rule.flags !== undefined && typeof rule.flags !== 'string') {
-    throw makeContractError('VALIDATION_ERROR', `${label}.flags must be a string`);
+  if (rule.flags !== undefined) {
+    if (typeof rule.flags !== 'string') {
+      throw makeContractError('VALIDATION_ERROR', `${label}.flags must be a string`);
+    }
+    if (!/^[dgimsuvy]*$/.test(rule.flags) || new Set(rule.flags).size !== rule.flags.length) {
+      throw makeContractError('VALIDATION_ERROR', `${label}.flags contains invalid or duplicate regex flags`);
+    }
   }
   try {
-    new RegExp(rule.pattern, rule.flags ?? 'g');
+    const effectiveFlags = rule.flags === undefined ? 'g' : (rule.flags.includes('g') ? rule.flags : `${rule.flags}g`);
+    new RegExp(rule.pattern, effectiveFlags);
   } catch (err) {
     throw makeContractError('VALIDATION_ERROR', `${label}.pattern is invalid RegExp: ${err.message}`);
   }
@@ -396,7 +402,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   return raw;
 }
 
-export function parseFileDirectives(content) {
+export function parseFileDirectives(content, ext = '') {
   const empty = {
     ignoreFile: false,
     maxLines: null,
@@ -411,7 +417,7 @@ export function parseFileDirectives(content) {
   if (!content || !content.includes('ratchet-')) return empty;
 
   const lines = content.split('\n');
-  const commentsByLine = scanCommentSlicesByLine(lines);
+  const commentsByLine = scanCommentSlicesByLine(lines, ext);
 
   let ignoreFile = false;
   let maxLines = null;
