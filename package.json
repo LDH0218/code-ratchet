@@ -12,6 +12,7 @@
   },
   "exports": {
     ".": "./src/core.mjs",
+    "./arch": "./src/arch/index.mjs",
     "./complexity": "./src/complexity.mjs",
     "./contracts": "./src/contracts.mjs",
     "./dead-exports": "./src/dead-exports.mjs",
@@ -42,7 +43,7 @@
   "scripts": {
     "check:meta": "node scripts/check-meta.mjs",
     "check:sla": "node scripts/bench-sla.mjs",
-    "test": "node scripts/check-meta.mjs && node scripts/bench-sla.mjs && node --test test/ratchet.test.mjs test/contracts.test.mjs test/sec-ops.test.mjs test/hooks-guard.test.mjs test/lexer-parsers.test.mjs test/engine-perf.test.mjs test/telemetry-health.test.mjs test/boundaries-polyglot.test.mjs test/boundaries-advanced.test.mjs"
+    "test": "node scripts/check-meta.mjs && node scripts/bench-sla.mjs && node --test test/ratchet.test.mjs test/contracts.test.mjs test/sec-ops.test.mjs test/hooks-guard.test.mjs test/lexer-parsers.test.mjs test/engine-perf.test.mjs test/telemetry-health.test.mjs test/boundaries-polyglot.test.mjs test/boundaries-advanced.test.mjs test/arch-audit.test.mjs"
   },
   "keywords": [
     "ai-coding",
