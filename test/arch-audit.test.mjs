@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  approveConfig, parseRatchetConfig, runCheck, tightenConfig,
+  approveConfig, detectProjectProfile, parseRatchetConfig, runCheck, tightenConfig,
 } from '../src/core.mjs';
 import {
   analyzeArchitecture,
@@ -472,6 +472,10 @@ test('Arch Contract 6: JS/TS monorepo workspace resolution (@scope/pkg + subpath
     assert.ok(fmByName.has('apps/web'), `expected apps/web in folderMetrics: ${JSON.stringify(arch.graph.folderMetrics)}`);
     assert.equal(fmByName.get('apps/web').instability, 1, 'Layer 3 web app must have I=1');
     assert.equal(arch.graph.mixedRoleDirs.length, 0, `barrels & separated subdirs must not trigger mixedRoleDirs: ${JSON.stringify(arch.graph.mixedRoleDirs)}`);
+
+    // Monorepo auto-init profile must discover both packages/ and apps/
+    const detected = detectProjectProfile(repo);
+    assert.ok(detected.config.roots.includes('packages') && detected.config.roots.includes('apps'), `expected packages & apps in roots, got ${JSON.stringify(detected.config.roots)}`);
 
     // Boundaries engine must ALSO enforce cross-package workspace rules via @mono/* imports!
     writeConfig(repo, makeBaseConfig({

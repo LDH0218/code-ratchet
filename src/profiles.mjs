@@ -25,7 +25,7 @@ export { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN };
 const STACK_TAG_SKIP_IDS = new Set(['css', 'html', 'yaml-toml']);
 const RUST_TEST_STOP = '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)';
 const CANDIDATE_ROOT_DIRS = [
-  'src', 'src-tauri/src', 'crates', 'internal', 'cmd', 'pkg', 'app',
+  'src', 'src-tauri/src', 'crates', 'internal', 'cmd', 'pkg', 'app', 'apps',
   'backend', 'server', 'services', 'lib', 'packages',
 ];
 const TEST_SCAN_DIRS = ['tests', 'Tests', 'test', '__tests__', 'e2e'];

@@ -30,6 +30,7 @@ const LIB_OUTER_CANDIDATES = ['app', 'components'];
 const WORKSPACE_CONTAINERS = [
   { parent: 'crates', suffix: 'src' },
   { parent: 'packages', suffix: 'src' },
+  { parent: 'apps', suffix: 'src' },
   { parent: 'scripts', suffix: '' },
 ];
 const NESTED_CORE_SUBDIRS = ['core', 'domain', 'engine'];
