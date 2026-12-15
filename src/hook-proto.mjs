@@ -171,30 +171,36 @@ function resolveSafeFallbackHarness(explicitHarness) {
   return 'antigravity';
 }
 
-export async function runHookCliFast(explicitHarness) {
+function prepareHookFastPath(explicitHarness) {
   let raw = '';
   try {
     raw = fs.readFileSync(0, 'utf8');
   } catch {
     raw = '';
   }
+  const trimmed = (raw ?? '').trim();
+  const payload = trimmed ? JSON.parse(trimmed) : {};
+  const harness = detectHarness(payload, explicitHarness);
+  if (shouldBypassHook(harness, payload)) {
+    const allow = formatAllowResult(harness);
+    if (allow.stdout) process.stdout.write(allow.stdout);
+    return null;
+  }
+  const candidateDirs = collectCandidateDirs(payload);
+  if (!candidateDirs.some(d => fs.existsSync(path.join(d, RATCHET_CFG_FILE)))) {
+    const allow = formatAllowResult(harness);
+    if (allow.stdout) process.stdout.write(allow.stdout);
+    return null;
+  }
+  return { raw };
+}
+
+export async function runHookCliFast(explicitHarness) {
   try {
-    const trimmed = (raw ?? '').trim();
-    const payload = trimmed ? JSON.parse(trimmed) : {};
-    const harness = detectHarness(payload, explicitHarness);
-    if (shouldBypassHook(harness, payload)) {
-      const allow = formatAllowResult(harness);
-      if (allow.stdout) process.stdout.write(allow.stdout);
-      return;
-    }
-    const candidateDirs = collectCandidateDirs(payload);
-    if (!candidateDirs.some(d => fs.existsSync(path.join(d, RATCHET_CFG_FILE)))) {
-      const allow = formatAllowResult(harness);
-      if (allow.stdout) process.stdout.write(allow.stdout);
-      return;
-    }
+    const prepared = prepareHookFastPath(explicitHarness);
+    if (!prepared) return;
     const { evaluateHookResult } = await import('./hook.mjs');
-    const res = evaluateHookResult(raw, { harness: explicitHarness });
+    const res = evaluateHookResult(prepared.raw, { harness: explicitHarness });
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
     if (res.exitCode !== 0) process.exit(res.exitCode);

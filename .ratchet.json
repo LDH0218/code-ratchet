@@ -247,9 +247,7 @@
     "mode": "error",
     "scope": "async",
     "exclude": [],
-    "baseline": {
-      "src/hook-proto.mjs": 2
-    }
+    "baseline": {}
   },
   "noUndef": {
     "mode": "auto",
