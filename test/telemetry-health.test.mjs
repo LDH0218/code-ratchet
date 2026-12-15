@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { initConfig } from '../src/core.mjs';
+import { approveConfig, initConfig } from '../src/core.mjs';
+import { analyzeDebt } from '../src/telemetry/debt.mjs';
+import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
 import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
+import { buildFleetScorecard, classifyApproveChanges } from '../src/telemetry/fleet-scorecard.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { installHarness } from '../src/hooks/installer.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
@@ -395,5 +398,233 @@ test('Cut #3: initial approve baseline onboarding tracks onboardingApprovals wit
     const bRule2 = fleetOverridden.scorecard.rulesById.boundaries;
     assert.equal(bRule2.approvals, 1);
     assert.equal(bRule2.precisionPct, 50);
+  });
+});
+
+test('P1 SCC cluster diagnostics: analyzeDebt & formatDebtReport surface truncated 10-node SCC clusters and inline tags', async () => {
+  const writeSccGraph = (repo, nodeCount, edges) => {
+    const out = new Map(Array.from({ length: nodeCount }, (_, i) => [i, new Set()]));
+    for (const [u, v] of edges) out.get(u).add(v);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    for (let i = 0; i < nodeCount; i++) {
+      const name = `n${String(i).padStart(2, '0')}`;
+      const targets = [...out.get(i)].sort((a, b) => a - b);
+      const imps = targets.map(t => {
+        const tn = `n${String(t).padStart(2, '0')}`;
+        return `import { ${tn} } from './${tn}';`;
+      });
+      const refs = targets.map(t => `n${String(t).padStart(2, '0')}`);
+      fs.writeFileSync(
+        path.join(repo, 'src', `${name}.ts`),
+        `${imps.join('\n')}${imps.length ? '\n' : ''}export const ${name} = [${refs.join(', ')}].length;\n`
+      );
+    }
+  };
+
+  await withTempDir(repo => {
+    // 10-node bidirectional ring (20 edges) + 2 bidirectional spokes on n00 (4 edges) = 24 edges, n00 uniquely top hub (in=4,out=4)
+    const edges = [];
+    for (let i = 0; i < 10; i++) edges.push([i, (i + 1) % 10], [(i + 1) % 10, i]);
+    edges.push([0, 4], [4, 0], [0, 5], [5, 0]);
+    writeSccGraph(repo, 10, edges);
+    // Standalone 2-node cycle (size=2 < 3) must NOT become an SCC cluster or receive an inline [SCC ...] tag
+    fs.writeFileSync(path.join(repo, 'src', 'x.ts'), "import { y } from './y';\nexport const x = y + 1;\n");
+    fs.writeFileSync(path.join(repo, 'src', 'y.ts'), "import { x } from './x';\nexport const y = x + 1;\n");
+
+    const baseCfg = {
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} }, functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      boundaries: { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+    };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify(baseCfg, null, 2));
+
+    // 1. Frozen baseline mode (after approveConfig)
+    approveConfig(repo);
+    // Also inject a stale frozen cycle to verify stale cycles do NOT get scc metadata or inflate p1CycleCount
+    const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    cfg.boundaries.baseline.cycles.push('src/n00.ts -> src/stale.ts -> src/n00.ts');
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify(cfg, null, 2));
+
+    const debt = analyzeDebt(repo, { skipArch: true });
+    assert.equal(debt.tiers.P1.sccClusters?.length, 1, 'only SCCs of size >= 3 should populate tiers.P1.sccClusters');
+    const cluster = debt.tiers.P1.sccClusters[0];
+    assert.equal(cluster.size, 10);
+    assert.equal(cluster.internalEdges, 24);
+    assert.equal(cluster.truncated, true);
+    assert.equal(cluster.sampledCount, 8);
+    assert.equal(cluster.p1CycleCount, 8);
+    assert.equal(cluster.hubs[0]?.node, 'src/n00.ts');
+    assert.equal(cluster.hubs[0]?.inDeg, 4);
+    assert.equal(cluster.hubs[0]?.outDeg, 4);
+    assert.ok(cluster.hubs.length >= 1 && cluster.hubs.length <= 3);
+
+    const sccCycleItems = debt.tiers.P1.items.filter(i => i.kind === 'boundaries-cycle' && i.scc);
+    assert.equal(sccCycleItems.length, 8);
+    for (const item of sccCycleItems) {
+      assert.deepEqual(item.scc, { size: 10, internalEdges: 24, hub: 'src/n00.ts', truncated: true });
+    }
+    const twoNodeItem = debt.tiers.P1.items.find(i => i.kind === 'boundaries-cycle' && i.target === 'src/x.ts -> src/y.ts -> src/x.ts');
+    assert.ok(twoNodeItem, '2-node cycle should still appear as a P1 item');
+    assert.equal(twoNodeItem.scc, undefined, '2-node cycle (size < 3) must not carry scc metadata');
+    const staleItem = debt.tiers.P1.items.find(i => i.target === 'src/n00.ts -> src/stale.ts -> src/n00.ts');
+    assert.equal(staleItem?.stale, true);
+    assert.equal(staleItem?.scc, undefined, 'stale cycle must not carry scc metadata');
+
+    const report = formatDebtReport(debt, { verbose: true }).join('\n');
+    assert.match(
+      report,
+      /⚠ \[boundaries:scc-cluster\] 8 P1 cycle\(s\) tangled in 1 SCC \(10 nodes, 24 internal edges, capped at 8 sampled cycles — more hidden!\)/
+    );
+    assert.match(report, /hubs:.*src\/n00\.ts\(in=4,out=4\)/);
+    assert.match(report, /strategy: Decouple top hub\(s\) first to shatter the SCC instead of patching individual 2-node edges/);
+    assert.match(report, /\[boundaries:cycle\][^\n]*\[SCC 10n · hub src\/n00\.ts\]/);
+    const twoNodeLine = report.split('\n').find(l => l.includes('src/x.ts -> src/y.ts -> src/x.ts')) ?? '';
+    assert.ok(!twoNodeLine.includes('[SCC '), `2-node cycle line must not have [SCC ...] tag, got: ${twoNodeLine}`);
+
+    // 2. Yellow-zone mode (warn, empty baseline) also attaches sccClusters and item.scc
+    const warnCfg = {
+      ...baseCfg,
+      boundaries: { mode: 'warn', noCycles: { enabled: true, mode: 'warn' }, rules: [], baseline: { edges: {}, cycles: [] } },
+    };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify(warnCfg, null, 2));
+    const warnDebt = analyzeDebt(repo, { skipArch: true });
+    assert.equal(warnDebt.tiers.P1.sccClusters?.length, 1);
+    assert.equal(warnDebt.tiers.P1.sccClusters[0].p1CycleCount, 8);
+    assert.equal(warnDebt.tiers.P1.items.filter(i => i.source === 'yellow-zone' && i.scc?.size === 10).length, 8);
+
+    // 3. Repo with only 2-node cycle omits sccClusters from tiers.P1 (non-breaking)
+    const tinyRepo = path.join(repo, 'tiny');
+    fs.mkdirSync(path.join(tinyRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tinyRepo, 'src', 'a.ts'), "import { b } from './b';\nexport const a = b + 1;\n");
+    fs.writeFileSync(path.join(tinyRepo, 'src', 'b.ts'), "import { a } from './a';\nexport const b = a + 1;\n");
+    fs.writeFileSync(path.join(tinyRepo, '.ratchet.json'), JSON.stringify(baseCfg, null, 2));
+    approveConfig(tinyRepo);
+    const tinyDebt = analyzeDebt(tinyRepo, { skipArch: true });
+    assert.equal('sccClusters' in tinyDebt.tiers.P1, false);
+  });
+});
+
+test('boundariesScc scorecard contract: classifies initial freeze as onboarding, relaxation as override, shrink as tighten, and aggregates into boundaries', async () => {
+  // 1. Direct contract matrix on classifyApproveChanges
+  const emptyCfg = { boundaries: { baseline: { edges: {}, cycles: [], sccs: [] } } };
+  const sccExistingCfg = {
+    boundaries: { baseline: { edges: {}, cycles: ['src/a.ts -> src/b.ts -> src/c.ts -> src/a.ts'], sccs: [{ nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 3 }] } },
+  };
+  const cycleOnlyCfg = { boundaries: { baseline: { edges: {}, cycles: ['src/x.ts -> src/y.ts -> src/x.ts'] } } };
+
+  // Initial freeze (no prior sccs/cycles, no prior boundaries:cycle catch) -> onboarding
+  const initRes = classifyApproveChanges(
+    [{ kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts', from: null, to: '10n/20e' }],
+    emptyCfg,
+    { byRule: {} }
+  );
+  assert.equal(initRes.onboardingChanges.length, 1);
+  assert.equal(initRes.overrideChanges.length, 0);
+  assert.equal(initRes.tightenedChanges.length, 0);
+
+  // Subsequent relaxation: denser edges on same node set (4n/6e -> 4n/7e) -> override
+  const denserRes = classifyApproveChanges(
+    [{ kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts', from: '4n/6e', to: '4n/7e' }],
+    sccExistingCfg,
+    { byRule: {} }
+  );
+  assert.equal(denserRes.onboardingChanges.length, 0);
+  assert.equal(denserRes.overrideChanges.length, 1);
+  assert.equal(denserRes.tightenedChanges.length, 0);
+
+  // Subsequent relaxation: expanded SCC (from: null -> 5n/8e) when prior sccs exist -> override
+  const expandRes = classifyApproveChanges(
+    [
+      { kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts', from: null, to: '5n/8e' },
+      { kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts', from: '3n/3e', to: null },
+    ],
+    sccExistingCfg,
+    { byRule: {} }
+  );
+  assert.equal(expandRes.onboardingChanges.length, 0);
+  assert.equal(expandRes.overrideChanges.length, 1);
+  assert.equal(expandRes.tightenedChanges.length, 1);
+
+  // Not onboarding when prior baseline.cycles exist or boundaries:cycle was already caught
+  const withPriorCycles = classifyApproveChanges(
+    [{ kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts', from: null, to: '3n/3e' }],
+    cycleOnlyCfg,
+    { byRule: {} }
+  );
+  assert.equal(withPriorCycles.overrideChanges.length, 1);
+  const withPriorCatch = classifyApproveChanges(
+    [{ kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts', from: null, to: '3n/3e' }],
+    emptyCfg,
+    { byRule: { 'boundaries:cycle': 1 } }
+  );
+  assert.equal(withPriorCatch.overrideChanges.length, 1);
+
+  // Shrinking an SCC (10n/20e -> 8n/14e) -> tightenedChanges
+  const shrinkRes = classifyApproveChanges(
+    [{ kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts', from: '10n/20e', to: '8n/14e' }],
+    sccExistingCfg,
+    { byRule: {} }
+  );
+  assert.equal(shrinkRes.tightenedChanges.length, 1);
+  assert.equal(shrinkRes.overrideChanges.length, 0);
+  assert.equal(shrinkRes.onboardingChanges.length, 0);
+
+  // 2. Scorecard aggregation folds boundariesScc canonical stats into boundaries group
+  const scorecard = buildFleetScorecard([{
+    name: 'scc-repo',
+    path: '/tmp/scc-repo',
+    baselineCounts: { boundaries: 3 },
+    statsSummary: {
+      byRule: { 'boundaries:cycle': 3 },
+      approvalsByRule: { boundariesScc: 1 },
+      onboardingByRule: { boundariesScc: 2 },
+      tightenedByRule: { boundariesScc: 1 },
+    },
+  }]);
+  assert.equal(scorecard.rulesById.boundaries.caught, 3);
+  assert.equal(scorecard.rulesById.boundaries.approvals, 1);
+  assert.equal(scorecard.rulesById.boundaries.onboarded, 2);
+  assert.equal(scorecard.rulesById.boundaries.precisionPct, 75);
+
+  // 3. Real CLI approve end-to-end on a 4-node SCC: first approve onboards, denser SCC approve counts as override
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'scc-cli-repo');
+    const cli = path.join(ROOT, 'bin', 'code-ratchet.mjs');
+    const env = { ...process.env, CODE_RATCHET_HOME: fakeHome };
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), "import { b } from './b';\nexport const a = b + 1;\n");
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), "import { c } from './c';\nexport const b = c + 1;\n");
+    fs.writeFileSync(path.join(repo, 'src', 'c.ts'), "import { d } from './d';\nexport const c = d + 1;\n");
+    fs.writeFileSync(path.join(repo, 'src', 'd.ts'), "import { a } from './a';\nexport const d = a + 1;\n");
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} }, functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      boundaries: { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    execFileSync(process.execPath, [cli, 'approve', repo], { env, stdio: 'pipe' });
+    const afterInit = readRepoStats(repo);
+    assert.ok(afterInit.onboardingApprovals >= 2, `expected cycle + scc onboarding >= 2, got ${afterInit.onboardingApprovals}`);
+    assert.equal(afterInit.approvals, 0);
+    assert.ok(
+      afterInit.recent.find(e => e.kind === 'onboarded')?.kinds?.includes('boundariesScc'),
+      'initial CLI approve must classify boundariesScc as onboarding'
+    );
+
+    // Add intra-SCC edge a -> c (4n/4e -> 4n/5e) — boundariesScc relaxation must classify as override
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), "import { b } from './b';\nimport { c } from './c';\nexport const a = b + c;\n");
+    execFileSync(process.execPath, [cli, 'approve', repo], { env, stdio: 'pipe' });
+    const afterDenser = readRepoStats(repo);
+    assert.equal(afterDenser.approvals, 1, 'subsequent SCC edge relaxation must count as override approval');
+    assert.ok(
+      afterDenser.recent.find(e => e.kind === 'approved')?.kinds?.includes('boundariesScc'),
+      'subsequent CLI approve must classify boundariesScc relaxation as override'
+    );
   });
 });

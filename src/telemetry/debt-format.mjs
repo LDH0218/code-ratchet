@@ -21,7 +21,10 @@ function formatDebtItemLine(item) {
   if (item.tier === 'P1') {
     if (item.kind === 'boundaries-edge' || item.kind === 'boundaries-cycle' || item.kind === 'layout') {
       const loc = item.line ? ` (L${item.line})` : '';
-      return `    - ${tag}[${item.ruleId}] ${item.target}${loc} — ${item.action}`;
+      const sccTag = item.kind === 'boundaries-cycle' && item.scc?.size >= 3
+        ? ` [SCC ${item.scc.size}n${item.scc.hub ? ` · hub ${item.scc.hub}` : ''}]`
+        : '';
+      return `    - ${tag}[${item.ruleId}] ${item.target}${loc} — ${item.action}${sccTag}`;
     }
     if (item.kind === 'hardcoding-spread') {
       const peers = item.files?.length ? ` (${item.files.slice(0, 3).join(', ')})` : '';
@@ -57,6 +60,19 @@ function appendCappedItemLines(items, limit, label, lines) {
   }
   if (items.length > limit) {
     lines.push(`    ... and ${items.length - limit} more ${label} item(s) omitted (pass --verbose or --out <file>)`);
+  }
+}
+
+function appendP1SccClusterBanners(clusters, lines) {
+  for (const c of clusters ?? []) {
+    const capNote = c.truncated ? `, capped at ${c.sampledCount} sampled cycles — more hidden!` : '';
+    const detail = `${c.size} nodes, ${c.internalEdges} internal edges${capNote}`;
+    lines.push(`    ⚠ [boundaries:scc-cluster] ${c.p1CycleCount} P1 cycle(s) tangled in 1 SCC (${detail})`);
+    if (c.hubs?.length > 0) {
+      const hubStr = c.hubs.map(h => `${h.node}(in=${h.inDeg},out=${h.outDeg})`).join(', ');
+      lines.push(`        hubs: ${hubStr}`);
+    }
+    lines.push('        strategy: Decouple top hub(s) first to shatter the SCC instead of patching individual 2-node edges');
   }
 }
 
@@ -99,6 +115,7 @@ export function formatDebtReport(report, options = {}) {
     const t = report.tiers[id];
     if (t.count === 0) continue;
     lines.push(`\n  ── ${t.id} (${t.count}) · ${t.roiLabel} · ${t.effortLabel} ──`);
+    if (id === 'P1' && (t.sccClusters?.length ?? 0) > 0) appendP1SccClusterBanners(t.sccClusters, lines);
     if (id === 'P3') appendP3TierLines(t, limit, lines);
     else appendCappedItemLines(t.items, limit, t.id, lines);
   }

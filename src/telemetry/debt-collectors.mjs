@@ -398,33 +398,108 @@ function collectP1BoundaryEdges(bCfg, ruleById, m, items) {
   }
 }
 
+function buildBoundarySccLookup(boundarySccs, cycleDetails) {
+  const detailByKey = new Map();
+  for (const d of cycleDetails) {
+    if (d?.key) detailByKey.set(d.key, d);
+  }
+  const nodeToSccIndex = new Map();
+  const sampledToSccIndex = new Map();
+  for (let idx = 0; idx < boundarySccs.length; idx++) {
+    const scc = boundarySccs[idx];
+    if (!scc || scc.size < 3) continue;
+    for (const node of scc.nodes ?? []) nodeToSccIndex.set(node, idx);
+    for (const cyc of scc.sampledCycles ?? []) sampledToSccIndex.set(cyc, idx);
+  }
+  return { detailByKey, nodeToSccIndex, sampledToSccIndex };
+}
+
+function resolveCycleSccIndex(cycleKey, boundarySccs, lookup) {
+  const detail = lookup.detailByKey.get(cycleKey);
+  if (detail && typeof detail.sccIndex === 'number' && boundarySccs[detail.sccIndex]?.size >= 3) {
+    return detail.sccIndex;
+  }
+  const sampledIdx = lookup.sampledToSccIndex.get(cycleKey);
+  if (sampledIdx !== undefined) return sampledIdx;
+  const nodes = String(cycleKey).split(' -> ').filter(Boolean);
+  if (nodes.length < 2) return null;
+  const firstIdx = lookup.nodeToSccIndex.get(nodes[0]);
+  if (firstIdx === undefined) return null;
+  for (let i = 1; i < nodes.length; i++) {
+    if (lookup.nodeToSccIndex.get(nodes[i]) !== firstIdx) return null;
+  }
+  return firstIdx;
+}
+
+function buildSccBadge(scc) {
+  return {
+    size: scc.size,
+    internalEdges: scc.internalEdges,
+    hub: scc.hubs?.[0]?.node ?? null,
+    truncated: Boolean(scc.truncated),
+  };
+}
+
 function collectP1Boundaries(config, m, items) {
   const bCfg = resolveBoundariesConfig(config.boundaries);
-  if (!bCfg.enabled) return;
+  if (!bCfg.enabled) return [];
   const ruleById = new Map(bCfg.rules.map(r => [r.id, r]));
   collectP1BoundaryEdges(bCfg, ruleById, m, items);
+
+  const boundarySccs = m.boundarySccs ?? [];
+  const cycleDetails = m.boundaryCycleDetails ?? [];
+  const sccLookup = buildBoundarySccLookup(boundarySccs, cycleDetails);
+  const p1CycleCountByScc = new Map();
+  const attachLiveScc = (cycle, live) => {
+    if (!live) return null;
+    const sccIdx = resolveCycleSccIndex(cycle, boundarySccs, sccLookup);
+    if (sccIdx === null) return null;
+    p1CycleCountByScc.set(sccIdx, (p1CycleCountByScc.get(sccIdx) ?? 0) + 1);
+    return buildSccBadge(boundarySccs[sccIdx]);
+  };
 
   const liveCycles = new Set(m.currentBoundaryCycles ?? []);
   const baseCycles = bCfg.baseline.cycles ?? [];
   for (const cycle of baseCycles) {
     const live = liveCycles.has(cycle);
+    const scc = attachLiveScc(cycle, live);
     items.push({
       tier: 'P1', source: 'frozen', kind: 'boundaries-cycle', ruleId: 'boundaries:cycle',
       file: cycle.split(' -> ')[0], line: null, target: cycle,
       current: live ? 1 : 0, baseline: 1, cap: 0, reducible: live ? 1 : 0, stale: !live,
+      ...(scc ? { scc } : {}),
       action: live ? 'break circular dependency (extract shared contract or invert dependency)' : 'already broken (auto-tightenable)',
     });
   }
-  if (!bCfg.noCycles.enabled || bCfg.noCycles.mode !== 'warn') return;
-  const baseCycleSet = new Set(baseCycles);
-  for (const cycle of m.currentBoundaryCycles ?? []) {
-    if (baseCycleSet.has(cycle)) continue;
-    items.push({
-      tier: 'P1', source: 'yellow-zone', kind: 'boundaries-cycle', ruleId: 'boundaries:cycle',
-      file: cycle.split(' -> ')[0], line: null, target: cycle, current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
-      action: 'break circular dependency (extract shared contract or invert dependency)',
+  if (bCfg.noCycles.enabled && bCfg.noCycles.mode === 'warn') {
+    const baseCycleSet = new Set(baseCycles);
+    for (const cycle of m.currentBoundaryCycles ?? []) {
+      if (baseCycleSet.has(cycle)) continue;
+      const scc = attachLiveScc(cycle, true);
+      items.push({
+        tier: 'P1', source: 'yellow-zone', kind: 'boundaries-cycle', ruleId: 'boundaries:cycle',
+        file: cycle.split(' -> ')[0], line: null, target: cycle, current: 1, baseline: 0, cap: 0, reducible: 1, stale: false,
+        ...(scc ? { scc } : {}),
+        action: 'break circular dependency (extract shared contract or invert dependency)',
+      });
+    }
+  }
+
+  const p1SccClusters = [];
+  for (let idx = 0; idx < boundarySccs.length; idx++) {
+    const scc = boundarySccs[idx];
+    const p1CycleCount = p1CycleCountByScc.get(idx) ?? 0;
+    if (!scc || scc.size < 3 || p1CycleCount < 1) continue;
+    p1SccClusters.push({
+      size: scc.size,
+      internalEdges: scc.internalEdges,
+      hubs: (scc.hubs ?? []).slice(0, 3),
+      sampledCount: (scc.sampledCycles ?? []).length,
+      p1CycleCount,
+      truncated: Boolean(scc.truncated),
     });
   }
+  return p1SccClusters;
 }
 
 function collectP1Layout(config, m, items) {
@@ -464,7 +539,7 @@ function collectP1Layout(config, m, items) {
 function collectP1Items(config, m) {
   const byRuleId = new Map((m.patternResults ?? []).map(pr => [pr.rule.id, pr]));
   const items = [];
-  collectP1Boundaries(config, m, items);
+  const p1SccClusters = collectP1Boundaries(config, m, items);
   collectP1Layout(config, m, items);
   collectP1Hardcoding(config, m, items);
   collectP1Fragmentation(config, m, items);
@@ -489,13 +564,14 @@ function collectP1Items(config, m) {
       });
     }
   }
-  return items.sort(
+  const p1Items = items.sort(
     (a, b) =>
       (a.kind === 'pattern' ? 1 : 0) - (b.kind === 'pattern' ? 1 : 0) ||
       b.reducible - a.reducible ||
       a.ruleId.localeCompare(b.ruleId) ||
       (a.file ?? a.target ?? '').localeCompare(b.file ?? b.target ?? '')
   );
+  return { p1Items, p1SccClusters };
 }
 
 /**
@@ -508,6 +584,6 @@ export function collectP0P1Debt(config, m) {
   collectP0ThinShims(config, m, p0Items);
   collectP0PlaceholdersAndDuplicates(config, m, p0Items);
   collectP0TestIntegrity(config, m, p0Items);
-  const p1Items = collectP1Items(config, m);
-  return { p0Items, p1Items, p3TestOnlyItems };
+  const { p1Items, p1SccClusters } = collectP1Items(config, m);
+  return { p0Items, p1Items, p3TestOnlyItems, p1SccClusters };
 }

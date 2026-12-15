@@ -329,14 +329,17 @@ export function analyzeDebt(root, options = {}) {
   const m = options.measurement ?? measureConfig(resolvedRoot, config, null, null, { skipWarnings: false, readOnly: true });
   const churn = options.churn ?? measureGitChurn(resolvedRoot);
   const ctx = { fileCache: new Map(), churn };
-  const { p0Items, p1Items, p3TestOnlyItems } = collectP0P1Debt(config, m);
+  const { p0Items, p1Items, p3TestOnlyItems, p1SccClusters } = collectP0P1Debt(config, m);
   const sortedP0Items = sortP0Items(p0Items);
   const p2Items = collectP2Items(resolvedRoot, config, m, ctx);
   p3TestOnlyItems.sort((a, b) => (a.localOnly ? 1 : 0) - (b.localOnly ? 1 : 0) || a.target.localeCompare(b.target));
   const p3Items = [...collectP3Items(resolvedRoot, config, m, ctx), ...p3TestOnlyItems];
   const tiers = {
     P0: buildTierRecord('P0', sortedP0Items, summarizeP0(sortedP0Items)),
-    P1: buildTierRecord('P1', p1Items, summarizeP1(p1Items)),
+    P1: {
+      ...buildTierRecord('P1', p1Items, summarizeP1(p1Items)),
+      ...(p1SccClusters.length > 0 ? { sccClusters: p1SccClusters } : {}),
+    },
     P2: buildTierRecord('P2', p2Items, summarizeP2(p2Items)),
     P3: buildTierRecord('P3', p3Items, summarizeP3(p3Items)),
   };

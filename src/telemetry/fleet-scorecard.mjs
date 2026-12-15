@@ -20,7 +20,7 @@ const SCORECARD_RULE_GROUPS = [
     id: 'boundaries',
     label: 'boundaries',
     prefixes: ['boundaries:', 'pre-edit:boundaries:'],
-    canonicalKeys: ['boundaries', 'boundariesCycle'],
+    canonicalKeys: ['boundaries', 'boundariesCycle', 'boundariesScc'],
   },
 ];
 
@@ -36,7 +36,19 @@ const KIND_TO_SCORECARD_GROUP = {
   docSyncHandoff: 'doc-sync',
   boundaries: 'boundaries',
   boundariesCycle: 'boundaries',
+  boundariesScc: 'boundaries',
 };
+
+const SCC_STAMP_RE = /^(\d+)n\/(\d+)e$/;
+
+function isSccApproveRaise(from, to) {
+  if (to == null) return false;
+  if (to === 'baseline' || from == null) return true;
+  const fm = SCC_STAMP_RE.exec(String(from));
+  const tm = SCC_STAMP_RE.exec(String(to));
+  if (!fm || !tm) return false;
+  return Number(tm[1]) > Number(fm[1]) || Number(tm[2]) > Number(fm[2]);
+}
 
 function sumObjectCounts(obj) {
   let total = 0;
@@ -86,6 +98,11 @@ function sumGroupCaught(byRule, group) {
 function isOnboardingApproveChange(c, prevCfg, prevCounts, prevStats) {
   if (c.from != null && !(c.kind === 'pattern' && c.from === 0)) return false;
   const byRule = prevStats?.byRule ?? {};
+  if (c.kind === 'boundariesScc') {
+    return (prevCfg?.boundaries?.baseline?.sccs?.length ?? 0) === 0 &&
+      (prevCfg?.boundaries?.baseline?.cycles?.length ?? 0) === 0 &&
+      !(byRule['boundaries:cycle'] > 0);
+  }
   if (c.kind === 'boundariesCycle') {
     return (prevCfg?.boundaries?.baseline?.cycles?.length ?? 0) === 0 && !(byRule['boundaries:cycle'] > 0);
   }
@@ -116,7 +133,9 @@ export function classifyApproveChanges(changes, prevCfg, prevStats) {
   const overrideChanges = [];
   const tightenedChanges = [];
   for (const c of changes ?? []) {
-    const isRaise = c.to === 'baseline' || (typeof c.to === 'number' && (c.from == null || c.to > c.from));
+    const isRaise = c.kind === 'boundariesScc'
+      ? isSccApproveRaise(c.from, c.to)
+      : c.to === 'baseline' || (typeof c.to === 'number' && (c.from == null || c.to > c.from));
     if (!isRaise) { tightenedChanges.push(c); continue; }
     if (isOnboardingApproveChange(c, prevCfg, prevCounts, prevStats)) onboardingChanges.push(c);
     else overrideChanges.push(c);
