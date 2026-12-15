@@ -1,39 +1,40 @@
 <div align="center">
   <img src="./assets/logo.svg" alt="code-ratchet logo" width="68" height="68" />
   <h1>code-ratchet</h1>
-  <p><strong>Stop AI coding agents from rotting your codebase — in ~20ms, with zero dependencies.</strong></p>
+  <p><strong>Zero-dependency polyglot quality ratchet &amp; architecture boundary guardrails for AI coding agents — in milliseconds.</strong></p>
   <p>
     <a href="./README.zh-CN.md">简体中文</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#what-it-catches">Guardrails</a> ·
-    <a href="#supported-harnesses">Harnesses</a> ·
-    <a href="#performance">Benchmarks</a>
+    <a href="#architecture-boundaries--cycle-ratchet-boundaries">Boundaries</a> ·
+    <a href="#benchmarks--toolchain-comparison">Benchmarks</a> ·
+    <a href="#supported-harnesses">Harnesses</a>
   </p>
-  <p><code>Zero npm deps</code> · <code>Node ≥ 18</code> · <code>10+ AI Harnesses</code> · <code>MIT</code></p>
+  <p><code>Zero npm deps</code> · <code>Node ≥ 18</code> · <code>5 Core Stacks</code> · <code>10+ AI Harnesses</code> · <code>MIT</code></p>
 </div>
 
 ---
 
-AI coding agents rarely fail loudly—they rot repositories quietly. They stuff 300 lines into an already-bloated file, leave behind dead exports and 1-line forwarding shims after refactors, copy-paste helpers with renamed variables, drop `// ... existing code ...` placeholders, or sneak `// ignore` comments to bypass your checks.
+AI coding agents rarely fail loudly—they rot codebases quietly. They violate layer boundaries with direct IO imports, leave behind dead barrel re-exports and 1-line forwarding shims after refactors, stuff 300 lines into oversized files, copy-paste renamed clones, drop `// ... existing code ...` stubs, or sneak `// ignore` comments to silence checks.
 
-`CLAUDE.md` / `AGENTS.md` rules fade under long context windows, while strict linters explode with hundreds of legacy errors on existing repos.
+Piling prose warnings into `AGENTS.md` / `CLAUDE.md` causes **Context Rot**—rules bloat the prompt and fade under long sessions—while turning on strict linters explodes legacy repos with hundreds of existing errors.
 
-When an agent tries to finish a turn, **`code-ratchet` intercepts it via native `Stop` hooks and feeds actionable `FIX:` instructions straight back into the loop:**
+**`code-ratchet` replaces prose warnings with deterministic physical boundaries and shrink-only `.ratchet.json` baselines.** It enforces two-stage native hooks (**`PreToolUse` in `< 1 ms`** before bad edits hit disk, plus **`Stop` hooks in ~2–22 ms**) and feeds actionable `FIX:` instructions straight back into the agent loop:
 
 ```text
 [code-ratchet] Blocked 5 new regression(s). Fix them before finishing:
-- [anti-gaming] src/billing.ts: unauthorized 'ratchet-ignore' added; fix root cause or run 'code-ratchet approve'
-- [placeholder] src/billing.ts: 1 > baseline 0 (L42 [lazy-omission-comment] // ... existing code ...) — FIX: replace stub with real implementation
-- [dead-exports] src/ledger.ts:18 'formatOldTelemetry' has 0 references anywhere — FIX: delete this dead export instead of leaving unused code
-- [thin-shim] src/routes.ts:64 'legacyChapterHref' forwards directly to imported 'dailyChapterHref' — FIX: Hard Cutover by migrating callers and deleting this shim
-- [duplicate-code] src/cart.ts:12::summarizeCart duplicates src/order.ts:15::computeDigest (12 lines, 63 tokens) — FIX: extract a shared helper
+- [boundaries:domain-pure] src/domain/order.ts:4 -> node:fs — Keep domain pure; inject IO ports from outer layers.
+- [boundaries:cycle] src/core/a.ts -> src/core/b.ts -> src/core/a.ts — break circular dependency
+- [dead-exports] src/ledger.ts:18 'formatOldTelemetry' has 0 references anywhere — FIX: delete this dead export
+- [thin-shim] src/routes.ts:64 'legacyChapterHref' forwards directly to 'dailyChapterHref' — FIX: Hard Cutover callers & delete shim
+- [anti-gaming] src/billing.ts: unauthorized 'ratchet-ignore' added vs HEAD — FIX: fix root cause or run 'code-ratchet approve'
 ```
 
 ### Why `code-ratchet`?
 
-- **Freeze legacy debt, block only new debt**: First run snapshots existing oversized files, complex functions, shims, clones, and anti-patterns into `.ratchet.json`. Old code passes untouched; new regressions fail immediately; every cleanup automatically ratchets watermarks downward.
-- **Built for AI failure modes**: Catches what standard linters miss—lazy omission stubs, 0-reference refactoring exports, 1-line compatibility shims still called by old tests, variable-renamed copy-paste clones, sneaky `.skip` / `#[ignore]` / tautological test tampering, and unauthorized `ignore` comments added relative to Git `HEAD`.
-- **One zero-dependency runtime, every AI harness**: Native adapters for **Claude Code**, **Codex CLI**, **Antigravity**, **Cursor**, **OpenCode**, **Cline**, **Factory Droid**, **GitHub Copilot**, **Windsurf**, **AWS Kiro**, and **Git `pre-commit`**—with built-in loop guards so hooks never brick a session or spin infinitely.
+- **Physical boundaries over prose rules (anti Context Rot)**: Move architectural fences, layer isolation, stdlib/IO bans, and quality caps out of bloated `AGENTS.md`/`CLAUDE.md` docs into executable `.ratchet.json` rules enforced at write time (`PreToolUse`) and turn end (`Stop`).
+- **Freeze legacy debt, block only new regressions, auto-tighten on cleanup**: First run snapshots existing oversized files, complex functions, boundary edges, cycles, shims, clones, and anti-patterns into `.ratchet.json`. Untouched legacy code passes; new regressions block immediately; every cleanup ratchets baselines permanently downward.
+- **Zero-dependency runtime across 5 stacks & 10+ AI harnesses**: Runs offline on bare Node `≥ 18` with native adapters for **Claude Code**, **Codex CLI**, **Antigravity**, **Cursor**, **OpenCode**, **Cline**, **Factory Droid**, **GitHub Copilot**, **Windsurf**, **AWS Kiro**, and **Git `pre-commit` / `commit-msg`**, with built-in loop guards so hooks never brick a session.
 
 ---
 
@@ -63,64 +64,132 @@ codex plugin add ratchet@code-ratchet
 
 Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your terminal) to snapshot `.ratchet.json` and commit it:
 
-- **`/ratchet`** (`code-ratchet check --debt`) — Active debt clearer & daily check: clears new regressions first, then presents an ROI-ordered **P0–P3** legacy + `[yellow-zone]` debt board (P2/P3 ranked by 30-day git churn `HOT`/`COLD`) so you can refactor `HOT` debt in verified batches, keep cohesive `COLD` files exempt, and auto-tighten `.ratchet.json`.
+- **`/ratchet`** (`code-ratchet check --debt`) — Daily gate & active Hard Cutover debt clearer: blocks new regressions first, then presents an ROI-ordered **P0–P3** legacy + `[yellow-zone]` debt board (P2/P3 ranked by 30-day git churn `HOT`/`COLD`) so you clear `HOT` debt in verified batches, keep cohesive `COLD` files exempt, and auto-tighten `.ratchet.json`.
 - **`/ratchet approve`** — Human sign-off: blesses intentional `ratchet-*` directives and re-samples baselines.
-- **`/ratchet status [--debt]`** — Inspects repo health, P0–P3 ROI debt tiers (`--debt`), and local harness hook status.
+- **`/ratchet status [--debt]`** — Inspects repo health, P0–P3 ROI debt tiers (`--debt`), cross-repo fleet audit (`--all`), and local harness installation.
 
-> Repositories **without** `.ratchet.json` are skipped silently in **< 5ms** above Node startup—zero interference with other projects.
+> Repositories **without** `.ratchet.json` are skipped silently in **0.01 ms** in-proc (**< 6 ms** net above bare Node spawn)—zero interference with other projects.
 
 ---
 
 ## What It Catches
 
-### AI Anti-Slop & Structural Ratchets (PreToolUse + Stop-Hook Gates)
+### Two-Stage Guardrails (`PreToolUse` Write-Gate + `Stop` Hook Ratchets)
 
 | Guardrail | What It Blocks | Legacy Baseline | Notes |
 | :--- | :--- | :---: | :--- |
-| **`pre-edit` (`PreToolUse`)** | Before writing to disk on Antigravity, Claude Code & Codex (`Edit\|Write\|MultiEdit\|apply_patch`): blocks `protectedPaths` (`migrations/**`), net additions `> 5L` over file cap (with `surgical split hint`), and projected regressions (`function-size`, `complexity`, `fragmentation`, `patterns`, `nested-button`, `thin-shim`, `placeholder`, `test-integrity` tautologies/empty/`.only`, and `boyScout` step-down), plus `ask` before adding `ratchet-*` directives or skipped tests; tracks per-session touched files for concurrent isolation | Auto-frozen | File-size shrinks (`delta <= 0`) and small transitions (`<= 5L`) pass immediately (Delete-First) |
-| **`placeholder`** | Lazy AI comments (`// ... existing code ...`), `throw new Error("TODO")`, Rust `todo!()`/`unimplemented!()`, Go `panic("TODO")`, Python `raise NotImplementedError("TODO")`, empty exported stub functions — across production AND `tests/` | Auto-frozen | Respects `#[cfg(test)]` & `noop` helpers; strips string literals so test fixture strings do not trigger |
-| **`testIntegrity`** | Anti-test-tampering across JS/TS, Python, Rust (`#[cfg(test)]`), and Go: blocks new `.skip` / `#[ignore]` / `t.Skip` / `@pytest.mark.skip`, `.only` focus locks, tautological assertions (`expect(true).toBe(true)`, `assert True`, `assert_eq!(1, 1)`), and empty test bodies | Auto-frozen (`baseline`) | Existing skips freeze into `testIntegrity.baseline` & P0 debt; `PreToolUse` prompts `ask` on new skips and `deny` on `.only`/tautologies/empty tests; never penalizes table-driven test merges |
-| **`deadExports`** | Newly added 0-reference or local-only extra JS/TS named exports across `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs` (`"mode": "strict"`, `"testOnlyMode": "warn"` by default) | Auto-frozen | Distinguishes production vs test callers: exports kept alive only by tests surface as `[yellow-zone] [test-only-export]` & P0 debt (set `"testOnlyMode": "error"` to block); auto-exempts Next.js routes, `components/ui/`, `index.*`, configs, `.d.ts`, `bin/*` |
-| **`thinShim`** | Newly added 1-line exported pass-through wrappers (`export function old(a) { return importedNew(a); }`) | Auto-frozen | Only tracks internal imports (`./`, `../`, `@/`, `~/`, `#`) with pure argument pass-through—0 false positives on npm wrappers (`cn -> twMerge`) or DI facades |
-| **`duplicateCode`** | Copy-pasted functions across files even after renaming function & local variables (Baker Type-2 alpha-renaming hash) | Auto-frozen | Polyglot (`>= 10` lines, `>= 40` tokens); `.git/code-ratchet.cache.json` + anchor prefilter keeps Stop hooks ~5–22ms |
-| **`fragmentation`** | Forced-split smells: signature bloat (`> 7` positional params / `> 12` destructured props) and single-caller `*_helpers` / `*-parts` / `*-sections` companion files (`[fragmentation-warn]`) | Auto-frozen | Exempts receivers (`self`/`this`), `new()` constructors, and intentional `next/dynamic` / `React.lazy` code-split chunks |
-| **`anti-gaming`** | Unauthorized `// ratchet-ignore`, `// ratchet-max-lines`, or `// ratchet-max-complexity` added vs Git `HEAD` | Git `HEAD` + `approve` | Prevents agents from silencing guardrails behind your back |
-| **Size, Complexity & `boyScout`** | Cliff file caps (`.tsx/.jsx/.vue/.svelte`: **750L**, `.ts/.mts/.cts/.js/.mjs/.cjs`: **700L**, `.css/.scss`: **800L**, `.rs/.go/.py`: **1100L**), function cap (**180L** logic / **300L** `.tsx/.jsx`), cognitive complexity (**40** logic / **65** `.tsx/.jsx`) | Auto-frozen + active step-down | Editing inside any watermarked oversized/complex function requires stepping down by `>= 10L` / `>= 2` complexity pts per edit by default (while editing sibling/same-name peer methods stays allowed with `[boy-scout]` hints and `autoTighten` won't self-lock across turns before commit); configure `boyScout.stepDownLines` / `stepDownComplexity` or `boyScout: false` |
-| **`extraChecks`** | Custom fast project commands (e.g. `cargo fmt --check`, contract validators) | Pass/fail | Supports `extensions: [".rs"]` and `onHook: false` so frontend edits never spawn backend toolchains |
-| **`syncIo`** | Blocking sync FS/process calls (`readFileSync`, `existsSync`, `execSync`, `spawnSync`, etc.) inside `async` functions across JS/TS | Auto-frozen (`baseline`) | Excludes `tests/`, `scripts/`, `ops/`, `bin/`, `cli*`, `config*`, `setup*`; blocks new regressions in both `PreToolUse` and `Stop` hooks (legacy counts auto-freeze & tighten) |
-| **`noUndef`** | Undefined symbols in unchecked JS/ESM repos (no root `tsconfig` `checkJs: true`), auto-detected via `oxlint` (`~10-70ms`) | Auto-frozen (`baseline`) | Zero extra dependencies: runs `oxlint -A all -D no-undef` when installed and gracefully skips when absent; respects `ratchet-ignore:no-undef` |
-| **Seam Check (`Stop`)** | Cross-file edit seams (`>= 3` modified non-test/non-doc/non-config prod files in a turn) | Advisory (`1-line`) | Appends one non-blocking `[seam-check]` note in Stop hook stderr prompting agents to inspect real callee implementations rather than guessing from names |
-
-### Focused Core Language Support (High-Determinism Only)
-
-Instead of shallow regexes across dozens of languages, `code-ratchet` focuses deeply on the 4 core stacks most used in AI coding:
-
-| Stack | Out-of-the-Box Rules |
-| :--- | :--- |
-| **TypeScript / JavaScript / React / Tailwind / Tauri** | Full `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs` coverage: `syncIo` (blocking sync I/O in `async`), `noUndef` (zero-config JS/ESM `oxlint` `no-undef`), `deadExports`, `thinShim`, `fragmentation`, `testIntegrity`, `ts-explicit-any`, `ts-empty-catch`, `tailwind-arbitrary-px` (suggests your CSS theme tokens; falls back to `css-important`), `nestedButton`, bidirectional `tauriIpc` sync |
-| **Python** | `python-bare-except` (`except:`), `python-bare-type-ignore` (uncoded `# type: ignore`), `placeholder`, `testIntegrity`, `duplicateCode` |
-| **Rust** | `rust-unwrap`, `rust-silent-discard` (`let _ = ...`), `todo!()`/`unimplemented!()` (production stops at `#[cfg(test)]`), `testIntegrity` (`#[ignore]` / `assert!(true)` / empty `#[test]`) |
-| **Go** | `go-panic` in business packages (excludes `cmd/` and `_test.go`), `placeholder`, `testIntegrity` (`t.Skip` / empty `Test*`), `duplicateCode` |
-| **Shared Across All 4** | Tiered file/function caps, cognitive complexity, `boyScout` step-down, `placeholder`, `testIntegrity`, `duplicateCode`, `long-line` (`> 160` chars in logic files; excludes `.tsx/.jsx`), and custom `.ratchet.json` `patterns` / `extraChecks` for any other language |
+| **`pre-edit` (`PreToolUse`)** | Before writing to disk on Antigravity, Claude Code & Codex (`Edit\|Write\|MultiEdit\|apply_patch`): blocks `protectedPaths` (`migrations/**`), net additions `> 5L` over file cap (with `surgical split hint`), newly introduced single-file `boundaries` / `encapsulate` / 1-hop `denyTransitive` violations (even to uncreated target paths, while allowing legacy baseline edges), `placeholder`, `test-integrity` tautologies/empty/`.only`, single-file `hardcoding`, non-cosmetic `patterns`, `nested-button`, `*ForTest(s)` backdoors, and `git commit` policy violations; prompts `ask` on new `ratchet-*` directives or skipped tests | Auto-frozen | `< 1 ms` boundary check; shrinks (`delta <= 0`) and small transitions (`<= 5L`) pass immediately (Delete-First); session-isolated |
+| **`boundaries`** | Architecture dependency & cycle ratchet across JS/TS (incl. React `.jsx`/`.tsx`, Vue, Svelte), Python, Go, Rust, and C/C++: layered `from`/`fromNot` -> `deny`/`allow`/`denyTransitive` (multi-hop taint tracking), `encapsulate` module facade locks, `(*)`/`$1` sibling isolation, `re:`, cross-language stdlib/IO fences, and Tarjan SCC `noCycles` (`ignoreTypeImports: true` default; Go grouped by package dir) | Auto-frozen (`baseline`) | `PreToolUse` (`< 1 ms`) + v3-cached `Stop Hook` (`~2.4 ms` warm); auto-tightens cleaned edges/cycles; surfaces frozen/warn boundary debt under `status --debt` **P1**; auto-presets on `init` for layered repos |
+| **`deadExports`** | **Gen-21 lightweight import-graph** JS/TS dead-export detection (catches unused barrel re-exports & same-name symbol collisions while honoring `package.json` entrypoints, `import * as ns`, and `export *`) plus conservative Python (`.py`), Rust (`.rs`, incl. `format!("{IDENT}")` capture awareness), and Go (`.go`) | Auto-frozen | Separates prod vs test callers (`[test-only-export]`); auto-exempts Next.js routes, `components/ui/`, `index.*`, configs, `.d.ts`, `bin/*`, Python decorators/`scripts/`/`__main__`, Rust FFI/proc-macro/`#[cfg(test)]`/`lib.rs`, and Go receivers/`cmd/**` |
+| **`thinShim`** | Newly added 1-line exported pass-through wrappers across JS/TS plus conservative Python, Rust, and Go | Auto-frozen | Tracks internal imports with pure argument pass-through only—0 FPs on npm wrappers (`cn -> twMerge`), DI facades, decorated handlers, FFI exports, or Go receivers |
+| **`placeholder`** | Lazy AI comments (`// ... existing code ...`), `throw new Error("TODO")`, Rust `todo!()`/`unimplemented!()`, Go `panic("TODO")`, Python `raise NotImplementedError("TODO")`, empty exported stubs — across prod AND `tests/` | Auto-frozen | Respects `#[cfg(test)]` & `noop` helpers; ignores string literals |
+| **`testIntegrity`** | Anti-test-tampering across JS/TS, Python, Rust (`#[cfg(test)]`), and Go: blocks new `.skip` / `#[ignore]` / `t.Skip` / `@pytest.mark.skip`, `.only`, tautological assertions, and empty test bodies | Auto-frozen | `PreToolUse` prompts `ask` on new skips and `deny` on `.only`/tautologies/empty tests |
+| **`duplicateCode`** | Variable-renamed copy-paste functions across files (Baker Type-2 alpha-renaming hash, `>= 10` lines, `>= 40` tokens) | Auto-frozen | Polyglot; `.git/code-ratchet.cache.json` + anchor prefilter keeps Stop hooks fast |
+| **`fragmentation`** | Forced-split smells: signature bloat (`> 7` params / `> 12` destructured props) and single-caller `*_helpers` / `*-parts` / `*-sections` companion files | Auto-frozen | Exempts `self`/`this`, constructors, and `next/dynamic` / `React.lazy` splits |
+| **`hardcoding`** | Personal paths (`/Users/...`), hardcoded `localhost:PORT`, silent env fallbacks, and multi-file env/URL/model/config-path drift | Auto-frozen | Pushes static constants to one module and env config to a single Crash-Early entrypoint |
+| **`docSync`** | Stale repo path refs, dead `package.json` script refs, static `HANDOFF.md` files, and bloated root `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` (`> 150L`) | Auto-frozen | Protects AI context windows from stale docs and Context Rot |
+| **`anti-gaming`** | Unauthorized `ratchet-ignore`, `ratchet-max-lines`, or `ratchet-max-complexity` directives added vs Git `HEAD` | Git `HEAD` + `approve` | Prevents agents from silently weakening guardrails |
+| **Size, Complexity & `boyScout`** | Cliff caps (`.tsx/.jsx/.vue/.svelte`: **750L**, `.ts/.js/.mjs/.cjs`: **700L**, `.css/.scss`: **800L**, `.c/.cc/.cpp/.cxx/.h/.hpp`: **900L**, `.rs/.go/.py`: **1100L**), function cap (**180L** logic / **300L** JSX), cognitive complexity (**40** logic / **65** JSX) | Auto-frozen + step-down | Editing inside a watermarked function steps it down by `>= 10L` / `>= 2` complexity pts per edit (configurable or disable via `boyScout: false`) |
+| **`syncIo` & `noUndef`** | Blocking `*Sync` FS/process calls inside JS/TS `async` functions (`syncIo`); zero-config `oxlint` `no-undef` on unchecked JS/ESM repos (`noUndef`) | Auto-frozen | Both respect baselines and inline exemptions; `noUndef` skips cleanly if `oxlint` is absent |
+| **`commit` & `extraChecks`** | Calibrated atomic module commit guardrails (`commit-plan`, `pre-commit`, `commit-msg`) + custom fast project commands (`extraChecks` with `extensions` / `onHook` scoping) | Config / pass-fail | Blocks `--no-verify`, bulk `git add -A`/`.`, and cross-module tangled commits |
 
 ---
 
-## How It Compares & Fits with Your Toolchain
+## Architecture Boundaries & Cycle Ratchet (`boundaries`)
 
-`code-ratchet` complements compiler-grade tools rather than replacing them—use **Oxlint / Biome / Ruff / Clippy** for single-file lint, **`code-ratchet`** for 20ms cross-harness `Stop`-hook ratchets, and **Knip / CI** for deep full-graph dead-file & dependency audits:
+Define declarative layer fences, exclusions (`fromNot`), sibling module isolation (`(*)` -> `$1`), stdlib/IO bans, pure allowlists (`allow` + `denyExternal`), multi-hop transitive taint tracking (`denyTransitive`), module facade locks (`encapsulate`), and circular-dependency detection (`noCycles`) in `.ratchet.json`:
+
+```json
+{
+  "boundaries": {
+    "mode": "error",
+    "noCycles": { "enabled": true, "ignoreTypeImports": true },
+    "ignoreTypeImports": false,
+    "aliases": { "@/*": "src/*" },
+    "encapsulate": [
+      { "id": "feature-facade", "dirs": ["src/features/*"], "public": ["index.*", "public.*", "__init__.py", "mod.rs"] }
+    ],
+    "rules": [
+      {
+        "id": "domain-pure",
+        "from": "src/domain/**",
+        "fromNot": ["src/domain/fixtures/**"],
+        "deny": ["src/infra/**", "node:fs", "fs", "pathlib", "os/exec", "std::fs", "fstream", "stdio.h", "sys/socket.h"],
+        "message": "Keep domain pure; inject IO ports from outer layers."
+      },
+      {
+        "id": "ui-no-fs-transitive",
+        "from": "components/**",
+        "denyTransitive": ["node:fs"],
+        "message": "UI must not reach node:fs directly or transitively."
+      },
+      {
+        "id": "feature-isolation",
+        "from": "src/features/(*)/**",
+        "deny": ["src/features/**"],
+        "allow": ["src/features/$1/**"]
+      },
+      {
+        "id": "core-allowlist",
+        "from": "re:^src/core/.+",
+        "allow": ["src/core/**", "src/shared/**"],
+        "denyExternal": true,
+        "ignoreTypeImports": true
+      }
+    ],
+    "baseline": { "edges": {}, "cycles": [] }
+  }
+}
+```
+
+- **Two-stage enforcement**: `PreToolUse` blocks newly introduced single-file, `encapsulate`, and direct 1-hop `denyTransitive` violations in **`< 1 ms`** (including uncreated target paths, while allowing edits to files with existing baseline edges). `Stop Hook` and `check` use a v3 `.git/` import-edge cache (**`~2.4 ms` warm**) to run full-graph `denyTransitive` shortest-path BFS (frozen under stable `from ~~> target` baseline keys) and Tarjan SCC cycle detection (`noCycles.ignoreTypeImports: true` by default, Go grouped by package dir, extracting multiple edge-disjoint sub-cycles per SCC).
+- **Smart auto-init & P1 debt**: `code-ratchet init` automatically presets `boundaries` (freezing legacy edges so existing repos pass immediately) when it detects top-level `core`/`domain`/`engine` + outer dirs, Next.js `lib` + `app`/`components`, or workspace sub-roots (`crates/*/src`, `packages/*/src`, `scripts/*`), while staying quiet on flat repos. Cleaned edges/cycles auto-tighten; legacy violations appear under `status --debt` **P1**.
+- **Inline escape hatches**: `// ratchet-ignore:boundaries` or `// ratchet-ignore:boundaries:<ruleId>` (guarded by `anti-gaming` until blessed via `code-ratchet approve`).
+
+---
+
+## Unified Language Support (High-Determinism Adapters)
+
+Powered by a zero-dependency language adapter registry with comment/string-aware lexing and lazy manifest loading (`tsconfig.json`, `package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`):
+
+| Stack | Out-of-the-Box Capabilities |
+| :--- | :--- |
+| **JS / TS (React `.jsx`/`.tsx`, Vue, Svelte, Tailwind, Tauri)** | `boundaries` (`tsconfig` `paths`/`baseUrl`/3-level `extends`, `package.json` `#imports`, `node:*` built-ins, Vue/Svelte `<script>`), **Gen-21 import-graph `deadExports`** (barrel re-exports, same-name collisions, `package.json` entrypoints), `thinShim`, `syncIo`, `noUndef`, `fragmentation`, `hardcoding`, `docSync`, `svg-inline-bloat`, `testIntegrity`, `ts-explicit-any`, `ts-empty-catch`, `tailwind-arbitrary-px` (or `css-important`), `nestedButton`, `tauriIpc` |
+| **Python** | `boundaries` (`pyproject.toml` roots, relative `.`/`..` imports, stdlib), conservative `deadExports` & `thinShim` (exempts decorators, `scripts/`, `__main__`, non-`__all__` local helpers), `python-bare-except`, `python-bare-type-ignore`, `placeholder`, `testIntegrity`, `duplicateCode` |
+| **Rust** | `boundaries` (`Cargo.toml` & workspace crates, `mod` incl. `#[path]`, recursive `use` trees, **inline fully-qualified `std::`/`crate::`/`super::`/workspace paths without `use`**, `super::` -> `mod.rs`, Rust 2018 relative `pub use`, stops at `#[cfg(test)]`), conservative `deadExports` (incl. `format!("{IDENT}")` capture awareness) & `thinShim`, `rust-unwrap`, `rust-silent-discard`, `todo!()`/`unimplemented!()`, `testIntegrity` |
+| **Go** | `boundaries` (`go.mod` module mapping, package-dir Tarjan cycle detection, Go stdlib), conservative `deadExports` & `thinShim` (exempts receiver methods, `//export`, `main.go`, `cmd/**`), `go-panic`, `placeholder`, `testIntegrity`, `duplicateCode` |
+| **C / C++** | **900L** file cap across `.c/.cc/.cpp/.cxx/.h/.hpp`, function size & cognitive complexity, `cpp-empty-catch` (with `/* intentional */` exemption), `boundaries` (`#include "..."` local/uncreated headers + `#include <...>` C/C++/POSIX/Windows stdlib headers such as `fstream`, `stdio.h`, `sys/socket.h`), `placeholder`, `duplicateCode` |
+| **Shared Across All Stacks** | Tiered file/function caps, cognitive complexity, `boyScout` step-down, `placeholder`, `testIntegrity`, `duplicateCode`, `hardcoding`, `docSync`, `long-line` (`> 160` chars in logic files), `commit` module guardrails, and custom `.ratchet.json` `patterns` / `extraChecks` |
+
+---
+
+## Benchmarks & Toolchain Comparison
+
+`code-ratchet` replaces ad-hoc prompt rules and pairs cleanly with compiler-grade tools: **Oxlint / Biome / Ruff / Clippy** own single-file syntax & type lint, **`code-ratchet`** owns millisecond cross-harness `PreToolUse` + `Stop` ratchets & architecture boundaries, and **Knip / CI** run deep periodic npm-dependency & orphan-file audits.
 
 ![Passive vs. Active Boundary & Toolchain](./assets/workflow-layers.svg)
 
-| Capability | **code-ratchet** | **slopguard** | **aislop** | **test-ratchet** | **Knip** | **Oxlint / Biome** | **imbue/ratchets** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Zero dependencies (0 npm / no external binary) | **✔** | ✔ | ✖ | ✔ | ✖ | ✖ | ✖ |
-| Legacy baseline freeze + auto-tighten ratchet | **✔** | ✖ | ✖ | ◐ *(PR skip count)* | ✖ *(DIY CI)* | ✖ | ✔ |
-| `PreToolUse` write-gate + `Stop` hooks (10+ harnesses, session-isolated) | **✔** | ◐ *(Claude/Codex)* | ◐ *(Claude)* | ✖ *(CI only)* | ✖ | ✖ | ✖ |
-| Anti-gaming (`ignore` vs `HEAD`) + anti-test-tampering (`testIntegrity`) | **✔** | ✖ | ✖ | ◐ *(JS/Py skips)* | ✖ | ✖ | ✖ |
-| `thinShim` + anti-fragmentation (`>7` params / `>12` props) + `boyScout` | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ | ✖ |
-| Placeholder stubs + variable-renamed clone detection | **✔** | ✔ *(stubs)* | ✔ | ✖ | ✖ | ✖ | ✖ |
-| Call-graph `surgical split hint` + 30d churn P0–P3 debt | **✔** | ✖ | ✖ | ✖ | ✖ | ✖ | ✖ |
-| Full AST module reachability & npm dep audit | ◐ *(lexical)* | ✖ | ◐ | ✖ | **✔** | ✖ | ✖ |
+### Real-World Head-to-Head Benchmarks (Apple Silicon, Read-Only)
+
+| Comparison | Real Repo / Workload | Active 2026 Leader | `code-ratchet` (Zero Deps) | Key Takeaway |
+| :--- | :--- | :--- | :--- | :--- |
+| **JS/TS Boundaries & Cycles** | 746-file Next.js/TS repo (6 rules + value cycles) | **`dependency-cruiser v18`** (`3,347 ms` cold · `339 ms` warm) | **`360 ms` cold · `~2.4 ms` warm · `0.39 ms` `PreToolUse`** | **15/15 exact rule parity** & **7/7 SCC cycle parity** — **~9× faster cold, ~140× faster warm**, plus `< 1 ms` write-gate & shrink-only baselines |
+| **Python Boundaries** | 10-file multi-module fixture + 32 real `.py` files | **`tach v0.35`** (`90.9 ms` / `103.4 ms`) | **`9.55 ms` / `7.75 ms` · `0.30 ms` `PreToolUse`** | **4/4 exact layer parity**, **~10× faster**, adds stdlib fences & `PreToolUse`; pair with `tach` if you need symbol-level `[[interfaces]]` |
+| **JS/TS Dead Exports** | 746-file Next.js/TS repo | **`Knip v6` (Oxc)** (`1,375 ms` · 595 unused exports) | **Gen-21 import-graph (`1,084 ms` · 601 dead · `0 / 601` verified FP)** | **0% verified FP**, catches unused barrel re-exports & same-name collisions + `[test-only-export]`; pair with `Knip` for unused npm deps & orphan files |
+| **Rust Boundaries** | 146-file multi-crate Rust workspace | Ground-truth source audit | **`143.5 ms` cold · `1.31 ms` `PreToolUse`** | **99.0%** internal path hit rate (`881/890`), catches inline `std::fs`/`crate::` calls without `use` & Rust 2018 `pub use` |
+
+### Core Engine Performance
+
+Pure Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor prefiltering, and `.git/` mtime+size caches:
+
+![Real-World Stop-Hook Performance](./assets/benchmark-perf.svg)
+
+| Benchmark (Apple Silicon) | Pure Engine | Notes |
+| :--- | :---: | :--- |
+| Unconfigured repo skip | **0.01 ms** | `< 6 ms` net overhead above bare Node spawn |
+| 40-file incremental SLA (`npm run check:sla`) | **~1.55 ms** | Enforced `< 10 ms` CI gate |
+| Single-file `PreToolUse` boundaries check | **0.3–1.3 ms** | Blocks forbidden/uncreated imports before disk write |
+| 746-file Next.js/TS repo (`Stop` hook, 1 file changed) | **~22 ms** | Warm `.git/` cache (`~2.4 ms` boundaries alone) |
 
 ---
 
@@ -139,22 +208,7 @@ Instead of shallow regexes across dozens of languages, `code-ratchet` focuses de
 | **Windsurf (Cascade)** | `pre_run_command` (`git commit`) | `~/.codeium/windsurf/hooks.json` | `exit 2` + `stderr` |
 | **AWS Kiro** | `Stop` hook (`v1`) | `~/.kiro/hooks/code-ratchet.json` | `exit 2` + `stderr` |
 | **T3 Code / Orchestrators** | Underlying Claude + Codex (`--t3code`) | `~/.claude` + `~/.codex` | Inherited automatically |
-| **Git / Aider / Augment** | `pre-commit` (`--git-hook`) | `.git/hooks/pre-commit` | Non-zero exit + report |
-
----
-
-## Performance
-
-Pure zero-dependency Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor-word prefiltering, and a `.git/code-ratchet.cache.json` (`mtime + size`) local index:
-
-![Real-World Stop-Hook Performance](./assets/benchmark-perf.svg)
-
-| Benchmark (measured on Apple Silicon) | Pure Engine | Notes |
-| :--- | :---: | :--- |
-| Unconfigured repo skip | **0.01 ms** | `< 5 ms` net overhead above bare Node spawn |
-| 40-file incremental SLA (`npm run check:sla`) | **~2.4 ms** | Enforced `< 10 ms` CI gate |
-| 228-file Rust + React repo (`Stop` hook, 1 file changed) | **~16 ms** | All anti-slop guardrails active |
-| 745-file Next.js/TS repo (`Stop` hook, 1 file changed) | **~22 ms** | Warm `.git/` cache (**~31 ms** cold anchor prefilter) |
+| **Git / Aider / Augment** | `pre-commit` + `commit-msg` (`--git-hook`) | `.git/hooks/pre-commit` | Non-zero exit + report |
 
 ---
 
@@ -162,8 +216,9 @@ Pure zero-dependency Node.js ESM with `changedOnly` Stop hooks, shared `lexCache
 
 ```bash
 code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
+code-ratchet status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
+code-ratchet commit-plan [dir] [--json]
 code-ratchet approve [dir] [--dry-run] [--json]
-code-ratchet status [dir] [--repo-only] [--debt] [--verbose] [--json]
 code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
@@ -171,7 +226,7 @@ code-ratchet uninstall [--all | ...]
 When a human intentionally approves an exception, add a directive comment and run `code-ratchet approve`:
 - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`
 - Above function: `// ratchet-max-fn-lines: <N>` or `// ratchet-max-complexity: <N>`
-- Specific line: `// ratchet-ignore:<rule-id>` (e.g., `dead-exports`, `thin-shim`, `placeholder`, `test-integrity`, `duplicate-code`, `fragmentation`) or `// ratchet-ignore`
+- Specific line: `// ratchet-ignore:<rule-id>` (e.g., `boundaries`, `boundaries:<rule-id>`, `dead-exports`, `thin-shim`, `placeholder`, `test-integrity`, `duplicate-code`, `fragmentation`, `hardcoding`, `sync-io`, `no-undef`, `doc-sync`) or `// ratchet-ignore`
 
 ## License
 
