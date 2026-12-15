@@ -1,4 +1,4 @@
-import { formatArchTriageLines } from './arch/index.mjs';
+import { formatArchTriageLines } from '../arch/index.mjs';
 
 const DEBT_TIER_ORDER = ['P0', 'P1', 'P2', 'P3'];
 

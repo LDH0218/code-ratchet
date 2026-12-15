@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { analyzeArchitecture } from './arch/index.mjs';
+import { analyzeArchitecture } from '../arch/index.mjs';
 import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
-import { readValidatedConfig } from './config-io.mjs';
-import { CONFIG_NAME, measureConfig, resolveContainedPath } from './core.mjs';
+import { readValidatedConfig } from '../config-io.mjs';
+import { CONFIG_NAME, measureConfig, resolveContainedPath } from '../core.mjs';
 import { collectP0P1Debt } from './debt-collectors.mjs';
-import { getStylesheetExts } from './languages/registry.mjs';
-import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
-import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
+import { getStylesheetExts } from '../languages/registry.mjs';
+import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from '../rules.mjs';
+import { suggestFileSplit, suggestFunctionSplit } from '../surgery.mjs';
 
 const STYLESHEET_EXTS = new Set(getStylesheetExts());
 

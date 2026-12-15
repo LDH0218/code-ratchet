@@ -1,0 +1,262 @@
+const MAX_RECENT_EVENTS = 30;
+const MAX_DAILY_DAYS = 14;
+const HOOK_WHOLE_SKIP_REASONS = new Set(['session-skip', 'git-timeout', 'invalid-config']);
+
+const ERROR_LOC_RE =
+  /(?:^|\]\s+(?:(?:complexity|function-size)\s+)?)([A-Za-z0-9_.\-\/\[\]()@]+\.[A-Za-z0-9]{1,8})(?::(\d+)|::([A-Za-z_$][\w$]*)|::|:|\s|$)/;
+
+const KIND_TO_CANONICAL_RULE = {
+  syncIo: 'sync-io',
+  noUndef: 'no-undef',
+  docSyncPaths: 'doc-sync',
+  docSyncScripts: 'doc-sync',
+  docSyncHandoff: 'doc-sync',
+  deadExports: 'dead-exports',
+  thinShim: 'thin-shim',
+  placeholder: 'placeholder',
+  testIntegrity: 'test-integrity',
+  hardcoding: 'hardcoding',
+  hardcodingSpread: 'hardcoding-spread',
+  fragmentation: 'fragmentation',
+  duplicateCode: 'duplicate-code',
+  fileSize: 'file-size',
+  functionSize: 'function-size',
+  complexity: 'complexity',
+  boundaries: 'boundaries',
+  boundariesCycle: 'boundaries',
+  layout: 'layout',
+};
+
+function extractRuleTags(errLine) {
+  const text = String(errLine ?? '');
+  const primary = text.match(/^\[([^\]]+)\]/);
+  if (!primary) return ['other'];
+  if (primary[1] === 'commit:quality') {
+    const nested = text.slice(primary[0].length).trimStart().match(/^\[([^\]]+)\]/);
+    if (nested) return [primary[1], nested[1]];
+  }
+  return [primary[1]];
+}
+
+/**
+ * Parse relative file path, optional line number, and optional symbol name from a ratchet error message.
+ */
+export function parseErrorLocation(errText) {
+  const text = String(errText ?? '');
+  const fileMatch = text.match(ERROR_LOC_RE);
+  if (!fileMatch) return { file: null, line: null, symbol: null };
+  const file = fileMatch[1];
+  let line = fileMatch[2] ? Number(fileMatch[2]) : null;
+  const symbol = fileMatch[3] ?? null;
+  if (!line) {
+    const exMatch = text.match(/\bL(\d+)\b/);
+    if (exMatch) line = Number(exMatch[1]);
+  }
+  return { file, line, symbol };
+}
+
+function extractFilesFromErrors(errors) {
+  const files = new Set();
+  for (const err of errors) {
+    const { file } = parseErrorLocation(err);
+    if (file) files.add(file);
+    if (files.size >= 6) break;
+  }
+  return [...files];
+}
+
+function ensureDailyBucket(stats, nowIso) {
+  const day = nowIso.slice(0, 10);
+  if (!stats.daily || typeof stats.daily !== 'object') stats.daily = {};
+  const bucket = stats.daily[day] ?? {};
+  stats.daily[day] = bucket;
+  const days = Object.keys(stats.daily).sort();
+  if (days.length > MAX_DAILY_DAYS) {
+    for (const oldDay of days.slice(0, days.length - MAX_DAILY_DAYS)) delete stats.daily[oldDay];
+  }
+  return bucket;
+}
+
+export function bumpDailyBucket(stats, nowIso, field, delta = 1) {
+  const bucket = ensureDailyBucket(stats, nowIso);
+  bucket[field] = (bucket[field] ?? 0) + delta;
+}
+
+export function setDailyMax(stats, nowIso, field, value) {
+  const bucket = ensureDailyBucket(stats, nowIso);
+  bucket[field] = Math.max(bucket[field] ?? 0, value);
+}
+
+export function bumpDailySkipReason(stats, nowIso, reason) {
+  const bucket = ensureDailyBucket(stats, nowIso);
+  if (!bucket.skipReasons || typeof bucket.skipReasons !== 'object') bucket.skipReasons = {};
+  bucket.skipReasons[reason] = (bucket.skipReasons[reason] ?? 0) + 1;
+}
+
+export function appendRecent(stats, entry) {
+  stats.recent = [entry, ...(Array.isArray(stats.recent) ? stats.recent : [])].slice(0, MAX_RECENT_EVENTS);
+}
+
+function toCanonicalRule(rawKind) {
+  return KIND_TO_CANONICAL_RULE[rawKind] ?? String(rawKind ?? 'other');
+}
+
+function computeTightenDelta(c) {
+  if (c.from === 'pending' || c.from === null || c.from === undefined) return 0;
+  if (c.from === 'baseline' && c.to === null) return 1;
+  if (typeof c.from === 'number') {
+    if (c.to === null) return c.from > 0 ? c.from : 0;
+    if (typeof c.to === 'number' && c.from > c.to) return c.from - c.to;
+  }
+  return 0;
+}
+
+function recordTightenDetails(stats, nowIso, source, event) {
+  const tightenedList = Array.isArray(event.tightenedChanges) ? event.tightenedChanges : null;
+  let effectiveCount = 0;
+  if (tightenedList && tightenedList.length > 0) {
+    if (!stats.tightenedByRule || typeof stats.tightenedByRule !== 'object') stats.tightenedByRule = {};
+    for (const c of tightenedList) {
+      const delta = computeTightenDelta(c);
+      if (delta <= 0) continue;
+      effectiveCount++;
+      const rule = toCanonicalRule(c.ruleId ?? c.kind);
+      stats.tightenedByRule[rule] = (stats.tightenedByRule[rule] ?? 0) + delta;
+    }
+  }
+  const tightened = tightenedList ? effectiveCount : Number(event.baselinesTightened ?? 0);
+  if (tightened > 0) {
+    stats.autoTightens = (stats.autoTightens ?? 0) + 1;
+    stats.baselinesTightened = (stats.baselinesTightened ?? 0) + tightened;
+    bumpDailyBucket(stats, nowIso, 'autoTightens');
+    appendRecent(stats, { at: nowIso, source, kind: 'tightened', detail: `auto-tightened ${tightened} baseline(s)` });
+  }
+}
+
+function applyRuleCountList(stats, field, list) {
+  if (!stats[field] || typeof stats[field] !== 'object') stats[field] = {};
+  if (!Array.isArray(list)) return;
+  for (const item of list) {
+    const rule = toCanonicalRule(item);
+    stats[field][rule] = (stats[field][rule] ?? 0) + 1;
+  }
+}
+
+function recordApprovalOutcome(stats, source, nowIso, event, isOnboarding) {
+  if (isOnboarding) {
+    stats.onboardingApprovals = (stats.onboardingApprovals ?? 0) + Number(event.onboarded);
+    applyRuleCountList(stats, 'onboardingByRule', Array.isArray(event.onboardedRules) ? event.onboardedRules : event.kinds);
+  } else {
+    stats.approvals = (stats.approvals ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'approvals');
+    applyRuleCountList(stats, 'approvalsByRule', Array.isArray(event.approvedRules) ? event.approvedRules : event.kinds);
+  }
+  const kinds = Array.isArray(event.kinds) ? event.kinds.slice(0, 6) : [];
+  const samples = Array.isArray(event.samples) ? event.samples.slice(0, 5) : [];
+  const kindsNote = kinds.length > 0 ? ` (${kinds.join(', ')})` : '';
+  appendRecent(stats, {
+    at: nowIso, source, kind: isOnboarding ? 'onboarded' : 'approved',
+    detail: isOnboarding
+      ? `onboarded ${event.onboarded} initial baseline(s)${kindsNote}`
+      : `approved ${event.approved} baseline change(s)${kindsNote}`,
+    ...(kinds.length > 0 ? { kinds } : {}),
+    ...(samples.length > 0 ? { samples } : {}),
+  });
+}
+
+function tallyErrorsByRule(stats, errors, countHints) {
+  const ruleSet = new Set();
+  for (const err of errors) {
+    for (const rule of extractRuleTags(err)) {
+      stats.byRule[rule] = (stats.byRule[rule] ?? 0) + 1;
+      ruleSet.add(rule);
+    }
+    if (countHints && (String(err).includes('surgical split hint:') || String(err).includes('surgical fn hint:'))) {
+      stats.surgicalHints = (stats.surgicalHints ?? 0) + 1;
+    }
+  }
+  return [...ruleSet];
+}
+
+function summarizeErrorSamples(errors) {
+  return errors.slice(0, 3).map(err => String(err ?? '').split('\n')[0].slice(0, 180));
+}
+
+function recordBypassOutcome(stats, source, nowIso, event, errors) {
+  if (source === 'hook') {
+    stats.hookBypassed = (stats.hookBypassed ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'hookBypassed');
+  }
+  const rules = errors.length > 0 ? [...new Set(errors.flatMap(extractRuleTags))] : [];
+  const files = Array.isArray(event.files) && event.files.length > 0
+    ? event.files.slice(0, 6)
+    : extractFilesFromErrors(errors);
+  const samples = summarizeErrorSamples(errors);
+  appendRecent(stats, {
+    at: nowIso, source, kind: 'bypassed', bypassed: true,
+    detail: event.detail || 'retry cap / active guard bypassed',
+    ...(rules.length > 0 ? { rules } : {}),
+    ...(files.length > 0 ? { files } : {}),
+    ...(samples.length > 0 ? { samples } : {}),
+  });
+}
+
+export function applyOutcome(stats, source, nowIso, event) {
+  const errors = Array.isArray(event.errors) ? event.errors : [];
+  if (event.bypassed) return recordBypassOutcome(stats, source, nowIso, event, errors);
+
+  if (event.blocked) {
+    if (source === 'hook') { stats.hookBlocked = (stats.hookBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookBlocked'); }
+    else if (source === 'pre-edit') { stats.preEditBlocked = (stats.preEditBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditBlocked'); }
+    else if (source === 'commit-gate') { stats.commitGateBlocked = (stats.commitGateBlocked ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'commitGateBlocked'); }
+    stats.lastBlockedAt = nowIso;
+    stats.totalViolationsCaught = (stats.totalViolationsCaught ?? 0) + errors.length;
+    bumpDailyBucket(stats, nowIso, 'violations', errors.length);
+    const rules = tallyErrorsByRule(stats, errors, true);
+    const files = extractFilesFromErrors(errors);
+    const samples = summarizeErrorSamples(errors);
+    const preview = rules.slice(0, 4).join(', ');
+    appendRecent(stats, {
+      at: nowIso, source, kind: 'blocked',
+      detail: `${errors.length} violation(s)${preview ? `: ${preview}` : ''}`,
+      ...(rules.length > 0 ? { rules } : {}),
+      ...(files.length > 0 ? { files } : {}),
+      ...(samples.length > 0 ? { samples } : {}),
+    });
+    return;
+  }
+  if (event.asked) {
+    stats.preEditAsked = (stats.preEditAsked ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'preEditAsked');
+    const rules = tallyErrorsByRule(stats, errors, false);
+    const files = extractFilesFromErrors(errors);
+    const samples = summarizeErrorSamples(errors);
+    const preview = rules.slice(0, 4).join(', ');
+    appendRecent(stats, {
+      at: nowIso, source, kind: 'asked',
+      detail: `${errors.length} confirmation(s)${preview ? `: ${preview}` : ''}`,
+      ...(rules.length > 0 ? { rules } : {}),
+      ...(files.length > 0 ? { files } : {}),
+      ...(samples.length > 0 ? { samples } : {}),
+    });
+    return;
+  }
+  if (event.approved) return recordApprovalOutcome(stats, source, nowIso, event, false);
+  if (event.onboarded) return recordApprovalOutcome(stats, source, nowIso, event, true);
+  const isWholeSkip = Boolean(event.skipped) || (
+    !('blocked' in event) &&
+    typeof event.skipReason === 'string' &&
+    HOOK_WHOLE_SKIP_REASONS.has(event.skipReason)
+  );
+  if (isWholeSkip) {
+    if (source === 'hook') {
+      stats.hookSkipped = (stats.hookSkipped ?? 0) + 1;
+      bumpDailyBucket(stats, nowIso, 'hookSkipped');
+    }
+    return;
+  }
+  if (source === 'hook') { stats.hookPass = (stats.hookPass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookPass'); }
+  else if (source === 'pre-edit') { stats.preEditAllow = (stats.preEditAllow ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditAllow'); }
+  else if (source === 'commit-gate') { stats.commitGatePass = (stats.commitGatePass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'commitGatePass'); }
+  recordTightenDetails(stats, nowIso, source, event);
+}

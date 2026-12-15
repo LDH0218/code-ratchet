@@ -4,18 +4,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFilesDetailed, resolveContainedPath, runCheck } from './core.mjs';
+import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFilesDetailed, resolveContainedPath, runCheck } from '../core.mjs';
 import { analyzeDebt } from './debt.mjs';
 import {
   buildFleetScorecard, collectHealthAnomalies, extractBaselineCountsFromConfig,
-  formatFleetScorecardLines, summarizeRecentHealth,
+  summarizeRecentHealth,
 } from './fleet-scorecard.mjs';
-import { resolveNoUndefConfig } from './no-undef.mjs';
-import { scanFunctions } from './scanner.mjs';
+import { resolveNoUndefConfig } from '../guards/no-undef.mjs';
+import { scanFunctions } from '../scanner.mjs';
 import {
-  hasExplicitCodeRatchetHome, parseErrorLocation, readGlobalInternalErrors, readKnownRepos, readRepoStats,
+  hasExplicitCodeRatchetHome, readGlobalInternalErrors, readKnownRepos, readRepoStats,
   resolveCodeRatchetHomeDir, writeKnownRepos,
 } from './stats.mjs';
+import { parseErrorLocation } from './stats-outcomes.mjs';
 
 const SLOW_SCAN_MS = 5000;
 const DORMANT_REPO_DAYS = 7;
@@ -23,7 +24,7 @@ const BYPASS_WINDOW_MS = 7 * 86400_000;
 const FLEET_CACHE_FILENAME = 'fleet-cache.json';
 const FLEET_CACHE_VERSION = 1;
 const MAX_HASHED_FILE_BYTES = 512 * 1024;
-const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function extractErrorRuleTag(errLine) {
   const text = String(errLine ?? '');
@@ -332,18 +333,20 @@ function writeFleetCache(entries, homeDir) {
   }
 }
 
-function computeEngineSignature() {
+function scanMjsMaxMtime(dir) {
   let maxMtime = 0;
   try {
-    for (const entry of fs.readdirSync(SRC_DIR, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.mjs')) continue;
-      const mtime = fs.statSync(path.join(SRC_DIR, entry.name)).mtimeMs;
-      if (mtime > maxMtime) maxMtime = mtime;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) maxMtime = Math.max(maxMtime, scanMjsMaxMtime(full));
+      else if (entry.isFile() && entry.name.endsWith('.mjs')) maxMtime = Math.max(maxMtime, fs.statSync(full).mtimeMs);
     }
-  } catch {
-    /* ignore */
-  }
-  return `gen${CURRENT_ENGINE_GEN}:${Math.round(maxMtime)}`;
+  } catch { /* ignore */ }
+  return maxMtime;
+}
+
+function computeEngineSignature() {
+  return `gen${CURRENT_ENGINE_GEN}:${Math.round(scanMjsMaxMtime(SRC_DIR))}`;
 }
 
 function runGitQuery(repoPath, args) {
@@ -622,66 +625,4 @@ export function collectFleetDiagnostics(options = {}) {
     repos,
     anomalies,
   };
-}
-
-function formatRecent2dSuffix(r2d) {
-  if (!r2d) return '';
-  const byp = r2d.hookBypassed ? `/${r2d.hookBypassed}byp` : '';
-  const hook = `H=${r2d.hookPass}/${r2d.hookBlocked}${byp}`;
-  const pre = `P=${r2d.preEditAllow}/${r2d.preEditBlocked}/${r2d.preEditAsked}`;
-  return ` · 48h: ${hook} ${pre}`;
-}
-
-function formatEvidencePreviewLines(ev) {
-  const lines = [];
-  if (ev.error) lines.push(`        ${ev.error}`);
-  else if (ev.target) {
-    const loc = ev.line && !String(ev.target).includes(`:${ev.line}`) ? `:${ev.line}` : '';
-    lines.push(`        [${ev.tier ?? 'sample'}] ${ev.target}${loc}${ev.testFile ? ` (test: ${ev.testFile})` : ''}`);
-  }
-  else if (ev.samples?.length) lines.push(`        ${ev.samples[0]}`);
-  else if (ev.sample) lines.push(`        ${ev.sample}`);
-  else if (ev.detail) lines.push(`        ${ev.detail}`);
-  if (ev.snippet) {
-    for (const sLine of ev.snippet.split('\n')) lines.push(`          | ${sLine}`);
-  }
-  return lines;
-}
-
-/**
- * Render fleet diagnostics and evidence-backed self-audit anomaly signals into terminal-ready lines.
- */
-export function formatFleetDiagnosticsReport(fleet) {
-  if (!fleet || (fleet.repoCount === 0 && (fleet.anomalies?.length ?? 0) === 0)) {
-    return [
-      '[code-ratchet] Fleet Self-Audit: 0 registered repos yet.',
-      '  Run check, status, or any hook inside a configured repo to register it automatically.',
-    ];
-  }
-  const summaryHeader =
-    `[code-ratchet] Fleet Self-Audit (${fleet.repoCount} repo(s): ` +
-    `${fleet.passCount} PASS, ${fleet.failCount} FAIL, ${fleet.anomalyCount} signal(s))`;
-  const lines = [summaryHeader];
-  for (const r of fleet.repos) {
-    const statusTag = r.ok ? 'PASS' : `FAIL(${r.errorCount})`;
-    const cleanTag = r.dirtyFiles === 0 ? 'clean' : r.dirtyFiles === null ? 'no-git' : `${r.dirtyFiles} dirty`;
-    const r2d = formatRecent2dSuffix(r.recent2d);
-    const d = r.debt.counts;
-    const timingTag = r.cached ? `cached:${r.cacheReason === 'git-dormant' ? 'dormant' : 'unchanged'}` : `${r.scanMs}ms`;
-    const meta = `[gen=${r.engineGen} · ${r.scannedFiles}f · ${timingTag} · ${cleanTag}]`;
-    lines.push(`  - ${r.name.padEnd(22)} ${statusTag.padEnd(9)} ${meta} debt(P0=${d.P0},P1=${d.P1},P2=${d.P2},P3=${d.P3})${r2d}`);
-  }
-  lines.push('\n  Tool Self-Diagnosis Signals (for code-ratchet iteration):');
-  if (fleet.anomalies.length === 0) {
-    lines.push('    All quiet across all monitored repos — zero clean-tree failures or repeated friction signals.');
-    return lines;
-  }
-  for (const a of fleet.anomalies) {
-    lines.push(`    - [${a.severity.toUpperCase()}] [${a.kind}] ${a.repo}: ${a.detail}`);
-    for (const ev of (a.evidence ?? []).slice(0, 3)) {
-      lines.push(...formatEvidencePreviewLines(ev));
-    }
-  }
-  lines.push(...formatFleetScorecardLines(fleet.scorecard));
-  return lines;
 }

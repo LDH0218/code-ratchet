@@ -1,12 +1,12 @@
-import { resolveLayoutConfig } from './arch/layout-schema.mjs';
-import { resolveBoundariesConfig } from './boundaries.mjs';
-import { resolveDocSyncConfig } from './doc-sync.mjs';
-import { resolveFragmentationConfig } from './fragmentation.mjs';
-import { formatHardcodingSpreadGuidance, resolveHardcodingConfig } from './hardcoding.mjs';
-import { resolveNoUndefConfig } from './no-undef.mjs';
-import { resolveSyncIoConfig } from './sync-io.mjs';
-import { formatTestSkipAction, resolveTestIntegrityConfig } from './test-integrity.mjs';
-import { resolveThinShimConfig } from './thin-shim.mjs';
+import { resolveLayoutConfig } from '../arch/layout-schema.mjs';
+import { resolveBoundariesConfig } from '../arch/boundaries.mjs';
+import { resolveDocSyncConfig } from '../guards/doc-sync.mjs';
+import { resolveFragmentationConfig } from '../guards/fragmentation.mjs';
+import { formatHardcodingSpreadGuidance, resolveHardcodingConfig } from '../guards/hardcoding.mjs';
+import { resolveNoUndefConfig } from '../guards/no-undef.mjs';
+import { resolveSyncIoConfig } from '../guards/sync-io.mjs';
+import { formatTestSkipAction, resolveTestIntegrityConfig } from '../guards/test-integrity.mjs';
+import { resolveThinShimConfig } from '../guards/thin-shim.mjs';
 
 function testOnlyAction(testFile, localOnly) {
   return localOnly
