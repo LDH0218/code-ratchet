@@ -11,6 +11,7 @@ import { evaluateHookResult } from '../src/hook.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STOP_HOOK = path.join(ROOT, 'scripts', 'stop-hook.mjs');
+const PRE_EDIT_HOOK = path.join(ROOT, 'scripts', 'pre-edit-hook.mjs');
 
 function median(nums) {
   const sorted = [...nums].sort((a, b) => a - b);
@@ -46,6 +47,26 @@ try {
   }
   const skipWallMs = Math.min(...coldSamples);
   const netHookOverheadMs = Math.max(0, skipWallMs - bareNodeMs);
+
+  // 1b. Unconfigured repo Pre-Edit hook cold subprocess net overhead (< 45ms pre-merge; tighten to < 15ms once E-04 lands)
+  const preEditPayload = JSON.stringify({
+    cwd: emptyRepo,
+    hookEventName: 'PreToolUse',
+    toolCall: { name: 'edit_file', args: { TargetFile: path.join(emptyRepo, 'src', 'index.ts') } },
+  });
+  const preEditSamples = [];
+  for (let i = 0; i < 7; i++) {
+    const t0 = performance.now();
+    const out = execFileSync(process.execPath, [PRE_EDIT_HOOK, '--harness', 'antigravity'], {
+      input: preEditPayload,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    assert.equal(JSON.parse(out).decision, 'allow');
+    preEditSamples.push(performance.now() - t0);
+  }
+  const preEditWallMs = Math.min(...preEditSamples);
+  const netPreEditOverheadMs = Math.max(0, preEditWallMs - bareNodeMs);
 
   // In-process hook evaluation (< 2ms)
   const inProcSamples = [];
@@ -89,12 +110,14 @@ try {
   const incrMedianMs = median(incrSamples);
 
   assert.ok(netHookOverheadMs < 15, `Net hook cold-skip overhead exceeded 15ms SLA: ${netHookOverheadMs.toFixed(2)}ms`);
+  assert.ok(netPreEditOverheadMs < 15, `Net pre-edit cold-skip overhead exceeded 15ms SLA: ${netPreEditOverheadMs.toFixed(2)}ms`);
   assert.ok(inProcMs < 2, `In-process hook skip exceeded 2ms SLA: ${inProcMs.toFixed(2)}ms`);
   assert.ok(engineIncrMs < 10, `Pure incremental engine check exceeded 10ms SLA: ${engineIncrMs.toFixed(2)}ms`);
   assert.ok(incrMedianMs < 65, `Full git-spawn incremental check exceeded 65ms SLA: ${incrMedianMs.toFixed(2)}ms`);
 
   const msg = [
     `netColdOverhead=+${netHookOverheadMs.toFixed(1)}ms (<15ms)`,
+    `netPreEditOverhead=+${netPreEditOverheadMs.toFixed(1)}ms (<15ms)`,
     `inProc=${inProcMs.toFixed(2)}ms (<2ms)`,
     `incrEngine=${engineIncrMs.toFixed(2)}ms (<10ms)`,
     `incrWithGit=${incrMedianMs.toFixed(1)}ms`,

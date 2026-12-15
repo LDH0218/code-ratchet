@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
@@ -5,7 +6,82 @@ import {
   computeStepDownRequirement, getFnTouchEntry, getHeadFnMetric, getHeadRatchetConfig, getTouchedFnMapForFile,
 } from './boy-scout.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, matchesPathPattern } from './rules.mjs';
+import { resolveCodeRatchetHomeDir } from './stats.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
+
+const TRUSTED_CHECKS_FILENAME = 'trusted-checks.json';
+const TRUSTED_CHECKS_VERSION = 1;
+
+function resolveRepoRealpath(root) {
+  const abs = path.resolve(root);
+  try {
+    return (fs.realpathSync.native ?? fs.realpathSync)(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function hashCheckCommand(command) {
+  return crypto.createHash('sha256').update(String(command)).digest('hex');
+}
+
+function resolveTrustedChecksPath(homeDir) {
+  return path.join(resolveCodeRatchetHomeDir(homeDir), TRUSTED_CHECKS_FILENAME);
+}
+
+function readTrustedChecksStore(storePath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+    if (parsed?.v === TRUSTED_CHECKS_VERSION && parsed.repos && typeof parsed.repos === 'object') {
+      return parsed;
+    }
+  } catch {
+    /* missing or malformed trust store fails closed (untrusted) */
+  }
+  return { v: TRUSTED_CHECKS_VERSION, repos: {} };
+}
+
+export function isExtraCheckTrusted(root, command, options = {}) {
+  if (!command) return false;
+  const storePath = resolveTrustedChecksPath(options.homeDir);
+  const store = readTrustedChecksStore(storePath);
+  const repoKey = resolveRepoRealpath(root);
+  const cmdHash = hashCheckCommand(command);
+  return Boolean(store.repos?.[repoKey]?.[cmdHash]);
+}
+
+export function trustExtraCheck(root, command, options = {}) {
+  if (!command) return null;
+  const storePath = resolveTrustedChecksPath(options.homeDir);
+  const store = readTrustedChecksStore(storePath);
+  const repoKey = resolveRepoRealpath(root);
+  const cmdHash = hashCheckCommand(command);
+  if (!store.repos[repoKey] || typeof store.repos[repoKey] !== 'object') {
+    store.repos[repoKey] = {};
+  }
+  store.repos[repoKey][cmdHash] = { command: String(command), trustedAt: new Date().toISOString() };
+  fs.mkdirSync(path.dirname(storePath), { recursive: true, mode: 0o700 });
+  const tmp = `${storePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, storePath);
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore cleanup error */
+    }
+  }
+  return storePath;
+}
+
+function readTextSafe(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
 
 function relPosix(root, full) {
   return path.relative(root, full).split(path.sep).join('/');
@@ -14,8 +90,8 @@ function relPosix(root, full) {
 export function fileMatchesRule(rel, rule) {
   if (rule.roots?.length) {
     const inRoot = rule.roots.some(r => {
-      const clean = r.replace(/\/$/, '');
-      return clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
+      const clean = r.replace(/^\.\//, '').replace(/\/$/, '');
+      return clean === '' || clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
     });
     if (!inRoot) return false;
   }
@@ -133,10 +209,9 @@ export function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHin
   }
 }
 
-function shouldRunExtraCheck(extra, options, changedRelSet) {
+function shouldRunExtraCheck(root, extra, options, changedRelSet, warnings) {
   if (!extra?.command) return false;
-  if (options.skipExternalBins) return false;
-  if (options.skipExtraChecks && !(options.isCommitGate && extra.onCommit === true)) return false;
+  if (options.skipExternalBins || options.skipExtraChecks === true || options.readOnly === true) return false;
   if (options.isHook && extra.onHook === false) return false;
   if (changedRelSet && extra.extensions?.length) {
     const extSet = new Set(extra.extensions);
@@ -149,12 +224,26 @@ function shouldRunExtraCheck(extra, options, changedRelSet) {
     }
     if (!matched) return false;
   }
+  if (options.isHook && !options.isCommitGate && options.trustExtraChecks !== true) {
+    if (!isExtraCheckTrusted(root, extra.command, options)) {
+      if (Array.isArray(warnings)) {
+        warnings.push(
+          `[extra:${extra.name ?? extra.command}] skipped untrusted extraCheck in hook mode — ` +
+            'run interactive CLI or trust check to enable'
+        );
+      }
+      return false;
+    }
+  }
   return true;
 }
 
-export function runProjectExtraChecks(root, config, options, changedRelSet, errors) {
+export function runProjectExtraChecks(root, config, options, changedRelSet, errors, warnings = []) {
   for (const extra of config.extraChecks ?? []) {
-    if (!shouldRunExtraCheck(extra, options, changedRelSet)) continue;
+    if (!shouldRunExtraCheck(root, extra, options, changedRelSet, warnings)) continue;
+    if (options.persistExtraCheckTrust === true) {
+      trustExtraCheck(root, extra.command, options);
+    }
     try {
       execSync(extra.command, { cwd: root, stdio: 'pipe', timeout: (extra.timeoutSec ?? 10) * 1000 });
     } catch (err) {
@@ -174,9 +263,9 @@ function evaluateFunctionSizeBudgets(root, m, config, filterRelSet, errors, tigh
     const customCap = m.customFnCaps?.[fnKey];
     const cap = customCap ?? watermark ?? fnDefault;
     if (lines > cap) {
-      const content = fs.readFileSync(path.join(root, relFile), 'utf8');
+      const content = readTextSafe(path.join(root, relFile));
       const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
-      const fnHint = suggestFunctionSplit(content, fnObj);
+      const fnHint = content !== null ? suggestFunctionSplit(content, fnObj) : null;
       const advice =
         'split only meaningful sub-steps; do NOT create single-use multi-param helpers — ' +
         "ask user for '// ratchet-max-fn-lines: <N>' if cohesive";
@@ -190,9 +279,9 @@ function evaluateFunctionSizeBudgets(root, m, config, filterRelSet, errors, tigh
       stepCtx
     );
     if (req) {
-      const content = fs.readFileSync(path.join(root, relFile), 'utf8');
+      const content = readTextSafe(path.join(root, relFile));
       const fnObj = (m.fnsByFile?.[relFile] ?? []).find(f => f.name === fnName && f.lines === lines);
-      const fnHint = suggestFunctionSplit(content, fnObj);
+      const fnHint = content !== null ? suggestFunctionSplit(content, fnObj) : null;
       errors.push(
         `[boy-scout:function-size] ${fnKey}: modified legacy oversized fn (${lines}L > step-down cap ${req.requiredCap}L, ` +
           `default ${fnDefault}L, watermark ${watermark}L) — shrink by >=${req.minShrink}L while editing here${fnHint ? `\n    ${fnHint}` : ''}`
@@ -215,8 +304,8 @@ export function evaluateSizeBudgets(root, m, config, filterRelSet, errors, tight
     const tierCap = defaultCapForFile(file, config.fileSize);
     const cap = m.customLineCaps?.[file] ?? config.fileSize?.maxLines?.[file] ?? tierCap;
     if (lines > cap) {
-      const content = fs.readFileSync(path.join(root, file), 'utf8');
-      const hint = suggestFileSplit(file, content, path.extname(file), m.fnsByFile?.[file], cap);
+      const content = readTextSafe(path.join(root, file));
+      const hint = content !== null ? suggestFileSplit(file, content, path.extname(file), m.fnsByFile?.[file], cap) : null;
       const advice =
         'extract only cohesive modules with narrow interfaces; do NOT create fragment helpers/part2 files — ' +
         "ask user for '// ratchet-max-lines: <N>' if genuinely cohesive";

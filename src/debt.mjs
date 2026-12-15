@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from './config-io.mjs';
-import { CONFIG_NAME, measureConfig } from './core.mjs';
+import { CONFIG_NAME, measureConfig, resolveContainedPath } from './core.mjs';
 import { collectP0P1Debt } from './debt-collectors.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from './rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
@@ -34,8 +34,13 @@ const DEBT_TIER_META = {
 
 function readFileCached(root, rel, cache) {
   if (cache.has(rel)) return cache.get(rel);
+  const safePath = resolveContainedPath(root, rel);
+  if (!safePath) {
+    cache.set(rel, null);
+    return null;
+  }
   try {
-    const text = fs.readFileSync(path.join(root, rel), 'utf8');
+    const text = fs.readFileSync(safePath, 'utf8');
     cache.set(rel, text);
     return text;
   } catch {

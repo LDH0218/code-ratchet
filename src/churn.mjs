@@ -27,12 +27,13 @@ export function measureGitChurn(root, options = {}) {
   try {
     const out = execFileSync(
       'git',
-      ['log', `--since=${windowDays} days ago`, '--name-only', '--format='],
+      ['-c', 'core.quotepath=false', 'log', `--since=${windowDays} days ago`, '--name-only', '--format='],
       {
         cwd: root,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: options.timeoutMs ?? 3000,
+        maxBuffer: 16 * 1024 * 1024,
       }
     );
     for (const raw of out.split('\n')) {

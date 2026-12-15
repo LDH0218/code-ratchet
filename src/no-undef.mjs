@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { matchesPathPattern, TS_DECL_EXCLUDES } from './rules.mjs';
@@ -8,6 +9,10 @@ import { matchesPathPattern, TS_DECL_EXCLUDES } from './rules.mjs';
 export const JS_ESM_UNCHECKED_EXTS = ['.js', '.mjs', '.cjs', '.jsx'];
 const JS_ESM_SET = new Set(JS_ESM_UNCHECKED_EXTS);
 const BUILTIN_OXLINT_CONFIG = fileURLToPath(new URL('./oxlint-no-undef.json', import.meta.url));
+const MAX_ARGV_FILE_BYTES = 4000;
+const MAX_FILES_PER_CHUNK = 150;
+const DEFAULT_HOOK_BUDGET_MS = 6000;
+const DEFAULT_CLI_BUDGET_MS = 20000;
 const oxlintBinCache = new Map();
 
 function normalizeNoUndefMode(val, fallback) {
@@ -96,19 +101,93 @@ export function hasRootTsCheckJs(root) {
   return false;
 }
 
-function detectOxlintBin(root) {
-  const localBin = path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'oxlint.cmd' : 'oxlint');
-  if (fs.existsSync(localBin)) return localBin;
-  const cacheKey = process.env.PATH ?? '';
+function isExecutableFile(candidate, platform) {
+  try {
+    if (!fs.statSync(candidate).isFile()) return false;
+    if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readCmdJsTarget(cmdPath) {
+  try {
+    const raw = fs.readFileSync(cmdPath, 'utf8');
+    const matches = raw.matchAll(/["']?(?:%~?dp0%?)([^"'\r\n]+?\.(?:[cm]?js))["']?/gi);
+    const baseDir = path.dirname(cmdPath);
+    for (const m of matches) {
+      const rel = m[1].replace(/^[\\/]+/, '').replace(/\\/g, path.sep);
+      const target = path.resolve(baseDir, rel);
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) return target;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readOxlintPkgBin(cmdPath) {
+  const pkgDir = path.resolve(path.dirname(cmdPath), '..', 'oxlint');
+  const pkgJson = path.join(pkgDir, 'package.json');
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgJson, 'utf8'));
+    const rel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.oxlint;
+    if (!rel) return null;
+    const target = path.resolve(pkgDir, rel);
+    return fs.existsSync(target) && fs.statSync(target).isFile() ? target : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveWindowsOxlintLauncher(binPath) {
+  if (!binPath) return null;
+  if (!/\.(cmd|bat)$/i.test(binPath)) return { command: binPath, prefixArgs: [] };
+  const exeSibling = binPath.replace(/\.(cmd|bat)$/i, '.exe');
+  if (fs.existsSync(exeSibling) && fs.statSync(exeSibling).isFile()) {
+    return { command: exeSibling, prefixArgs: [] };
+  }
+  const jsTarget = readCmdJsTarget(binPath) ?? readOxlintPkgBin(binPath);
+  if (jsTarget) {
+    if (/\.exe$/i.test(jsTarget)) return { command: jsTarget, prefixArgs: [] };
+    return { command: process.execPath, prefixArgs: [jsTarget] };
+  }
+  return null;
+}
+
+function findOxlintInDir(dir, platform) {
+  if (!dir) return null;
+  if (platform === 'win32') {
+    for (const name of ['oxlint.exe', 'oxlint.cmd', 'oxlint']) {
+      const candidate = path.join(dir, name);
+      if (!isExecutableFile(candidate, platform)) continue;
+      if (name.endsWith('.cmd') && !resolveWindowsOxlintLauncher(candidate)) continue;
+      return candidate;
+    }
+    return null;
+  }
+  const candidate = path.join(dir, 'oxlint');
+  return isExecutableFile(candidate, platform) ? candidate : null;
+}
+
+function detectOxlintBin(root, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const allowLocal = options.trustLocalBins === true && !options.readOnly && !options.isHook;
+  if (allowLocal) {
+    const localBin = findOxlintInDir(path.join(root, 'node_modules', '.bin'), platform);
+    if (localBin) return localBin;
+  }
+  const pathEnv = process.env.PATH ?? '';
+  const cacheKey = `${platform}\0${pathEnv}`;
   if (oxlintBinCache.has(cacheKey)) return oxlintBinCache.get(cacheKey);
   let resolved = null;
-  try {
-    const finder = process.platform === 'win32' ? 'where' : 'which';
-    const out = execFileSync(finder, ['oxlint'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500, encoding: 'utf8' });
-    const first = out.split(/\r?\n/).find(l => l.trim().length > 0);
-    if (first) resolved = first.trim();
-  } catch {
-    resolved = null;
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const hit = findOxlintInDir(dir.trim(), platform);
+    if (hit) {
+      resolved = hit;
+      break;
+    }
   }
   if (oxlintBinCache.size > 8) oxlintBinCache.clear();
   oxlintBinCache.set(cacheKey, resolved);
@@ -135,17 +214,42 @@ function isNoUndefTarget(rel, ext, nuCfg) {
   return true;
 }
 
-function runOxlintChunk(oxlintBin, baseArgs, chunk, root) {
+function chunkFilesByArgvBudget(relFiles, maxBytes = MAX_ARGV_FILE_BYTES, maxCount = MAX_FILES_PER_CHUNK) {
+  const chunks = [];
+  let cur = [];
+  let curBytes = 0;
+  for (const rel of relFiles) {
+    const entryBytes = Buffer.byteLength(rel) + 1;
+    if (cur.length > 0 && (cur.length >= maxCount || curBytes + entryBytes > maxBytes)) {
+      chunks.push(cur);
+      cur = [];
+      curBytes = 0;
+    }
+    cur.push(rel);
+    curBytes += entryBytes;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+function runOxlintChunk(oxlintBin, baseArgs, chunk, root, timeoutMs, platform) {
+  const launch = platform === 'win32'
+    ? resolveWindowsOxlintLauncher(oxlintBin)
+    : { command: oxlintBin, prefixArgs: [] };
+  if (!launch) {
+    return { ok: false, error: 'unsupported Windows oxlint .cmd shim without JS/EXE target' };
+  }
   try {
-    const stdout = execFileSync(oxlintBin, [...baseArgs, ...chunk], {
-      cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 8000, encoding: 'utf8',
+    const safeChunk = chunk.map(f => (f.startsWith('-') ? `./${f}` : f));
+    const stdout = execFileSync(launch.command, [...launch.prefixArgs, ...baseArgs, ...safeChunk], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8',
     });
     const parsed = parseOxlintStdout(stdout);
     return parsed.ok
       ? { ok: true, diagnostics: parsed.diagnostics }
       : { ok: false, error: 'unexpected non-JSON oxlint output' };
   } catch (err) {
-    if (err?.signal || err?.code === 'ETIMEDOUT' || err?.code === 'ENOENT') {
+    if (err?.signal || err?.code === 'ETIMEDOUT' || err?.code === 'ENOENT' || err?.code === 'EINVAL') {
       return { ok: false, error: err?.code || err?.signal || 'oxlint failed' };
     }
     const parsed = parseOxlintStdout(String(err?.stdout ?? ''));
@@ -173,10 +277,18 @@ export function measureNoUndef(root, config, deps) {
     .filter(abs => isNoUndefTarget(relPath(root, abs), path.extname(abs), nuCfg));
 
   if (candidates.length === 0) {
-    return { currentNoUndef: {}, noUndefDetails: {}, noUndefSkippedReason: null, noUndefError: null };
+    return {
+      currentNoUndef: {},
+      noUndefDetails: {},
+      noUndefSkippedReason: targetFilter !== null ? 'no-target-files' : null,
+      noUndefError: null,
+    };
   }
 
-  const oxlintBin = typeof deps.detectOxlintBin === 'function' ? deps.detectOxlintBin(root) : detectOxlintBin(root);
+  const platform = deps.platform ?? process.platform;
+  const oxlintBin = typeof deps.detectOxlintBin === 'function'
+    ? deps.detectOxlintBin(root, deps)
+    : detectOxlintBin(root, deps);
   if (!oxlintBin) {
     return { currentNoUndef: {}, noUndefDetails: {}, noUndefSkippedReason: 'oxlint-missing', noUndefError: null };
   }
@@ -185,9 +297,23 @@ export function measureNoUndef(root, config, deps) {
   const cfgPath = fs.existsSync(repoOxlintCfg) ? repoOxlintCfg : BUILTIN_OXLINT_CONFIG;
   const baseArgs = ['-c', cfgPath, '--disable-nested-config', '-A', 'all', '-D', 'no-undef', '--format', 'json'];
 
+  const relCandidates = candidates.map(abs => relPath(root, abs));
+  const chunks = chunkFilesByArgvBudget(relCandidates);
+  const totalBudgetMs = deps.oxlintBudgetMs ?? (deps.isHook ? DEFAULT_HOOK_BUDGET_MS : DEFAULT_CLI_BUDGET_MS);
+  const deadline = performance.now() + totalBudgetMs;
+
   const diags = [];
-  for (let i = 0; i < candidates.length; i += 150) {
-    const res = runOxlintChunk(oxlintBin, baseArgs, candidates.slice(i, i + 150), root);
+  for (const chunk of chunks) {
+    const remainingMs = Math.ceil(deadline - performance.now());
+    if (remainingMs <= 0) {
+      return {
+        currentNoUndef: {},
+        noUndefDetails: {},
+        noUndefSkippedReason: 'oxlint-error',
+        noUndefError: 'oxlint time budget exceeded',
+      };
+    }
+    const res = runOxlintChunk(oxlintBin, baseArgs, chunk, root, Math.min(8000, remainingMs), platform);
     if (!res.ok) {
       return { currentNoUndef: {}, noUndefDetails: {}, noUndefSkippedReason: 'oxlint-error', noUndefError: res.error };
     }

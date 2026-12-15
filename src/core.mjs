@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { resolveBoyScoutConfig } from './boy-scout.mjs';
 import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './complexity.mjs';
 import { CONFIG_NAME, LOCK_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
@@ -9,7 +9,8 @@ import {
 } from './contracts.mjs';
 import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-exports.mjs';
 import {
-  evaluateComplexityBudgets, evaluatePatternBudgets, evaluateSizeBudgets, fileMatchesRule, runProjectExtraChecks,
+  evaluateComplexityBudgets, evaluatePatternBudgets, evaluateSizeBudgets,
+  fileMatchesRule, isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck,
 } from './evaluate.mjs';
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
 import { evaluateFragmentation, measureFragmentation } from './fragmentation.mjs';
@@ -37,13 +38,17 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 16;
+export const CURRENT_ENGINE_GEN = 17;
 export const DEFAULT_MAX_LINE_CHARS = 160;
+const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
+const GIT_STATUS_TIMEOUT_MS = 3000;
+const GIT_STATUS_MAX_BUFFER = 16 * 1024 * 1024;
 
 const IGNORED_DIRS = new Set([
   '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', 'bin', 'obj',
   '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'venv', '.venv', '__pycache__',
   '.pytest_cache', '.mypy_cache', '.ruff_cache', 'vendor',
+  '.build', '.gradle', '.mvn', '.dart_tool', 'cmake-build-debug', 'cmake-build-release', 'Pods',
 ]);
 
 export const DEFAULT_SOURCE_EXTS = [
@@ -60,43 +65,75 @@ export function relPath(root, full) {
   return toPosix(path.relative(root, full));
 }
 
-export function listGitChangedRelFiles(root) {
-  if (!fs.existsSync(path.join(root, '.git'))) return null;
+function realpathSafe(target) {
   try {
-    const out = execSync('git status --porcelain -uall', {
-      cwd: root,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 3000,
-    }).toString('utf8');
-    const changed = new Set();
-    for (const raw of out.split('\n')) {
-      if (raw.length < 4) continue;
-      let filePart = raw.slice(3).trim();
-      const arrowIdx = filePart.indexOf(' -> ');
-      if (arrowIdx !== -1) filePart = filePart.slice(arrowIdx + 4).trim();
-      if (filePart.startsWith('"') && filePart.endsWith('"')) {
-        filePart = filePart.slice(1, -1);
-      }
-      if (filePart) changed.add(toPosix(filePart));
-    }
-    return changed;
+    return (fs.realpathSync.native ?? fs.realpathSync)(target);
   } catch {
     return null;
   }
 }
 
+function isWithinPath(baseDir, candidate) {
+  const rel = path.relative(baseDir, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export function resolveContainedPath(root, candidatePath) {
+  if (!candidatePath || typeof candidatePath !== 'string') return null;
+  const absRoot = path.resolve(root);
+  const absTarget = path.isAbsolute(candidatePath) ? path.resolve(candidatePath) : path.resolve(absRoot, candidatePath);
+  if (!isWithinPath(absRoot, absTarget)) return null;
+  const realRoot = realpathSafe(absRoot) ?? absRoot;
+  const realTarget = realpathSafe(absTarget);
+  return realTarget && isWithinPath(realRoot, realTarget) ? realTarget : null;
+}
+
+export function listGitChangedRelFilesDetailed(root) {
+  if (!fs.existsSync(path.join(root, '.git'))) return { status: 'not-git', files: null, error: null };
+  try {
+    const out = execFileSync('git', ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_STATUS_MAX_BUFFER, timeout: GIT_STATUS_TIMEOUT_MS,
+    }).toString('utf8');
+    const changed = new Set();
+    const entries = out.split('\0');
+    for (let i = 0; i < entries.length; i++) {
+      const raw = entries[i];
+      if (raw.length < 4) continue;
+      const xy = raw.slice(0, 2);
+      const filePart = raw.slice(3);
+      if (filePart) changed.add(toPosix(filePart));
+      if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') i++;
+    }
+    return { status: 'ok', files: changed, error: null };
+  } catch (err) {
+    if (/not a git repository/i.test(String(err?.stderr ?? ''))) return { status: 'not-git', files: null, error: null };
+    return { status: 'error', files: null, error: err?.message ?? 'git status failed' };
+  }
+}
+
+export function listGitChangedRelFiles(root) {
+  const res = listGitChangedRelFilesDetailed(root);
+  if (res.status === 'ok') return res.files;
+  if (res.status === 'not-git') return null;
+  const fallback = new Set();
+  fallback.gitError = res.error;
+  return fallback;
+}
+
 export function isIgnoredRelPath(rel, ignorePaths) {
+  const normRel = toPosix(rel).replace(/^\.\//, '');
   return ignorePaths.some(prefix => {
-    if (prefix.includes('*')) return matchesPathPattern(rel, prefix);
-    const clean = prefix.replace(/\/$/, '');
-    return rel === clean || rel.startsWith(`${clean}/`);
+    if (prefix.includes('*')) return matchesPathPattern(normRel, prefix);
+    const clean = toPosix(prefix).replace(/^\.\//, '').replace(/\/$/, '');
+    return clean !== '' && (normRel === clean || normRel.startsWith(`${clean}/`));
   });
 }
 
 function isRelInRoots(rel, roots) {
+  const normRel = toPosix(rel).replace(/^\.\//, '');
   return roots.some(r => {
-    const clean = toPosix(r).replace(/\/$/, '');
-    return clean === '.' || rel === clean || rel.startsWith(`${clean}/`);
+    const clean = toPosix(r).replace(/^\.\//, '').replace(/\/$/, '');
+    return clean === '' || clean === '.' || normRel === clean || normRel.startsWith(`${clean}/`);
   });
 }
 
@@ -105,6 +142,7 @@ function resolveFilteredFiles(root, roots, extSet, ignorePaths, filterRelSet) {
   for (const rel of filterRelSet) {
     if (!isRelInRoots(rel, roots) || isIgnoredRelPath(rel, ignorePaths)) continue;
     if (extSet.size > 0 && !extSet.has(path.extname(rel))) continue;
+    if (!resolveContainedPath(root, rel)) continue;
     const abs = path.resolve(root, rel);
     try {
       if (fs.statSync(abs).isFile()) out.push(abs);
@@ -119,6 +157,8 @@ export function walkSourceFiles(root, roots, exts, ignorePaths = [], filterRelSe
   const extSet = new Set(exts);
   if (filterRelSet) return resolveFilteredFiles(root, roots, extSet, ignorePaths, filterRelSet);
   const out = [];
+  const absRoot = path.resolve(root);
+  const realRoot = realpathSafe(absRoot) ?? absRoot;
 
   function visit(dir) {
     if (!fs.existsSync(dir)) return;
@@ -139,18 +179,29 @@ export function walkSourceFiles(root, roots, exts, ignorePaths = [], filterRelSe
 
   const seenRoots = new Set();
   for (const r of roots) {
-    const abs = path.resolve(root, r);
+    const abs = path.resolve(absRoot, r);
+    if (!isWithinPath(absRoot, abs)) {
+      throw makeContractError('VALIDATION_ERROR', `configured root '${r}' escapes repository root`);
+    }
     if (!fs.existsSync(abs)) continue;
-    let real = abs;
-    try {
-      real = (fs.realpathSync.native ?? fs.realpathSync)(abs);
-    } catch {
-      /* fallback to abs */
+    const real = realpathSafe(abs);
+    if (!real || !isWithinPath(realRoot, real)) {
+      throw makeContractError('VALIDATION_ERROR', `configured root '${r}' resolves outside repository root`);
     }
     if (seenRoots.has(real)) continue;
     seenRoots.add(real);
-    if (fs.statSync(abs).isFile()) out.push(abs);
-    else visit(abs);
+    try {
+      if (fs.statSync(abs).isFile()) {
+        const rel = relPath(root, abs);
+        if (!isIgnoredRelPath(rel, ignorePaths) && (extSet.size === 0 || extSet.has(path.extname(abs)))) {
+          out.push(abs);
+        }
+      } else {
+        visit(abs);
+      }
+    } catch {
+      /* ignore concurrently deleted root */
+    }
   }
   return [...new Set(out)].sort();
 }
@@ -191,32 +242,78 @@ function recordFnSizeAndComplexity(fn, fileCtx, state) {
   }
 }
 
-function measureFileMetrics(file, root, config, state) {
-  const key = relPath(root, file);
-  const content = fs.readFileSync(file, 'utf8');
-  const directives = parseFileDirectives(content);
-  if (directives.ignoreFile) return;
-  if (directives.maxLines) state.customLineCaps[key] = directives.maxLines;
-  const lines = content.split('\n').length;
-  state.allLineCounts[key] = lines;
-  if (lines > (directives.maxLines ?? defaultCapForFile(key, config.fileSize))) {
-    state.currentMaxLines[key] = lines;
+function readSourceFileSafe(file, oversizeWarnings = null, relLabel = file) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return null;
+    if (st.size > MAX_SCANNED_FILE_BYTES) {
+      oversizeWarnings?.push(
+        `[file-cap] skipped oversized file (${(st.size / (1024 * 1024)).toFixed(1)} MiB > 2.0 MiB): ${relLabel}`
+      );
+      return null;
+    }
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
   }
-  if (!state.fnEnabled && !state.complexityEnabled) return;
-  const ext = path.extname(key);
-  const lex = scanFileLex(content, ext);
+}
+
+function createLexCacheEntry(content, directives, lex, fns) {
   const strippedLines = lex.codeLines;
-  const fns = scanFunctions(content, ext, directives, strippedLines);
-  state.lexCache?.set(key, {
+  let customStrippedText;
+  let customRefText;
+  const entry = {
     content,
     directives,
     lex,
     strippedLines,
-    strippedText: strippedLines.join('\n'),
-    refText: lex.refCodeLines.join('\n'),
     codeWithStringsLines: lex.codeWithStringsLines,
     fns,
+  };
+  Object.defineProperties(entry, {
+    strippedText: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return customStrippedText !== undefined ? customStrippedText : strippedLines.join('\n');
+      },
+      set(val) {
+        customStrippedText = val;
+      },
+    },
+    refText: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return customRefText !== undefined ? customRefText : lex.refCodeLines.join('\n');
+      },
+      set(val) {
+        customRefText = val;
+      },
+    },
   });
+  return entry;
+}
+
+function measureFileMetrics(file, root, config, state) {
+  const key = relPath(root, file);
+  const content = readSourceFileSafe(file, state.oversizeWarnings, key);
+  if (content === null) return;
+  const directives = parseFileDirectives(content);
+  if (directives.ignoreFile) return;
+  if (directives.maxLines) state.customLineCaps[key] = directives.maxLines;
+  const lines = content.split('\n');
+  const lineCount = lines.length;
+  state.allLineCounts[key] = lineCount;
+  if (lineCount > (directives.maxLines ?? defaultCapForFile(key, config.fileSize))) {
+    state.currentMaxLines[key] = lineCount;
+  }
+  if (!state.fnEnabled && !state.complexityEnabled) return;
+  const ext = path.extname(key);
+  const lex = scanFileLex(lines, ext);
+  const strippedLines = lex.codeLines;
+  const fns = scanFunctions(content, ext, directives, strippedLines);
+  state.lexCache?.set(key, createLexCacheEntry(content, directives, lex, fns));
   state.fnsByFile[key] = fns;
   const fileCtx = {
     key, ext, directives, strippedLines,
@@ -226,41 +323,44 @@ function measureFileMetrics(file, root, config, state) {
   for (const fn of fns) recordFnSizeAndComplexity(fn, fileCtx, state);
 }
 
-function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache) {
+function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeWarnings) {
   const state = {
     fnEnabled: config.functionSize?.enabled !== false,
     complexityEnabled: Boolean(config.complexity && config.complexity.enabled !== false),
     lexCache,
+    oversizeWarnings,
     fnsByFile: {}, allLineCounts: {}, customLineCaps: {}, currentMaxLines: {},
     allFnLengths: {}, customFnCaps: {}, currentMaxFnLines: {},
     allComplexity: {}, complexityMeta: {}, customComplexityCaps: {}, currentMaxComplexity: {},
   };
   for (const file of rawSizeFiles) measureFileMetrics(file, root, config, state);
-  const { fnEnabled: _f, complexityEnabled: _c, lexCache: _l, ...metrics } = state;
+  const { fnEnabled: _f, complexityEnabled: _c, lexCache: _l, oversizeWarnings: _o, ...metrics } = state;
   return metrics;
 }
 
-function readCachedContent(file, key, lexCache) {
+function readCachedContent(file, key, lexCache, oversizeWarnings = null) {
   const existing = lexCache.get(key);
   if (existing) return existing.content;
-  const content = fs.readFileSync(file, 'utf8');
+  const content = readSourceFileSafe(file, oversizeWarnings, key);
+  if (content === null) return null;
   lexCache.set(key, { content });
   return content;
 }
 
 function measurePatternRules(root, config, ctx) {
-  const { allFiles, allRoots, allExts, ignore, filterRelSet, lexCache } = ctx;
+  const { allFiles, allRoots, allExts, ignore, filterRelSet, lexCache, walkFn, oversizeWarnings } = ctx;
   const patternResults = [];
   for (const rule of config.patterns ?? []) {
     const ruleFiles = !rule.roots && !rule.extensions
       ? allFiles
-      : walkSourceFiles(root, rule.roots ?? allRoots, rule.extensions ?? allExts, ignore, filterRelSet);
+      : walkFn(root, rule.roots ?? allRoots, rule.extensions ?? allExts, ignore, filterRelSet);
     const counts = {};
     const details = {};
     for (const file of ruleFiles) {
       const key = relPath(root, file);
       if (!fileMatchesRule(key, rule)) continue;
-      const content = readCachedContent(file, key, lexCache);
+      const content = readCachedContent(file, key, lexCache, oversizeWarnings);
+      if (content === null) continue;
       const cached = lexCache.get(key);
       const hits = scanPattern(content, rule, cached?.directives, cached?.strippedLines, path.extname(key));
       if (hits.length > 0) {
@@ -273,29 +373,62 @@ function measurePatternRules(root, config, ctx) {
   return patternResults;
 }
 
+function createWalkCache(filterRelSet, deadExportFilterSet) {
+  const fullTreeCache = new Map();
+  const filteredCache = new Map();
+  return function cachedWalkSourceFiles(root, roots, exts, ignorePaths = [], scopeFilter = null) {
+    const baseKey = [path.resolve(root), (roots ?? []).join('\0'), (ignorePaths ?? []).join('\0')].join('\x01');
+    if (scopeFilter === null) {
+      let allFiles = fullTreeCache.get(baseKey);
+      if (!allFiles) {
+        allFiles = walkSourceFiles(root, roots, [], ignorePaths, null);
+        fullTreeCache.set(baseKey, allFiles);
+      }
+      if (!exts || exts.length === 0) return [...allFiles];
+      const extSet = new Set(exts);
+      return allFiles.filter(f => extSet.has(path.extname(f)));
+    }
+    const filterKey = scopeFilter === filterRelSet
+      ? 'FILT'
+      : scopeFilter === deadExportFilterSet
+        ? 'DEAD'
+        : [...scopeFilter].sort().join('\0');
+    const key = [baseKey, (exts ?? []).join('\0'), filterKey].join('\x01');
+    let hit = filteredCache.get(key);
+    if (!hit) {
+      hit = walkSourceFiles(root, roots, exts, ignorePaths, scopeFilter);
+      filteredCache.set(key, hit);
+    }
+    return [...hit];
+  };
+}
+
 export function measureConfig(root, config, filterRelSet = null, deadExportFilterSet = filterRelSet, measureOpts = {}) {
   const ignore = config.ignore ?? [];
   const fileSizeRoots = config.fileSize?.roots ?? config.roots ?? ['.'];
   const fileSizeExts = config.fileSize?.extensions ?? config.extensions ?? DEFAULT_SOURCE_EXTS;
   const fileSizeExclude = config.fileSize?.exclude ?? DEFAULT_SIZE_EXCLUDES;
+  const walkFn = createWalkCache(filterRelSet, deadExportFilterSet);
+  const oversizeWarnings = [];
 
-  const rawSizeFiles = walkSourceFiles(root, fileSizeRoots, fileSizeExts, ignore, filterRelSet).filter(
+  const rawSizeFiles = walkFn(root, fileSizeRoots, fileSizeExts, ignore, filterRelSet).filter(
     file => !isSizeExemptPath(relPath(root, file), fileSizeExclude)
   );
 
   const lexCache = new Map();
-  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles, lexCache);
+  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeWarnings);
 
   const allRoots = config.roots ?? ['.'];
   const allExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
-  const allFiles = walkSourceFiles(root, allRoots, allExts, ignore, filterRelSet);
+  const allFiles = walkFn(root, allRoots, allExts, ignore, filterRelSet);
 
   const nestedIssues = [];
   if (config.nestedButton) {
     for (const file of allFiles) {
       if (!MARKUP_EXTS.has(path.extname(file))) continue;
       const key = relPath(root, file);
-      const content = readCachedContent(file, key, lexCache);
+      const content = readCachedContent(file, key, lexCache, oversizeWarnings);
+      if (content === null) continue;
       const directives = lexCache.get(key)?.directives ?? parseFileDirectives(content);
       if (directives.ignoreFile) continue;
       for (const issue of scanNestedButton(content, directives)) {
@@ -304,39 +437,41 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     }
   }
 
-  const patternResults = measurePatternRules(root, config, { allFiles, allRoots, allExts, ignore, filterRelSet, lexCache });
+  const patternResults = measurePatternRules(root, config, {
+    allFiles, allRoots, allExts, ignore, filterRelSet, lexCache, walkFn, oversizeWarnings,
+  });
 
   const deadMetrics = measureDeadExportsAndShims(root, config, {
-    walkSourceFiles, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache, ...measureOpts,
+    walkSourceFiles: walkFn, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache, ...measureOpts,
   });
   const slopMetrics = measureSlopAndDuplicates(root, config, {
-    walkSourceFiles, relPath, isSizeExemptPath, scanFunctions, filterRelSet,
+    walkSourceFiles: walkFn, relPath, isSizeExemptPath, scanFunctions, filterRelSet,
     changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
   const testIntegrityMetrics = measureTestIntegrity(root, config, {
-    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache,
+    walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache,
   });
   const fragMetrics = measureFragmentation(root, config, rawSizeFiles, {
-    walkSourceFiles, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
+    walkSourceFiles: walkFn, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
   });
   const hardcodingMetrics = measureHardcoding(root, config, {
-    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
+    walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
-  const readFileSafe = file => {
-    try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
-  };
+  const readFileSafe = file => readSourceFileSafe(file);
   const syncIoMetrics = measureSyncIo(root, config, {
-    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe,
+    walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe,
   });
   const noUndefMetrics = measureNoUndef(root, config, {
-    walkSourceFiles, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe, ...measureOpts,
+    walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe, ...measureOpts,
   });
 
   return {
+    isPartial: Boolean(filterRelSet),
     sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
     ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics,
     ...hardcodingMetrics, ...syncIoMetrics, ...noUndefMetrics,
     nestedIssues, patternResults,
+    oversizedWarnings: [...new Set(oversizeWarnings)],
   };
 }
 
@@ -424,20 +559,34 @@ export function runCheck(root, options = {}) {
   }
   const config = readValidatedConfig(cfgPath);
   const precomputedChanged = options.changedRelSet !== undefined ? options.changedRelSet : undefined;
-  const filterRelSet = options.changedOnly
-    ? (precomputedChanged !== undefined ? precomputedChanged : listGitChangedRelFiles(root))
-    : null;
+  let gitStatus = null;
+  if ((options.changedOnly || options.measurement === undefined) && precomputedChanged === undefined) {
+    gitStatus = listGitChangedRelFilesDetailed(root);
+  }
+  if (options.changedOnly && precomputedChanged === undefined && gitStatus?.status === 'error' && options.isHook) {
+    return {
+      enabled: true, skipped: true, ok: true, defaultMaxLines: config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES,
+      scannedFiles: 0, ruleCount: (config.patterns ?? []).length, ipcCount: 0, oversizedFiles: 0,
+      errors: [], warnings: [], tightenHints: [], activeRules: (config.patterns ?? []).map(r => r.id),
+      summary: 'git status failed (fail-open)', noUndefSkippedReason: null,
+    };
+  }
+  const resolvedChanged = precomputedChanged !== undefined
+    ? precomputedChanged
+    : (gitStatus?.status === 'ok' ? gitStatus.files : null);
+  const filterRelSet = options.changedOnly ? resolvedChanged : null;
   const deadExportFilterSet = options.deadExportFilterSet ?? filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : null);
-  const m = measureConfig(root, config, filterRelSet, deadExportFilterSet, {
+  const m = options.measurement ?? measureConfig(root, config, filterRelSet, deadExportFilterSet, {
     skipWarnings: Boolean(options.skipWarnings),
     readOnly: Boolean(options.readOnly),
     skipExternalBins: Boolean(options.skipExternalBins),
+    isHook: Boolean(options.isHook),
+    trustLocalBins: Boolean(options.trustLocalBins),
   });
   const errors = [];
   const tightenHints = [];
 
-  const changedRelSet =
-    filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : listGitChangedRelFiles(root));
+  const changedRelSet = filterRelSet ?? resolvedChanged;
   const stepCtx = {
     root, boyCfg: resolveBoyScoutConfig(config.boyScout), changedRelSet, scanFunctions, headCache: new Map(),
   };
@@ -467,6 +616,9 @@ export function runCheck(root, options = {}) {
   evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints, stepCtx);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
+  if (!options.skipWarnings && m.oversizedWarnings?.length) {
+    warnings.push(...m.oversizedWarnings);
+  }
   evaluateSyncIo(m, config, filterRelSet, errors, tightenHints, warnings);
   evaluateNoUndef(m, config, filterRelSet, errors, tightenHints, warnings, options);
   const uncalibratedCommit =
@@ -493,7 +645,14 @@ export function runCheck(root, options = {}) {
   }
 
   // 7. Optional custom fast project checks
-  runProjectExtraChecks(root, config, options, changedRelSet, errors);
+  if (options.trustExtraChecks === 'persist') {
+    for (const extra of config.extraChecks ?? []) {
+      if (extra?.command && !isExtraCheckTrusted(root, extra.command, options)) {
+        trustExtraCheck(root, extra.command, options);
+      }
+    }
+  }
+  runProjectExtraChecks(root, config, options, changedRelSet, errors, warnings);
 
   const defaultMaxLines = config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES;
   const summary = `files=${m.sizeFiles.length}, rules=${(config.patterns ?? []).length}${ipcCount ? `, ipc=${ipcCount}` : ''}`;
@@ -503,13 +662,14 @@ export function runCheck(root, options = {}) {
     oversizedFiles: Object.keys(config.fileSize?.maxLines ?? {}).length,
     errors, warnings, tightenHints, activeRules: (config.patterns ?? []).map(r => r.id), summary,
     noUndefSkippedReason: m.noUndefSkippedReason ?? null,
+    ...(options.includeMeasurement ? { measurement: m } : {}),
   };
 }
 
 function evolveDeps() {
   return {
     CURRENT_ENGINE_GEN, DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY,
-    detectProjectProfile, measureConfig, checkTauriIpc, relPath,
+    detectProjectProfile, measureConfig, checkTauriIpc, relPath, listGitChangedRelFiles,
   };
 }
 

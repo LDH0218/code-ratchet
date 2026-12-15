@@ -92,8 +92,8 @@ export function getHeadRatchetConfig(root, headCache) {
   if (headCache.has('__headConfig__')) return headCache.get('__headConfig__');
   let parsed = null;
   try {
-    const raw = execFileSync('git', ['show', 'HEAD:.ratchet.json'], {
-      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    const raw = execFileSync('git', ['-c', 'core.quotepath=false', 'show', 'HEAD:.ratchet.json'], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
     });
     parsed = JSON.parse(raw);
   } catch {
@@ -120,8 +120,8 @@ export function getTouchedFnMapForFile(root, relFile, scanFunctionsFn, curConten
   if (headCache.has(relFile)) return headCache.get(relFile);
   let headText = null;
   try {
-    headText = execFileSync('git', ['show', `HEAD:${relFile}`], {
-      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    headText = execFileSync('git', ['-c', 'core.quotepath=false', 'show', `HEAD:${relFile}`], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
     });
   } catch {
     headCache.set(relFile, null);
@@ -131,7 +131,15 @@ export function getTouchedFnMapForFile(root, relFile, scanFunctionsFn, curConten
   const headDirectives = parseFileDirectives(headText);
   const headStripped = stripCodeByLine(headText, ext);
   const headFns = scanFunctionsFn(headText, ext, headDirectives, headStripped);
-  const content = curContent ?? fs.readFileSync(path.join(root, relFile), 'utf8');
+  let content = curContent;
+  if (content == null) {
+    try {
+      content = fs.readFileSync(path.join(root, relFile), 'utf8');
+    } catch {
+      headCache.set(relFile, null);
+      return null;
+    }
+  }
   const map = findEditedLegacyFns(headText, headFns, content, curFns);
   map.__headMeta = { ext, headStripped };
   headCache.set(relFile, map);

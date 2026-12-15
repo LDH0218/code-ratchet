@@ -293,13 +293,7 @@ function computeUpgradedConfig(root, config, options, deps) {
 
   const flags = upgradeStructuralSections(config, detected, deps, upgradedFields);
 
-  if (detected.nestedButton && config.nestedButton === undefined) {
-    const probe = deps.measureConfig(root, { ...config, nestedButton: true });
-    if (probe.nestedIssues.length === 0) {
-      config.nestedButton = true;
-      upgradedFields.push('nestedButton');
-    }
-  }
+  const probeNested = Boolean(detected.nestedButton && config.nestedButton === undefined);
 
   if (detected.tauriIpc && !config.tauriIpc) {
     const ipc = deps.checkTauriIpc(root, detected.tauriIpc);
@@ -310,9 +304,18 @@ function computeUpgradedConfig(root, config, options, deps) {
   }
 
   const newlyAddedRuleIds = mergeDetectedPatterns(config, detected, addedRules);
-  const m = deps.measureConfig(root, config);
+  const m = deps.measureConfig(root, probeNested ? { ...config, nestedButton: true } : config);
+  if (probeNested && (m.nestedIssues?.length ?? 0) === 0) {
+    config.nestedButton = true;
+    upgradedFields.push('nestedButton');
+  }
   const refreshDirectiveBudget = flags.prevEngineGen < deps.CURRENT_ENGINE_GEN && !config.directiveBudget;
   const dirBudget = refreshDirectiveBudget ? measureDirectiveBudget(root, m.allScannedFiles, deps.relPath) : undefined;
+  const gitChanged = flags.prevEngineGen < 17 && typeof deps.listGitChangedRelFiles === 'function'
+    ? deps.listGitChangedRelFiles(root)
+    : null;
+  const freezeGen17Unmasked = flags.prevEngineGen < 17 && !gitChanged?.gitError;
+  const gen17DirtyFiles = gitChanged instanceof Set ? gitChanged : null;
   const { config: nextConfig, changes } = reconcileBudgets(
     config,
     m,
@@ -336,6 +339,8 @@ function computeUpgradedConfig(root, config, options, deps) {
       addedSyncIo: flags.addedSyncIo,
       addedNoUndef: flags.addedNoUndef,
       freezeNewMtsCts: flags.freezeNewMtsCts,
+      freezeGen17Unmasked,
+      gen17DirtyFiles,
       newlyAddedRuleIds,
       refreshDirectiveBudget,
     },
