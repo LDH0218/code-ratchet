@@ -1,7 +1,7 @@
 ---
 name: ratchet
 description: Run .ratchet.json quality checks, read-only architecture topology triage (audit), Hard Cutover garbage collection, and ROI-tiered (P0-P3) debt clearing via /ratchet.
-argument-hint: "[check [--debt] | status [--debt] | audit | approve]"
+argument-hint: "[check [--debt] | status [--debt] | audit [--brief] | review | approve]"
 license: MIT
 ---
 
@@ -31,7 +31,11 @@ Locate the zero-dependency runner in order:
        - **P1 (High ROI · local cleanup)**: `boundaries` (edges, `denyPaths`, cycles), CLI-only `layout`, `hardcoding`, `doc-sync:path` / `doc-sync:script` / `doc-sync:handoff`, `fragmentation`, `sync-io`, `no-undef`, pattern debt (`svg-inline-bloat`, `long-line`, etc.).
        - **P2 (Medium ROI · `HOT` churn first)**: high-complexity & oversized functions (skip `COLD` stable files).
        - **P3 (Review · `HOT` only or approve)**: oversized files, stylesheets, `test-only-export` review subqueue.
-3. **Execute Hard Cutover in verified batches & seal recurring drift**:
+3. **On-Demand AI Architectural Review (`/ratchet review` or when `ARCHITECTURE-FIRST` needs deeper design review)**:
+   - Run `audit . --brief` (compact `< 4KB` Architecture X-Ray packet: bidirectional folder coupling `A <-> B`, sparse cross-drawer leaks, mixed-role directories, runtime `data/` coupling, and Top 6–8 Must-Read Focal Files).
+   - Read **only** the listed Must-Read Focal Files (never scan the whole repo blindly) and evaluate against the packet's 4 anti-fluff lenses (wrong-drawer utilities, mixed-layer concepts, data truth-source ownership, mechanical lock candidates).
+   - Present **3–5 evidence-backed architectural findings** (each citing exact files/edges + a concrete Hard Cutover move or `.ratchet.json` `boundaries` / `denyPaths` / `layout` lock—zero generic "improve maintainability" fluff) and ask the user which ones to execute and lock.
+4. **Execute Hard Cutover in verified batches & seal recurring drift**:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
    - Seal recurring drift (`>= 2` occurrences) in order: Single Source of Truth / types → `.ratchet.json` `boundaries` (`deny`, `allow`, `denyTransitive`, `denyPaths`, `encapsulate`, `noCycles`), CLI-only `layout`, or `patterns[]` → contract tests.
@@ -48,7 +52,7 @@ Locate the zero-dependency runner in order:
 
 ## CLI Commands
 
-- `audit [dir] [--verbose] [--json] [--out <file>]` — Read-only architecture & topology triage (CLI-only, zero Stop Hook overhead).
+- `audit [dir] [--brief] [--verbose] [--json] [--out <file>]` — Read-only architecture & topology triage (`--brief` emits compact AI review X-Ray packet; CLI-only, zero Stop Hook overhead).
 - `check [dir] [--changed] [--readonly] [--debt] [--json]` — Daily gate, CLI-only `layout` enforcement, baseline auto-tightening.
 - `status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json]` — Health dashboard, `[arch-triage]` + P0–P3 debt, fleet audit (`--all`).
 - `commit-plan [dir] [--json]` — Cluster uncommitted changes into atomic module commit batches.

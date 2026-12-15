@@ -1,6 +1,6 @@
 ---
 description: Run code-ratchet regression checks, architecture topology triage (audit), ROI-tiered P0-P3 debt clearing, approvals, or harness status
-argument-hint: "[check [--debt] | status [--debt] | audit | approve]"
+argument-hint: "[check [--debt] | status [--debt] | audit [--brief] | review | approve]"
 ---
 
 Run `code-ratchet` for the current workspace (default `check` auto-initializes empty repos, blocks regressions, enforces CLI-only `layout` rules, and auto-tightens improved baselines):
@@ -26,11 +26,12 @@ Act strictly in subtraction/hardening mode (no stealth features; remove scratch 
 2. **Architecture Triage Gate BEFORE P0–P3 cleanup**: Run `status --debt --repo-only` (or `audit .`; pass `--out <file>` for large repos). Check the top **`[arch-triage]`** verdict first:
    - **`ARCHITECTURE-FIRST`**: **Stop before bulk P0–P3 code grinding**—present data/lifecycle mixing, cross-layer bare `data/` coupling, or workspace bloat findings and ask whether to fix architecture first (then lock with `boundaries.rules[].denyPaths` and CLI-only `layout`) or explicitly clean code debt only.
    - **`BALANCED` / `CLEAN-SKELETON`**: Present the ROI-ordered **P0–P3** board (P0 dead/local exports, shims, placeholders, skips, duplicates; P1 `boundaries`/`layout`/`hardcoding`/`doc-sync:path`/`fragmentation`/`sync-io`/`svg-inline-bloat`; P2 `HOT` complexity/fn-size; P3 `HOT` file-size & `test-only-export` review) plus dual-track `*_v1`/`legacy_*` residue and confirm scope.
-3. **Execute Hard Cutover in verified batches & seal recurring drift**: Migrate callers to the canonical path and delete legacy wrappers/fallbacks; run build/typecheck/tests and `code-ratchet check` after every batch. Seal repeat drift (`>= 2` occurrences) in `.ratchet.json` (`boundaries` incl. `denyPaths`/`encapsulate`/`noCycles`, CLI-only `layout`, or `patterns[]`).
+3. **On-Demand AI Architecture Review (`/ratchet review`)**: Run `audit . --brief` (compact `< 4KB` X-Ray packet), read **only** its Top 6–8 Must-Read Focal Files, and report 3–5 concrete evidence-backed findings (wrong-drawer helpers, mixed-layer dirs, data truth-source leaks) where every accepted fix closes into a Hard Cutover move and/or `.ratchet.json` lock (`boundaries` / `denyPaths` / `layout`; zero generic maintainability fluff).
+4. **Execute Hard Cutover in verified batches & seal recurring drift**: Migrate callers to the canonical path and delete legacy wrappers/fallbacks; run build/typecheck/tests and `code-ratchet check` after every batch. Seal repeat drift (`>= 2` occurrences) in `.ratchet.json` (`boundaries` incl. `denyPaths`/`encapsulate`/`noCycles`, CLI-only `layout`, or `patterns[]`).
 
 ### Guardrails, Red Lines & Commands
 
-- **Commands**: `audit [dir] [--verbose] [--json]`, `check [--changed] [--readonly] [--debt] [--json]`, `status [--all] [--repo-only] [--debt] [--json]`, `commit-plan [dir] [--json]`, `approve [--dry-run]`, `install [--link]`, `uninstall`.
+- **Commands**: `audit [dir] [--brief] [--verbose] [--json]`, `check [--changed] [--readonly] [--debt] [--json]`, `status [--all] [--repo-only] [--debt] [--json]`, `commit-plan [dir] [--json]`, `approve [--dry-run]`, `install [--link]`, `uninstall`.
 - **Atomic commits**: Run `commit-plan` before multi-file commits; stage one module batch at a time with `<type>(<scope>): <subject>` + `Why:`/`Changes:`/`Verified:` (never `--no-verify` or cross-module `git add -A`).
 - **Anti-fragmentation red line**: Never extract a single-caller helper/component passing `>= 5` params/props or create `*_helpers`/`*-parts`/`*-sections` files to game line caps; exempt cohesive `COLD` files via user-approved `ratchet-max-lines` / `ratchet-max-fn-lines` / `ratchet-max-complexity` + `approve`.
 - **SVG discipline (`[svg-inline-bloat]`)**: Put static illustrations in standalone `.svg` files under `assets/` or `data/`; build dynamic SVG from data arrays + reusable primitives (`SvgFrame`, `Arrow`, `Label`) + `.map()` loops.
