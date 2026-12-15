@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { isIgnoredRelPath } from './core.mjs';
-import { scanFileLex } from './lexer.mjs';
+import { isIgnoredRelPath } from './repo-walk.mjs';
+import { findRegexLiteralEnd, scanFileLex } from './lexer.mjs';
 import { isInRoots, isTestFilePath, JS_TS_EXTS, matchesPathPattern, TS_DECL_EXCLUDES } from './rules.mjs';
 
 const JS_TS_SET = new Set(JS_TS_EXTS);
@@ -82,24 +82,6 @@ function canStartRegex(prevKind, prevVal) {
   return false;
 }
 
-function scanRegexLiteralEnd(line, slashPos) {
-  let j = slashPos + 1;
-  let inClass = false;
-  while (j < line.length) {
-    const rc = line[j];
-    if (rc === '\\') { j += 2; continue; }
-    if (rc === '[') inClass = true;
-    else if (rc === ']' && inClass) inClass = false;
-    else if (rc === '/' && !inClass) {
-      j++;
-      while (j < line.length && /[a-z]/i.test(line[j])) j++;
-      return j;
-    }
-    j++;
-  }
-  return -1;
-}
-
 function stripJsRegexLiterals(line) {
   if (!line.includes('/')) return line;
   let out = '';
@@ -109,7 +91,7 @@ function stripJsRegexLiterals(line) {
     const ch = line[i];
     if (ch === '/' && canStartRegex(prevKind, prevVal)) {
       const isJsxClose = prevKind === 'op' && prevVal === '<' && JSX_CLOSE_TAIL_RE.test(line.slice(i));
-      const end = isJsxClose ? -1 : scanRegexLiteralEnd(line, i);
+      const end = isJsxClose ? -1 : findRegexLiteralEnd(line, i);
       if (end !== -1) {
         out += ' '.repeat(end - i);
         prevKind = 'lit';

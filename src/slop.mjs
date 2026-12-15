@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { scanFileLex, scanLinesLex } from './lexer.mjs';
+import { findMatchingDelim, scanFileLex, scanLinesLex } from './lexer.mjs';
 import { JS_TS_EXTS, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from './rules.mjs';
 import { resolveGitDir } from './stats.mjs';
 
@@ -43,18 +43,6 @@ const KEYWORDS = new Set([
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function findMatchingDelim(str, openIdx, openCh, closeCh) {
-  let depth = 0;
-  for (let i = openIdx; i < str.length; i++) {
-    if (str[i] === openCh) depth++;
-    else if (str[i] === closeCh) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
 }
 
 function findBraceSigStart(joined) {

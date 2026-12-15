@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
-import { stripCodeByLine } from './lexer.mjs';
+import { findMatchingDelim, stripCodeByLine } from './lexer.mjs';
 
 const EXPORT_FN_DECL_RE = /^export\s+(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/;
 const EXPORT_ARROW_RE = /^export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?/;
@@ -47,18 +47,6 @@ function extractInternalImports(content) {
     parseImportBindings(m[1], imported);
   }
   return imported;
-}
-
-function findMatchingDelim(str, openIdx, openCh, closeCh) {
-  let depth = 0;
-  for (let i = openIdx; i < str.length; i++) {
-    if (str[i] === openCh) depth++;
-    else if (str[i] === closeCh) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
 }
 
 function splitTopLevelCommas(str) {
