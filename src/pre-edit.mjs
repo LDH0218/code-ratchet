@@ -450,10 +450,10 @@ function checkSingleOperation(op, root, config, state) {
   const rel = realRel;
   if (isIgnoredByConfig(rel, config.ignore)) return;
 
-  const oldDirectives = op.oldContent ? parseFileDirectives(op.oldContent) : { ignoreFile: false, maxLines: null };
+  const ext = path.extname(rel);
+  const oldDirectives = op.oldContent ? parseFileDirectives(op.oldContent, ext) : { ignoreFile: false, maxLines: null };
   if (oldDirectives.ignoreFile) return;
 
-  const ext = path.extname(rel);
   const sizeRoots = config.fileSize?.roots ?? config.roots ?? ['.'];
   const sizeExts = config.fileSize?.extensions ?? config.extensions ?? DEFAULT_SOURCE_EXTS;
   const sizeExclude = config.fileSize?.exclude ?? DEFAULT_SIZE_EXCLUDES;
@@ -477,7 +477,7 @@ function checkSingleOperation(op, root, config, state) {
   }
 
   const hasProjected = typeof op.projectedContent === 'string';
-  const projectedIgnoreFile = hasProjected ? parseFileDirectives(op.projectedContent).ignoreFile : false;
+  const projectedIgnoreFile = hasProjected ? parseFileDirectives(op.projectedContent, ext).ignoreFile : false;
   if (hasProjected) {
     checkProjectedFileGuardrails({
       root, rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,

@@ -4938,6 +4938,8 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'api'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'packages'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
       name: 'doc-sync-demo',
       version: '1.0.0',
@@ -4945,10 +4947,21 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     }, null, 2));
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1;\n');
     fs.writeFileSync(path.join(repo, 'src', 'unused-later.ts'), 'export const later = 1;\n');
+    fs.writeFileSync(path.join(repo, 'docs', 'API Spec.md'), '# API Spec\n');
     fs.writeFileSync(path.join(repo, 'docs', 'guide.md'), [
       '# Guide',
-      'See [real module](../src/real.ts) and `src/unused-later.ts`.',
-      'External https://example.com/missing.ts and `~/.claude/settings.json` and `path/to/example.ts` are ignored.',
+      'Never add // ratchet-ignore-file in production code.',
+      'See [real module](../src/real.ts), [API Spec](./API%20Spec.md), and `src/unused-later.ts`.',
+      'Syntax `[notes.md](notes.md)`, versions `api/v1.2` / `packages/app@1.0.0`, https://example.com/missing.ts, `~/.claude/settings.json`, `path/to/example.ts`.',
+      'Flags: `npm run --silent test`, `npm run --if-present lint`, `npm run -w web build`, `pnpm --filter web run dev`.',
+      '```bash',
+      'cd packages/web && npm run dev',
+      'cd packages/web',
+      'npm run dev',
+      "printf '`' # odd backtick must not break subsequent HTML ignore comment",
+      '```',
+      '<!-- ratchet-ignore:doc-sync -->',
+      'Intentional missing example [ignored](../src/intentionally-missing.ts).',
       '```ts',
       "import { x } from './not-a-doc-link.ts';",
       '```',
@@ -4958,6 +4971,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
       'Read [Guide](./docs/guide.md) and legacy [Old](./src/legacy-missing.ts).',
       '```bash',
       'npm run build',
+      'npm run --silent test',
       'npm run legacy-script',
       '```',
     ].join('\n'));
@@ -4965,11 +4979,13 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     execSync('git init -q', { cwd: repo });
     execSync('git add . && git -c user.name="t" -c user.email="t@t" commit -qm init', { cwd: repo });
 
-    // 1. initConfig freezes pre-existing broken path/script baselines without failing, while surfacing doc-bloat + P1 debt
+    // 1. initConfig freezes pre-existing broken path/script baselines with 0 false positives on guide.md
     const { config } = initConfig(repo);
     assert.equal(config.docSync.baseline.paths['README.md'], 1);
     assert.equal(config.docSync.baseline.scripts['README.md'], 1);
     assert.equal(config.docSync.baseline.paths['docs/guide.md'], undefined);
+    assert.equal(config.docSync.baseline.scripts['docs/guide.md'], undefined);
+    assert.equal(config.directiveBudget?.['docs/guide.md']?.inlineIgnores, 1);
 
     const initialCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(initialCheck.ok, true, `frozen doc baseline must pass, got: ${initialCheck.errors.join('\n')}`);
@@ -4980,6 +4996,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.ok(debt.tiers.P1.items.some(i => i.ruleId === 'doc-bloat' && i.file === 'AGENTS.md'));
 
     // 2. Deleting a code file referenced in docs/guide.md is caught even under changedOnly Stop check
+    //    (proving prose `// ratchet-ignore-file` on line 2 did NOT silence guide.md!)
     fs.rmSync(path.join(repo, 'src', 'unused-later.ts'));
     const changedOnlyCheck = runCheck(repo, {
       changedOnly: true,
@@ -4990,7 +5007,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.ok(changedOnlyCheck.errors.some(e => e.includes('[doc-sync:path] docs/guide.md') && e.includes('src/unused-later.ts')));
     execSync('git checkout -- src/unused-later.ts', { cwd: repo, stdio: 'ignore' });
 
-    // 3. Removing a script referenced in README.md increases missing script count beyond baseline -> blocked
+    // 3. Removing a script or referencing `npm run --silent ghost` is caught by [doc-sync:script]
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
       name: 'doc-sync-demo',
       version: '1.0.0',
@@ -4998,28 +5015,76 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     }, null, 2));
     const deadScriptCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(deadScriptCheck.ok, false);
-    assert.ok(deadScriptCheck.errors.some(e => e.includes('[doc-sync:script] README.md: 2 > baseline 1') || e.includes('[doc-sync:script] README.md: 2')));
+    assert.ok(deadScriptCheck.errors.some(e => e.includes('[doc-sync:script] README.md: 2 missing package script ref(s) > baseline 1')));
     execSync('git checkout -- package.json', { cwd: repo, stdio: 'ignore' });
 
-    // 4. PreToolUse blocks creating HANDOFF.md and blocks adding a broken link to README.md
-    const preHandoff = JSON.parse(evaluatePreEditResult(JSON.stringify({
-      cwd: repo,
-      hookEventName: 'PreToolUse',
-      toolCall: { name: 'write_file', args: { Path: path.join(repo, 'HANDOFF.md'), Content: '# Handoff\n' } },
-    }), { harness: 'antigravity' }).stdout);
-    assert.equal(preHandoff.decision, 'deny');
-    assert.match(preHandoff.reason, /\[pre-edit:doc-sync\].*HANDOFF\.md/);
+    // 4. Option A PreToolUse: hard-denies HANDOFF.md (including nested & explicit 0 baseline),
+    //    prompts ask on new <!-- ratchet-ignore* --> in .md, and allows doc-first edits (enforced at Stop/check)
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfgForHandoff = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgForHandoff.docSync.baseline.handoff = { 'HANDOFF.md': 0 };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfgForHandoff, null, 2)}\n`);
 
-    const badReadme = `${fs.readFileSync(path.join(repo, 'README.md'), 'utf8')}\nSee [broken](./src/never-existed.ts).\n`;
-    const preBadDoc = JSON.parse(evaluatePreEditResult(JSON.stringify({
+    for (const handoffRel of ['HANDOFF.md', 'docs/sub/HANDOFF.md']) {
+      const preHandoff = JSON.parse(evaluatePreEditResult(JSON.stringify({
+        cwd: repo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, handoffRel), Content: '# Handoff\n' } },
+      }), { harness: 'antigravity' }).stdout);
+      assert.equal(preHandoff.decision, 'deny', `creating ${handoffRel} must be denied`);
+      assert.match(preHandoff.reason, /\[pre-edit:doc-sync\].*HANDOFF\.md/);
+    }
+
+    const badReadme = `${fs.readFileSync(path.join(repo, 'README.md'), 'utf8')}\nSee [broken](./src/never-existed.ts) and \`npm run --silent ghost\`.\n`;
+    const preDocFirst = JSON.parse(evaluatePreEditResult(JSON.stringify({
       cwd: repo,
       hookEventName: 'PreToolUse',
       toolCall: { name: 'write_file', args: { Path: path.join(repo, 'README.md'), Content: badReadme } },
     }), { harness: 'antigravity' }).stdout);
-    assert.equal(preBadDoc.decision, 'deny');
-    assert.match(preBadDoc.reason, /\[pre-edit:doc-sync\] README\.md/);
+    assert.equal(preDocFirst.decision, 'allow', 'doc-first cross-file edit must not deadlock PreToolUse');
 
-    // 5. Fixing legacy dead refs auto-tightens docSync baseline to empty
+    // Leaving badReadme unresolved IS caught at check/Stop Hook
+    fs.writeFileSync(path.join(repo, 'README.md'), badReadme);
+    const unresolvedDocCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(unresolvedDocCheck.ok, false);
+    assert.ok(unresolvedDocCheck.errors.some(e => e.includes('[doc-sync:path] README.md')));
+    assert.ok(unresolvedDocCheck.errors.some(e => e.includes('[doc-sync:script] README.md') && e.includes('ghost')));
+
+    // Anti-gaming guards .md directives in both PreToolUse (ask) and runCheck ([anti-gaming]),
+    // while inline code `// ratchet-ignore` in docs stays cleanly allowed
+    const inlineMentionDoc = `${fs.readFileSync(path.join(repo, 'README.md'), 'utf8')}\nMention \`// ratchet-ignore\` safely.\n`;
+    const preInlineMention = JSON.parse(evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'write_file', args: { Path: path.join(repo, 'README.md'), Content: inlineMentionDoc } },
+    }), { harness: 'antigravity' }).stdout);
+    assert.equal(preInlineMention.decision, 'allow');
+
+    const bypassDoc = `<!-- ratchet-ignore-file -->\n${badReadme}`;
+    const preBypassDoc = JSON.parse(evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'write_file', args: { Path: path.join(repo, 'README.md'), Content: bypassDoc } },
+    }), { harness: 'antigravity' }).stdout);
+    assert.equal(preBypassDoc.decision, 'ask');
+    assert.match(preBypassDoc.reason, /\[pre-edit:anti-gaming\] README\.md/);
+
+    fs.writeFileSync(path.join(repo, 'README.md'), bypassDoc);
+    const antiGamingDocCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(antiGamingDocCheck.ok, false);
+    assert.ok(antiGamingDocCheck.errors.some(e => e.includes('[anti-gaming] README.md')));
+    execSync('git checkout -- README.md', { cwd: repo, stdio: 'ignore' });
+
+    // 5. commit-gate isolates pure-code commits from unrelated unstaged dirty docs
+    fs.writeFileSync(path.join(repo, 'docs', 'draft.md'), '# Draft\nSee [wip](./src/not-created-yet.ts).\n');
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 2;\n');
+    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
+    const pureCodeGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck });
+    assert.equal(pureCodeGate.ok, true, `unstaged dirty doc must not block pure-code commit-gate, got: ${pureCodeGate.errors.join('; ')}`);
+    execSync('git reset && git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
+    fs.rmSync(path.join(repo, 'docs', 'draft.md'), { force: true });
+
+    // 6. Fixing legacy dead refs auto-tightens docSync baseline to empty
     fs.writeFileSync(path.join(repo, 'README.md'), '# Demo\nRead [Guide](./docs/guide.md).\n```bash\nnpm run build\n```\n');
     const fixedCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(fixedCheck.ok, true);
@@ -5029,7 +5094,16 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.deepEqual(tightened.config.docSync.baseline.paths, {});
     assert.deepEqual(tightened.config.docSync.baseline.scripts, {});
 
-    // 6. Stop hook emits non-blocking [doc-sync] reminder when package.json changes without doc updates
+    // 7. Gen 18 -> 19 auto-upgrade installs docSync cleanly without breaking legacy repos
+    const gen18Cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    gen18Cfg.engineGen = 18;
+    delete gen18Cfg.docSync;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(gen18Cfg, null, 2)}\n`);
+    const up19 = evolveRepoConfig(repo);
+    assert.equal(up19.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up19.docSync?.mode, 'error');
+
+    // 8. Stop hook emits non-blocking [doc-sync] reminder when package.json changes without doc updates
     fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Short\n- Keep it slim.\n');
     execSync('git add . && git -c user.name="t" -c user.email="t@t" commit -qm clean', { cwd: repo });
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
@@ -5041,5 +5115,13 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(stopRes.exitCode, 0);
     assert.equal(stopRes.stdout, '');
     assert.match(stopRes.stderr ?? '', /\[doc-sync\] Entry\/manifest files changed without doc updates/);
+
+    // Prompt templates stay synced with doc-sync rules
+    for (const [label, md] of [
+      ['commands/ratchet.md', buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
+      ['skills/ratchet/SKILL.md', buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
+    ]) {
+      assert.ok(md.includes('doc-sync:path') && md.includes('ratchet-ignore:doc-sync'), `${label} must document docSync`);
+    }
   });
 });

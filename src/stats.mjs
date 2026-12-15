@@ -255,6 +255,9 @@ function appendRecent(stats, entry) {
 const KIND_TO_CANONICAL_RULE = {
   syncIo: 'sync-io',
   noUndef: 'no-undef',
+  docSyncPaths: 'doc-sync',
+  docSyncScripts: 'doc-sync',
+  docSyncHandoff: 'doc-sync',
   deadExports: 'dead-exports',
   thinShim: 'thin-shim',
   placeholder: 'placeholder',

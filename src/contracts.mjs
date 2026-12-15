@@ -427,6 +427,60 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   return raw;
 }
 
+const MD_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const MD_INLINE_CODE_RE = /(`+)([^`\n]+?)\1/g;
+
+function extractHtmlCommentsOutsideCode(line, inHtml) {
+  let out = '';
+  let state = inHtml;
+  const masked = state ? line : line.replace(MD_INLINE_CODE_RE, m => ' '.repeat(m.length));
+  let i = 0;
+  while (i < line.length) {
+    if (state) {
+      const end = line.indexOf('-->', i);
+      if (end === -1) {
+        out += line.slice(i);
+        return { comment: out, inHtml: true };
+      }
+      out += line.slice(i, end + 3);
+      i = end + 3;
+      state = false;
+      continue;
+    }
+    const start = masked.indexOf('<!--', i);
+    if (start === -1) break;
+    const end = line.indexOf('-->', start + 4);
+    if (end === -1) {
+      out += line.slice(start);
+      return { comment: out, inHtml: true };
+    }
+    out += line.slice(start, end + 3);
+    i = end + 3;
+  }
+  return { comment: out, inHtml: state };
+}
+
+function scanMarkdownCommentSlicesByLine(lines) {
+  const out = new Array(lines.length).fill('');
+  let fence = null;
+  let inHtml = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fm = line.match(MD_FENCE_RE);
+    if (fm && !inHtml) {
+      const marker = fm[1];
+      if (!fence) fence = { ch: marker[0], len: marker.length };
+      else if (marker[0] === fence.ch && marker.length >= fence.len && !fm[2].trim()) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const res = extractHtmlCommentsOutsideCode(line, inHtml);
+    out[i] = res.comment;
+    inHtml = res.inHtml;
+  }
+  return out;
+}
+
 export function parseFileDirectives(content, ext = '') {
   const empty = {
     ignoreFile: false,
@@ -442,7 +496,9 @@ export function parseFileDirectives(content, ext = '') {
   if (!content || !content.includes('ratchet-')) return empty;
 
   const lines = content.split('\n');
-  const commentsByLine = scanCommentSlicesByLine(lines, ext);
+  const commentsByLine = ext.toLowerCase() === '.md'
+    ? scanMarkdownCommentSlicesByLine(lines)
+    : scanCommentSlicesByLine(lines, ext);
 
   let ignoreFile = false;
   let maxLines = null;

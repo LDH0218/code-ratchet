@@ -273,7 +273,7 @@ export function checkAddedTextHygiene(target, addedLines, config, state) {
     }
 
     if (config.antiGaming?.enabled !== false && addedText.includes('ratchet-')) {
-      const addedDirs = parseFileDirectives(addedText);
+      const addedDirs = parseFileDirectives(addedText, ext);
       if (addedDirs.total > 0) {
         pushAntiGamingDirectiveAsk(target, addedDirs, oldDirectives, askReasons, highRiskAskReasons);
         return;
@@ -287,11 +287,11 @@ export function checkAddedTextHygiene(target, addedLines, config, state) {
 
 export function checkProjectedFileGuardrails(params) {
   const {
-    root, rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
+    rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
     sizeExclude, denyErrors, askReasons,
   } = params;
   if (ext.toLowerCase() === '.md') {
-    evaluatePreEditDocSync({ root, rel, ext, oldContent, projectedContent, config, denyErrors });
+    evaluatePreEditDocSync({ rel, ext, oldContent, config, denyErrors });
     return;
   }
   const parsedNewDirectives = parseFileDirectives(projectedContent);

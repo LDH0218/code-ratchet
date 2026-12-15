@@ -154,7 +154,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
     }
     const prodCount = countModifiedProdFiles(dir, changed);
     const hasSeamReminder = prodCount >= 3;
-    const hasDocSyncReminder = shouldEmitDocSyncReminder(changed, parsedCfg);
+    const hasDocSyncReminder = shouldEmitDocSyncReminder(changed, parsedCfg, dir);
     recordRunStats(dir, {
       source: 'hook',
       blocked: false,

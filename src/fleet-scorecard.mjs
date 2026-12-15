@@ -10,6 +10,12 @@ const SCORECARD_RULE_GROUPS = [
   },
   { id: 'dead-exports', label: 'dead-exports', byRuleKeys: ['dead-exports', 'pre-edit:dead-exports', 'test-only-export'], canonicalKeys: ['dead-exports'] },
   { id: 'test-integrity', label: 'test-integrity', byRuleKeys: ['test-integrity', 'pre-edit:test-integrity'], canonicalKeys: ['test-integrity'] },
+  {
+    id: 'doc-sync',
+    label: 'doc-sync',
+    byRuleKeys: ['doc-sync:path', 'doc-sync:script', 'doc-sync:handoff', 'pre-edit:doc-sync'],
+    canonicalKeys: ['doc-sync'],
+  },
 ];
 
 function sumObjectCounts(obj) {
@@ -32,6 +38,10 @@ export function extractBaselineCountsFromConfig(cfg) {
     hardcoding: sumObjectCounts(cfg.hardcoding?.baseline?.files) + sumObjectCounts(cfg.hardcoding?.baseline?.spread),
     'dead-exports': sumObjectCounts(cfg.deadExports?.baseline),
     'test-integrity': sumObjectCounts(cfg.testIntegrity?.baseline),
+    'doc-sync':
+      sumObjectCounts(cfg.docSync?.baseline?.paths) +
+      sumObjectCounts(cfg.docSync?.baseline?.scripts) +
+      sumObjectCounts(cfg.docSync?.baseline?.handoff),
   };
 }
 

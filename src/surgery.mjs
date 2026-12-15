@@ -23,8 +23,8 @@ const JS_STOPWORDS = new Set([
 ]);
 
 
-function extractDirectives(content) {
-  const d = parseFileDirectives(content);
+function extractDirectives(content, ext = '') {
+  const d = parseFileDirectives(content, ext);
   return {
     ignoreFile: d.ignoreFile,
     maxLines: d.maxLines,
@@ -39,7 +39,7 @@ export function measureDirectiveBudget(root, files, relPathFn) {
   const budget = {};
   for (const file of files) {
     const content = fs.readFileSync(file, 'utf8');
-    const d = extractDirectives(content);
+    const d = extractDirectives(content, path.extname(file));
     if (d.total > 0) {
       budget[relPathFn(root, file)] = {
         ignoreFile: d.ignoreFile || undefined,
@@ -93,7 +93,7 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
   for (const file of targets) {
     const content = fs.readFileSync(file, 'utf8');
     if (!content.includes('ratchet-')) continue;
-    const cur = extractDirectives(content);
+    const cur = extractDirectives(content, path.extname(file));
     if (cur.total > 0) candidates.push({ file, cur });
   }
   if (candidates.length === 0 || !hasGitHead(root)) return [];
@@ -106,7 +106,7 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     const headRaw = readGitHeadFile(root, rel);
     const base =
       headRaw !== null
-        ? extractDirectives(headRaw)
+        ? extractDirectives(headRaw, path.extname(file))
         : { ignoreFile: false, maxLines: null, maxFnLines: [], maxComplexity: [], inlineIgnores: 0 };
     const blessed = blessedMap[rel] ?? {};
 

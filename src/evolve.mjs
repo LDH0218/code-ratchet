@@ -315,7 +315,9 @@ function computeUpgradedConfig(root, config, options, deps) {
     upgradedFields.push('nestedButton');
   }
   const refreshDirectiveBudget = flags.prevEngineGen < deps.CURRENT_ENGINE_GEN && !config.directiveBudget;
-  const dirBudget = refreshDirectiveBudget ? measureDirectiveBudget(root, m.allScannedFiles, deps.relPath) : undefined;
+  const dirBudget = refreshDirectiveBudget
+    ? measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], deps.relPath)
+    : undefined;
   const gitChanged = flags.prevEngineGen < 17 && typeof deps.listGitChangedRelFiles === 'function'
     ? deps.listGitChangedRelFiles(root)
     : null;

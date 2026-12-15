@@ -39,7 +39,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 18;
+export const CURRENT_ENGINE_GEN = 19;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT_MS = 3000;
@@ -465,7 +465,7 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   const noUndefMetrics = measureNoUndef(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe, ...measureOpts,
   });
-  const docSyncMetrics = measureDocSync(root, config, { readFileSafe });
+  const docSyncMetrics = measureDocSync(root, config, { readFileSafe, filterRelSet, isCommitGate: Boolean(measureOpts.isCommitGate) });
 
   return {
     isPartial: Boolean(filterRelSet),
@@ -519,7 +519,7 @@ export function initConfig(root) {
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
     }
-    const dirBudget = measureDirectiveBudget(root, m.allScannedFiles, relPath);
+    const dirBudget = measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], relPath);
     if (Object.keys(dirBudget).length > 0) config.directiveBudget = dirBudget;
     const outPath = path.join(root, CONFIG_NAME);
     writeConfigAtomic(outPath, config);
@@ -539,7 +539,9 @@ function applyReconcileForProject(root, policy, options = {}) {
   const execute = () => {
     const config = readValidatedConfig(cfgPath);
     const m = measureConfig(root, config);
-    const dirBudget = policy.mode === 'update' ? measureDirectiveBudget(root, m.allScannedFiles, relPath) : undefined;
+    const dirBudget = policy.mode === 'update'
+      ? measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], relPath)
+      : undefined;
     const { config: nextConfig, changes } = reconcileBudgets(config, m, policy, dirBudget);
     if (!dryRun) writeConfigAtomic(cfgPath, nextConfig);
     return { cfgPath, config: nextConfig, dryRun, changes };
@@ -587,7 +589,7 @@ export function runCheck(root, options = {}) {
     skipWarnings: Boolean(options.skipWarnings),
     readOnly: Boolean(options.readOnly),
     skipExternalBins: Boolean(options.skipExternalBins),
-    isHook: Boolean(options.isHook),
+    isHook: Boolean(options.isHook), isCommitGate: Boolean(options.isCommitGate),
     trustLocalBins: Boolean(options.trustLocalBins),
   });
   const errors = [];
@@ -614,7 +616,7 @@ export function runCheck(root, options = {}) {
 
   // 5. Anti-gaming guard (blocks unauthorized new escape hatches vs HEAD) & yellow-zone warnings
   if (options.antiGaming !== false) {
-    errors.push(...checkAntiGaming(root, m.allScannedFiles, config, changedRelSet, relPath));
+    errors.push(...checkAntiGaming(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], config, changedRelSet, relPath));
   }
   // 5b. Dead exports, thin forwarding shims, placeholders, duplicates & anti-fragmentation
   evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);

@@ -224,7 +224,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 18,
+  "engineGen": 19,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
@@ -339,6 +339,19 @@
         ],
         "risk": "docs"
       }
+    }
+  },
+  "docSync": {
+    "mode": "error",
+    "maxAgentDocLines": 150,
+    "blockHandoff": true,
+    "checkScripts": true,
+    "checkPaths": true,
+    "exclude": [],
+    "baseline": {
+      "paths": {},
+      "scripts": {},
+      "handoff": {}
     }
   }
 }
