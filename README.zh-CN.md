@@ -90,7 +90,7 @@ codex plugin add ratchet@code-ratchet
 | **`hardcoding`** | 个人目录路径（`/Users/...`）、固定 `localhost:PORT`、分级静默环境变量兜底（拦截密钥/端点/URL/模型字面量，放行 `PORT`/`TIMEOUT_MS`/`LOG_LEVEL` 等运行调参默认值）与跨文件 env/URL/模型名/配置路径漂移 | 自动冻结 | 倒逼静态常量归拢单一模块、环境配置收口到单一 Crash-Early 入口；自动跳过 `node:test`/`vitest`/`pytest` 测试脚本 |
 | **`docSync`** | 失效的仓库路径引用、失效 `package.json` 脚本名、静态 `HANDOFF.md` 文件以及臃肿的根目录 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（`> 150L`） | 自动冻结 | 确定性尊重 `config.ignore`、`.gitignore`（含 `!` 取反）及 `dist/`/`build/` 等构建产物目录 |
 | **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `ratchet-ignore`/`ratchet-max-*` 豁免注释，并对 `.ratchet.json` 做 fail-closed 语义放宽检查 | Git `HEAD` + `approve` | 杜绝 AI 暗中松绑门禁，同时不对收紧/校准配置产生审批疲劳 |
-| **体积、复杂度 & `boyScout`** | 悬崖级上限（`.tsx/.jsx` **750 行**、`.ts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.c/.cc/.cpp/.cxx/.h/.hpp` **900 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（JSX **300 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 净增回退、大幅改写（`> 5L` 或 `>= 10%` 函数体）或触及历史硬编码行硬拦截；零增量小改与无关行清理降级为 `[yellow-zone]` 温和提醒（`"boyScout": false` 可关闭） |
+| **体积、复杂度 & `boyScout`** | 深模块上限（`.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts/.vue/.svelte/.css/.scss/.c/.cpp/.h` **1000 行**、`.rs/.go/.py` **1100 行**）、函数 **150 行**（JSX **250 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 净增回退、大幅改写（`> 5L` 或 `>= 10%` 函数体）或触及历史硬编码行硬拦截；零增量小改与无关行清理降级为 `[yellow-zone]` 温和提醒（`"boyScout": false` 可关闭） |
 | **`syncIo` & `noUndef`** | 拦截 JS/TS `async` 函数体内同步阻塞调用（`syncIo`）；无 TS `checkJs` 的 JS/ESM 仓库零配置调用 `oxlint` 查 `no-undef`（`noUndef`） | 自动冻结 | 均支持存量基线冻结与逐行豁免；未安装 `oxlint` 时优雅跳过 |
 | **`commit` & `extraChecks`** | 校准后的模块化原子提交门禁（`commit-plan`、`pre-commit`、`commit-msg`）+ 挂载自定义极速项目命令（`extraChecks`，支持 `extensions`/`onHook` 过滤） | 配置 / 退出码 | 拦截 `--no-verify`、全量 `git add -A`/`.` 与跨模块混杂提交 |
 
