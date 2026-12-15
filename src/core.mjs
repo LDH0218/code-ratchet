@@ -3,7 +3,7 @@ import path from 'node:path';
 import { evaluateLayout, measureLayout } from './arch/layout.mjs';
 import { evaluateBoundaries, measureBoundaries } from './arch/boundaries.mjs';
 import { resolveBoyScoutConfig } from './guards/boy-scout.mjs';
-import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './guards/complexity.mjs';
+import { measureFunctionComplexity } from './guards/complexity.mjs';
 import { CONFIG_NAME, LOCK_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import {
   getFnComplexityCap, makeContractError, parseFileDirectives, parseRatchetConfig,
@@ -27,7 +27,7 @@ import {
   relPath, resolveContainedPath, walkSourceFiles,
 } from './repo-walk.mjs';
 import {
-  DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
+  DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
   defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile,
   isSizeExemptPath, matchesPathPattern,
 } from './rules.mjs';

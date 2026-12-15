@@ -7,7 +7,7 @@ import {
   computeStepDownRequirement, getFnTouchEntry, getHeadFnMetric, getHeadRatchetConfig, getTouchedFnMapForFile,
 } from './guards/boy-scout.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, matchesPathPattern } from './rules.mjs';
-import { resolveCodeRatchetHomeDir } from './telemetry/stats.mjs';
+import { resolveCodeRatchetHomeDir } from './repo-walk.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 
 const TRUSTED_CHECKS_FILENAME = 'trusted-checks.json';

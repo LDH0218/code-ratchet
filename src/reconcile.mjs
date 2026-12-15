@@ -1,7 +1,6 @@
 import { reconcileLayoutBaseline } from './arch/layout.mjs';
-import { DEFAULT_MAX_COMPLEXITY } from './guards/complexity.mjs';
 import { makeContractError } from './contracts.mjs';
-import { DEFAULT_MAX_FN_LINES } from './rules.mjs';
+import { DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES } from './rules.mjs';
 
 const isMtsCtsPath = p => typeof p === 'string' && (p.endsWith('.mts') || p.endsWith('.cts'));
 const isMtsCtsKey = key => isMtsCtsPath(String(key).split('::')[0]);

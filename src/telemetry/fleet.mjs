@@ -11,10 +11,11 @@ import {
   summarizeRecentHealth,
 } from './fleet-scorecard.mjs';
 import { resolveNoUndefConfig } from '../guards/no-undef.mjs';
+import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir } from '../repo-walk.mjs';
 import { scanFunctions } from '../scanner.mjs';
 import {
-  hasExplicitCodeRatchetHome, readGlobalInternalErrors, readKnownRepos, readRepoStats,
-  resolveCodeRatchetHomeDir, writeKnownRepos,
+  readGlobalInternalErrors, readKnownRepos, readRepoStats,
+  writeKnownRepos,
 } from './stats.mjs';
 import { parseErrorLocation } from './stats-outcomes.mjs';
 

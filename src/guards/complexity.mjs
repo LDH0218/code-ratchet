@@ -2,7 +2,6 @@ import { getLanguageByExt } from '../languages/registry.mjs';
 import { stripCodeByLine } from '../lexer.mjs';
 
 export { stripCodeByLine };
-export const DEFAULT_MAX_COMPLEXITY = 40;
 
 const NESTING_KEYWORDS = new Set(['if', 'for', 'while', 'do', 'switch', 'match', 'catch']);
 

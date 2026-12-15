@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   appendRecent, applyOutcome, bumpDailyBucket, bumpDailySkipReason, setDailyMax,
 } from './stats-outcomes.mjs';
+import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir, resolveGitDir } from '../repo-walk.mjs';
 
 const STATS_FILENAME = 'code-ratchet.stats.json';
 const KNOWN_REPOS_FILENAME = 'known-repos.json';
@@ -17,26 +18,6 @@ const SKIP_REASONS = new Set([
   'session-skip', 'git-timeout', 'untrusted-extra', 'invalid-config',
   'oxlint-missing', 'oxlint-error', 'no-target-files',
 ]);
-
-function isValidGitDir(dirPath) {
-  try {
-    if (!fs.statSync(dirPath).isDirectory()) return false;
-    if (!fs.statSync(path.join(dirPath, 'HEAD')).isFile()) return false;
-    try {
-      if (fs.statSync(path.join(dirPath, 'objects')).isDirectory()) return true;
-    } catch {
-      /* fallback to commondir check for worktrees */
-    }
-    try {
-      if (fs.statSync(path.join(dirPath, 'commondir')).isFile()) return true;
-    } catch {
-      /* neither objects nor commondir exists */
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
 
 function writeJsonFileAtomic(targetPath, data, mode = 0o644) {
   const dir = path.dirname(targetPath);
@@ -53,25 +34,6 @@ function writeJsonFileAtomic(targetPath, data, mode = 0o644) {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
-}
-
-export function resolveGitDir(root) {
-  const dotGit = path.join(root, '.git');
-  try {
-    const st = fs.statSync(dotGit);
-    if (st.isDirectory()) return isValidGitDir(dotGit) ? dotGit : null;
-    if (st.isFile()) {
-      const text = fs.readFileSync(dotGit, 'utf8').trim();
-      const match = text.match(/^gitdir:\s*(.+)$/i);
-      if (match) {
-        const resolved = path.resolve(root, match[1].trim());
-        if (isValidGitDir(resolved)) return resolved;
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 function createEmptyStats(nowIso) {
@@ -95,21 +57,6 @@ function isEphemeralTmpRepo(root) {
   return norm === tmp || norm.startsWith(`${tmp}${path.sep}`) ||
     norm.startsWith('/tmp/') || norm.startsWith('/private/tmp/') || norm.startsWith('/private/var/folders/') ||
     posixNorm.includes('/.gemini/antigravity/worktrees/');
-}
-
-/**
- * Return true when an explicit homeDir argument or CODE_RATCHET_HOME override is active.
- */
-export function hasExplicitCodeRatchetHome(homeDir) {
-  return Boolean(homeDir || process.env.CODE_RATCHET_HOME);
-}
-
-/**
- * Resolve the ~/.code-ratchet directory, honoring explicit homeDir or CODE_RATCHET_HOME overrides.
- */
-export function resolveCodeRatchetHomeDir(homeDir) {
-  const baseHome = homeDir || process.env.CODE_RATCHET_HOME || os.homedir();
-  return path.join(baseHome, '.code-ratchet');
 }
 
 /**

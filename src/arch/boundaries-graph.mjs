@@ -4,7 +4,7 @@ import { parseFileDirectives } from '../contracts.mjs';
 import { extractFileImports, isKnownCCppStdlib, isKnownGoStdlib, normalizeNodeBuiltin } from '../imports/index.mjs';
 import { scanFileLex } from '../lexer.mjs';
 import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
-import { resolveGitDir } from '../telemetry/stats.mjs';
+import { resolveGitDir } from '../repo-walk.mjs';
 
 const CACHE_FILENAME = 'code-ratchet.imports.cache.json';
 const CACHE_VERSION = 3;

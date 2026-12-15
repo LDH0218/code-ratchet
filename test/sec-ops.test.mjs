@@ -17,7 +17,8 @@ import {
   uninstallHarness,
 } from '../src/hooks/installer.mjs';
 import { recordSessionTouch, resolveSessionHookScope } from '../src/hooks/sessions.mjs';
-import { readRepoStats, recordRunStats, resolveGitDir } from '../src/telemetry/stats.mjs';
+import { resolveGitDir } from '../src/repo-walk.mjs';
+import { readRepoStats, recordRunStats } from '../src/telemetry/stats.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = path.join(REPO_ROOT, 'bin', 'code-ratchet.mjs');

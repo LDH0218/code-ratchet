@@ -1,9 +1,9 @@
 import path from 'node:path';
-import { DEFAULT_MAX_COMPLEXITY } from './guards/complexity.mjs';
 import { getDefaultTestPathExcludes, getLanguageById, getTierCaps } from './languages/registry.mjs';
 
 export const DEFAULT_MAX_LINES = 800;
 export const DEFAULT_MAX_FN_LINES = 180;
+export const DEFAULT_MAX_COMPLEXITY = 40;
 
 const tsLang = getLanguageById('typescript');
 const jsLang = getLanguageById('javascript');

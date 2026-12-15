@@ -435,6 +435,43 @@
         "message": "Hook protocol layer must stay decoupled from hook runtime/CLI to keep hooks acyclic and fast"
       },
       {
+        "id": "foundation-no-outer",
+        "from": [
+          "src/rules.mjs",
+          "src/lexer.mjs",
+          "src/repo-walk.mjs"
+        ],
+        "deny": [
+          "src/guards/**",
+          "src/hooks/**",
+          "src/arch/**",
+          "src/telemetry/**",
+          "bin/**"
+        ],
+        "message": "Layer 0/1 foundation primitives (rules, lexer, repo-walk) must not depend upward on guards, hooks, arch, or telemetry"
+      },
+      {
+        "id": "arch-no-telemetry-or-hooks",
+        "from": "src/arch/**",
+        "deny": [
+          "src/telemetry/**",
+          "src/hooks/**",
+          "bin/**"
+        ],
+        "message": "Architecture analyzers must stay decoupled from telemetry and hook adapters"
+      },
+      {
+        "id": "guards-no-telemetry-or-hooks",
+        "from": "src/guards/**",
+        "deny": [
+          "src/telemetry/**",
+          "src/hooks/**",
+          "src/arch/**",
+          "bin/**"
+        ],
+        "message": "Static check guards must stay decoupled from telemetry, hooks, and architecture analyzers"
+      },
+      {
         "id": "src-no-bin",
         "from": "src/**",
         "deny": [
