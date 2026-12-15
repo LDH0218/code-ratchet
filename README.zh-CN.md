@@ -78,7 +78,7 @@ codex plugin add ratchet@code-ratchet
 
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
-| **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex（`Edit\|Write\|MultiEdit\|apply_patch`）落盘**之前**：拦截 `protectedPaths`（如 `migrations/**`）、净增 `> 5L` 突破文件上限（附 `surgical split hint`）、单文件新增 `boundaries` / `encapsulate` / 直连 1 跳 `denyTransitive` 越界（即便目标文件尚未创建，同时放行已有基线边）、`placeholder`、`test-integrity` 永真/空测试/`.only`、单文件 `hardcoding`、非样式 `patterns`、`nested-button`、`*ForTest(s)` 后门与 `git commit` 越界；新增 `ratchet-*` 豁免或跳过测试弹 `ask` | 自动冻结 | 边界预检 `< 1 ms`；删代码缩行数（`delta <= 0`）与 `<= 5L` 小幅过渡立即放行（Delete-First）；支持多会话隔离 |
+| **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex（`Edit\|Write\|MultiEdit\|apply_patch`）落盘**之前**：拦截 `protectedPaths`（如 `migrations/**`）、净增 `> 5L` 突破文件上限（附 `surgical split hint`）、单文件新增 `boundaries` / `encapsulate` / 直连 1 跳 `denyTransitive` 越界（即便目标文件尚未创建，同时放行已有基线边）、`placeholder`、`test-integrity` 永真/空测试/`.only`、单文件 `hardcoding`、非样式 `patterns`、`nested-button`、`*ForTest(s)` 后门与 `git commit` 越界；对 `.ratchet.json` 做**语义 JSON diff**（收紧上限/加 `boundaries`/收基线/校准 `commit.modules` 静默放行，仅在放宽门禁、新增 `ratchet-*` 豁免或跳过测试时弹 `ask` / Codex `deny` 并点明放宽字段） | 自动冻结 | 边界预检 `< 1 ms`；删代码缩行数（`delta <= 0`）与 `<= 5L` 小幅过渡立即放行（Delete-First）；支持多会话隔离 |
 | **`boundaries`** | 跨语言架构依赖边界与循环依赖棘轮（覆盖 JS/TS 含 React `.jsx`/`.tsx`、Vue/Svelte、Python、Go、Rust、C/C++）：支持 `from`/`fromNot` → `deny`/`allow`/`denyTransitive`（多跳传递污点追踪）、`encapsulate` 模块门面锁、`(*)`/`$1` 同级隔离、`re:`、跨语言标准库/IO 禁用及 Tarjan SCC `noCycles` 环检测（默认 `ignoreTypeImports: true`，Go 按包目录聚合） | 自动冻结（`baseline`） | `PreToolUse`（`< 1 ms`）+ v3 缓存 `Stop Hook`（热跑 `~2.4 ms`）；清理后自动收紧并在 `status --debt` **P1** 汇总；`init` 自动识别分层目录并生成预设 |
 | **`deadExports`** | **Gen-21 轻量导入图** JS/TS 死导出检测（精准捕获死桶文件再导出与同名符号碰撞，同时尊重 `package.json` 入口、`import * as ns` 与 `export *`）+ 保守模式 Python（`.py`）、Rust（`.rs`，支持 `format!("{IDENT}")` 捕获识别）与 Go（`.go`） | 自动冻结 | 区分生产调用与测试调用（`[test-only-export]`）；自动豁免 Next.js 路由、`components/ui/`、`index.*`、配置文件、`.d.ts`、`bin/*`，以及 Python 装饰器/`scripts/`/`__main__`、Rust FFI/过程宏/`#[cfg(test)]`/`lib.rs`、Go 方法接收器/`cmd/**` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳，覆盖 JS/TS 及保守模式 Python、Rust、Go | 自动冻结 | 仅追踪仓内导入 + 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）、DI 注入、装饰器处理器、FFI 导出或 Go 接收器方法 |
@@ -86,10 +86,10 @@ codex plugin add ratchet@code-ratchet
 | **`testIntegrity`** | 多语言防测试篡改（JS/TS、Python、Rust `#[cfg(test)]`、Go）：拦截新增 `.skip` / `#[ignore]` / `t.Skip` / `@pytest.mark.skip`、`.only`、永真断言与空测试体 | 自动冻结 | `PreToolUse` 对新增跳过弹 `ask`，对 `.only`/永真/空测试直接 `deny` |
 | **`duplicateCode`** | 跨文件改名复制粘贴的重复函数（Baker Type-2 归一化哈希，`>= 10` 行、`>= 40` tokens） | 自动冻结 | 多语言通用；借助 `.git/code-ratchet.cache.json` + 锚点词预筛保持毫秒级速度 |
 | **`fragmentation`** | 反强行拆碎门禁：拦截形参/Props 膨胀（`> 7` 参数 / `> 12` 解构 Props）与单调用方 `*_helpers` / `*-parts` / `*-sections` 伴生文件 | 自动冻结 | 自动豁免 `self`/`this`、构造器与 `next/dynamic` / `React.lazy` 懒加载拆包 |
-| **`hardcoding`** | 个人目录路径（`/Users/...`）、固定 `localhost:PORT`、静默环境变量兜底与跨文件 env/URL/模型名/配置路径漂移 | 自动冻结 | 倒逼静态常量归拢单一模块、环境配置收口到单一 Crash-Early 入口 |
-| **`docSync`** | 失效的仓库路径引用、失效 `package.json` 脚本名、静态 `HANDOFF.md` 文件以及臃肿的根目录 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（`> 150L`） | 自动冻结 | 防止过期文档污染 AI 上下文窗口 |
-| **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `ratchet-ignore`、`ratchet-max-lines`、`ratchet-max-complexity` 豁免注释 | Git `HEAD` + `approve` | 杜绝 AI 自己开后门绕过门禁 |
-| **体积、复杂度 & `boyScout`** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.c/.cc/.cpp/.cxx/.h/.hpp` **900 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（JSX **300 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 改动历史超大/高复杂度函数内部时默认至少顺手缩掉 **10 行 / 2 分复杂度**（可调幅或 `"boyScout": false` 关闭） |
+| **`hardcoding`** | 个人目录路径（`/Users/...`）、固定 `localhost:PORT`、分级静默环境变量兜底（拦截密钥/端点/URL/模型字面量，放行 `PORT`/`TIMEOUT_MS`/`LOG_LEVEL` 等运行调参默认值）与跨文件 env/URL/模型名/配置路径漂移 | 自动冻结 | 倒逼静态常量归拢单一模块、环境配置收口到单一 Crash-Early 入口；自动跳过 `node:test`/`vitest`/`pytest` 测试脚本 |
+| **`docSync`** | 失效的仓库路径引用、失效 `package.json` 脚本名、静态 `HANDOFF.md` 文件以及臃肿的根目录 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（`> 150L`） | 自动冻结 | 确定性尊重 `config.ignore`、`.gitignore`（含 `!` 取反）及 `dist/`/`build/` 等构建产物目录 |
+| **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `ratchet-ignore`/`ratchet-max-*` 豁免注释，并对 `.ratchet.json` 做 fail-closed 语义放宽检查 | Git `HEAD` + `approve` | 杜绝 AI 暗中松绑门禁，同时不对收紧/校准配置产生审批疲劳 |
+| **体积、复杂度 & `boyScout`** | 悬崖级上限（`.tsx/.jsx/.vue/.svelte` **750 行**、`.ts/.js/.mjs/.cjs` **700 行**、`.css/.scss` **800 行**、`.c/.cc/.cpp/.cxx/.h/.hpp` **900 行**、`.rs/.go/.py` **1100 行**）、函数 **180 行**（JSX **300 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 净增回退、大幅改写（`> 5L` 或 `>= 10%` 函数体）或触及历史硬编码行硬拦截；零增量小改与无关行清理降级为 `[yellow-zone]` 温和提醒（`"boyScout": false` 可关闭） |
 | **`syncIo` & `noUndef`** | 拦截 JS/TS `async` 函数体内同步阻塞调用（`syncIo`）；无 TS `checkJs` 的 JS/ESM 仓库零配置调用 `oxlint` 查 `no-undef`（`noUndef`） | 自动冻结 | 均支持存量基线冻结与逐行豁免；未安装 `oxlint` 时优雅跳过 |
 | **`commit` & `extraChecks`** | 校准后的模块化原子提交门禁（`commit-plan`、`pre-commit`、`commit-msg`）+ 挂载自定义极速项目命令（`extraChecks`，支持 `extensions`/`onHook` 过滤） | 配置 / 退出码 | 拦截 `--no-verify`、全量 `git add -A`/`.` 与跨模块混杂提交 |
 
@@ -143,7 +143,7 @@ codex plugin add ratchet@code-ratchet
 ```
 
 - **两阶段拦截**：`PreToolUse` 在落盘前 **`< 1 ms`** 拦截新增单文件越界、`encapsulate` 跨模块深层导入及直连 1 跳 `denyTransitive`（即便目标文件尚未创建，同时放行已有基线边）；`Stop Hook` 与 `check` 借助 v3 `.git/` 导入边缓存（**热跑 `~2.4 ms`**）执行全图 `denyTransitive` 最短路 BFS（以稳定 `from ~~> target` 基线键冻结）与 Tarjan SCC 环检测（默认 `noCycles.ignoreTypeImports: true`，Go 按包目录聚合，并在大型 SCC 中拆出多条边不交子环）。
-- **智能自动初始化与 P1 债单**：`code-ratchet init` 检测到顶层 `core`/`domain`/`engine` + 外层目录、Next.js `lib` + `app`/`components` 或工作区嵌套分层（`crates/*/src`、`packages/*/src`、`scripts/*`）时自动生成分层预设并冻结存量边；对扁平仓库则保持零噪音。清理后自动收紧基线，历史越界与环依赖统一汇总在 `status --debt` **P1**。
+- **智能精简初始化、根目录裸文件名与 P1 债单**：`code-ratchet init` 按实际检测到的语言生成精简 `.ratchet.json`，并在检测到顶层 `core`/`domain`/`engine` + 外层目录、Next.js `lib` + `app`/`components` 或工作区嵌套分层（`crates/*/src`、`packages/*/src`、`scripts/*`）时自动生成分层预设并冻结存量边；对扁平仓库保持零噪音。带源码后缀的根目录裸文件名（如 `content.js`、`content-*.js`）无需 `path:` 前缀即可直接匹配仓内根文件（同时兼容 `highlight.js` 等外部包，并对易混淆的根目录非代码裸名给出 `[boundaries:config-warn]` 提示）。清理后自动收紧基线，历史越界与环依赖统一汇总在 `status --debt` **P1**。
 - **行级逃生阀**：`// ratchet-ignore:boundaries` 或 `// ratchet-ignore:boundaries:<ruleId>`（受 `anti-gaming` 保护，需人工 `code-ratchet approve` 签批）。
 
 ---
