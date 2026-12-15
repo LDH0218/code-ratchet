@@ -16,7 +16,38 @@ export {
 
 const SEVERITY_RANK = { high: 0, medium: 1, info: 2 };
 
+function appendCycleSccFinding(graph, findings) {
+  const sccs = graph.sccs ?? [];
+  if (sccs.length === 0) return;
+  const largest = sccs[0];
+  const totalNodes = sccs.reduce((s, c) => s + c.size, 0);
+  const folderCount = Math.max(largest.folders?.length ?? 0, 1);
+  let severity = 'info';
+  if (largest.size >= 8 || (largest.size >= 6 && (largest.folders?.length ?? 0) >= 3)) {
+    severity = 'high';
+  } else if (largest.size >= 4 || sccs.length >= 3 || totalNodes >= 8) {
+    severity = 'medium';
+  }
+  const target = largest.hubs[0]?.node ?? largest.nodes[0];
+  const topHubs = largest.hubs.slice(0, 3).map(h => `${h.node}(in=${h.inDeg},out=${h.outDeg})`).join(', ');
+  findings.push({
+    id: 'cycle-scc',
+    severity,
+    category: 'dependency-graph',
+    target,
+    title:
+      `${sccs.length} strongly connected cycle cluster(s) ` +
+      `(${totalNodes} modules; largest: ${largest.size} nodes, ${largest.internalEdges} edges across ${folderCount} folder(s))`,
+    evidence: `top hubs: ${topHubs}`,
+    fix:
+      `Decouple top SCC hub(s) (starting at ${target}) ` +
+      'to shatter the cycle cluster before patching individual 2-node edges',
+    meta: { count: sccs.length, totalNodes, largestSize: largest.size, topSccs: sccs.slice(0, 5) },
+  });
+}
+
 function appendGraphFindings(graph, findings) {
+  appendCycleSccFinding(graph, findings);
   const ioLayers = Object.entries(graph.ioSpread.byLayer).filter(([l]) => l !== '<root>').sort((a, b) => b[1] - a[1]);
   const nonScriptIo = ioLayers.filter(([l]) => !['scripts', 'tools', 'ops', 'bin', 'cmd'].includes(l));
   if (nonScriptIo.length >= 2 && graph.ioSpread.totalFiles >= 10) {
@@ -102,6 +133,8 @@ export function analyzeArchitecture(root, options = {}) {
       codeModules: graph.scannedModules,
       ioSpreadFiles: graph.ioSpread.totalFiles,
       orphanFiles: graph.orphans.length,
+      cycleSccCount: graph.sccs?.length ?? 0,
+      largestSccSize: graph.sccs?.[0]?.size ?? 0,
     },
     findings,
     nonCodeDirs: topology.nonCodeDirs,
@@ -156,11 +189,12 @@ export function formatArchTriageLines(arch, options = {}) {
 export function formatArchitectureReport(arch, options = {}) {
   const s = arch.stats;
   const mb = n => `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  const sccNote = s.cycleSccCount > 0 ? ` · ${s.cycleSccCount} cycle SCC(s) (largest=${s.largestSccSize}n)` : '';
   const lines = [
     `[code-ratchet] Architecture & Topology Audit: ${arch.summary} (${arch.elapsedMs}ms)`,
     `  Workspace : ${s.totalFiles} files (${s.codeFiles} code, ${s.nonCodeFiles} non-code, ${s.rootLooseFiles} loose at root) · ${mb(s.totalBytes)} disk`,
     `  Git       : ${s.trackedFiles} tracked (${mb(s.trackedBytes)}) · git objects ${mb(s.gitPackBytes)}${s.historyBloatRatio > 0 ? ` (${s.historyBloatRatio}x checkout)` : ''}`,
-    `  Code Graph: ${s.codeModules} prod modules · ${s.ioSpreadFiles} fs/process IO files · ${s.orphanFiles} potential orphans`,
+    `  Code Graph: ${s.codeModules} prod modules · ${s.ioSpreadFiles} fs/process IO files · ${s.orphanFiles} potential orphans${sccNote}`,
   ];
 
   lines.push('');
@@ -181,6 +215,14 @@ export function formatArchitectureReport(arch, options = {}) {
       if (options.verbose) {
         for (const sample of c.samples) lines.push(`        ${sample}`);
       }
+    }
+  }
+  if ((arch.graph.sccs?.length ?? 0) > 0) {
+    lines.push('\n  ── Dependency Cycle Clusters (SCC) ──');
+    for (const c of arch.graph.sccs.slice(0, options.verbose ? 15 : 6)) {
+      const fList = c.folders?.length > 0 ? ` across ${c.folders.length} folder(s) [${c.folders.slice(0, 4).join(', ')}]` : '';
+      const hubs = (c.hubs ?? []).slice(0, 3).map(h => `${h.node}(in=${h.inDeg},out=${h.outDeg})`).join(', ');
+      lines.push(`    - ${c.size} nodes, ${c.internalEdges} edges${fList} | hubs: ${hubs}`);
     }
   }
   if (arch.graph.folderMetrics.length > 0) {

@@ -38,17 +38,33 @@ function scoreCrossLayerDataAxis(dataCoupling, axes, triggers) {
 function scoreTopologyTangleAxis(graph, axes, triggers) {
   const mutualCount = (graph?.mutualFolders ?? []).length;
   const mixedCount = (graph?.mixedRoleDirs ?? []).length;
+  let folderPts = 0;
   if (mutualCount >= 4) {
-    axes.push('topology-tangle');
+    folderPts = 3;
     triggers.push(`${mutualCount} bidirectional folder pairs (A <-> B) and ${mixedCount} mixed-role dir(s)`);
-    return 3;
-  }
-  if (mutualCount >= 2 || (mutualCount >= 1 && mixedCount >= 2)) {
-    axes.push('topology-tangle');
+  } else if (mutualCount >= 2 || (mutualCount >= 1 && mixedCount >= 2)) {
+    folderPts = 2;
     triggers.push(`${mutualCount} bidirectional folder pair(s) and ${mixedCount} mixed-role dir(s)`);
-    return 2;
   }
-  return 0;
+
+  const largestScc = graph?.sccs?.[0];
+  let sccPts = 0;
+  if (largestScc && largestScc.size >= 15) {
+    sccPts = 3;
+    const hub = largestScc.hubs?.[0]?.node ?? largestScc.nodes?.[0];
+    triggers.push(`mega strongly connected cycle (${largestScc.size} nodes, ${largestScc.internalEdges} edges; hub: ${hub})`);
+  } else if (largestScc && (largestScc.size >= 8 || (largestScc.size >= 6 && (largestScc.folders?.length ?? 0) >= 3))) {
+    sccPts = 2;
+    const hub = largestScc.hubs?.[0]?.node ?? largestScc.nodes?.[0];
+    const folderCount = largestScc.folders?.length ?? 0;
+    triggers.push(
+      `strongly connected cycle cluster (${largestScc.size} nodes, ${largestScc.internalEdges} edges across ${folderCount} folders; hub: ${hub})`
+    );
+  }
+
+  const pts = Math.max(folderPts, sccPts);
+  if (pts > 0) axes.push('topology-tangle');
+  return pts;
 }
 
 function scorePervasiveEntropyAxis(findings, graph, axes, triggers) {
@@ -127,6 +143,16 @@ function collectPathologies(arch) {
       severity: f.severity,
       target: f.target,
       summary: `${f.title} (${f.evidence})`,
+    });
+  }
+  for (const s of (arch.graph?.sccs ?? []).filter(c => c.size >= 4).slice(0, 3)) {
+    const hub = s.hubs?.[0]?.node ?? s.nodes?.[0];
+    const folders = Math.max(s.folders?.length ?? 0, 1);
+    list.push({
+      kind: 'graph:cycle-scc',
+      severity: s.size >= 8 ? 'high' : 'medium',
+      target: hub,
+      summary: `${s.size}-node strongly connected cycle (${s.internalEdges} edges across ${folders} folder(s); top hub ${hub})`,
     });
   }
   for (const pair of (arch.graph?.mutualFolders ?? []).slice(0, 4)) {

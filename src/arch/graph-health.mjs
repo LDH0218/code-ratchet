@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { IMPORT_EXTS } from './boundaries-graph.mjs';
+import { IMPORT_EXTS, nodeKeyForRel } from './boundaries-graph.mjs';
+import { summarizeTarjanSccs } from './scc.mjs';
 import { createProjectResolver, extractFileImports } from '../imports/index.mjs';
 import { scanFileLex } from '../lexer.mjs';
 import { relPath, walkSourceFiles } from '../repo-walk.mjs';
@@ -157,23 +158,54 @@ function isIoEdge(edge) {
   return edge.target.startsWith('node:fs/') || edge.target.startsWith('std::fs::') || edge.target.startsWith('std::process::');
 }
 
-function folderBucketForRel(rel) {
-  const parts = rel.split('/');
-  if (parts.length <= 1) return '.';
-  return parts.length === 2 ? parts[0] : `${parts[0]}/${parts[1]}`;
+const WORKSPACE_ROOT_DIRS = new Set(['crates', 'packages', 'apps', 'services', 'libs', 'plugins']);
+
+function createFolderBucketer(prodFiles) {
+  const subdirsByRoot = new Map();
+  const addSubdir = (rootKey, subdir) => {
+    let set = subdirsByRoot.get(rootKey);
+    if (!set) { set = new Set(); subdirsByRoot.set(rootKey, set); }
+    set.add(subdir);
+  };
+  for (const rel of prodFiles) {
+    const parts = rel.split('/');
+    if (WORKSPACE_ROOT_DIRS.has(parts[0]) && parts[2] === 'src' && parts.length >= 5) {
+      addSubdir(`${parts[0]}/${parts[1]}/src`, parts[3]);
+    } else if (parts[1] === 'src' && parts.length >= 4) {
+      addSubdir(`${parts[0]}/src`, parts[2]);
+    }
+  }
+  const expandedRoots = new Set();
+  for (const [rootKey, subdirs] of subdirsByRoot) {
+    if (subdirs.size >= 3) expandedRoots.add(rootKey);
+  }
+  return rel => {
+    const parts = rel.split('/');
+    if (expandedRoots.size > 0) {
+      if (WORKSPACE_ROOT_DIRS.has(parts[0]) && parts[2] === 'src' && parts.length >= 4) {
+        const rootKey = `${parts[0]}/${parts[1]}/src`;
+        if (expandedRoots.has(rootKey)) return parts.length >= 5 ? `${rootKey}/${parts[3]}` : rootKey;
+      } else if (parts[1] === 'src' && parts.length >= 3) {
+        const rootKey = `${parts[0]}/src`;
+        if (expandedRoots.has(rootKey)) return parts.length >= 4 ? `${rootKey}/${parts[2]}` : rootKey;
+      }
+    }
+    if (parts.length <= 1) return '.';
+    return parts.length === 2 ? parts[0] : `${parts[0]}/${parts[1]}`;
+  };
 }
 
 const ENTRY_FOLDER_SET = new Set(['bin', 'scripts', 'tools', 'cmd', 'ops', 'app', 'cli', 'pages', 'routes']);
 
-function computeFolderCoupling(prodFiles, internalOut, folderInstability) {
+function computeFolderCoupling(prodFiles, internalOut, folderInstability, folderBucket) {
   const edgeMap = new Map();
   const folderTotalOut = new Map();
   for (const src of prodFiles) {
-    const from = folderBucketForRel(src);
+    const from = folderBucket(src);
     const targets = internalOut.get(src);
     if (!targets || from === '.') continue;
     for (const dst of targets) {
-      const to = folderBucketForRel(dst);
+      const to = folderBucket(dst);
       if (to === '.' || to === from) continue;
       folderTotalOut.set(from, (folderTotalOut.get(from) ?? 0) + 1);
       const key = `${from}\0${to}`;
@@ -217,7 +249,8 @@ function computeFolderCoupling(prodFiles, internalOut, folderInstability) {
     const revCount = edgeMap.get(`${e.to}\0${e.from}`)?.count ?? 0;
     const toInstability = folderInstability.get(e.to) ?? 1;
     if (revCount === 0 && (toInstability <= 0.25 || (folderTotalOut.get(e.from) ?? 0) <= 2)) continue;
-    const sameParent = e.from.includes('/') && e.to.includes('/') && e.from.split('/')[0] === e.to.split('/')[0];
+    const sameParent = e.from.includes('/') && e.to.includes('/') &&
+      path.posix.dirname(e.from) === path.posix.dirname(e.to);
     const weakBackEdge = revCount >= 4;
     if (!sameParent && !weakBackEdge) continue;
     sparseCrossLinks.push({ from: e.from, to: e.to, count: e.count, reverseCount: revCount, samples: e.samples });
@@ -266,15 +299,15 @@ function computeMixedRoleDirs(prodFiles, fanInMap, internalOut) {
   );
 }
 
-function computeFolderInstability(prodFiles, internalOut) {
+function computeFolderInstability(prodFiles, internalOut, folderBucket) {
   const folderCa = new Map();
   const folderCe = new Map();
   for (const src of prodFiles) {
-    const srcFolder = folderBucketForRel(src);
+    const srcFolder = folderBucket(src);
     const targets = internalOut.get(src);
     if (!targets) continue;
     for (const dst of targets) {
-      const dstFolder = folderBucketForRel(dst);
+      const dstFolder = folderBucket(dst);
       if (dstFolder === srcFolder) continue;
       if (!folderCe.has(srcFolder)) folderCe.set(srcFolder, new Set());
       folderCe.get(srcFolder).add(dst);
@@ -301,15 +334,54 @@ function computeFolderInstability(prodFiles, internalOut) {
   };
 }
 
+function collectFileEdges(rel, edges, ctx) {
+  const uniqueTargets = new Set();
+  const internalTargets = new Set();
+  const cycleTargets = new Set();
+  for (const edge of edges) {
+    if (edge.kind === 'internal' && edge.target !== rel) {
+      ctx.importedAny.add(edge.target);
+      if (edge.importKind === 'mod') continue;
+      internalTargets.add(edge.target);
+      uniqueTargets.add(edge.target);
+      if (!ctx.isTest && !(ctx.ignoreTypeImports && edge.importKind === 'type')) {
+        cycleTargets.add(edge.target);
+      }
+    } else if (edge.kind === 'stdlib' || edge.kind === 'external') {
+      uniqueTargets.add(edge.target);
+      if (!ctx.isTest && isIoEdge(edge)) ctx.ioFileSet.add(rel);
+    }
+  }
+  return { internalTargets, uniqueTargets, cycleTargets };
+}
+
+function recordCycleOut(cycleOut, rel, targets) {
+  const nodeKey = nodeKeyForRel(rel);
+  let out = cycleOut.get(nodeKey);
+  if (!out) { out = new Set(); cycleOut.set(nodeKey, out); }
+  for (const tgt of targets) {
+    if (tgt && tgt !== nodeKey) out.add(tgt);
+  }
+}
+
+function computeCycleSccs(cycleOut, folderBucket) {
+  const cycleAdj = new Map();
+  for (const [u, targets] of cycleOut) {
+    cycleAdj.set(u, [...targets].filter(v => v !== u && cycleOut.has(v)).sort());
+  }
+  return summarizeTarjanSccs(cycleAdj, { folderForNode: n => folderBucket(n), maxHubs: 5 });
+}
+
 /**
  * Compute 5-language dependency graph health metrics (hubs, god-modules, folder instability,
- * cross-layer IO spread, and orphan production modules) for active CLI audit.
+ * cross-layer IO spread, Tarjan SCCs, and orphan production modules) for active CLI audit.
  */
 export function analyzeGraphHealth(root, options = {}) {
   const config = options.config ?? null;
   const ignore = config?.ignore ?? [];
   const lexCache = options.lexCache ?? null;
   const aliases = config?.boundaries?.aliases ?? {};
+  const ignoreTypeImports = config?.boundaries?.noCycles?.ignoreTypeImports ?? true;
   const scanRoots = Array.isArray(config?.roots) && config.roots.length > 0 ? [...new Set(['.', ...config.roots])] : ['.'];
   const allFiles = walkSourceFiles(root, scanRoots, IMPORT_EXTS, ignore);
   const allRelSet = new Set(allFiles.map(f => relPath(root, f)));
@@ -317,6 +389,7 @@ export function analyzeGraphHealth(root, options = {}) {
 
   const prodFiles = [];
   const internalOut = new Map();
+  const cycleOut = new Map();
   const fanInMap = new Map();
   const fanOutMap = new Map();
   const ioByLayer = {};
@@ -338,23 +411,15 @@ export function analyzeGraphHealth(root, options = {}) {
       collectBuildEntryTargets(rel, lex.codeWithStringsLines, allRelSet, importedAny);
     }
 
-    const uniqueTargets = new Set();
-    const internalTargets = new Set();
-    for (const edge of edges) {
-      if (edge.kind === 'internal' && edge.target !== rel) {
-        importedAny.add(edge.target);
-        internalTargets.add(edge.target);
-        uniqueTargets.add(edge.target);
-      } else if (edge.kind === 'stdlib' || edge.kind === 'external') {
-        uniqueTargets.add(edge.target);
-        if (!isTest && isIoEdge(edge)) ioFileSet.add(rel);
-      }
-    }
+    const { internalTargets, uniqueTargets, cycleTargets } = collectFileEdges(
+      rel, edges, { isTest, ignoreTypeImports, importedAny, ioFileSet }
+    );
     if (isTest) continue;
     prodFiles.push(rel);
     internalOut.set(rel, internalTargets);
     fanOutMap.set(rel, uniqueTargets.size);
     for (const tgt of internalTargets) fanInMap.set(tgt, (fanInMap.get(tgt) ?? 0) + 1);
+    recordCycleOut(cycleOut, rel, cycleTargets);
   }
 
   for (const rel of ioFileSet) {
@@ -376,9 +441,13 @@ export function analyzeGraphHealth(root, options = {}) {
     .sort((a, b) => b.fanOut - a.fanOut || a.file.localeCompare(b.file))
     .slice(0, 6);
   const godModules = topFanOut.filter(item => item.fanOut >= GOD_MODULE_FANOUT_THRESHOLD);
-  const { folderMetrics, instabilityByFolder } = computeFolderInstability(prodFiles, internalOut);
-  const { folderEdges, mutualFolders, sparseCrossLinks } = computeFolderCoupling(prodFiles, internalOut, instabilityByFolder);
+  const folderBucket = createFolderBucketer(prodFiles);
+  const { folderMetrics, instabilityByFolder } = computeFolderInstability(prodFiles, internalOut, folderBucket);
+  const { folderEdges, mutualFolders, sparseCrossLinks } = computeFolderCoupling(
+    prodFiles, internalOut, instabilityByFolder, folderBucket
+  );
   const mixedRoleDirs = computeMixedRoleDirs(prodFiles, fanInMap, internalOut);
+  const sccs = computeCycleSccs(cycleOut, folderBucket);
 
   return {
     scannedModules: prodFiles.length,
@@ -390,6 +459,7 @@ export function analyzeGraphHealth(root, options = {}) {
     mutualFolders,
     sparseCrossLinks,
     mixedRoleDirs,
+    sccs,
     ioSpread: { totalFiles: ioFileSet.size, byLayer: ioByLayer },
     orphans,
   };

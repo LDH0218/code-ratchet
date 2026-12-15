@@ -64,6 +64,15 @@ function collectFocalFiles(arch, maxFocal = DEFAULT_MAX_FOCAL_FILES) {
   const map = new Map();
   const g = arch.graph ?? {};
 
+  for (const scc of (g.sccs ?? []).slice(0, 2)) {
+    if (scc.size < 2) continue;
+    const limit = scc.size >= 8 ? 2 : 1;
+    const weight = scc.size >= 8 ? 6 : (scc.size >= 4 ? 4 : 2);
+    for (const h of (scc.hubs ?? []).slice(0, limit)) {
+      const reason = `cycle-scc-hub(${scc.size}n,${scc.internalEdges}e,in=${h.inDeg},out=${h.outDeg})`;
+      addFocalReason(map, h.node, reason, weight);
+    }
+  }
   for (const c of (arch.dataCoupling ?? []).slice(0, 3)) {
     for (const file of (c.files ?? []).slice(0, 2)) {
       addFocalReason(map, file, `data-coupling(${c.dir}/)`, 5);
@@ -119,6 +128,7 @@ export function buildArchitectureBrief(arch, options = {}) {
       title: f.title,
       evidence: f.evidence,
     })),
+    sccs: (g.sccs ?? []).slice(0, 6),
     folderMetrics: (g.folderMetrics ?? []).slice(0, 8),
     mutualFolders: (g.mutualFolders ?? []).slice(0, 6),
     sparseCrossLinks: (g.sparseCrossLinks ?? []).slice(0, 6),
@@ -167,6 +177,16 @@ export function formatArchitectureBrief(arch, options = {}) {
     lines,
     'Structural Findings',
     brief.structuralFindings.map(f => `- [${f.severity.toUpperCase()}] [arch:${f.id}] ${f.title} | ${f.evidence}`)
+  );
+
+  appendSection(
+    lines,
+    'Dependency Cycle Clusters (SCC)',
+    brief.sccs.map(c => {
+      const fList = c.folders?.length > 0 ? ` across ${c.folders.length} folder(s) [${c.folders.slice(0, 4).join(', ')}]` : '';
+      const hubs = (c.hubs ?? []).slice(0, 3).map(h => `${h.node}(in=${h.inDeg},out=${h.outDeg})`).join(', ');
+      return `- ${c.size} nodes, ${c.internalEdges} edges${fList} | hubs: ${hubs}`;
+    })
   );
 
   appendSection(

@@ -616,3 +616,194 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast 
     assert.equal(fs.existsSync(codexPlaybook), false, 'Codex uninstall must remove skills/ratchet/ completely');
   });
 });
+
+test('Arch Contract 8: Tarjan SCC X-Ray, adaptive workspace bucketing, Rust mod isolation & recast topology-tangle escalation', () => {
+  // 8A. Multi-module Cargo workspace crate with 9-node SCC around state.rs
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+      'crates/core/Cargo.toml': '[package]\nname = "demo-core"\nversion = "0.1.0"\n',
+      'crates/core/src/lib.rs': 'pub mod state;\npub mod a;\npub mod b;\npub mod c;\npub mod d;\n',
+      'crates/core/src/state.rs': [
+        'use crate::a::a1::A1;',
+        'use crate::b::b1::B1;',
+        'use crate::c::c1::C1;',
+        'use crate::d::d1::D1;',
+        'pub struct State(pub A1, pub B1, pub C1, pub D1);',
+      ].join('\n'),
+      'crates/core/src/a/mod.rs': 'pub mod a1;\npub mod a2;\n',
+      'crates/core/src/a/a1.rs': 'use crate::a::a2::A2;\nuse crate::state::State;\npub struct A1(pub A2, pub State);\n',
+      'crates/core/src/a/a2.rs': 'use crate::b::b1::B1;\nuse crate::state::State;\npub struct A2(pub B1, pub State);\n',
+      'crates/core/src/b/mod.rs': 'pub mod b1;\npub mod b2;\n',
+      'crates/core/src/b/b1.rs': 'use crate::b::b2::B2;\nuse crate::state::State;\npub struct B1(pub B2, pub State);\n',
+      'crates/core/src/b/b2.rs': 'use crate::c::c1::C1;\nuse crate::state::State;\npub struct B2(pub C1, pub State);\n',
+      'crates/core/src/c/mod.rs': 'pub mod c1;\npub mod c2;\n',
+      'crates/core/src/c/c1.rs': 'use crate::c::c2::C2;\nuse crate::state::State;\npub struct C1(pub C2, pub State);\n',
+      'crates/core/src/c/c2.rs': 'use crate::d::d1::D1;\nuse crate::state::State;\npub struct C2(pub D1, pub State);\n',
+      'crates/core/src/d/mod.rs': 'pub mod d1;\npub mod d2;\n',
+      'crates/core/src/d/d1.rs': 'use crate::d::d2::D2;\nuse crate::state::State;\npub struct D1(pub D2, pub State);\n',
+      'crates/core/src/d/d2.rs': 'use crate::a::a1::A1;\nuse crate::state::State;\npub struct D2(pub A1, pub State);\n',
+    });
+
+    const arch = analyzeArchitecture(repo);
+    // High-severity cycle-scc elevates verdict to ARCHITECTURE-FIRST
+    assert.equal(arch.verdict, 'ARCHITECTURE-FIRST', `expected ARCHITECTURE-FIRST, got ${arch.verdict}`);
+    const sccFinding = arch.findings.find(f => f.id === 'cycle-scc');
+    assert.ok(sccFinding, `expected cycle-scc finding in ${JSON.stringify(arch.findings)}`);
+    assert.equal(sccFinding.severity, 'high');
+    assert.equal(sccFinding.target, 'crates/core/src/state.rs');
+    assert.equal(arch.stats.cycleSccCount, 1);
+    assert.equal(arch.stats.largestSccSize, 9);
+
+    // SCC details & adaptive workspace submodule bucketing (drills down to crates/core/src/<mod>)
+    assert.equal(arch.graph.sccs.length, 1);
+    assert.equal(arch.graph.sccs[0].size, 9);
+    assert.equal(arch.graph.sccs[0].hubs[0].node, 'crates/core/src/state.rs');
+    assert.ok(arch.graph.sccs[0].folders.includes('crates/core/src/a'));
+    assert.ok(arch.graph.sccs[0].folders.includes('crates/core/src/d'));
+    assert.ok(
+      arch.graph.folderMetrics.some(fm => fm.folder === 'crates/core/src/a'),
+      `expected adaptive drill-down crates/core/src/a in folderMetrics: ${JSON.stringify(arch.graph.folderMetrics)}`
+    );
+    assert.ok(
+      arch.graph.mutualFolders.some(m => m.a === 'crates/core/src' && m.b === 'crates/core/src/a'),
+      `expected mutualFolders crates/core/src <-> crates/core/src/a: ${JSON.stringify(arch.graph.mutualFolders)}`
+    );
+
+    // Brief & report surface SCCs and put state.rs in focalFiles
+    const brief = buildArchitectureBrief(arch);
+    assert.equal(brief.sccs.length, 1);
+    assert.equal(brief.sccs[0].size, 9);
+    const stateFocal = brief.focalFiles.find(f => f.file === 'crates/core/src/state.rs');
+    assert.ok(stateFocal, `expected state.rs in focalFiles: ${JSON.stringify(brief.focalFiles)}`);
+    assert.ok(
+      stateFocal.reasons.some(r => r.startsWith('cycle-scc-hub(9n,')),
+      `expected cycle-scc-hub reason on state.rs: ${JSON.stringify(stateFocal.reasons)}`
+    );
+    const briefText = formatArchitectureBrief(arch).join('\n');
+    assert.match(briefText, /## Dependency Cycle Clusters \(SCC\)/);
+    assert.match(briefText, /crates\/core\/src\/state\.rs\(in=\d+,out=\d+\)/);
+
+    const reportText = formatArchitectureReport(arch).join('\n');
+    assert.match(reportText, /1 cycle SCC\(s\)/);
+    assert.match(reportText, /Dependency Cycle Clusters \(SCC\)/);
+
+    // Recast signal & dossier escalate on topology-tangle and collect graph:cycle-scc
+    assert.ok(arch.recastSignal.axes.includes('topology-tangle'));
+    assert.equal(
+      arch.recastSignal.axes.filter(a => a === 'topology-tangle').length,
+      1,
+      'topology-tangle axis must be pushed at most once'
+    );
+    assert.ok(arch.recastSignal.triggers.some(t => t.includes('strongly connected cycle cluster')));
+    const dossier = buildRecastDossier(arch, { includePlaybook: false });
+    assert.ok(
+      dossier.pathologies.some(p => p.kind === 'graph:cycle-scc' && p.severity === 'high' && p.target === 'crates/core/src/state.rs'),
+      `expected graph:cycle-scc pathology: ${JSON.stringify(dossier.pathologies)}`
+    );
+  });
+
+  // 8B. Recast topology-tangle scoring for >= 15-node mega SCC (3 pts) and 6-node multi-folder SCC (2 pts)
+  const megaSig = assessRecastReadiness({
+    findings: [],
+    dataCoupling: [],
+    graph: {
+      sccs: [{
+        size: 15,
+        internalEdges: 32,
+        folders: ['crates/core/src/a', 'crates/core/src/b'],
+        hubs: [{ node: 'crates/core/src/state.rs', inDeg: 10, outDeg: 8 }],
+        nodes: ['crates/core/src/state.rs'],
+      }],
+    },
+  });
+  assert.equal(megaSig.score, 3);
+  assert.deepEqual(megaSig.axes, ['topology-tangle']);
+  assert.match(megaSig.triggers[0], /mega strongly connected cycle \(15 nodes, 32 edges; hub: crates\/core\/src\/state\.rs\)/);
+
+  const midMultiFolderSig = assessRecastReadiness({
+    findings: [],
+    dataCoupling: [],
+    graph: {
+      sccs: [{
+        size: 6,
+        internalEdges: 9,
+        folders: ['crates/core/src/a', 'crates/core/src/b', 'crates/core/src/c'],
+        hubs: [{ node: 'crates/core/src/state.rs', inDeg: 4, outDeg: 3 }],
+        nodes: ['crates/core/src/state.rs'],
+      }],
+    },
+  });
+  assert.equal(midMultiFolderSig.score, 2);
+  assert.deepEqual(midMultiFolderSig.axes, ['topology-tangle']);
+
+  // 8C. Rust `mod child;` must NOT inflate fan-out or create false SCCs/mutualFolders, while preventing orphan FP
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+      'crates/clean/Cargo.toml': '[package]\nname = "clean-core"\nversion = "0.1.0"\n',
+      'crates/clean/src/lib.rs': 'pub mod parent;\npub mod alpha;\npub mod beta;\npub mod gamma;\n',
+      'crates/clean/src/parent/mod.rs': 'pub mod child;\npub struct ParentType;\n',
+      'crates/clean/src/parent/child.rs': 'use super::ParentType;\npub struct Child(pub ParentType);\n',
+      'crates/clean/src/alpha/mod.rs': 'pub mod a1;\n',
+      'crates/clean/src/alpha/a1.rs': 'use crate::parent::ParentType;\npub struct A1(pub ParentType);\n',
+      'crates/clean/src/beta/mod.rs': 'pub mod b1;\n',
+      'crates/clean/src/beta/b1.rs': 'use crate::parent::ParentType;\npub struct B1(pub ParentType);\n',
+      'crates/clean/src/gamma/mod.rs': 'pub mod g1;\n',
+      'crates/clean/src/gamma/g1.rs': 'use crate::parent::ParentType;\npub struct G1(pub ParentType);\n',
+      'crates/clean/src/truly_dead.rs': 'pub const DEAD: u32 = 1;\n',
+    });
+
+    const arch = analyzeArchitecture(repo);
+    assert.deepEqual(arch.graph.sccs, [], `mod declarations must not create false SCCs: ${JSON.stringify(arch.graph.sccs)}`);
+    assert.deepEqual(
+      arch.graph.mutualFolders,
+      [],
+      `mod declarations must not create false mutualFolders: ${JSON.stringify(arch.graph.mutualFolders)}`
+    );
+    const libFanOut = arch.graph.topFanOut.find(item => item.file === 'crates/clean/src/lib.rs')?.fanOut ?? 0;
+    assert.equal(libFanOut, 0, `mod declarations must not inflate lib.rs fan-out, got ${libFanOut}`);
+    assert.ok(
+      !arch.graph.orphans.includes('crates/clean/src/parent/child.rs'),
+      `child.rs declared via mod must NOT be flagged as orphan: ${JSON.stringify(arch.graph.orphans)}`
+    );
+    assert.ok(
+      arch.graph.orphans.includes('crates/clean/src/truly_dead.rs'),
+      `unreferenced truly_dead.rs must still be flagged as orphan: ${JSON.stringify(arch.graph.orphans)}`
+    );
+  });
+
+  // 8D. Adaptive Case B (src-tauri/src/<mod>) & TS ignoreTypeImports default on SCC
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'src-tauri/Cargo.toml': '[package]\nname = "desktop"\nversion = "0.1.0"\n',
+      'src-tauri/src/lib.rs': 'pub mod cmd;\npub mod db;\npub mod sync;\n',
+      'src-tauri/src/cmd/run.rs': 'use crate::db::store::Store;\npub fn run(_: Store) {}\n',
+      'src-tauri/src/db/store.rs': 'use crate::sync::worker::Worker;\npub struct Store(pub Worker);\n',
+      'src-tauri/src/sync/worker.rs': 'use crate::cmd::run::run;\npub struct Worker;\npub fn go() { let _ = run; }\n',
+      'src-tauri/src/cmd/mod.rs': 'pub mod run;\n',
+      'src-tauri/src/db/mod.rs': 'pub mod store;\n',
+      'src-tauri/src/sync/mod.rs': 'pub mod worker;\n',
+    });
+    const arch = analyzeArchitecture(repo);
+    assert.equal(arch.graph.sccs.length, 1);
+    assert.deepEqual(arch.graph.sccs[0].folders, ['src-tauri/src/cmd', 'src-tauri/src/db', 'src-tauri/src/sync']);
+    assert.equal(arch.findings.find(f => f.id === 'cycle-scc')?.severity, 'info');
+  });
+
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'ts-type-cycle', type: 'module' }),
+      'src/a.ts': 'import type { B } from "./b.ts";\nexport interface A { b?: B }\n',
+      'src/b.ts': 'import type { A } from "./a.ts";\nexport interface B { a?: A }\n',
+    });
+    assert.deepEqual(analyzeArchitecture(repo).graph.sccs, [], 'default ignoreTypeImports=true must skip type-only TS cycles');
+    writeConfig(repo, makeBaseConfig({
+      roots: ['src'],
+      boundaries: { mode: 'error', noCycles: { enabled: true, ignoreTypeImports: false }, rules: [] },
+    }));
+    const strictArch = analyzeArchitecture(repo);
+    assert.equal(strictArch.graph.sccs.length, 1);
+    assert.equal(strictArch.graph.sccs[0].size, 2);
+  });
+});
