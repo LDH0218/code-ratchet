@@ -1,7 +1,7 @@
 ---
 name: ratchet
-description: Run .ratchet.json quality checks, read-only architecture topology triage (audit), Hard Cutover garbage collection, and ROI-tiered (P0-P3) debt clearing via /ratchet.
-argument-hint: "[check [--debt] | status [--debt] | audit [--brief] | review | approve]"
+description: Run .ratchet.json quality checks, read-only architecture topology triage (audit), AI architectural review (review), optional Kernel Recast rebuild escalation (recast), Hard Cutover garbage collection, and ROI-tiered (P0-P3) debt clearing via /ratchet.
+argument-hint: "[check [--debt] | status [--debt] | audit [--brief] | review | recast | approve]"
 license: MIT
 ---
 
@@ -25,17 +25,23 @@ Locate the zero-dependency runner in order:
 2. **Architecture Triage Gate BEFORE P0–P3 code cleanup**:
    - Run `status --debt --repo-only` (or `audit .` for standalone read-only topology inspection; use `--out <file>` on large repos).
    - Check the top **`[arch-triage]`** verdict first:
-     - **`ARCHITECTURE-FIRST`** (e.g., mixed tracked/untracked or multi-lifecycle `data/` trees, cross-layer bare `data/` path coupling, heavy workspace bloat): **STOP before bulk P0–P3 cleanup**. Present the structural findings first and confirm whether to fix the data/directory boundaries first (then lock with `boundaries.rules[].denyPaths` and CLI-only `layout`) or explicitly defer architecture and clean code debt only.
+     - **`ARCHITECTURE-FIRST`** (e.g., mixed tracked/untracked or multi-lifecycle `data/` trees, cross-layer bare `data/` path coupling, heavy workspace bloat): **STOP before bulk P0–P3 cleanup**. Present the structural findings first—if `[recast-candidate]` also fires, offer the user the Patch-vs-Recast choice below; otherwise confirm whether to fix data/directory boundaries first (then lock with `boundaries.rules[].denyPaths` and CLI-only `layout`) or clean code debt only.
      - **`BALANCED` / `CLEAN-SKELETON`**: Summarize any medium structural notes (`flat-dir`, `git-bloat`, `io-spread`, `orphan-files`), then present the **P0–P3 ROI debt board** + any dual-track `*_v1`/`legacy_*` residue and confirm scope:
        - **P0 (Highest ROI · zero risk)**: dead/local-only exports, 1-line forwarding shims, placeholders, skipped tests, duplicate code.
        - **P1 (High ROI · local cleanup)**: `boundaries` (edges, `denyPaths`, cycles), CLI-only `layout`, `hardcoding`, `doc-sync:path` / `doc-sync:script` / `doc-sync:handoff`, `fragmentation`, `sync-io`, `no-undef`, pattern debt (`svg-inline-bloat`, `long-line`, etc.).
        - **P2 (Medium ROI · `HOT` churn first)**: high-complexity & oversized functions (skip `COLD` stable files).
        - **P3 (Review · `HOT` only or approve)**: oversized files, stylesheets, `test-only-export` review subqueue.
-3. **On-Demand AI Architectural Review (`/ratchet review` or when `ARCHITECTURE-FIRST` needs deeper design review)**:
-   - Run `audit . --brief` (compact `< 4KB` Architecture X-Ray packet: bidirectional folder coupling `A <-> B`, sparse cross-drawer leaks, mixed-role directories, runtime `data/` coupling, and Top 6–8 Must-Read Focal Files).
-   - Read **only** the listed Must-Read Focal Files (never scan the whole repo blindly) and evaluate against the packet's 4 anti-fluff lenses (wrong-drawer utilities, mixed-layer concepts, data truth-source ownership, mechanical lock candidates).
-   - Present **3–5 evidence-backed architectural findings** (each citing exact files/edges + a concrete Hard Cutover move or `.ratchet.json` `boundaries` / `denyPaths` / `layout` lock—zero generic "improve maintainability" fluff) and ask the user which ones to execute and lock.
-4. **Execute Hard Cutover in verified batches & seal recurring drift**:
+3. **On-Demand AI Architectural Review (`/ratchet review`) & Patch-vs-Recast Choice Gate**:
+   - Run `audit . --brief` (compact `< 4KB` Architecture X-Ray packet: bidirectional folder coupling `A <-> B`, sparse cross-drawer leaks, mixed-role directories, runtime `data/` coupling, recast escalation signal, and Top 6–8 Must-Read Focal Files).
+   - Read **only** the listed Must-Read Focal Files (never scan the whole repo blindly) and evaluate against the packet's 5 anti-fluff lenses (wrong-drawer utilities, mixed-layer concepts, data truth-source ownership, mechanical lock candidates, and patch-vs-recast ROI).
+   - **Patch-vs-Recast Escalation Gate**: Whenever `[recast-candidate]` fires **OR** your focal-file review concludes the architecture is structurally too rotten for economical incremental patching (e.g., deep code/business-data entanglement, pervasive cross-layer coupling, tangled domain monolith), **STOP before bulk patching**. Show concrete file/edge evidence and explicitly offer the user a choice:
+     - **Option A — Incremental Ratchet**: keep the current codebase, execute concrete Hard Cutover moves + lock `.ratchet.json` (`boundaries` / `denyPaths` / `layout`), and clear P0–P3 debt in batches.
+     - **Option B — Kernel Recast (`/ratchet recast`)**: run `code-ratchet recast .` to generate the measured Recast Dossier and load the bundled 5-stage Kernel Recast playbook (`recast-playbook.md`), then enter Stage 1 (Pathology Triage & 5-Nail Lock-In).
+   - Otherwise, present **3–5 evidence-backed architectural findings** (each citing exact files/edges + a concrete Hard Cutover move or `.ratchet.json` lock—zero generic "improve maintainability" fluff) and ask the user which ones to execute and lock.
+4. **Kernel Recast Rebuild (`/ratchet recast`, explicit user choice only)**:
+   - Run `code-ratchet recast .` (100% read-only) to emit the measured Recast Dossier (pathologies, external data-domain candidates, stable hard-asset candidates, focal files) alongside the bundled single-source `recast-playbook.md`.
+   - Follow Stage 1 -> Stage 5 strictly; **never write business code before the user confirms Recast and signs off Stage 1's 5 top-level nails**.
+5. **Execute Hard Cutover in verified batches & seal recurring drift**:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
    - Seal recurring drift (`>= 2` occurrences) in order: Single Source of Truth / types → `.ratchet.json` `boundaries` (`deny`, `allow`, `denyTransitive`, `denyPaths`, `encapsulate`, `noCycles`), CLI-only `layout`, or `patterns[]` → contract tests.
@@ -53,6 +59,7 @@ Locate the zero-dependency runner in order:
 ## CLI Commands
 
 - `audit [dir] [--brief] [--verbose] [--json] [--out <file>]` — Read-only architecture & topology triage (`--brief` emits compact AI review X-Ray packet; CLI-only, zero Stop Hook overhead).
+- `recast [dir] [--json] [--out <file>]` — Read-only Kernel Recast Dossier + bundled 5-stage microkernel rebuild playbook (CLI-only, requires explicit user sign-off before Stage 1).
 - `check [dir] [--changed] [--readonly] [--debt] [--json]` — Daily gate, CLI-only `layout` enforcement, baseline auto-tightening.
 - `status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json]` — Health dashboard, `[arch-triage]` + P0–P3 debt, fleet audit (`--all`).
 - `commit-plan [dir] [--json]` — Cluster uncommitted changes into atomic module commit batches.
