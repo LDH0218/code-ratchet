@@ -6,7 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
-import { classifyFileModule, detectCommitModules, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
+import { classifyFileModule, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
+import { detectCommitModules } from '../src/profiles.mjs';
 import { initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,

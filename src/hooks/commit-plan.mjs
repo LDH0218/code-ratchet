@@ -3,37 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRelativeImportRel } from './hook-proto.mjs';
 import { stripCommentsByLine } from '../lexer.mjs';
+import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES } from '../profiles.mjs';
 import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
-
-export const DEFAULT_COMMIT_MAX_FILES = 15;
-export const DEFAULT_COMMIT_MAX_LINES = 600;
-
-const LAYER_RULES = [
-  ['platform', 'src/platform', 'infra'],
-  ['core', 'src/core', 'shared'],
-  ['shared', 'src/shared', 'shared'],
-  ['shared', 'src/projects/shared', 'shared'],
-  ['admin', 'src/admin', 'infra'],
-  ['admin-web', 'admin-web', 'ui'],
-  ['web', 'web', 'ui'],
-  ['frontend', 'frontend', 'ui'],
-  ['ui', 'app', 'ui'],
-  ['ui', 'components', 'ui'],
-  ['ui', 'styles', 'ui'],
-  ['lib', 'lib', 'business'],
-  ['tauri', 'src-tauri', 'infra'],
-  ['ops', 'ops', 'infra'],
-  ['scripts', 'scripts', 'infra'],
-];
-
-const SUBPROJECT_PARENTS = [
-  ['src/projects', 'business'],
-  ['packages', 'business'],
-  ['apps', 'business'],
-  ['crates', 'business'],
-  ['services', 'business'],
-  ['extensions', 'extension'],
-];
 
 const CHORE_FILE_RE = new RegExp(
   '^(?:\\.github/|package(?:-lock)?\\.json$|Cargo\\.(?:toml|lock)$|tsconfig.*\\.json$|' +
@@ -81,86 +52,8 @@ function isDefaultTooLargeExemptPath(norm) {
 
 const NON_CODE_TEST_BIND_RISKS = new Set(['test', 'docs', 'chore', 'data']);
 
-function isExistingDir(root, rel) {
-  try {
-    return fs.statSync(path.join(root, rel)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 export function toPosix(p) {
   return p.split(path.sep).join('/');
-}
-
-function listChildDirs(root, relParent) {
-  const full = path.join(root, relParent);
-  if (!fs.existsSync(full)) return [];
-  try {
-    return fs.readdirSync(full, { withFileTypes: true })
-      .filter(d => d.isDirectory() && !d.name.startsWith('.'))
-      .map(d => d.name)
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
-function addModulePattern(modules, name, pattern, risk) {
-  const cleanName = name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-  if (!cleanName) return;
-  if (!modules[cleanName]) modules[cleanName] = { paths: [], risk };
-  if (!modules[cleanName].paths.includes(pattern)) {
-    modules[cleanName].paths.push(pattern);
-  }
-}
-
-export function detectCommitModules(root) {
-  const modules = {};
-  let hasMultiDomain = false;
-
-  for (const [parent, risk] of SUBPROJECT_PARENTS) {
-    const children = listChildDirs(root, parent);
-    if (children.length > 0) hasMultiDomain = true;
-    for (const child of children) {
-      if (child === 'shared') {
-        addModulePattern(modules, 'shared', `${parent}/shared/**`, 'shared');
-      } else {
-        addModulePattern(modules, child, `${parent}/${child}/**`, risk);
-      }
-    }
-  }
-
-  for (const [name, relDir, risk] of LAYER_RULES) {
-    if (!fs.existsSync(path.join(root, relDir))) continue;
-    if (name !== 'scripts') hasMultiDomain = true;
-    addModulePattern(modules, name, `${relDir}/**`, risk);
-  }
-
-  if (!hasMultiDomain) {
-    if (fs.existsSync(path.join(root, 'src'))) addModulePattern(modules, 'core', 'src/**', 'business');
-    if (fs.existsSync(path.join(root, 'bin'))) addModulePattern(modules, 'core', 'bin/**', 'business');
-    if (fs.existsSync(path.join(root, 'scripts')) && !modules.scripts) {
-      addModulePattern(modules, 'core', 'scripts/**', 'business');
-    }
-    if (fs.existsSync(path.join(root, 'commands')) || fs.existsSync(path.join(root, 'skills'))) {
-      addModulePattern(modules, 'core', 'commands/**', 'business');
-      addModulePattern(modules, 'core', 'skills/**', 'business');
-    }
-  } else if (fs.existsSync(path.join(root, 'src'))) {
-    const topEntries = fs.readdirSync(path.join(root, 'src'), { withFileTypes: true })
-      .filter(d => d.isFile())
-      .map(d => `src/${d.name}`);
-    for (const pat of topEntries) addModulePattern(modules, 'app', pat, 'infra');
-  }
-
-  if (isExistingDir(root, 'data') && !modules.data) addModulePattern(modules, 'data', 'data/**', 'data');
-  if (isExistingDir(root, 'content') && !modules.content) addModulePattern(modules, 'content', 'content/**', 'data');
-  if (fs.existsSync(path.join(root, 'docs')) || fs.existsSync(path.join(root, 'README.md'))) {
-    addModulePattern(modules, 'docs', 'docs/**', 'docs');
-    addModulePattern(modules, 'docs', '*.md', 'docs');
-  }
-  return modules;
 }
 
 export function resolveCommitConfig(rawCommit) {

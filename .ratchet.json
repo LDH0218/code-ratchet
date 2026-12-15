@@ -472,6 +472,14 @@
         "message": "Static check guards must stay decoupled from telemetry, hooks, and architecture analyzers"
       },
       {
+        "id": "core-no-hooks",
+        "from": "src/*.mjs",
+        "deny": [
+          "src/hooks/**"
+        ],
+        "message": "Core engine modules at src/ root must not depend upward on src/hooks/**"
+      },
+      {
         "id": "src-no-bin",
         "from": "src/**",
         "deny": [

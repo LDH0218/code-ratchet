@@ -564,14 +564,17 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast 
     assert.ok(formatRecastReport(dossier).some(l => l.includes('Kernel Recast Dossier')));
   });
 
-  // 7B. Clean & single-axis repos must NOT cry wolf with recast recommendations
+  // 7B. Clean, single-axis & flat-test-dir repos must NOT cry wolf with recast recommendations
   withTempDir(repo => {
-    writeFiles(repo, {
+    const files = {
       'package.json': JSON.stringify({ name: 'single-axis', main: 'src/index.mjs' }),
       'src/index.mjs': 'export const ok = true;\n',
-    });
-    for (let i = 0; i < 6; i++) writeFiles(repo, { [`tmp/out-${i}.json`]: '{}' });
+    };
+    for (let i = 0; i < 6; i++) files[`tmp/out-${i}.json`] = '{}';
+    for (let i = 0; i < 50; i++) files[`test/case-${i}.test.mjs`] = 'export const t = 1;\n';
+    writeFiles(repo, files);
     const arch = analyzeArchitecture(repo);
+    assert.equal(arch.findings.some(f => f.id === 'flat-dir'), false, 'flat test/ dir must not false-trigger flat-dir');
     assert.equal(arch.recastSignal.level, 'none');
     assert.equal(arch.recastSignal.recommended, false);
     assert.equal(assessRecastReadiness({ findings: [], dataCoupling: [], graph: {} }).level, 'none');

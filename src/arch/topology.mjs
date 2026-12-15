@@ -118,7 +118,9 @@ function recordWalkedFile(absFile, relDir, name, state) {
   if (isCode) {
     state.totalCodeFiles++;
     if (!isIgnoredRelPath(rel, state.ignorePaths)) state.codeFiles.push(rel);
-    state.dirCodeCounts.set(relDir, (state.dirCodeCounts.get(relDir) ?? 0) + 1);
+    if (!isTestFilePath(rel)) {
+      state.dirCodeCounts.set(relDir, (state.dirCodeCounts.get(relDir) ?? 0) + 1);
+    }
   }
   if (relDir === '.') {
     state.rootLooseFiles++;

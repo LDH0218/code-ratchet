@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { suggestBoundariesForProject } from './arch/boundaries.mjs';
-import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES, detectCommitModules } from './hooks/commit-plan.mjs';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './guards/fragmentation.mjs';
@@ -21,6 +20,35 @@ import {
 } from './rules.mjs';
 
 export { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN };
+
+export const DEFAULT_COMMIT_MAX_FILES = 15;
+export const DEFAULT_COMMIT_MAX_LINES = 600;
+
+const COMMIT_LAYER_RULES = [
+  ['platform', 'src/platform', 'infra'],
+  ['core', 'src/core', 'shared'],
+  ['shared', 'src/shared', 'shared'],
+  ['shared', 'src/projects/shared', 'shared'],
+  ['admin', 'src/admin', 'infra'],
+  ['admin-web', 'admin-web', 'ui'],
+  ['web', 'web', 'ui'],
+  ['frontend', 'frontend', 'ui'],
+  ['ui', 'app', 'ui'],
+  ['ui', 'components', 'ui'],
+  ['ui', 'styles', 'ui'],
+  ['lib', 'lib', 'business'],
+  ['tauri', 'src-tauri', 'infra'],
+  ['ops', 'ops', 'infra'],
+  ['scripts', 'scripts', 'infra'],
+];
+const COMMIT_SUBPROJECT_PARENTS = [
+  ['src/projects', 'business'],
+  ['packages', 'business'],
+  ['apps', 'business'],
+  ['crates', 'business'],
+  ['services', 'business'],
+  ['extensions', 'extension'],
+];
 
 const STACK_TAG_SKIP_IDS = new Set(['css', 'html', 'yaml-toml']);
 const RUST_TEST_STOP = '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)';
@@ -183,6 +211,187 @@ function collectTestOnlyLangIds(root, roots, walkSourceFiles, defaultSourceExts)
   return ids;
 }
 
+function isExistingDir(root, rel) {
+  try {
+    return fs.statSync(path.join(root, rel)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function listChildDirs(root, relParent) {
+  const full = path.join(root, relParent);
+  if (!fs.existsSync(full)) return [];
+  try {
+    return fs.readdirSync(full, { withFileTypes: true })
+      .filter(d => d.isDirectory() && !d.name.startsWith('.'))
+      .map(d => d.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function addModulePattern(modules, name, pattern, risk) {
+  const cleanName = name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!cleanName) return;
+  if (!modules[cleanName]) modules[cleanName] = { paths: [], risk };
+  if (!modules[cleanName].paths.includes(pattern)) {
+    modules[cleanName].paths.push(pattern);
+  }
+}
+
+/**
+ * Infer default atomic commit module scopes from repository directory topology.
+ */
+export function detectCommitModules(root) {
+  const modules = {};
+  let hasMultiDomain = false;
+
+  for (const [parent, risk] of COMMIT_SUBPROJECT_PARENTS) {
+    const children = listChildDirs(root, parent);
+    if (children.length > 0) hasMultiDomain = true;
+    for (const child of children) {
+      if (child === 'shared') {
+        addModulePattern(modules, 'shared', `${parent}/shared/**`, 'shared');
+      } else {
+        addModulePattern(modules, child, `${parent}/${child}/**`, risk);
+      }
+    }
+  }
+
+  for (const [name, relDir, risk] of COMMIT_LAYER_RULES) {
+    if (!fs.existsSync(path.join(root, relDir))) continue;
+    if (name !== 'scripts') hasMultiDomain = true;
+    addModulePattern(modules, name, `${relDir}/**`, risk);
+  }
+
+  if (!hasMultiDomain) {
+    if (fs.existsSync(path.join(root, 'src'))) addModulePattern(modules, 'core', 'src/**', 'business');
+    if (fs.existsSync(path.join(root, 'bin'))) addModulePattern(modules, 'core', 'bin/**', 'business');
+    if (fs.existsSync(path.join(root, 'scripts')) && !modules.scripts) {
+      addModulePattern(modules, 'core', 'scripts/**', 'business');
+    }
+    if (fs.existsSync(path.join(root, 'commands')) || fs.existsSync(path.join(root, 'skills'))) {
+      addModulePattern(modules, 'core', 'commands/**', 'business');
+      addModulePattern(modules, 'core', 'skills/**', 'business');
+    }
+  } else if (fs.existsSync(path.join(root, 'src'))) {
+    const topEntries = fs.readdirSync(path.join(root, 'src'), { withFileTypes: true })
+      .filter(d => d.isFile())
+      .map(d => `src/${d.name}`);
+    for (const pat of topEntries) addModulePattern(modules, 'app', pat, 'infra');
+  }
+
+  if (isExistingDir(root, 'data') && !modules.data) addModulePattern(modules, 'data', 'data/**', 'data');
+  if (isExistingDir(root, 'content') && !modules.content) addModulePattern(modules, 'content', 'content/**', 'data');
+  if (fs.existsSync(path.join(root, 'docs')) || fs.existsSync(path.join(root, 'README.md'))) {
+    addModulePattern(modules, 'docs', 'docs/**', 'docs');
+    addModulePattern(modules, 'docs', '*.md', 'docs');
+  }
+  return modules;
+}
+
+function buildDefaultRatchetConfig(root, ctx) {
+  const {
+    CURRENT_ENGINE_GEN, DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY,
+    roots, effectiveSizeRoots, scoped, stack, hasUncheckedJs, suggestedBoundaries, patterns,
+  } = ctx;
+  return {
+    version: 1,
+    engineGen: CURRENT_ENGINE_GEN,
+    roots,
+    extensions: scoped.extensions,
+    ignore: stack.hasTauri || stack.flags.hasRust || scoped.isFallback ? ['src-tauri/target', 'scripts'] : ['scripts'],
+    fileSize: {
+      defaultMaxLines: DEFAULT_MAX_LINES,
+      tierMaxLines: scoped.tierMaxLines,
+      roots: effectiveSizeRoots,
+      exclude: scoped.sizeExcludes,
+      maxLines: {},
+    },
+    functionSize: {
+      enabled: true,
+      defaultMaxLines: DEFAULT_MAX_FN_LINES,
+      tierMaxLines: scoped.tierMaxFnLines,
+      maxLines: {},
+    },
+    complexity: {
+      enabled: true,
+      defaultMaxScore: DEFAULT_MAX_COMPLEXITY,
+      tierMaxScores: scoped.tierMaxComplexity,
+      maxScores: {},
+    },
+    ...(stack.hasSymbolGuardLang
+      ? {
+          deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
+          thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+        }
+      : {}),
+    ...(stack.hasJsOrTs
+      ? {
+          syncIo: { mode: 'error', scope: 'async', exclude: [], baseline: {} },
+        }
+      : {}),
+    ...(hasUncheckedJs
+      ? { noUndef: { mode: 'auto', exclude: [], baseline: {} } }
+      : {}),
+    placeholder: { enabled: true, exclude: [], baseline: {} },
+    testIntegrity: {
+      enabled: true, disabledMode: 'error', tautology: 'error', emptyTest: 'error',
+      noAssertWarn: true, exclude: [], baseline: {},
+    },
+    duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
+    fragmentation: {
+      mode: 'error',
+      maxParams: DEFAULT_MAX_PARAMS,
+      maxProps: DEFAULT_MAX_PROPS,
+      companionWarn: true,
+      exclude: [],
+      baseline: {},
+    },
+    hardcoding: {
+      mode: 'error',
+      userPath: true,
+      localhost: true,
+      envFallback: true,
+      minEnvFiles: DEFAULT_MIN_ENV_FILES,
+      minLiteralFiles: DEFAULT_MIN_LITERAL_FILES,
+      exclude: [],
+      ignore: [],
+      baseline: { files: {}, spread: {} },
+    },
+    commit: {
+      mode: 'strict',
+      calibrated: false,
+      maxFiles: DEFAULT_COMMIT_MAX_FILES,
+      maxLines: DEFAULT_COMMIT_MAX_LINES,
+      requireBody: true,
+      blockNoVerify: true,
+      blockBulkAddCommit: true,
+      allowMixedPaths: ['.ratchet.json'],
+      tooLargeExclude: [],
+      modules: detectCommitModules(root),
+    },
+    docSync: {
+      mode: 'error',
+      maxAgentDocLines: DEFAULT_MAX_AGENT_DOC_LINES,
+      blockHandoff: true,
+      checkScripts: true,
+      checkPaths: true,
+      exclude: [],
+      baseline: { paths: {}, scripts: {}, handoff: {} },
+    },
+    ...(suggestedBoundaries ? { boundaries: suggestedBoundaries } : {}),
+    nestedButton: stack.hasMarkup,
+    ...(stack.hasTauri
+      ? { tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', srcRoot: 'src', contractsFile: 'src/lib/contracts.ts' } }
+      : {}),
+    patterns,
+    extraChecks: [],
+  };
+}
+
 export function detectProjectProfileWithDeps(root, deps) {
   const { walkSourceFiles, relPath, isSizeExemptPath, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES } = deps;
   const { DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_LINE_CHARS } = deps;
@@ -229,98 +438,9 @@ export function detectProjectProfileWithDeps(root, deps) {
 
   return {
     stackTags: stack.stackTags,
-    config: {
-      version: 1,
-      engineGen: CURRENT_ENGINE_GEN,
-      roots,
-      extensions: scoped.extensions,
-      ignore: stack.hasTauri || stack.flags.hasRust || scoped.isFallback ? ['src-tauri/target', 'scripts'] : ['scripts'],
-      fileSize: {
-        defaultMaxLines: DEFAULT_MAX_LINES,
-        tierMaxLines: scoped.tierMaxLines,
-        roots: effectiveSizeRoots,
-        exclude: scoped.sizeExcludes,
-        maxLines: {},
-      },
-      functionSize: {
-        enabled: true,
-        defaultMaxLines: DEFAULT_MAX_FN_LINES,
-        tierMaxLines: scoped.tierMaxFnLines,
-        maxLines: {},
-      },
-      complexity: {
-        enabled: true,
-        defaultMaxScore: DEFAULT_MAX_COMPLEXITY,
-        tierMaxScores: scoped.tierMaxComplexity,
-        maxScores: {},
-      },
-      ...(stack.hasSymbolGuardLang
-        ? {
-            deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
-            thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
-          }
-        : {}),
-      ...(stack.hasJsOrTs
-        ? {
-            syncIo: { mode: 'error', scope: 'async', exclude: [], baseline: {} },
-          }
-        : {}),
-      ...(hasUncheckedJs
-        ? { noUndef: { mode: 'auto', exclude: [], baseline: {} } }
-        : {}),
-      placeholder: { enabled: true, exclude: [], baseline: {} },
-      testIntegrity: {
-        enabled: true, disabledMode: 'error', tautology: 'error', emptyTest: 'error',
-        noAssertWarn: true, exclude: [], baseline: {},
-      },
-      duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
-      fragmentation: {
-        mode: 'error',
-        maxParams: DEFAULT_MAX_PARAMS,
-        maxProps: DEFAULT_MAX_PROPS,
-        companionWarn: true,
-        exclude: [],
-        baseline: {},
-      },
-      hardcoding: {
-        mode: 'error',
-        userPath: true,
-        localhost: true,
-        envFallback: true,
-        minEnvFiles: DEFAULT_MIN_ENV_FILES,
-        minLiteralFiles: DEFAULT_MIN_LITERAL_FILES,
-        exclude: [],
-        ignore: [],
-        baseline: { files: {}, spread: {} },
-      },
-      commit: {
-        mode: 'strict',
-        calibrated: false,
-        maxFiles: DEFAULT_COMMIT_MAX_FILES,
-        maxLines: DEFAULT_COMMIT_MAX_LINES,
-        requireBody: true,
-        blockNoVerify: true,
-        blockBulkAddCommit: true,
-        allowMixedPaths: ['.ratchet.json'],
-        tooLargeExclude: [],
-        modules: detectCommitModules(root),
-      },
-      docSync: {
-        mode: 'error',
-        maxAgentDocLines: DEFAULT_MAX_AGENT_DOC_LINES,
-        blockHandoff: true,
-        checkScripts: true,
-        checkPaths: true,
-        exclude: [],
-        baseline: { paths: {}, scripts: {}, handoff: {} },
-      },
-      ...(suggestedBoundaries ? { boundaries: suggestedBoundaries } : {}),
-      nestedButton: stack.hasMarkup,
-      ...(stack.hasTauri
-        ? { tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', srcRoot: 'src', contractsFile: 'src/lib/contracts.ts' } }
-        : {}),
-      patterns,
-      extraChecks: [],
-    },
+    config: buildDefaultRatchetConfig(root, {
+      CURRENT_ENGINE_GEN, DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY,
+      roots, effectiveSizeRoots, scoped, stack, hasUncheckedJs, suggestedBoundaries, patterns,
+    }),
   };
 }

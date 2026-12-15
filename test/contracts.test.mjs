@@ -34,7 +34,7 @@ import {
 } from '../src/hooks/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
-import { detectCommitModules } from '../src/hooks/commit-plan.mjs';
+import { detectCommitModules } from '../src/profiles.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { buildCodexSkillMarkdown, buildSlashCommandMarkdown, installGitHook } from '../src/hooks/installer.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
