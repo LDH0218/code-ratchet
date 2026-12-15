@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
+import { DEFAULT_MAX_COMPLEXITY } from './guards/complexity.mjs';
 import { getDefaultTestPathExcludes, getLanguageById, getTierCaps } from './languages/registry.mjs';
 
 export const DEFAULT_MAX_LINES = 800;

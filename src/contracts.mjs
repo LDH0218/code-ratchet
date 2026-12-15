@@ -1,5 +1,5 @@
 import { validateLayoutSection } from './arch/layout-schema.mjs';
-import { validateBoundariesSection } from './boundaries-schema.mjs';
+import { validateBoundariesSection } from './arch/boundaries-schema.mjs';
 import { scanCommentSlicesByLine } from './lexer.mjs';
 
 export function makeContractError(code, message) {

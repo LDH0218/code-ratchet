@@ -1,5 +1,5 @@
 import { reconcileLayoutBaseline } from './arch/layout.mjs';
-import { DEFAULT_MAX_COMPLEXITY } from './complexity.mjs';
+import { DEFAULT_MAX_COMPLEXITY } from './guards/complexity.mjs';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_FN_LINES } from './rules.mjs';
 

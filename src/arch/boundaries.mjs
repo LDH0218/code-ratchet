@@ -5,12 +5,12 @@ import {
   getGlobRegex, getRegex, IMPORT_EXTS, IMPORT_EXT_SET, inspectLineIgnoreTokens,
   isAmbiguousBareRootPattern, matchesTargetPattern, matchRulesForFile,
 } from './boundaries-graph.mjs';
-import { extractDirPrefixesFromPatterns, extractRepoPathRefs } from './arch/path-refs.mjs';
-import { parseFileDirectives } from './contracts.mjs';
-import { createProjectResolver, extractFileImports } from './imports/index.mjs';
-import { scanFileLex } from './lexer.mjs';
-import { relPath, walkSourceFiles } from './repo-walk.mjs';
-import { isInRoots, isTestFilePath, matchesPathPattern } from './rules.mjs';
+import { extractDirPrefixesFromPatterns, extractRepoPathRefs } from './path-refs.mjs';
+import { parseFileDirectives } from '../contracts.mjs';
+import { createProjectResolver, extractFileImports } from '../imports/index.mjs';
+import { scanFileLex } from '../lexer.mjs';
+import { relPath, walkSourceFiles } from '../repo-walk.mjs';
+import { isInRoots, isTestFilePath, matchesPathPattern } from '../rules.mjs';
 
 const VALID_MODES = ['off', 'warn', 'error'];
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;

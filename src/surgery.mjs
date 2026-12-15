@@ -1,15 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { resolveBoyScoutConfig } from './boy-scout.mjs';
+import { resolveBoyScoutConfig } from './guards/boy-scout.mjs';
 import { parseFileDirectives } from './contracts.mjs';
-import { formatDeadExportAndShimWarnings } from './dead-exports.mjs';
-import { formatFragmentationWarnings } from './fragmentation.mjs';
-import { formatHardcodingWarnings } from './hardcoding.mjs';
+import { formatDeadExportAndShimWarnings } from './guards/dead-exports.mjs';
+import { formatFragmentationWarnings } from './guards/fragmentation.mjs';
+import { formatHardcodingWarnings } from './guards/hardcoding.mjs';
 import { stripCodeByLine } from './lexer.mjs';
 import { defaultComplexityCapForFile } from './rules.mjs';
-import { formatDuplicateWarnings } from './slop.mjs';
-import { formatTestIntegrityWarnings } from './test-integrity.mjs';
+import { formatDuplicateWarnings } from './guards/slop.mjs';
+import { formatTestIntegrityWarnings } from './guards/test-integrity.mjs';
 
 const JS_STOPWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'return',

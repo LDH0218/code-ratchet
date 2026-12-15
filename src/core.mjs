@@ -1,25 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateLayout, measureLayout } from './arch/layout.mjs';
-import { evaluateBoundaries, measureBoundaries } from './boundaries.mjs';
-import { resolveBoyScoutConfig } from './boy-scout.mjs';
-import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './complexity.mjs';
+import { evaluateBoundaries, measureBoundaries } from './arch/boundaries.mjs';
+import { resolveBoyScoutConfig } from './guards/boy-scout.mjs';
+import { DEFAULT_MAX_COMPLEXITY, measureFunctionComplexity } from './guards/complexity.mjs';
 import { CONFIG_NAME, LOCK_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import {
   getFnComplexityCap, makeContractError, parseFileDirectives, parseRatchetConfig,
 } from './contracts.mjs';
-import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-exports.mjs';
-import { evaluateDocSync, measureDocSync } from './doc-sync.mjs';
+import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './guards/dead-exports.mjs';
+import { evaluateDocSync, measureDocSync } from './guards/doc-sync.mjs';
 import {
   evaluateComplexityBudgets, evaluatePatternBudgets, evaluateSizeBudgets,
   fileMatchesRule, isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck,
 } from './evaluate.mjs';
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
-import { evaluateFragmentation, measureFragmentation } from './fragmentation.mjs';
-import { evaluateHardcoding, measureHardcoding } from './hardcoding.mjs';
+import { evaluateFragmentation, measureFragmentation } from './guards/fragmentation.mjs';
+import { evaluateHardcoding, measureHardcoding } from './guards/hardcoding.mjs';
 import { getDefaultSourceExts, getMarkupExts } from './languages/registry.mjs';
 import { scanFileLex } from './lexer.mjs';
-import { evaluateNoUndef, measureNoUndef } from './no-undef.mjs';
+import { evaluateNoUndef, measureNoUndef } from './guards/no-undef.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { reconcileBudgets } from './reconcile.mjs';
 import {
@@ -31,12 +31,12 @@ import {
   defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile,
   isSizeExemptPath, matchesPathPattern,
 } from './rules.mjs';
-import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './slop.mjs';
-import { evaluateSyncIo, measureSyncIo } from './sync-io.mjs';
-import { checkTauriIpcWithHelpers } from './tauri-ipc.mjs';
+import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './guards/slop.mjs';
+import { evaluateSyncIo, measureSyncIo } from './guards/sync-io.mjs';
+import { checkTauriIpcWithHelpers } from './guards/tauri-ipc.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
 import { checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget } from './surgery.mjs';
-import { evaluateTestIntegrity, measureTestIntegrity } from './test-integrity.mjs';
+import { evaluateTestIntegrity, measureTestIntegrity } from './guards/test-integrity.mjs';
 
 export {
   CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,

@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseFileDirectives } from './contracts.mjs';
-import { extractFileImports, isKnownCCppStdlib, isKnownGoStdlib, normalizeNodeBuiltin } from './imports/index.mjs';
-import { scanFileLex } from './lexer.mjs';
-import { isTestFilePath, matchesPathPattern } from './rules.mjs';
-import { resolveGitDir } from './stats.mjs';
+import { parseFileDirectives } from '../contracts.mjs';
+import { extractFileImports, isKnownCCppStdlib, isKnownGoStdlib, normalizeNodeBuiltin } from '../imports/index.mjs';
+import { scanFileLex } from '../lexer.mjs';
+import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
+import { resolveGitDir } from '../telemetry/stats.mjs';
 
 const CACHE_FILENAME = 'code-ratchet.imports.cache.json';
 const CACHE_VERSION = 3;

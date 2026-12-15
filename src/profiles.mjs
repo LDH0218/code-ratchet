@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { suggestBoundariesForProject } from './boundaries.mjs';
-import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES, detectCommitModules } from './commit-plan.mjs';
+import { suggestBoundariesForProject } from './arch/boundaries.mjs';
+import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES, detectCommitModules } from './hooks/commit-plan.mjs';
 import { makeContractError } from './contracts.mjs';
-import { DEFAULT_MAX_AGENT_DOC_LINES } from './doc-sync.mjs';
-import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './fragmentation.mjs';
-import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './hardcoding.mjs';
+import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
+import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './guards/fragmentation.mjs';
+import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './guards/hardcoding.mjs';
 import {
   buildSystemsPatterns, LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN,
 } from './languages/builtin-systems.mjs';
@@ -14,7 +14,7 @@ import {
   detectProjectLanguages, getDefaultTestPathExcludes, getLanguageByExt, getLanguageById,
   getLogicExts, getMarkupExts, getStylesheetExts,
 } from './languages/registry.mjs';
-import { hasRootTsCheckJs, JS_ESM_UNCHECKED_EXTS } from './no-undef.mjs';
+import { hasRootTsCheckJs, JS_ESM_UNCHECKED_EXTS } from './guards/no-undef.mjs';
 import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES,
   isTestFilePath, JS_TS_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,

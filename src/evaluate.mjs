@@ -5,9 +5,9 @@ import { execSync } from 'node:child_process';
 import {
   SMALL_ZERO_DELTA_MAX_LINES, SMALL_ZERO_DELTA_MAX_RATIO,
   computeStepDownRequirement, getFnTouchEntry, getHeadFnMetric, getHeadRatchetConfig, getTouchedFnMapForFile,
-} from './boy-scout.mjs';
+} from './guards/boy-scout.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, matchesPathPattern } from './rules.mjs';
-import { resolveCodeRatchetHomeDir } from './stats.mjs';
+import { resolveCodeRatchetHomeDir } from './telemetry/stats.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 
 const TRUSTED_CHECKS_FILENAME = 'trusted-checks.json';

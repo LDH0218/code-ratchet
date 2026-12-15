@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { IMPORT_EXTS } from '../boundaries-graph.mjs';
+import { IMPORT_EXTS } from './boundaries-graph.mjs';
 import { createProjectResolver, extractFileImports } from '../imports/index.mjs';
 import { scanFileLex } from '../lexer.mjs';
 import { relPath, walkSourceFiles } from '../repo-walk.mjs';
@@ -183,7 +183,8 @@ export function analyzeGraphHealth(root, options = {}) {
   const ignore = config?.ignore ?? [];
   const lexCache = options.lexCache ?? null;
   const aliases = config?.boundaries?.aliases ?? {};
-  const allFiles = walkSourceFiles(root, ['.'], IMPORT_EXTS, ignore);
+  const scanRoots = Array.isArray(config?.roots) && config.roots.length > 0 ? [...new Set(['.', ...config.roots])] : ['.'];
+  const allFiles = walkSourceFiles(root, scanRoots, IMPORT_EXTS, ignore);
   const resolver = createProjectResolver(root, { aliases });
 
   const prodFiles = [];
