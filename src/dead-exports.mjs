@@ -4,10 +4,20 @@ import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { scanFileLex, stripCodeByLine } from './lexer.mjs';
 import { JS_TS_EXTS, isTestFilePath, matchesPathPattern } from './rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
+import { resolveJsTsCandidatesByGraph } from './dead-exports-graph.mjs';
+import {
+  POLYGLOT_EXTRA_SYMBOL_EXTS,
+  extractPolyglotNamedExports,
+  extractRustFormatIdentRefs,
+  isPolyglotDeadExportExemptPath,
+  isPolyglotThinShimExemptPath,
+  scanPolyglotThinShims,
+} from './languages/symbols.mjs';
 
-const REF_CORPUS_EXTS = new Set([
-  ...JS_TS_EXTS, '.vue', '.svelte', '.astro', '.mdx',
-]);
+const POLYGLOT_EXTRA_SET = new Set(POLYGLOT_EXTRA_SYMBOL_EXTS);
+const SYMBOL_TARGET_EXTS = [...JS_TS_EXTS, ...POLYGLOT_EXTRA_SYMBOL_EXTS];
+const JS_REF_CORPUS_EXTS = new Set([...JS_TS_EXTS, '.vue', '.svelte', '.astro', '.mdx']);
+const REF_CORPUS_EXTS = new Set([...JS_REF_CORPUS_EXTS, ...POLYGLOT_EXTRA_SYMBOL_EXTS]);
 
 const DEFAULT_FRAMEWORK_ENTRY_STEMS = new Set([
   'index', 'page', 'layout', 'route', 'loading', 'error', 'not-found',
@@ -52,6 +62,8 @@ export function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, ex
   if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
   if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
   if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;
+  const ext = path.extname(rel).toLowerCase();
+  if (POLYGLOT_EXTRA_SET.has(ext)) return isPolyglotDeadExportExemptPath(rel, ext);
   if (rel.startsWith('bin/') || rel.includes('/bin/')) return true;
   if (/\.config\.[^.]+$/i.test(path.basename(rel))) return true;
   return hasPathStem(rel, DEFAULT_FRAMEWORK_ENTRY_STEMS);
@@ -61,6 +73,8 @@ function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclud
   if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
   if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
   if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;
+  const ext = path.extname(rel).toLowerCase();
+  if (POLYGLOT_EXTRA_SET.has(ext)) return isPolyglotThinShimExemptPath(rel, ext);
   return isThinShimIndexOrConfig(rel);
 }
 
@@ -242,7 +256,7 @@ export function resolveDeadExportsConfig(rawDead) {
   };
 }
 
-function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn) {
+function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn, corpusExts = REF_CORPUS_EXTS) {
   const out = [];
   const corpusIgnore = (ignorePaths ?? []).filter(p => !/^(?:scripts|tests?|__tests__|e2e)\/?$/.test(p));
   const isIgnored = rel =>
@@ -266,7 +280,7 @@ function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn) {
       const rel = relPathFn(root, full);
       if (isIgnored(rel)) continue;
       if (entry.isDirectory()) visit(full);
-      else if (entry.isFile() && REF_CORPUS_EXTS.has(path.extname(entry.name))) out.push(full);
+      else if (entry.isFile() && corpusExts.has(path.extname(entry.name))) out.push(full);
     }
   }
 
@@ -275,7 +289,7 @@ function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn) {
     const abs = path.resolve(root, r);
     if (!fs.existsSync(abs)) continue;
     if (isIgnored(relPathFn(root, abs))) continue;
-    if (fs.statSync(abs).isFile() && REF_CORPUS_EXTS.has(path.extname(abs))) out.push(abs);
+    if (fs.statSync(abs).isFile() && corpusExts.has(path.extname(abs))) out.push(abs);
   }
   return [...new Set(out)].sort();
 }
@@ -357,15 +371,33 @@ function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn,
   }
 }
 
+function buildRefText(lex, ext) {
+  const base = lex.refCodeLines.join('\n');
+  if (ext !== '.rs') return base;
+  const fmt = extractRustFormatIdentRefs(lex);
+  return fmt.length > 0 ? `${base}\n${fmt.join(' ')}` : base;
+}
+
 function getRefStrippedText(file, rel, cached, rawContent = null) {
-  if (cached?.refText !== undefined) return cached.refText;
+  const ext = path.extname(rel).toLowerCase();
   const content = rawContent ?? cached?.content ?? readFileOrNull(file) ?? '';
+  if (cached?.refText !== undefined) {
+    if (ext === '.rs' && !cached.rsFmtMerged) {
+      cached.rsFmtMerged = true;
+      if (content.includes('{') && content.includes('"')) {
+        cached.lex ??= scanFileLex(content, ext);
+        const fmt = extractRustFormatIdentRefs(cached.lex);
+        if (fmt.length > 0) cached.refText = `${cached.refText}\n${fmt.join(' ')}`;
+      }
+    }
+    return cached.refText;
+  }
   let refText;
-  if (!content.includes('${') && cached?.strippedText !== undefined) {
+  if (!content.includes('${') && (ext !== '.rs' || !content.includes('{')) && cached?.strippedText !== undefined) {
     refText = cached.strippedText;
   } else {
-    const lex = scanFileLex(content, path.extname(rel));
-    refText = lex.refCodeLines.join('\n');
+    const lex = cached?.lex ?? scanFileLex(content, ext);
+    refText = buildRefText(lex, ext);
     if (cached && !cached.lex) {
       cached.lex = lex;
       cached.strippedLines ??= lex.codeLines;
@@ -373,38 +405,33 @@ function getRefStrippedText(file, rel, cached, rawContent = null) {
       cached.codeWithStringsLines ??= lex.codeWithStringsLines;
     }
   }
-  if (cached) cached.refText = refText;
+  if (cached) { cached.refText = refText; cached.rsFmtMerged = true; }
   return refText;
 }
 
 function getFileLexEntry(file, rel, lexCache) {
-  const ext = path.extname(rel);
+  const ext = path.extname(rel), extLower = ext.toLowerCase();
   let entry = lexCache.get(rel);
   if (entry) {
-    if (!entry.directives) entry.directives = parseFileDirectives(entry.content, ext);
+    entry.directives ??= parseFileDirectives(entry.content, ext);
     if (!entry.lex) {
       const lex = scanFileLex(entry.content, ext);
       entry.lex = lex;
       entry.strippedLines ??= lex.codeLines;
       entry.strippedText ??= lex.codeLines.join('\n');
-      entry.refText ??= lex.refCodeLines.join('\n');
+      entry.refText ??= buildRefText(lex, extLower);
+      entry.rsFmtMerged = true;
       entry.codeWithStringsLines ??= lex.codeWithStringsLines;
-    } else if (entry.refText === undefined) {
+    } else {
       entry.refText = getRefStrippedText(file, rel, entry, entry.content);
     }
     return entry;
   }
-  const content = readFileOrNull(file) ?? '';
-  const directives = parseFileDirectives(content, ext);
-  const lex = scanFileLex(content, ext);
+  const content = readFileOrNull(file) ?? '', lex = scanFileLex(content, ext);
   entry = {
-    content,
-    directives,
-    lex,
-    strippedLines: lex.codeLines,
-    strippedText: lex.codeLines.join('\n'),
-    refText: lex.refCodeLines.join('\n'),
-    codeWithStringsLines: lex.codeWithStringsLines,
+    content, directives: parseFileDirectives(content, ext), lex,
+    strippedLines: lex.codeLines, strippedText: lex.codeLines.join('\n'),
+    refText: buildRefText(lex, extLower), rsFmtMerged: true, codeWithStringsLines: lex.codeWithStringsLines,
   };
   lexCache.set(rel, entry);
   return entry;
@@ -416,9 +443,11 @@ function collectExportCandidates(targetFiles, root, deadCfg, relPathFn, cache) {
   for (const file of targetFiles) {
     const rel = relPathFn(root, file);
     const entry = getFileLexEntry(file, rel, cache);
-    const found = extractNamedExports(entry.content, entry.directives, entry.strippedLines).filter(
-      exp => !isIgnoredByList(rel, exp.name, deadCfg.ignore)
-    );
+    const ext = path.extname(rel).toLowerCase();
+    const rawFound = POLYGLOT_EXTRA_SET.has(ext)
+      ? extractPolyglotNamedExports(entry.content, ext, entry.directives, entry.strippedLines, entry.lex)
+      : extractNamedExports(entry.content, entry.directives, entry.strippedLines);
+    const found = rawFound.filter(exp => !isIgnoredByList(rel, exp.name, deadCfg.ignore));
     if (found.length === 0) continue;
     exportsByFile.set(rel, found);
     for (const exp of found) {
@@ -446,6 +475,7 @@ function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache, tes
       if (!candidateByName.get(exp.name)?.has(rel)) continue;
       const testFile = testRefByKey.get(`${rel}::${exp.name}`) ?? null;
       const localOnly = isUsedLocallyInFile(exp, strippedText);
+      if (exp.implicitExport && localOnly) continue;
       if (testFile) {
         if (deadCfg.testOnlyMode === 'error') {
           hardDead.push({ name: exp.name, line: exp.line, localOnly, testFile });
@@ -478,42 +508,49 @@ function resolveCandidatePass(candidateByName, files, root, relPath, cache, test
 }
 
 function scanDeadExportTargets(root, deadCfg, options, cache) {
-  const { walkSourceFiles, relPath, isSizeExemptPath, deadExportFilterSet, allRoots, ignore, sizeExclude } = options;
-  const targetFiles = walkSourceFiles(root, deadCfg.roots ?? allRoots, JS_TS_EXTS, ignore, deadExportFilterSet).filter(
+  const { walkSourceFiles, relPath, isSizeExemptPath, deadExportFilterSet, allRoots, ignore, sizeExclude, symbolExts, corpusExts } = options;
+  const targetFiles = walkSourceFiles(root, deadCfg.roots ?? allRoots, symbolExts, ignore, deadExportFilterSet).filter(
     file => !isDeadExportExemptPath(relPath(root, file), sizeExclude, isSizeExemptPath, deadCfg.exclude)
   );
-
   const { exportsByFile, candidateByName } = collectExportCandidates(targetFiles, root, deadCfg, relPath, cache);
   if (candidateByName.size === 0) {
     return { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [], testOnlyExports: [] };
   }
-  const corpusFiles = walkReferenceCorpus(root, allRoots, ignore, relPath);
+  const corpusFiles = walkReferenceCorpus(root, allRoots, ignore, relPath, corpusExts);
   const testRefByKey = new Map();
-  if (deadCfg.testOnlyMode === 'off') {
-    resolveCandidatePass(candidateByName, corpusFiles, root, relPath, cache);
+  const prodCorpus = [], testCorpus = [];
+  if (deadCfg.testOnlyMode === 'off') prodCorpus.push(...corpusFiles);
+  else for (const file of corpusFiles) (isTestFilePath(relPath(root, file)) ? testCorpus : prodCorpus).push(file);
+  const activeTestMap = deadCfg.testOnlyMode === 'off' ? null : testRefByKey;
+  const runTokenPass = cands => {
+    resolveCandidatePass(cands, prodCorpus, root, relPath, cache);
+    if (activeTestMap) resolveCandidatePass(cands, testCorpus, root, relPath, cache, activeTestMap);
+  };
+  if (options.graphPrecision) {
+    resolveJsTsCandidatesByGraph(candidateByName, prodCorpus, testCorpus, {
+      root, relPathFn: relPath, lexCache: cache, getEntry: getFileLexEntry,
+      aliases: options.aliases, testRefByKey: activeTestMap, resolvePolyglot: runTokenPass,
+    });
   } else {
-    const prodCorpus = [];
-    const testCorpus = [];
-    for (const file of corpusFiles) {
-      if (isTestFilePath(relPath(root, file))) testCorpus.push(file);
-      else prodCorpus.push(file);
-    }
-    resolveCandidatePass(candidateByName, prodCorpus, root, relPath, cache);
-    resolveCandidatePass(candidateByName, testCorpus, root, relPath, cache, testRefByKey);
+    runTokenPass(candidateByName);
   }
   return classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache, testRefByKey);
 }
 
 export function measureDeadExportsAndShims(root, config, options) {
   const cache = options.lexCache ?? new Map();
-  const allRoots = config.roots ?? ['.'];
-  const ignore = config.ignore ?? [];
-  const sizeExclude = config.fileSize?.exclude ?? [];
-  const deadCfg = resolveDeadExportsConfig(config.deadExports);
-  const shimCfg = resolveThinShimConfig(config.thinShim);
+  const allRoots = config.roots ?? ['.'], ignore = config.ignore ?? [], sizeExclude = config.fileSize?.exclude ?? [];
+  const deadCfg = resolveDeadExportsConfig(config.deadExports), shimCfg = resolveThinShimConfig(config.thinShim);
+  const polyglotSymbols = config.engineGen === undefined || config.engineGen >= 20;
+  const graphPrecision = config.engineGen === undefined || config.engineGen >= 21;
+  const symbolExts = polyglotSymbols ? SYMBOL_TARGET_EXTS : JS_TS_EXTS;
+  const corpusExts = polyglotSymbols ? REF_CORPUS_EXTS : JS_REF_CORPUS_EXTS;
 
   const deadRes = deadCfg.enabled
-    ? scanDeadExportTargets(root, deadCfg, { ...options, allRoots, ignore, sizeExclude }, cache)
+    ? scanDeadExportTargets(root, deadCfg, {
+      ...options, allRoots, ignore, sizeExclude, symbolExts, corpusExts,
+      graphPrecision, aliases: config.boundaries?.aliases,
+    }, cache)
     : { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [], testOnlyExports: [] };
 
   const thinShims = [];
@@ -521,15 +558,17 @@ export function measureDeadExportsAndShims(root, config, options) {
   const skipShim = shimCfg.mode === 'off' || (options.skipWarnings && shimCfg.mode === 'warn');
   if (!skipShim) {
     const shimFilter = options.filterRelSet ?? options.deadExportFilterSet;
-    const shimFiles = options.walkSourceFiles(root, allRoots, JS_TS_EXTS, ignore, shimFilter).filter(
+    const shimFiles = options.walkSourceFiles(root, allRoots, symbolExts, ignore, shimFilter).filter(
       file => !isThinShimExemptPath(options.relPath(root, file), sizeExclude, options.isSizeExemptPath, shimCfg.exclude)
     );
     for (const file of shimFiles) {
       const rel = options.relPath(root, file);
       const entry = getFileLexEntry(file, rel, cache);
-      const found = scanThinShims(entry.content, entry.directives, entry.strippedLines).filter(
-        s => !isIgnoredByList(rel, s.name, shimCfg.ignore)
-      );
+      const ext = path.extname(rel).toLowerCase();
+      const rawFound = POLYGLOT_EXTRA_SET.has(ext)
+        ? scanPolyglotThinShims(entry.content, ext, entry.directives, entry.strippedLines, entry.lex)
+        : scanThinShims(entry.content, entry.directives, entry.strippedLines);
+      const found = rawFound.filter(s => !isIgnoredByList(rel, s.name, shimCfg.ignore));
       if (found.length > 0) {
         currentThinShims[rel] = [...new Set(found.map(s => s.name))].sort();
         for (const s of found) thinShims.push({ file: rel, ...s });
@@ -539,6 +578,13 @@ export function measureDeadExportsAndShims(root, config, options) {
 
   return { ...deadRes, thinShims, currentThinShims };
 }
+
+const LOCAL_ONLY_FIX_BY_EXT = {
+  '.rs': "drop 'pub' to keep it private",
+  '.go': 'unexport (rename to lowercase) to keep it private',
+  '.py': "remove from '__all__' or prefix with '_' to keep it private",
+};
+const localOnlyFixForFile = file => LOCAL_ONLY_FIX_BY_EXT[path.extname(file).toLowerCase()] ?? "drop 'export' to keep it private";
 
 function evaluateDeadExportBudget(m, deadCfg, deadExportFilterSet, errors, tightenHints) {
   const baseline = deadCfg.baseline;
@@ -551,7 +597,7 @@ function evaluateDeadExportBudget(m, deadCfg, deadExportFilterSet, errors, tight
         fix = `has 0 non-test references (only referenced in ${testFile}) — ` +
           'FIX: remove dead compatibility export + obsolete test, or move helper into tests';
       } else if (localOnly) {
-        fix = "has 0 external references (used only locally) — FIX: drop 'export' to keep it private";
+        fix = `has 0 external references (used only locally) — FIX: ${localOnlyFixForFile(file)}`;
       }
       errors.push(`[dead-exports] ${file}:${line} '${name}' ${fix}`);
     }
@@ -617,7 +663,7 @@ export function formatDeadExportAndShimWarnings(m, config) {
   for (const item of m.localOnlyExports ?? []) {
     warnings.push(
       `[yellow-zone] [dead-exports] ${item.file}:${item.line} '${item.name}' has 0 external references ` +
-        "(used only locally) — FIX: drop 'export' to keep it private"
+        `(used only locally) — FIX: ${localOnlyFixForFile(item.file)}`
     );
   }
   appendTestOnlyExportWarnings(m, config.deadExports?.baseline ?? {}, warnings);

@@ -1,0 +1,379 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createProjectResolver, extractFileImports } from './imports/index.mjs';
+import { scanFileLex } from './lexer.mjs';
+
+const JS_TS_GRAPH_EXTS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.vue', '.svelte']);
+const JS_TS_CAND_EXTS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx']);
+const SFC_EXTS = new Set(['.vue', '.svelte']);
+const ENTRY_PROBES = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+const ROOT_INDEX_RE = /^(?:src\/)?index\.[cm]?[jt]sx?$/i;
+const STOP_KW_RE = /^(?:import|export|function|class|const|let|var|return|interface|enum|namespace|default)$/;
+const escapeRe = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const symRe = sym => new RegExp(`(?<![A-Za-z0-9_$])${escapeRe(sym)}(?![A-Za-z0-9_$])`);
+const readRawSafe = file => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+const addMapSet = (map, k, v) => { let s = map.get(k); if (!s) { s = new Set(); map.set(k, s); } s.add(v); };
+const addMapArr = (map, k, v) => { let a = map.get(k); if (!a) { a = []; map.set(k, a); } a.push(v); };
+
+function collectPkgStrings(val, out) {
+  if (typeof val === 'string') { if (val.trim()) out.push(val.trim()); return; }
+  if (Array.isArray(val)) for (const item of val) collectPkgStrings(item, out);
+  else if (val && typeof val === 'object') for (const v of Object.values(val)) collectPkgStrings(v, out);
+}
+function resolvePkgEntryPath(resolver, raw) {
+  const norm = resolver.normalizePosix(raw);
+  if (!norm || norm.startsWith('..')) return null;
+  if (resolver.isFile(norm)) return norm;
+  if (path.posix.extname(norm)) return null;
+  return ENTRY_PROBES.map(e => `${norm}${e}`).find(c => resolver.isFile(c))
+    ?? ENTRY_PROBES.map(e => `${norm}/index${e}`).find(c => resolver.isFile(c)) ?? null;
+}
+function collectPackageEntries(resolver, allRels) {
+  const pkg = resolver.readJsonc(path.join(resolver.root, 'package.json')), entries = new Set();
+  if (!pkg) return entries;
+  const rawPaths = [];
+  for (const field of ['main', 'module', 'bin', 'exports']) if (pkg[field] !== undefined) collectPkgStrings(pkg[field], rawPaths);
+  for (const raw of rawPaths) {
+    if (raw.includes('*')) {
+      const pat = resolver.normalizePosix(raw);
+      for (const rel of allRels) if (resolver.matchPattern(rel, pat) !== null) entries.add(rel);
+      continue;
+    }
+    const resolved = resolvePkgEntryPath(resolver, raw);
+    if (resolved) entries.add(resolved);
+  }
+  return entries;
+}
+function extractSfcScriptOnly(content) {
+  const clean = content.replace(/<!--[\s\S]*?-->/g, m => m.replace(/[^\n]/g, ' ')), chunks = [];
+  let lastEnd = 0;
+  for (const m of clean.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script\s*>/gi)) {
+    const bodyStart = m.index + m[0].indexOf('>') + 1;
+    chunks.push(clean.slice(lastEnd, bodyStart).replace(/[^\n]/g, ' '), m[1]);
+    lastEnd = bodyStart + m[1].length;
+  }
+  return chunks.length > 0 ? chunks.join('') : null;
+}
+function findNonLiteralDynamicImport(codeLines, strLines) {
+  for (let i = 0; i < codeLines.length; i++) {
+    if (!/(?:(?<![.\w$])\bimport|\bssrLoadModule)\s*\(/.test(codeLines[i] ?? '')) continue;
+    const strLine = strLines[i] ?? '';
+    for (const m of strLine.matchAll(/(?:(?<![.\w$])\bimport|\bssrLoadModule)\s*\(\s*/g)) {
+      if (!/^(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*[,)]/.test(strLine.slice(m.index + m[0].length))) return true;
+    }
+  }
+  return false;
+}
+function parseNamedList(braced) {
+  const items = [];
+  for (const part of braced.split(',')) {
+    const m = part.trim().replace(/^type\s+/, '').trim().match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+    if (m) items.push({ origName: m[1], alias: m[2] ?? m[1] });
+  }
+  return items;
+}
+function findNextFromClause(codeText, startPos) {
+  let depth = 0;
+  for (let i = startPos; i < codeText.length; i++) {
+    const ch = codeText[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && (ch === ';' || ch === '=')) return null;
+    else if (depth === 0 && /[A-Za-z_$]/.test(ch)) {
+      let k = i + 1;
+      while (k < codeText.length && /[\w$]/.test(codeText[k])) k++;
+      const word = codeText.slice(i, k);
+      if (word === 'from') return { clause: codeText.slice(startPos, i), fromPos: i };
+      if (STOP_KW_RE.test(word)) return null;
+      i = k - 1;
+    }
+  }
+  return null;
+}
+function collectFromSpecsByLine(strLines, specMap) {
+  const byLine = new Map();
+  for (let i = 0; i < strLines.length; i++) {
+    const line = strLines[i] ?? '';
+    if (!line.includes('from')) continue;
+    const specs = [];
+    for (const m of line.matchAll(/\bfrom\s*(['"])([^'"]+)\1/g)) if (specMap.has(m[2])) specs.push(specMap.get(m[2]));
+    if (specs.length > 0) byLine.set(i, specs);
+  }
+  return byLine;
+}
+function recordImportBinding(trimmed, target, out) {
+  const ns = trimmed.match(/\*\s*as\s+([A-Za-z_$][\w$]*)/);
+  if (ns) out.wildcards.push({ target, nsAlias: ns[1] });
+  const ob = trimmed.indexOf('{'), cb = trimmed.lastIndexOf('}');
+  if (ob === -1 || cb <= ob) return;
+  for (const item of parseNamedList(trimmed.slice(ob + 1, cb))) {
+    if (item.origName !== 'default') out.direct.push({ target, name: item.origName });
+  }
+}
+function recordExportBinding(trimmed, target, out) {
+  const nsRe = trimmed.match(/^\*\s*as\s+([A-Za-z_$][\w$]*)$/);
+  if (nsRe) { out.nsReexports.push({ exportedName: nsRe[1], target }); return; }
+  if (trimmed === '*') { out.starReexports.push(target); return; }
+  const ob = trimmed.indexOf('{'), cb = trimmed.lastIndexOf('}');
+  if (ob === -1 || cb <= ob) return;
+  for (const item of parseNamedList(trimmed.slice(ob + 1, cb))) {
+    if (item.alias !== 'default') out.namedReexports.push({ exportedName: item.alias, target, origName: item.origName });
+  }
+}
+function collectCallWildcards(strLines, specMap, resolver, out) {
+  for (const line of strLines) {
+    if (!line.includes('require') && !line.includes('import') && !line.includes('ssrLoadModule')) continue;
+    for (const m of line.matchAll(/(?:(?<![.\w$])\b(?:require|import)|\bssrLoadModule)\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g)) {
+      const raw = m[2];
+      const target = specMap.get(raw) ?? (raw.startsWith('/') ? resolvePkgEntryPath(resolver, raw.slice(1)) : null);
+      if (target) { out.importedTargets.add(target); out.wildcards.push({ target, nsAlias: null }); }
+    }
+  }
+}
+function parseJsTsBindings(content, rel, ext, resolver, lex) {
+  const out = { importedTargets: new Set(), direct: [], wildcards: [], namedReexports: [], starReexports: [], nsReexports: [], hasDynamic: false };
+  const sfcLex = SFC_EXTS.has(ext) ? (() => { const s = extractSfcScriptOnly(content); return s ? scanFileLex(s, '.ts') : null; })() : lex;
+  if (!sfcLex) return out;
+  const specMap = new Map();
+  for (const e of extractFileImports(content, rel, ext, resolver, SFC_EXTS.has(ext) ? null : sfcLex)) {
+    if (e.kind === 'internal' && e.target) specMap.set(e.raw, e.target);
+  }
+  out.hasDynamic = findNonLiteralDynamicImport(sfcLex.codeLines, sfcLex.codeWithStringsLines);
+  collectCallWildcards(sfcLex.codeWithStringsLines, specMap, resolver, out);
+  if (specMap.size === 0) return out;
+  const codeText = sfcLex.codeLines.join('\n'), fromSpecsByLine = collectFromSpecsByLine(sfcLex.codeWithStringsLines, specMap);
+  const lineCursor = new Map();
+  for (const m of codeText.matchAll(/(?<![.\w$])\b(import|export)\b/g)) {
+    const kind = m[1], afterKw = codeText.slice(m.index + kind.length);
+    if ((kind === 'import' && /^\s*[(.'"]/.test(afterKw)) || (kind === 'export' && !/^\s+(?:type\s+)?[*{'"]/.test(afterKw))) continue;
+    const found = findNextFromClause(codeText, m.index + kind.length);
+    if (!found) continue;
+    const fromLine = (codeText.slice(0, found.fromPos).match(/\n/g) ?? []).length;
+    const list = fromSpecsByLine.get(fromLine), idx = lineCursor.get(fromLine) ?? 0;
+    if (!list || idx >= list.length) continue;
+    lineCursor.set(fromLine, idx + 1);
+    const target = list[idx], trimmed = found.clause.trim().replace(/^type\s+/, '').trim();
+    out.importedTargets.add(target);
+    if (kind === 'import') recordImportBinding(trimmed, target, out);
+    else recordExportBinding(trimmed, target, out);
+  }
+  return out;
+}
+
+function fileNeedsGraphParse(raw, candidateRe) {
+  if (!raw.includes('import') && !raw.includes('from') && !raw.includes('require') && !raw.includes('ssrLoadModule')) return false;
+  if ((raw.includes('export') && raw.includes('from')) || raw.includes('import(') || raw.includes('ssrLoadModule') || raw.includes('index')) {
+    return true;
+  }
+  if ((raw.includes('*') && raw.includes('as') && raw.includes('from')) || /from\s*['"]\.\.?\/?['"]/.test(raw)) return true;
+  if (!candidateRe) return true;
+  candidateRe.lastIndex = 0;
+  return candidateRe.test(raw);
+}
+function recordFileBindings(graph, rel, b, isTest) {
+  for (const t of b.importedTargets) {
+    graph.importedTargets.add(t);
+    if (isTest && t !== rel) addMapArr(graph.testWildcards, t, { callerRel: rel, nsAlias: null });
+  }
+  if (b.hasDynamic) (isTest ? graph.globalWildcardTest : graph.globalWildcardProd).push(rel);
+  const directMap = isTest ? graph.testDirect : graph.prodDirect, wildMap = isTest ? graph.testWildcards : graph.prodWildcards;
+  for (const d of b.direct) if (d.target !== rel) addMapSet(directMap, `${d.target}::${d.name}`, rel);
+  for (const w of b.wildcards) if (w.target !== rel) addMapArr(wildMap, w.target, { callerRel: rel, nsAlias: w.nsAlias });
+  if (isTest) return;
+  for (const nr of b.namedReexports) {
+    addMapArr(graph.namedReexports, `${rel}::${nr.exportedName}`, { target: nr.target, origName: nr.origName });
+    addMapArr(graph.namedReexportsByBarrel, rel, nr);
+  }
+  for (const sr of b.starReexports) addMapSet(graph.starReexports, rel, sr);
+  for (const nsr of b.nsReexports) addMapSet(graph.nsReexports, `${rel}::${nsr.exportedName}`, nsr.target);
+}
+function scanCorpusFile(graph, file, isTest, ctx, resolver, candidateRe) {
+  const rel = ctx.relPathFn(ctx.root, file), ext = path.extname(rel).toLowerCase();
+  graph.allRels.add(rel);
+  graph.fileByRel.set(rel, file);
+  if (!isTest) graph.prodRels.push(rel);
+  if (!JS_TS_GRAPH_EXTS.has(ext)) { (isTest ? graph.globalWildcardTest : graph.globalWildcardProd).push(rel); return; }
+  const raw = ctx.lexCache.get(rel)?.content ?? readRawSafe(file);
+  if (raw === null || !fileNeedsGraphParse(raw, candidateRe)) return;
+  const entry = ctx.getEntry(file, rel, ctx.lexCache);
+  recordFileBindings(graph, rel, parseJsTsBindings(entry.content, rel, ext, resolver, entry.lex), isTest);
+}
+function buildGraphData(prodCorpus, testCorpus, ctx, resolver, candidateRe) {
+  const graph = {
+    importedTargets: new Set(), prodDirect: new Map(), testDirect: new Map(), prodWildcards: new Map(),
+    testWildcards: new Map(), namedReexports: new Map(), starReexports: new Map(), nsReexports: new Map(),
+    namedReexportsByBarrel: new Map(), globalWildcardProd: [], globalWildcardTest: [],
+    prodRels: [], allRels: new Set(), fileByRel: new Map(),
+  };
+  for (const file of prodCorpus) scanCorpusFile(graph, file, false, ctx, resolver, candidateRe);
+  for (const file of testCorpus) scanCorpusFile(graph, file, true, ctx, resolver, candidateRe);
+  return graph;
+}
+function markOwnerLive(candidateByName, rel, sym) {
+  const owners = candidateByName.get(sym);
+  if (!owners || !owners.has(rel)) return;
+  owners.delete(rel);
+  if (owners.size === 0) candidateByName.delete(sym);
+}
+function getCallerRefText(callerRel, graph, ctx) {
+  const file = graph.fileByRel.get(callerRel);
+  if (!file) return '';
+  const entry = ctx.getEntry(file, callerRel, ctx.lexCache);
+  return entry.refText ?? entry.strippedText ?? '';
+}
+const hasNsDynamicAccess = (refText, nsAlias) =>
+  Boolean(nsAlias && new RegExp(`(?:\\b${escapeRe(nsAlias)}\\s*\\[|\\.\\.\\.\\s*${escapeRe(nsAlias)}\\b)`).test(refText));
+function expandWildcardTargets(wildcardMap, starReexports) {
+  const expanded = new Map();
+  for (const [target, callers] of wildcardMap) {
+    const visited = new Set([target]), q = [target];
+    while (q.length > 0) {
+      const cur = q.shift();
+      for (const c of callers) addMapArr(expanded, cur, c);
+      for (const next of starReexports.get(cur) ?? []) if (!visited.has(next)) { visited.add(next); q.push(next); }
+    }
+  }
+  return expanded;
+}
+function resolveWildcards(wildcardMap, graph, candidateByName, ctx, onHit, onAllLive) {
+  for (const [target, callers] of expandWildcardTargets(wildcardMap, graph.starReexports)) {
+    const syms = [];
+    for (const [sym, owners] of candidateByName) if (owners.has(target)) syms.push(sym);
+    const barrelNrs = graph.namedReexportsByBarrel.get(target) ?? [];
+    if (syms.length === 0 && barrelNrs.length === 0) continue;
+    for (const { callerRel, nsAlias } of callers) {
+      if (callerRel === target) continue;
+      const refText = getCallerRefText(callerRel, graph, ctx);
+      if (hasNsDynamicAccess(refText, nsAlias)) { onAllLive(target, callerRel); break; }
+      for (const sym of syms) if (symRe(sym).test(refText)) onHit(target, sym, callerRel);
+      for (const nr of barrelNrs) if (symRe(nr.exportedName).test(refText)) onHit(nr.target, nr.origName, callerRel);
+    }
+  }
+}
+function markModAllLive(rootMod, allLive, graph, candidateByName, enqueueProd) {
+  const q = [rootMod];
+  while (q.length > 0) {
+    const mod = q.shift();
+    if (allLive.has(mod)) continue;
+    allLive.add(mod);
+    for (const sym of [...candidateByName.keys()]) markOwnerLive(candidateByName, mod, sym);
+    for (const st of graph.starReexports.get(mod) ?? []) q.push(st);
+    for (const nr of graph.namedReexportsByBarrel.get(mod) ?? []) enqueueProd(nr.target, nr.origName, new Set([mod]));
+    for (const [k, targets] of graph.nsReexports) if (k.startsWith(`${mod}::`)) for (const t of targets) q.push(t);
+  }
+}
+function drainProdQueue(prodQueue, graph, candidateByName, enqueueProd) {
+  while (prodQueue.length > 0) {
+    const { rel, sym, callers } = prodQueue.shift();
+    markOwnerLive(candidateByName, rel, sym);
+    for (const nr of graph.namedReexports.get(`${rel}::${sym}`) ?? []) enqueueProd(nr.target, nr.origName, callers);
+    for (const sr of graph.starReexports.get(rel) ?? []) enqueueProd(sr, sym, callers);
+    for (const nsr of graph.nsReexports.get(`${rel}::${sym}`) ?? []) {
+      for (const callerRel of callers ?? []) addMapArr(graph.prodWildcards, nsr, { callerRel, nsAlias: sym });
+    }
+  }
+}
+function scanGlobalWildcards(callers, graph, candidateByName, ctx, onHit) {
+  for (const callerRel of callers) {
+    if (candidateByName.size === 0) break;
+    const refText = getCallerRefText(callerRel, graph, ctx);
+    for (const [sym, owners] of [...candidateByName]) {
+      if (!symRe(sym).test(refText)) continue;
+      for (const owner of [...owners]) if (owner !== callerRel) onHit(owner, sym, callerRel);
+    }
+  }
+}
+function scanDynamicManifestRefs(graph, candidateByName, ctx, onHit) {
+  if (graph.globalWildcardProd.length === 0 || candidateByName.size === 0) return;
+  const ownersByBase = new Map();
+  for (const [sym, owners] of candidateByName) {
+    for (const owner of owners) addMapArr(ownersByBase, path.posix.basename(owner), { owner, sym });
+  }
+  for (const rel of graph.prodRels) {
+    if (candidateByName.size === 0) break;
+    const file = graph.fileByRel.get(rel);
+    const raw = ctx.lexCache.get(rel)?.content ?? (file ? readRawSafe(file) : null);
+    if (!raw) continue;
+    let strText = null;
+    for (const [base, pairs] of ownersByBase) {
+      if (!raw.includes(base)) continue;
+      strText ??= ctx.getEntry(file, rel, ctx.lexCache).codeWithStringsLines?.join('\n') ?? raw;
+      if (!strText.includes(base)) continue;
+      for (const { owner, sym } of pairs) {
+        if (owner !== rel && candidateByName.get(sym)?.has(owner) && new RegExp(`['"\`]${escapeRe(sym)}['"\`]`).test(strText)) {
+          onHit(owner, sym, rel);
+        }
+      }
+    }
+  }
+}
+function propagateProdDemand(graph, pkgEntries, candidateByName, ctx) {
+  const allLive = new Set(), prodQueue = [], prodVisited = new Set();
+  const enqueueProd = (rel, sym, callers = null) => {
+    const k = `${rel}::${sym}`;
+    if (!prodVisited.has(k)) { prodVisited.add(k); prodQueue.push({ rel, sym, callers }); }
+  };
+  for (const entry of pkgEntries) markModAllLive(entry, allLive, graph, candidateByName, enqueueProd);
+  for (const [key, callers] of graph.prodDirect) {
+    const sep = key.lastIndexOf('::');
+    enqueueProd(key.slice(0, sep), key.slice(sep + 2), callers);
+  }
+  drainProdQueue(prodQueue, graph, candidateByName, enqueueProd);
+  resolveWildcards(
+    graph.prodWildcards, graph, candidateByName, ctx, (t, s, c) => enqueueProd(t, s, new Set([c])),
+    t => markModAllLive(t, allLive, graph, candidateByName, enqueueProd),
+  );
+  drainProdQueue(prodQueue, graph, candidateByName, enqueueProd);
+  scanGlobalWildcards(graph.globalWildcardProd, graph, candidateByName, ctx, (o, s, c) => enqueueProd(o, s, new Set([c])));
+  scanDynamicManifestRefs(graph, candidateByName, ctx, (o, s, c) => enqueueProd(o, s, new Set([c])));
+  drainProdQueue(prodQueue, graph, candidateByName, enqueueProd);
+}
+function propagateTestDemand(graph, candidateByName, ctx) {
+  if (!ctx.testRefByKey || candidateByName.size === 0) return;
+  const q = [], visited = new Set();
+  const enqueue = (rel, sym, testFile) => {
+    const k = `${rel}::${sym}`;
+    if (!visited.has(k)) { visited.add(k); q.push({ rel, sym, testFile }); }
+  };
+  for (const [key, callers] of graph.testDirect) {
+    const sep = key.lastIndexOf('::');
+    enqueue(key.slice(0, sep), key.slice(sep + 2), callers.values().next().value);
+  }
+  resolveWildcards(
+    graph.testWildcards, graph, candidateByName, ctx, (t, s, f) => enqueue(t, s, f),
+    (t, f) => { for (const [s, owners] of candidateByName) if (owners.has(t)) enqueue(t, s, f); },
+  );
+  scanGlobalWildcards(graph.globalWildcardTest, graph, candidateByName, ctx, (o, s, f) => enqueue(o, s, f));
+  while (q.length > 0) {
+    const { rel, sym, testFile } = q.shift();
+    if (candidateByName.get(sym)?.has(rel) && !ctx.testRefByKey.has(`${rel}::${sym}`)) ctx.testRefByKey.set(`${rel}::${sym}`, testFile);
+    for (const nr of graph.namedReexports.get(`${rel}::${sym}`) ?? []) enqueue(nr.target, nr.origName, testFile);
+    for (const sr of graph.starReexports.get(rel) ?? []) enqueue(sr, sym, testFile);
+  }
+}
+
+function resolveJsTsCandidatesByGraph(candidateByName, prodCorpus, testCorpus, ctx) {
+  const jsTs = new Map(), poly = new Map();
+  for (const [sym, owners] of candidateByName) {
+    for (const rel of owners) addMapSet(JS_TS_CAND_EXTS.has(path.extname(rel).toLowerCase()) ? jsTs : poly, sym, rel);
+  }
+  if (jsTs.size > 0) {
+    const resolver = createProjectResolver(ctx.root, { aliases: ctx.aliases });
+    const candidateRe = jsTs.size <= 80
+      ? new RegExp(`(?<![A-Za-z0-9_$])(?:${[...jsTs.keys()].map(escapeRe).join('|')})(?![A-Za-z0-9_$])`, 'g')
+      : null;
+    const graph = buildGraphData(prodCorpus, testCorpus, ctx, resolver, candidateRe);
+    const pkgEntries = collectPackageEntries(resolver, graph.allRels);
+    if (pkgEntries.size === 0) {
+      for (const rel of graph.allRels) if (ROOT_INDEX_RE.test(rel) && !graph.importedTargets.has(rel)) pkgEntries.add(rel);
+    }
+    propagateProdDemand(graph, pkgEntries, jsTs, ctx);
+    propagateTestDemand(graph, jsTs, ctx);
+  }
+  if (poly.size > 0 && ctx.resolvePolyglot) ctx.resolvePolyglot(poly);
+  candidateByName.clear();
+  for (const map of [jsTs, poly]) {
+    for (const [sym, owners] of map) candidateByName.set(sym, new Set([...(candidateByName.get(sym) ?? []), ...owners]));
+  }
+}
+export { resolveJsTsCandidatesByGraph };
