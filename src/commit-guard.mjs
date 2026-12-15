@@ -11,6 +11,7 @@ import {
   getHeadCommitFiles,
   getStagedFilesInfo,
   getWorkingTreeEntries,
+  inferWorkingTreeStatus,
   resolveCommitConfig,
   summarizeCommitSize,
   toPosix,
@@ -492,8 +493,7 @@ function findRepoRoot(startDir) {
 }
 
 function toStagedFromWt(wtEntry) {
-  const status = wtEntry.isUntracked ? 'A' : (wtEntry.xy?.includes('D') ? 'D' : 'M');
-  return { file: wtEntry.file, status, total: wtEntry.lines };
+  return { file: wtEntry.file, status: inferWorkingTreeStatus(wtEntry), total: wtEntry.lines };
 }
 
 function resolveTxStagedEntries(root, baseStaged, remainingWt, tx) {
@@ -549,10 +549,7 @@ function evaluateSingleTx(tx, state) {
   if ((isWholeTreeAdd || tx.commitAll || tx.updateTrackedAdd) && commitCfg.blockBulkAddCommit) {
     const scopeWt = isWholeTreeAdd ? remainingWt : remainingWt.filter(e => !e.isUntracked);
     const plan = buildCommitPlan(root, commitCfg, { entries: scopeWt });
-    const cappedCount = scopeWt.filter(e => {
-      const info = classifyFileModule(e.file, commitCfg, root);
-      return !info.isExempt && !info.isTooLargeExempt;
-    }).length;
+    const cappedCount = plan.batches.reduce((sum, b) => sum + (b.cappedFiles ?? 0), 0);
     if (plan.batches.length > 1 || cappedCount > commitCfg.maxFiles) {
       const preview = formatCommitPlanText(plan).slice(0, 12).join('\n');
       reasons.push(
@@ -677,7 +674,7 @@ export function buildCommitPlanForRepo(root) {
     ? resolveCommitConfig(config.commit)
     : resolveCommitConfig({ mode: 'strict', modules: detectCommitModules(root) });
   if (Object.keys(commitCfg.modules).length === 0) {
-    commitCfg.modules = detectCommitModules(root);
+    commitCfg.modules = resolveCommitConfig({ modules: detectCommitModules(root) }).modules;
   }
   return { ...buildCommitPlan(root, commitCfg), calibrated: commitCfg.calibrated, mode: commitCfg.mode };
 }

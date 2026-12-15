@@ -693,7 +693,7 @@ test('B-02 + B-08 + O-07 + S-08 + E-02: Cline retry cap, quotepath=false, bypass
   });
 });
 
-test('commit:too-large excludes standard dependency lockfiles from commit.maxLines without relaxing other gates', () => {
+test('commit:too-large excludes standard dependency lockfiles without relaxing other gates', () => {
   const lockfiles = [
     'Cargo.lock',
     'package-lock.json',
@@ -827,21 +827,27 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     Array.from({ length: count }, (_, i) => `${prefix}${i}`).join('\n') + '\n';
 
   withTempDir(repo => {
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'platform'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'data', 'cards'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'data', 'svg'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'fixtures'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'content'), 'not-a-directory\n');
     fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const entry = 0;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'schema.json'), '{"v":1}\n');
+    fs.writeFileSync(path.join(repo, 'src', 'platform', 'loader.ts'), 'export const load = () => 1;\n');
     fs.writeFileSync(path.join(repo, 'data', 'manifest.json'), '{"items":[]}\n');
     fs.writeFileSync(path.join(repo, 'data', 'pack-09.json'), '{"pack":9}\n');
+    fs.writeFileSync(path.join(repo, 'data', 'notes.txt'), 'seed\n');
     fs.writeFileSync(path.join(repo, 'fixtures', 'corpus.txt'), 'seed\n');
     initGitRepo(repo);
 
-    // detectCommitModules recognizes data/ with risk='data' without breaking src/ -> core
+    // detectCommitModules recognizes data/ dir with risk='data' and ignores non-directory 'content' file
     const detected = detectCommitModules(repo);
     assert.equal(detected.data?.risk, 'data');
-    assert.equal(detected.core?.risk, 'business');
+    assert.equal(detected.content, undefined);
+    assert.equal(detected.platform?.risk, 'infra');
 
     initConfig(repo);
     const cfgPath = path.join(repo, '.ratchet.json');
@@ -855,6 +861,7 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
       maxLines: 600,
       modules: {
         core: { paths: ['src/**'], risk: 'business' },
+        platform: { paths: ['src/platform/**'], risk: 'infra' },
         data: { paths: ['data/**'], risk: 'data' },
         fixtures: { paths: ['fixtures/**'], risk: 'business' },
       },
@@ -908,15 +915,33 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     fs.rmSync(path.join(repo, 'data', 'cards'), { recursive: true, force: true });
     fs.rmSync(path.join(repo, 'data', 'svg'), { recursive: true, force: true });
 
-    // 2. Mixed A + M source files: 18 newly added .ts files + 1 small modified .ts file passes,
-    //    while 1 oversized modified .ts file (or 16 modified .ts files) is still blocked
+    // 2. Mixed A + M source files: 18 newly added .ts files + 1 small modified .ts file passes across
+    //    pre-commit gate, bulk-add, pre-staged A re-add, and reset+re-add recovery; oversized M / 16 M still block
     fs.writeFileSync(path.join(repo, 'src', 'index.ts'), repeatLines('export const m_', 20));
     for (let i = 0; i < 18; i++) {
       fs.writeFileSync(path.join(repo, 'src', `new-${i}.ts`), repeatLines('export const n_', 10));
     }
+    const bulkMixedAddMod = evaluatePreCommitCommand(
+      'git add -A && git commit -m "feat(core): add feature modules and wire index" -m "Why: atomic feature\nChanges: 18 new + index\nVerified: npm test"',
+      repo
+    );
+    assert.equal(bulkMixedAddMod.decision, 'allow', `single-module 18 A + 1 small M bulk-add should allow, got: ${bulkMixedAddMod.reasons.join('; ')}`);
+
     execFileSync('git', ['add', 'src'], { cwd: repo, stdio: 'ignore' });
     const mixedAddModOk = runCommitGate('pre-commit', repo);
     assert.equal(mixedAddModOk.ok, true, `18 A + 1 small M should pass, got: ${mixedAddModOk.errors.join('; ')}`);
+
+    // Already-staged A files stay classified as A on re-add and after git reset recovery
+    const restageAddMod = evaluatePreCommitCommand(
+      'git add src && git commit -m "feat(core): add feature modules and wire index" -m "Why: atomic feature\nChanges: 18 new + index\nVerified: npm test"',
+      repo
+    );
+    assert.equal(restageAddMod.decision, 'allow', `re-staging pre-staged A files should allow, got: ${restageAddMod.reasons.join('; ')}`);
+    const resetRestageAddMod = evaluatePreCommitCommand(
+      'git reset && git add src && git commit -m "feat(core): add feature modules and wire index" -m "Why: atomic feature\nChanges: 18 new + index\nVerified: npm test"',
+      repo
+    );
+    assert.equal(resetRestageAddMod.decision, 'allow', `reset + re-add of pre-staged A files should allow, got: ${resetRestageAddMod.reasons.join('; ')}`);
 
     fs.writeFileSync(path.join(repo, 'src', 'index.ts'), repeatLines('export const big_', 650));
     execFileSync('git', ['add', 'src/index.ts'], { cwd: repo, stdio: 'ignore' });
@@ -928,7 +953,7 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     execFileSync('git', ['checkout', '--', 'src/index.ts'], { cwd: repo, stdio: 'ignore' });
     for (let i = 0; i < 18; i++) fs.rmSync(path.join(repo, 'src', `new-${i}.ts`), { force: true });
 
-    // 16 modified .ts files still exceed maxFiles (15)
+    // 16 modified .ts files still exceed maxFiles (15) in both pre-commit and bulk-add
     for (let i = 0; i < 16; i++) {
       fs.writeFileSync(path.join(repo, 'src', `mod-${i}.ts`), `export const f${i} = 1;\n`);
     }
@@ -936,6 +961,13 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     for (let i = 0; i < 16; i++) {
       fs.writeFileSync(path.join(repo, 'src', `mod-${i}.ts`), `export const f${i} = 2;\n`);
     }
+    const bulkSixteenMod = evaluatePreCommitCommand(
+      'git add -A && git commit -m "fix(core): bulk touch 16 files" -m "Why: test\nChanges: 16 files\nVerified: ok"',
+      repo
+    );
+    assert.equal(bulkSixteenMod.decision, 'deny');
+    assert.ok(bulkSixteenMod.reasons.some(r => r.includes('[commit:bulk-add]')));
+
     execFileSync('git', ['add', 'src'], { cwd: repo, stdio: 'ignore' });
     const sixteenMod = runCommitGate('pre-commit', repo);
     assert.equal(sixteenMod.ok, false);
@@ -944,7 +976,77 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['checkout', '--', 'src'], { cwd: repo, stdio: 'ignore' });
 
-    // 3. Non-exempt custom text fixture (> 600 lines) is blocked until tooLargeExclude / exemptTooLarge is configured
+    // Mixed D + M source files: deleting 16 .ts files + 1 small modified .ts passes bulk-add, commit -a, and pre-commit
+    for (let i = 0; i < 16; i++) fs.rmSync(path.join(repo, 'src', `mod-${i}.ts`), { force: true });
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), repeatLines('export const cleaned_', 15));
+    const bulkDelMod = evaluatePreCommitCommand(
+      'git add -A && git commit -m "refactor(core): drop 16 legacy files" -m "Why: hard cutover\nChanges: delete 16 + update index\nVerified: npm test"',
+      repo
+    );
+    assert.equal(bulkDelMod.decision, 'allow', `16 D + 1 small M bulk-add should allow, got: ${bulkDelMod.reasons.join('; ')}`);
+    const commitAllDelMod = evaluatePreCommitCommand(
+      'git commit -a -m "refactor(core): drop 16 legacy files" -m "Why: hard cutover\nChanges: delete 16 + update index\nVerified: npm test"',
+      repo
+    );
+    assert.equal(commitAllDelMod.decision, 'allow', `16 D + 1 small M commit -a should allow, got: ${commitAllDelMod.reasons.join('; ')}`);
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(runCommitGate('pre-commit', repo).ok, true);
+
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src'], { cwd: repo, stdio: 'ignore' });
+
+    // 3. Independent exemption proofs: JSON in business module, non-JSON in risk:data, and explicit exemptTooLarge: false opt-out
+    fs.writeFileSync(path.join(repo, 'src', 'schema.json'), repeatLines('  "k_', 700));
+    execFileSync('git', ['add', 'src/schema.json'], { cwd: repo, stdio: 'ignore' });
+    const businessJsonGate = runCommitGate('pre-commit', repo);
+    assert.equal(businessJsonGate.ok, true, `JSON in business module should be exempt by ext, got: ${businessJsonGate.errors.join('; ')}`);
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/schema.json'], { cwd: repo, stdio: 'ignore' });
+
+    fs.writeFileSync(path.join(repo, 'data', 'notes.txt'), repeatLines('note_', 700));
+    execFileSync('git', ['add', 'data/notes.txt'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(runCommitGate('pre-commit', repo).ok, true, 'non-JSON file inside risk:data module should be exempt by default');
+
+    // buildCommitPlanForRepo normalizes auto-detected modules when commit.modules is empty
+    const savedModules = cfg.commit.modules;
+    cfg.commit.modules = {};
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const autoPlan = buildCommitPlanForRepo(repo);
+    const autoDataBatch = autoPlan.batches.find(b => b.scope === 'data');
+    assert.ok(autoDataBatch && autoDataBatch.warnings.length === 0, `auto-detected data module should have 0 warnings, got: ${JSON.stringify(autoDataBatch?.warnings)}`);
+    cfg.commit.modules = savedModules;
+
+    // Explicit exemptTooLarge: false overrides risk:data default
+    cfg.commit.modules.data = { paths: ['data/**'], risk: 'data', exemptTooLarge: false };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const optOutDataGate = runCommitGate('pre-commit', repo);
+    assert.equal(optOutDataGate.ok, false);
+    assert.ok(optOutDataGate.errors.some(e => e.includes('[commit:too-large]')));
+    cfg.commit.modules.data = { paths: ['data/**'], risk: 'data' };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'data/notes.txt'], { cwd: repo, stdio: 'ignore' });
+
+    // 4. Companion test binding ignores risk:data (both import-based and filename stem-based)
+    fs.writeFileSync(path.join(repo, 'src', 'platform', 'loader.ts'), 'export const load = () => 2;\n');
+    fs.writeFileSync(
+      path.join(repo, 'test', 'platform-loader.test.ts'),
+      "import { load } from '../src/platform/loader.ts';\nimport manifest from '../data/manifest.json';\nvoid [load, manifest];\n"
+    );
+    fs.writeFileSync(path.join(repo, 'test', 'user-data.test.ts'), 'export const t = 1;\n');
+    const resolvedCfg = resolveCommitConfig(cfg.commit);
+    assert.equal(classifyFileModule('test/platform-loader.test.ts', resolvedCfg, repo).scope, 'platform');
+    assert.equal(classifyFileModule('test/user-data.test.ts', resolvedCfg, repo).scope, 'test');
+    const platformWithFixtureTest = evaluatePreCommitCommand(
+      'git add src/platform/loader.ts test/platform-loader.test.ts && git commit -m "harden(platform): update loader" -m "Why: fix\nChanges: loader + test\nVerified: npm test"',
+      repo
+    );
+    assert.equal(platformWithFixtureTest.decision, 'allow', `test importing data fixture + platform should bind to platform, got: ${platformWithFixtureTest.reasons.join('; ')}`);
+    fs.rmSync(path.join(repo, 'test', 'platform-loader.test.ts'), { force: true });
+    fs.rmSync(path.join(repo, 'test', 'user-data.test.ts'), { force: true });
+    execFileSync('git', ['checkout', '--', 'src/platform/loader.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // 5. Non-exempt custom text fixture (> 600 lines) is blocked until tooLargeExclude / exemptTooLarge is configured
     fs.writeFileSync(path.join(repo, 'fixtures', 'corpus.txt'), repeatLines('row_', 700));
     execFileSync('git', ['add', 'fixtures/corpus.txt'], { cwd: repo, stdio: 'ignore' });
     const blockedFixture = runCommitGate('pre-commit', repo);

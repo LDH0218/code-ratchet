@@ -40,7 +40,7 @@ const CHORE_FILE_RE = new RegExp(
   'hooks(?:\\.json|/)|plugin\\.json|\\.(?:claude|codex)-plugin/)'
 );
 
-/** Standard auto-generated dependency lockfiles exempt from commit.maxLines counting only. */
+/** Standard auto-generated dependency lockfiles exempt from commit:too-large limits. */
 const STANDARD_LOCKFILE_NAMES = new Set([
   'Cargo.lock',
   'package-lock.json',
@@ -77,6 +77,16 @@ function isDefaultTooLargeExemptPath(norm) {
   if (isStandardLockfile(norm)) return true;
   const ext = path.posix.extname(norm).toLowerCase();
   return Boolean(ext && TOO_LARGE_EXEMPT_EXTS.has(ext));
+}
+
+const NON_CODE_TEST_BIND_RISKS = new Set(['test', 'docs', 'chore', 'data']);
+
+function isExistingDir(root, rel) {
+  try {
+    return fs.statSync(path.join(root, rel)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export function toPosix(p) {
@@ -144,8 +154,8 @@ export function detectCommitModules(root) {
     for (const pat of topEntries) addModulePattern(modules, 'app', pat, 'infra');
   }
 
-  if (fs.existsSync(path.join(root, 'data'))) addModulePattern(modules, 'data', 'data/**', 'data');
-  if (fs.existsSync(path.join(root, 'content'))) addModulePattern(modules, 'content', 'content/**', 'data');
+  if (isExistingDir(root, 'data') && !modules.data) addModulePattern(modules, 'data', 'data/**', 'data');
+  if (isExistingDir(root, 'content') && !modules.content) addModulePattern(modules, 'content', 'content/**', 'data');
   if (fs.existsSync(path.join(root, 'docs')) || fs.existsSync(path.join(root, 'README.md'))) {
     addModulePattern(modules, 'docs', 'docs/**', 'docs');
     addModulePattern(modules, 'docs', '*.md', 'docs');
@@ -175,7 +185,7 @@ export function resolveCommitConfig(rawCommit) {
     const paths = Array.isArray(entry) ? entry : (entry?.paths ?? []);
     const risk = Array.isArray(entry) ? 'business' : (entry?.risk ?? 'business');
     const testPaths = Array.isArray(entry?.testPaths) ? [...entry.testPaths] : [];
-    const exemptTooLarge = Array.isArray(entry) ? false : (entry?.exemptTooLarge === true || risk === 'data');
+    const exemptTooLarge = Array.isArray(entry) ? false : (entry?.exemptTooLarge ?? (risk === 'data'));
     modules[name] = { paths: [...paths], risk, testPaths, exemptTooLarge };
   }
   return {
@@ -229,10 +239,12 @@ function bindCompanionTestModule(rel, modules) {
   const base = path.posix.basename(rel).toLowerCase();
   const names = Object.keys(modules).sort((a, b) => b.length - a.length);
   for (const name of names) {
+    const risk = modules[name].risk ?? 'business';
+    if (NON_CODE_TEST_BIND_RISKS.has(risk)) continue;
     const norm = name.toLowerCase();
     const stem = norm.split('/')[0];
     if (matchesStemWord(base, norm) || matchesStemWord(base, stem)) {
-      return { name, risk: modules[name].risk ?? 'business' };
+      return { name, risk };
     }
   }
   return null;
@@ -283,7 +295,7 @@ function bindCompanionTestByImports(root, rel, modules) {
   const infraHits = new Map();
   for (const cand of candidates) {
     const hit = matchExplicitModule(cand, modules);
-    if (!hit || hit.risk === 'test' || hit.risk === 'docs' || hit.risk === 'chore') continue;
+    if (!hit || NON_CODE_TEST_BIND_RISKS.has(hit.risk)) continue;
     const bucket = (hit.risk === 'business' || hit.risk === 'ui' || hit.risk === 'extension') ? domainHits : infraHits;
     bucket.set(hit.name, { risk: hit.risk, count: (bucket.get(hit.name)?.count ?? 0) + 1 });
   }
@@ -309,7 +321,7 @@ export function classifyFileModule(rel, commitCfg, root = null) {
   const isTooLargeExempt =
     isDefaultTooLargeExemptPath(norm) ||
     (commitCfg.tooLargeExclude ?? []).some(pat => matchPatternScore(norm, pat) > 0) ||
-    Boolean(moduleSpec?.exemptTooLarge || moduleSpec?.risk === 'data');
+    Boolean(moduleSpec?.exemptTooLarge);
   const isTest = isTestFilePath(norm);
 
   if (explicit) {
@@ -328,6 +340,18 @@ export function classifyFileModule(rel, commitCfg, root = null) {
   }
   const top = norm.includes('/') ? norm.split('/')[0] : 'root';
   return { file: norm, scope: top, risk: 'business', isTest: false, isExempt, isTooLargeExempt };
+}
+
+/** Infer effective commit status ('A' | 'D' | 'R' | 'C' | 'M') from a porcelain working-tree entry. */
+export function inferWorkingTreeStatus(entry) {
+  if (entry.isUntracked) return 'A';
+  const x = entry.xy?.[0] ?? '';
+  const y = entry.xy?.[1] ?? '';
+  if (x === 'D' || y === 'D') return 'D';
+  if (x === 'A' || y === 'A') return 'A';
+  if (x === 'R') return 'R';
+  if (x === 'C') return 'C';
+  return 'M';
 }
 
 /** Count modified/renamed non-data files and changed lines subject to commit:too-large limits. */
@@ -461,8 +485,8 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
     g.entries.push(entry);
     const entryLines = entry.lines ?? 0;
     g.estLines += entryLines;
-    const isAddOrDel = entry.isUntracked || entry.xy?.[0] === 'A' || entry.xy?.[0] === 'D' || entry.xy?.[1] === 'D';
-    if (!info.isTooLargeExempt && !isAddOrDel) {
+    const status = inferWorkingTreeStatus(entry);
+    if (!info.isTooLargeExempt && status !== 'A' && status !== 'D') {
       g.cappedFiles += 1;
       g.cappedLines += entryLines;
     }
@@ -493,6 +517,8 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       files: allFiles,
       testFiles: g.testFiles,
       estLines: g.estLines,
+      cappedFiles: g.cappedFiles,
+      cappedLines: g.cappedLines,
       suggestedType,
       suggestedHeader: `${suggestedType}(${g.scope}): <describe boundary change in ${g.scope}>`,
       suggestedAddCmd: `git add -- ${allFiles.map(quoteShellArg).join(' ')}`,
@@ -507,6 +533,8 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       files: exemptFiles,
       testFiles: [],
       estLines: 0,
+      cappedFiles: 0,
+      cappedLines: 0,
       suggestedType: 'chore',
       suggestedHeader: 'chore(ratchet): update ratchet config or calibrated module boundaries',
       suggestedAddCmd: `git add -- ${exemptFiles.map(quoteShellArg).join(' ')}`,
