@@ -1,32 +1,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import { CONFIG_NAME, readValidatedConfig } from './config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import { parseFileDirectives } from './contracts.mjs';
-import { DEFAULT_SOURCE_EXTS, relPath, runCheck } from './core.mjs';
 import { scanFunctions } from './scanner.mjs';
-import { checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
+import { checkAddedTextHygiene, checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import {
-  defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, matchesPathPattern,
-  placeholderSizeExcludes, resolvePlaceholderRoots,
+  JS_TS_EXTS, defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, matchesPathPattern,
 } from './rules.mjs';
-import { evaluateAddedTextHardcoding } from './hardcoding.mjs';
-import { scanPlaceholdersInFile } from './slop.mjs';
 import { extractSessionId, recordSessionTouch } from './sessions.mjs';
-import { recordRunStats } from './stats.mjs';
+import { recordInternalError, recordRunStats } from './stats.mjs';
 import { suggestFileSplit } from './surgery.mjs';
-import {
-  evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
-} from './test-integrity.mjs';
 
-const PRE_EDIT_DELTA_BUFFER = 5;
+const DEFAULT_SOURCE_EXTS = [...JS_TS_EXTS, '.vue', '.svelte', '.rs', '.go', '.py', '.css', '.scss'];
+const IS_CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 
 const EDIT_TOOLS = new Set([
   'Edit', 'Write', 'MultiEdit', 'apply_patch',
   'edit_file', 'write_file', 'call_mcp_tool', 'edit', 'write',
 ]);
 const SHELL_TOOLS = new Set(['run_command', 'Bash', 'shell', 'exec_command']);
+
+const relPath = (root, full) => path.relative(root, full).split(path.sep).join('/');
 
 function countLines(text) {
   if (!text) return 0;
@@ -72,6 +69,27 @@ function readExistingSafe(absPath) {
 function resolveFilePath(rawPath, cwd) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
   return path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
+}
+
+function resolveRealPathWithFallback(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const realFn = fs.realpathSync.native ?? fs.realpathSync;
+  try {
+    return realFn(resolved);
+  } catch {
+    const tail = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      tail.unshift(path.basename(cur));
+      try {
+        return path.join(realFn(parent), ...tail);
+      } catch {
+        cur = parent;
+      }
+    }
+  }
 }
 
 function applyHunkStrings(oldContent, hunks, defaultReplaceAll) {
@@ -138,6 +156,49 @@ function buildWriteOp(absPath, content, append = false) {
   };
 }
 
+function findHunkMatchIdx(lines, oldSeq, startAt) {
+  const matchesAt = (idx, fuzzy) => {
+    for (let k = 0; k < oldSeq.length; k++) {
+      const a = lines[idx + k];
+      const b = oldSeq[k];
+      if (fuzzy ? a.trimEnd() !== b.trimEnd() : a !== b) return false;
+    }
+    return true;
+  };
+  const limit = lines.length - oldSeq.length;
+  for (const fuzzy of [false, true]) {
+    for (let i = startAt; i <= limit; i++) {
+      if (matchesAt(i, fuzzy)) return i;
+    }
+    for (let i = 0; i < Math.min(startAt, limit + 1); i++) {
+      if (matchesAt(i, fuzzy)) return i;
+    }
+  }
+  return -1;
+}
+
+function applyCodexPatchToText(oldContent, hunks) {
+  if (typeof oldContent !== 'string' || !Array.isArray(hunks) || hunks.length === 0) return null;
+  const hadTrailingNewline = oldContent.endsWith('\n');
+  const lines = oldContent.length === 0 ? [] : oldContent.split('\n');
+  if (hadTrailingNewline && lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  let cursor = 0;
+  for (const hunk of hunks) {
+    const oldSeq = hunk.filter(l => l.op !== '+').map(l => l.text);
+    const newSeq = hunk.filter(l => l.op !== '-').map(l => l.text);
+    if (oldSeq.length === 0) {
+      lines.push(...newSeq);
+      cursor = lines.length;
+      continue;
+    }
+    const matchIdx = findHunkMatchIdx(lines, oldSeq, cursor);
+    if (matchIdx === -1) return null;
+    lines.splice(matchIdx, oldSeq.length, ...newSeq);
+    cursor = matchIdx + newSeq.length;
+  }
+  return hadTrailingNewline ? `${lines.join('\n')}\n` : lines.join('\n');
+}
+
 function flushCodexPatchEntry(cur, ops) {
   if (!cur) return;
   if (cur.mode === 'add') {
@@ -149,12 +210,21 @@ function flushCodexPatchEntry(cur, ops) {
     return;
   }
   if (cur.mode !== 'update') return;
+  if (cur.moveToAbsPath && cur.moveToAbsPath !== cur.absPath) {
+    ops.push({
+      absPath: cur.absPath, oldContent: null, projectedContent: null, currentLines: 0,
+      netDelta: 0, newLineCount: 0, isFullWrite: false, isDeleteOnly: true, addedLines: [],
+    });
+  }
+  const targetAbs = cur.moveToAbsPath ?? cur.absPath;
   const oldContent = readExistingSafe(cur.absPath);
   const currentLines = countLines(oldContent);
-  const netDelta = cur.added - cur.removed;
+  const projectedContent = applyCodexPatchToText(oldContent, cur.hunks);
+  const newLineCount = projectedContent !== null ? countLines(projectedContent) : currentLines + (cur.added - cur.removed);
+  const netDelta = projectedContent !== null ? newLineCount - currentLines : (cur.added - cur.removed);
   ops.push({
-    absPath: cur.absPath, oldContent, projectedContent: null, currentLines, netDelta,
-    newLineCount: currentLines + netDelta, isFullWrite: false, addedLines: cur.addedLines,
+    absPath: targetAbs, oldContent, projectedContent, currentLines, netDelta,
+    newLineCount, isFullWrite: false, addedLines: cur.addedLines,
   });
 }
 
@@ -162,24 +232,59 @@ function handleCodexHeader(line, cur, ops, cwd) {
   if (line.startsWith('*** Add File: ')) {
     flushCodexPatchEntry(cur, ops);
     const absPath = resolveFilePath(line.slice(14).trim(), cwd);
-    return { matched: true, cur: absPath ? { mode: 'add', absPath, added: 0, removed: 0, addedLines: [] } : null };
+    return { matched: true, cur: absPath ? { mode: 'add', absPath, added: 0, removed: 0, addedLines: [], hunks: [] } : null };
   }
   if (line.startsWith('*** Update File: ')) {
     flushCodexPatchEntry(cur, ops);
     const absPath = resolveFilePath(line.slice(17).trim(), cwd);
-    return { matched: true, cur: absPath ? { mode: 'update', absPath, added: 0, removed: 0, addedLines: [] } : null };
+    const entry = absPath
+      ? { mode: 'update', absPath, moveToAbsPath: null, added: 0, removed: 0, addedLines: [], hunks: [], curHunk: null }
+      : null;
+    return { matched: true, cur: entry };
+  }
+  if (line.startsWith('*** Move to: ')) {
+    if (cur?.mode === 'update') {
+      cur.moveToAbsPath = resolveFilePath(line.slice(13).trim(), cwd);
+    }
+    return { matched: true, cur };
   }
   if (line.startsWith('*** Delete File: ')) {
     flushCodexPatchEntry(cur, ops);
     const absPath = resolveFilePath(line.slice(17).trim(), cwd);
-    if (absPath) ops.push({ absPath, oldContent: null, currentLines: 0, netDelta: 0, newLineCount: 0, isFullWrite: false, addedLines: [] });
+    if (absPath) {
+      ops.push({
+        absPath, oldContent: null, projectedContent: null, currentLines: 0,
+        netDelta: 0, newLineCount: 0, isFullWrite: false, isDeleteOnly: true, addedLines: [],
+      });
+    }
     return { matched: true, cur: null };
   }
   if (line.startsWith('*** End Patch')) {
     flushCodexPatchEntry(cur, ops);
     return { matched: true, cur: null };
   }
+  if (line.startsWith('*** End of File')) return { matched: true, cur };
   return { matched: false, cur };
+}
+
+function appendCodexHunkLine(cur, line) {
+  if (!cur.curHunk) {
+    cur.curHunk = [];
+    cur.hunks.push(cur.curHunk);
+  }
+  if (line.startsWith('+') && !line.startsWith('+++')) {
+    cur.added++;
+    const text = line.slice(1);
+    cur.addedLines.push(text);
+    cur.curHunk.push({ op: '+', text });
+  } else if (line.startsWith('-') && !line.startsWith('---')) {
+    cur.removed++;
+    cur.curHunk.push({ op: '-', text: line.slice(1) });
+  } else if (line.startsWith(' ')) {
+    cur.curHunk.push({ op: ' ', text: line.slice(1) });
+  } else if (line === '') {
+    cur.curHunk.push({ op: ' ', text: '' });
+  }
 }
 
 function parseCodexPatch(patchText, cwd) {
@@ -195,11 +300,16 @@ function parseCodexPatch(patchText, cwd) {
       }
     }
     if (!cur) continue;
-    if (line.startsWith('+') && !line.startsWith('+++')) {
+    if (cur.mode === 'update' && line.startsWith('@@')) {
+      cur.curHunk = [];
+      cur.hunks.push(cur.curHunk);
+      continue;
+    }
+    if (cur.mode === 'update') {
+      appendCodexHunkLine(cur, line);
+    } else if (line.startsWith('+') && !line.startsWith('+++')) {
       cur.added++;
       cur.addedLines.push(line.slice(1));
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      cur.removed++;
     }
   }
   flushCodexPatchEntry(cur, ops);
@@ -294,63 +404,34 @@ function isIgnoredByConfig(rel, ignorePaths = []) {
   return ignorePaths.some(p => (p.includes('*') ? matchesPathPattern(rel, p) : rel === p.replace(/\/$/, '') || rel.startsWith(`${p.replace(/\/$/, '')}/`)));
 }
 
-function checkAddedTextHygiene(target, addedLines, config, denyErrors, askReasons) {
-  if (addedLines.length === 0) return;
-  const { rel, ext, sizeExclude, checkPlaceholders } = target;
-  const addedText = addedLines.join('\n');
-  const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
-  const inPlaceholderScope =
-    checkPlaceholders &&
-    config.placeholder?.enabled !== false &&
-    isInRoots(rel, resolvePlaceholderRoots(config)) &&
-    (configExts.length === 0 || configExts.includes(ext)) &&
-    !isSizeExemptPath(rel, placeholderSizeExcludes(sizeExclude)) &&
-    !(config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex));
-
-  if (inPlaceholderScope) {
-    const hits = scanPlaceholdersInFile(addedText, ext, scanFunctions(addedText, ext));
-    if (hits.length > 0) {
-      const preview = hits.slice(0, 3).map(h => `[${h.kind}] ${h.detail}`).join('; ');
-      denyErrors.push(
-        `[pre-edit:placeholder] ${rel}: ${hits.length} placeholder/stub in new code (${preview}) — ` +
-          'write real implementation instead of lazy omissions or TODO stubs'
-      );
-    }
-  }
-
-  if (checkPlaceholders) {
-    const tiCfg = resolveTestIntegrityConfig(config.testIntegrity);
-    if (isTestIntegrityTarget(rel, ext, config, tiCfg)) {
-      const { hits } = scanTestIntegrityInFile(addedText, ext, null, null, {
-        config: { ...tiCfg, emptyTest: 'off', noAssertWarn: false },
-        isTestFile: isTestFilePath(rel) || ext === '.rs',
-      });
-      if (hits.length > 0) {
-        evaluateTestIntegrityDelta({
-          hits, oldHits: [], baselineCount: 0, tiCfg, rel, denyErrors, askReasons,
-        });
-      }
-    }
-    evaluateAddedTextHardcoding({ rel, ext, addedText, config, denyErrors });
-  }
-
-  if (config.antiGaming?.enabled !== false && addedText.includes('ratchet-')) {
-    const addedDirs = parseFileDirectives(addedText);
-    if (addedDirs.total > 0) {
-      askReasons.push(
-        `[pre-edit:anti-gaming] ${rel}: adding ${addedDirs.total} 'ratchet-*' exemption directive(s) — ` +
-          "confirm human approval (and run 'code-ratchet approve' after)"
-      );
-    }
-  }
+function isConfigPathRel(rel) {
+  return IS_CASE_INSENSITIVE_FS ? rel.toLowerCase() === CONFIG_NAME.toLowerCase() : rel === CONFIG_NAME;
 }
 
-function checkSingleOperation(op, root, config, denyErrors, askReasons) {
-  const rel = relPath(root, op.absPath);
-  if (rel.startsWith('..')) return;
-  if (rel === CONFIG_NAME) {
+function matchesProtectedPath(rel, patterns) {
+  if (!Array.isArray(patterns)) return false;
+  return patterns.some(p => (
+    matchesPathPattern(rel, p) || (IS_CASE_INSENSITIVE_FS && matchesPathPattern(rel.toLowerCase(), p.toLowerCase()))
+  ));
+}
+
+function checkSingleOperation(op, root, config, state) {
+  const { denyErrors, highRiskAskReasons, askReasons } = state;
+  const lexicalRel = relPath(root, op.absPath);
+  if (lexicalRel.startsWith('..')) return;
+  const realRoot = resolveRealPathWithFallback(root);
+  const realTarget = resolveRealPathWithFallback(op.absPath);
+  const realRel = relPath(realRoot, realTarget);
+  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    denyErrors.push(
+      `[pre-edit:protected-path] ${lexicalRel}: symlink target resolves outside repository root`
+    );
+    return;
+  }
+
+  if (isConfigPathRel(lexicalRel) || isConfigPathRel(realRel)) {
     if (config.antiGaming?.enabled !== false) {
-      askReasons.push(
+      highRiskAskReasons.push(
         `[pre-edit:anti-gaming] ${CONFIG_NAME}: direct edit to ratchet config — ` +
           "confirm human approval (use 'code-ratchet check' or 'code-ratchet approve' instead of hand-editing baselines)"
       );
@@ -358,13 +439,15 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
     return;
   }
 
-  if (Array.isArray(config.protectedPaths) && config.protectedPaths.some(p => matchesPathPattern(rel, p))) {
+  if (matchesProtectedPath(lexicalRel, config.protectedPaths) || matchesProtectedPath(realRel, config.protectedPaths)) {
     denyErrors.push(
-      `[pre-edit:protected-path] ${rel}: matches .ratchet.json protectedPaths — do not edit protected or generated files directly`
+      `[pre-edit:protected-path] ${realRel}: matches .ratchet.json protectedPaths — do not edit protected or generated files directly`
     );
     return;
   }
+  if (op.isDeleteOnly) return;
 
+  const rel = realRel;
   if (isIgnoredByConfig(rel, config.ignore)) return;
 
   const oldDirectives = op.oldContent ? parseFileDirectives(op.oldContent) : { ignoreFile: false, maxLines: null };
@@ -377,13 +460,14 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
   const inSizeScope =
     isInRoots(rel, sizeRoots) && (sizeExts.length === 0 || sizeExts.includes(ext)) && !isSizeExemptPath(rel, sizeExclude);
 
-  if (inSizeScope && op.netDelta > PRE_EDIT_DELTA_BUFFER) {
+  if (inSizeScope && op.netDelta > 0) {
     const cap = oldDirectives.maxLines ?? config.fileSize?.maxLines?.[rel] ?? defaultCapForFile(rel, config.fileSize);
     if (op.newLineCount > cap) {
       const hintSource = op.projectedContent ?? op.oldContent;
-      const hintDirectives = op.projectedContent ? parseFileDirectives(op.projectedContent) : oldDirectives;
+      const parsedHintDirs = op.projectedContent ? parseFileDirectives(op.projectedContent) : oldDirectives;
+      const hintDirs = parsedHintDirs.ignoreFile ? { ...parsedHintDirs, ignoreFile: false } : parsedHintDirs;
       const hint = hintSource
-        ? suggestFileSplit(rel, hintSource, ext, scanFunctions(hintSource, ext, hintDirectives), cap)
+        ? suggestFileSplit(rel, hintSource, ext, scanFunctions(hintSource, ext, hintDirs), cap)
         : null;
       denyErrors.push(
         `[pre-edit:file-size] ${rel}: projected ${op.newLineCount} lines > cap ${cap} (+${op.netDelta} lines) — ` +
@@ -393,13 +477,19 @@ function checkSingleOperation(op, root, config, denyErrors, askReasons) {
   }
 
   const hasProjected = typeof op.projectedContent === 'string';
+  const projectedIgnoreFile = hasProjected ? parseFileDirectives(op.projectedContent).ignoreFile : false;
   if (hasProjected) {
     checkProjectedFileGuardrails({
       rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
-      config, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), sizeExclude, denyErrors, askReasons,
+      config, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), inSizeScope, sizeExclude, denyErrors, askReasons,
     });
   }
-  checkAddedTextHygiene({ rel, ext, sizeExclude, checkPlaceholders: !hasProjected }, op.addedLines, config, denyErrors, askReasons);
+  checkAddedTextHygiene(
+    { rel, ext, sizeExclude, checkPlaceholders: !hasProjected },
+    op.addedLines,
+    config,
+    { denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedIgnoreFile }
+  );
 }
 
 function detectPreEditHarness(payload, explicitHarness) {
@@ -435,15 +525,10 @@ function formatPreEditResponse(harness, kind, reason = '') {
   return { stdout: '{"decision":"allow"}\n', stderr: '', exitCode: 0 };
 }
 
-function recordPreEditStatsByRoot(eventsByRoot, kind) {
+function recordPreEditStatsByRoot(eventsByRoot, kind, durationMs) {
   for (const [root, errors] of eventsByRoot) {
     if (errors.length === 0) continue;
-    recordRunStats(root, {
-      source: 'pre-edit',
-      blocked: kind === 'deny',
-      asked: kind === 'ask',
-      errors,
-    });
+    recordRunStats(root, { source: 'pre-edit', blocked: kind === 'deny', asked: kind === 'ask', errors, durationMs });
   }
 }
 
@@ -484,6 +569,8 @@ function extractShellCommitCall(payload, fallbackCwd = process.cwd()) {
 }
 
 export function evaluatePreEditResult(rawStdin, options = {}) {
+  const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
+  const elapsedMs = () => Math.max(0, Math.round(performance.now() - startMs));
   let payload = {};
   const trimmed = (rawStdin ?? '').trim();
   if (trimmed) {
@@ -496,15 +583,19 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const harness = detectPreEditHarness(payload, options.harness);
   const shellCall = extractShellCommitCall(payload, options.cwd ?? process.cwd());
   if (shellCall) {
-    const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, { runCheckFn: runCheck });
+    const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, { runCheckFn: options.runCheckFn });
     if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
       if (commitGate.root) {
-        recordRunStats(commitGate.root, { source: 'pre-edit', blocked: true, errors: commitGate.reasons });
+        recordRunStats(commitGate.root, {
+          source: 'pre-edit', blocked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
+        });
       }
       const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
       return formatPreEditResponse(harness, 'deny', reason);
     }
-    if (commitGate.root) recordRunStats(commitGate.root, { source: 'pre-edit', blocked: false });
+    if (commitGate.root) {
+      recordRunStats(commitGate.root, { source: 'pre-edit', blocked: false, durationMs: elapsedMs() });
+    }
     const allow = formatPreEditResponse(harness, 'allow');
     if (commitGate.reasons.length > 0) {
       const warnText = `[code-ratchet] Commit gate warning(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}\n`;
@@ -518,6 +609,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const cfgCache = new Map();
   const denyErrors = [];
   const askReasons = [];
+  const highRiskAskReasons = [];
   const denyByRoot = new Map();
   const askByRoot = new Map();
   const touchedByRoot = new Map();
@@ -528,42 +620,71 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     if (!config) continue;
     const prevDeny = denyErrors.length;
     const prevAsk = askReasons.length;
-    checkSingleOperation(op, root, config, denyErrors, askReasons);
+    const prevHigh = highRiskAskReasons.length;
+    checkSingleOperation(op, root, config, { denyErrors, askReasons, highRiskAskReasons });
+    const newHigh = highRiskAskReasons.slice(prevHigh);
+    if (harness === 'codex' && newHigh.length > 0) {
+      denyErrors.push(...newHigh);
+    } else if (newHigh.length > 0) {
+      askReasons.push(...newHigh);
+    }
     appendRootItems(denyByRoot, root, denyErrors.slice(prevDeny));
     appendRootItems(askByRoot, root, askReasons.slice(prevAsk));
-    if (denyErrors.length === prevDeny) appendRootItems(touchedByRoot, root, [op.absPath]);
+    const askFallsThroughToAllow = harness !== 'antigravity' && harness !== 'claude';
+    if (denyErrors.length === prevDeny && (askReasons.length === prevAsk || askFallsThroughToAllow)) {
+      appendRootItems(touchedByRoot, root, [op.absPath]);
+    }
   }
 
   if (denyErrors.length > 0) {
-    recordPreEditStatsByRoot(denyByRoot, 'deny');
+    recordPreEditStatsByRoot(denyByRoot, 'deny', elapsedMs());
     const reason = `[code-ratchet] Pre-edit gate blocked ${denyErrors.length} issue(s):\n${denyErrors.map(e => `- ${e}`).join('\n')}`;
     return formatPreEditResponse(harness, 'deny', reason);
   }
-  recordPreEditTouches(touchedByRoot, extractSessionId(payload));
   if (askReasons.length > 0) {
-    if (harness === 'antigravity' || harness === 'claude') recordPreEditStatsByRoot(askByRoot, 'ask');
-    const reason = `[code-ratchet] Human confirmation required:\n${askReasons.map(r => `- ${r}`).join('\n')}`;
-    return formatPreEditResponse(harness, 'ask', reason);
+    if (harness === 'antigravity' || harness === 'claude') {
+      recordPreEditStatsByRoot(askByRoot, 'ask', elapsedMs());
+      const reason = `[code-ratchet] Human confirmation required:\n${askReasons.map(r => `- ${r}`).join('\n')}`;
+      return formatPreEditResponse(harness, 'ask', reason);
+    }
   }
+  recordPreEditTouches(touchedByRoot, extractSessionId(payload));
   for (const root of touchedByRoot.keys()) {
-    recordRunStats(root, { source: 'pre-edit', blocked: false });
+    recordRunStats(root, { source: 'pre-edit', blocked: false, durationMs: elapsedMs() });
   }
   return formatPreEditResponse(harness, 'allow');
 }
 
-export function runPreEditCliFast(explicitHarness) {
-  let raw = '';
+function readStdinSafe() {
   try {
-    raw = fs.readFileSync(0, 'utf8');
+    return fs.readFileSync(0, 'utf8');
   } catch {
-    raw = '';
+    return '';
   }
+}
+
+export async function runPreEditCliFast(explicitHarness, options = {}) {
+  const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
+  const raw = readStdinSafe();
+  let parsed = null;
   try {
-    const res = evaluatePreEditResult(raw, { harness: explicitHarness });
+    let runCheckFn;
+    const trimmed = raw.trim();
+    if (trimmed) {
+      parsed = JSON.parse(trimmed);
+      if (extractShellCommitCall(parsed)) {
+        ({ runCheck: runCheckFn } = await import('./core.mjs'));
+      }
+    }
+    const res = evaluatePreEditResult(raw, { harness: explicitHarness, runCheckFn, startMs });
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
-  } catch {
-    const fallback = formatPreEditResponse(detectPreEditHarness({}, explicitHarness), 'allow');
+  } catch (err) {
+    const harness = detectPreEditHarness(parsed ?? {}, explicitHarness);
+    const fallback = formatPreEditResponse(harness, 'allow');
     if (fallback.stdout) process.stdout.write(fallback.stdout);
+    const cwd = parsed?.cwd ?? parsed?.workspacePaths?.[0] ?? parsed?.workspace_roots?.[0] ?? null;
+    const errRoot = typeof cwd === 'string' && cwd ? findRatchetRootForFile(path.join(path.resolve(cwd), '_')) : null;
+    recordInternalError(errRoot, { source: 'pre-edit', harness, error: err });
   }
 }

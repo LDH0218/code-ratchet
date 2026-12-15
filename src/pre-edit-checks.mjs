@@ -1,13 +1,13 @@
-import { parseFileDirectives } from './contracts.mjs';
-import { DEFAULT_SOURCE_EXTS } from './core.mjs';
+import { measureFunctionComplexity } from './complexity.mjs';
+import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
 import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDeadExportsConfig } from './dead-exports.mjs';
 import { fileMatchesRule } from './evaluate.mjs';
-import { evaluatePreEditHardcoding } from './hardcoding.mjs';
+import { evaluateAddedTextHardcoding, evaluatePreEditHardcoding } from './hardcoding.mjs';
 import { scanFileLex } from './lexer.mjs';
 import {
-  JS_TS_EXTS, isInRoots, isSizeExemptPath, isTestFilePath, matchesPathPattern,
-  placeholderSizeExcludes, resolvePlaceholderRoots,
+  JS_TS_EXTS, defaultComplexityCapForFile, defaultFnCapForFile, isInRoots, isSizeExemptPath,
+  isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots,
 } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
 import { evaluatePreEditSyncIo } from './sync-io.mjs';
@@ -15,6 +15,7 @@ import {
   evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
 } from './test-integrity.mjs';
 
+const DEFAULT_SOURCE_EXTS = [...JS_TS_EXTS, '.vue', '.svelte', '.rs', '.go', '.py', '.css', '.scss'];
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
 const MARKUP_EXTS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.html']);
 
@@ -62,7 +63,9 @@ function checkProjectedPatternsAndMarkup(ctx) {
 }
 
 function checkProjectedPlaceholders(ctx) {
-  const { rel, ext, oldContent, projectedContent, newDirectives, newFns, config, sizeExclude, getOldCtx, denyErrors } = ctx;
+  const {
+    rel, ext, oldContent, projectedContent, newDirectives, newLex, newFns, config, sizeExclude, getOldCtx, denyErrors,
+  } = ctx;
   if (config.placeholder?.enabled === false || !isInRoots(rel, resolvePlaceholderRoots(config))) return;
   const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
   if (configExts.length > 0 && !configExts.includes(ext)) return;
@@ -71,9 +74,10 @@ function checkProjectedPlaceholders(ctx) {
     return;
   }
 
-  const hits = scanPlaceholdersInFile(projectedContent, ext, newFns, newDirectives);
+  const hits = scanPlaceholdersInFile(projectedContent, ext, newFns, newDirectives, newLex);
   if (hits.length === 0) return;
-  const oldCount = oldContent ? scanPlaceholdersInFile(oldContent, ext, getOldCtx().fns, getOldCtx().directives).length : 0;
+  const old = oldContent ? getOldCtx() : null;
+  const oldCount = old ? scanPlaceholdersInFile(oldContent, ext, old.fns, old.directives, old.lex).length : 0;
   const allowed = Math.max(config.placeholder?.baseline?.[rel] ?? 0, oldCount);
   if (hits.length > allowed) {
     const preview = hits.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
@@ -85,14 +89,15 @@ function checkProjectedPlaceholders(ctx) {
 }
 
 function checkProjectedTestIntegrity(ctx) {
-  const { rel, ext, oldContent, projectedContent, newDirectives, config, getOldCtx, denyErrors, askReasons } = ctx;
+  const { rel, ext, oldContent, projectedContent, newDirectives, newLex, config, getOldCtx, denyErrors, askReasons } = ctx;
   const tiCfg = resolveTestIntegrityConfig(config.testIntegrity);
   if (!isTestIntegrityTarget(rel, ext, config, tiCfg)) return;
   const isTestFile = isTestFilePath(rel);
-  const { hits } = scanTestIntegrityInFile(projectedContent, ext, newDirectives, null, { config: tiCfg, isTestFile });
+  const { hits } = scanTestIntegrityInFile(projectedContent, ext, newDirectives, newLex, { config: tiCfg, isTestFile });
   if (hits.length === 0) return;
-  const oldHits = oldContent
-    ? scanTestIntegrityInFile(oldContent, ext, getOldCtx().directives, null, { config: tiCfg, isTestFile }).hits
+  const old = oldContent ? getOldCtx() : null;
+  const oldHits = old
+    ? scanTestIntegrityInFile(oldContent, ext, old.directives, old.lex, { config: tiCfg, isTestFile }).hits
     : [];
   evaluateTestIntegrityDelta({
     hits, oldHits, baselineCount: tiCfg.baseline?.[rel] ?? 0, tiCfg, rel, denyErrors, askReasons,
@@ -124,33 +129,193 @@ function checkProjectedTestBackdoorExports(ctx) {
   }
 }
 
+function groupFnsByName(fns) {
+  const map = new Map();
+  for (const fn of fns) {
+    let list = map.get(fn.name);
+    if (!list) {
+      list = [];
+      map.set(fn.name, list);
+    }
+    list.push(fn);
+  }
+  return map;
+}
+
+function matchOldFnForEntry(fn, occIdx, newList, oldList) {
+  if (!oldList || oldList.length === 0) return null;
+  if (oldList.length === newList.length) return oldList[occIdx];
+  const exact = oldList.find(o => o.lines === fn.lines);
+  if (exact) return exact;
+  return occIdx < oldList.length ? oldList[occIdx] : null;
+}
+
+function checkProjectedFnSizeAndComplexity(ctx) {
+  const { rel, ext, oldContent, newDirectives, newStripped, newFns, config, inSizeScope, getOldCtx, denyErrors } = ctx;
+  if (!inSizeScope || newFns.length === 0) return;
+  const checkFnSize = config.functionSize?.enabled !== false;
+  const checkComp = Boolean(config.complexity && config.complexity.enabled !== false);
+  if (!checkFnSize && !checkComp) return;
+
+  const fnDefault = checkFnSize ? defaultFnCapForFile(rel, config.functionSize) : 0;
+  const compDefault = checkComp ? defaultComplexityCapForFile(rel, config.complexity) : 0;
+  const newByName = groupFnsByName(newFns);
+  let oldByName = null;
+  const getOldByName = () => {
+    if (oldByName !== null) return oldByName;
+    oldByName = oldContent ? groupFnsByName(getOldCtx().fns) : new Map();
+    return oldByName;
+  };
+  const occSeen = new Map();
+
+  for (const fn of newFns) {
+    const occIdx = occSeen.get(fn.name) ?? 0;
+    occSeen.set(fn.name, occIdx + 1);
+    const fnKey = `${rel}::${fn.name}`;
+    const newList = newByName.get(fn.name) ?? [fn];
+
+    if (checkFnSize) {
+      const watermark = config.functionSize?.maxLines?.[fnKey];
+      const baseCap = fn.customCap ?? watermark ?? fnDefault;
+      if (fn.lines > baseCap) {
+        const oldFn = matchOldFnForEntry(fn, occIdx, newList, getOldByName().get(fn.name));
+        const allowed = Math.max(baseCap, oldFn?.lines ?? 0);
+        if (fn.lines > allowed) {
+          denyErrors.push(
+            `[pre-edit:function-size] ${fnKey}: ${fn.lines} lines > allowed ${allowed} lines ` +
+              "(split cohesive sub-steps or ask user for '// ratchet-max-fn-lines: <N>')"
+          );
+        }
+      }
+    }
+
+    if (checkComp) {
+      const comp = measureFunctionComplexity(newStripped, fn, ext);
+      const watermark = config.complexity.maxScores?.[fnKey];
+      const customCap = getFnComplexityCap(newDirectives, fn.startLine);
+      const baseCap = customCap ?? watermark ?? compDefault;
+      if (comp.score > baseCap) {
+        const oldFn = matchOldFnForEntry(fn, occIdx, newList, getOldByName().get(fn.name));
+        const oldScore = oldFn ? measureFunctionComplexity(getOldCtx().stripped, oldFn, ext).score : 0;
+        const allowed = Math.max(baseCap, oldScore);
+        if (comp.score > allowed) {
+          denyErrors.push(
+            `[pre-edit:complexity] ${fnKey}: score=${comp.score} (maxNesting=${comp.maxNesting} at L${comp.deepestLine}) ` +
+              `> allowed ${allowed} — flatten nesting with early returns/guard clauses`
+          );
+        }
+      }
+    }
+  }
+}
+
+function pushAntiGamingDirectiveAsk(target, addedDirs, oldDirectives, askReasons, highRiskAskReasons) {
+  const addedIgnoreFile = Boolean(!oldDirectives.ignoreFile && addedDirs?.ignoreFile);
+  const detail = addedIgnoreFile
+    ? `[pre-edit:anti-gaming] ${target.rel}: adding 'ratchet-ignore-file' exemption directive — ` +
+      "ask human to approve or run 'code-ratchet approve' instead of bypassing whole-file guardrails"
+    : `[pre-edit:anti-gaming] ${target.rel}: adding ${addedDirs.total} 'ratchet-*' exemption directive(s) — ` +
+      "confirm human approval (and run 'code-ratchet approve' after)";
+  if (addedIgnoreFile) highRiskAskReasons.push(detail);
+  else askReasons.push(detail);
+}
+
+export function checkAddedTextHygiene(target, addedLines, config, state) {
+  const { denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedIgnoreFile } = state;
+  const { rel, ext, sizeExclude, checkPlaceholders } = target;
+  if (addedLines.length > 0) {
+    const addedText = addedLines.join('\n');
+    const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
+    const inPlaceholderScope =
+      checkPlaceholders &&
+      config.placeholder?.enabled !== false &&
+      isInRoots(rel, resolvePlaceholderRoots(config)) &&
+      (configExts.length === 0 || configExts.includes(ext)) &&
+      !isSizeExemptPath(rel, placeholderSizeExcludes(sizeExclude)) &&
+      !(config.placeholder?.exclude ?? []).some(ex => matchesPathPattern(rel, ex));
+
+    if (inPlaceholderScope) {
+      const hits = scanPlaceholdersInFile(addedText, ext, scanFunctions(addedText, ext));
+      if (hits.length > 0) {
+        const preview = hits.slice(0, 3).map(h => `[${h.kind}] ${h.detail}`).join('; ');
+        denyErrors.push(
+          `[pre-edit:placeholder] ${rel}: ${hits.length} placeholder/stub in new code (${preview}) — ` +
+            'write real implementation instead of lazy omissions or TODO stubs'
+        );
+      }
+    }
+
+    if (checkPlaceholders) {
+      const tiCfg = resolveTestIntegrityConfig(config.testIntegrity);
+      if (isTestIntegrityTarget(rel, ext, config, tiCfg)) {
+        const { hits } = scanTestIntegrityInFile(addedText, ext, null, null, {
+          config: { ...tiCfg, emptyTest: 'off', noAssertWarn: false },
+          isTestFile: isTestFilePath(rel) || ext === '.rs',
+        });
+        if (hits.length > 0) {
+          evaluateTestIntegrityDelta({
+            hits, oldHits: [], baselineCount: 0, tiCfg, rel, denyErrors, askReasons,
+          });
+        }
+      }
+      evaluateAddedTextHardcoding({ rel, ext, addedText, config, denyErrors });
+    }
+
+    if (config.antiGaming?.enabled !== false && addedText.includes('ratchet-')) {
+      const addedDirs = parseFileDirectives(addedText);
+      if (addedDirs.total > 0) {
+        pushAntiGamingDirectiveAsk(target, addedDirs, oldDirectives, askReasons, highRiskAskReasons);
+        return;
+      }
+    }
+  }
+  if (config.antiGaming?.enabled !== false && !oldDirectives.ignoreFile && projectedIgnoreFile) {
+    pushAntiGamingDirectiveAsk(target, { ignoreFile: true, total: 1 }, oldDirectives, askReasons, highRiskAskReasons);
+  }
+}
+
 export function checkProjectedFileGuardrails(params) {
-  const { rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, sizeExclude, denyErrors, askReasons } = params;
-  const newDirectives = parseFileDirectives(projectedContent);
-  if (newDirectives.ignoreFile) return;
+  const {
+    rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
+    sizeExclude, denyErrors, askReasons,
+  } = params;
+  const parsedNewDirectives = parseFileDirectives(projectedContent);
+  if (parsedNewDirectives.ignoreFile && oldDirectives?.ignoreFile) return;
+  // Never let an unapproved ratchet-ignore-file added in this edit skip hard deny checks
+  const newDirectives = parsedNewDirectives.ignoreFile ? { ...parsedNewDirectives, ignoreFile: false } : parsedNewDirectives;
 
   const newLex = scanFileLex(projectedContent, ext);
   const newStripped = newLex.codeLines;
-  const newFns = JS_TS_EXT_SET.has(ext) ? scanFunctions(projectedContent, ext, newDirectives, newStripped) : [];
+  const sizeScope = inSizeScope ?? inConfigRoots;
+  const needFns = JS_TS_EXT_SET.has(ext) ||
+    (sizeScope && (config.functionSize?.enabled !== false || (config.complexity && config.complexity.enabled !== false)));
+  const newFns = needFns ? scanFunctions(projectedContent, ext, newDirectives, newStripped) : [];
   let oldCache = null;
   const getOldCtx = () => {
     if (oldCache) return oldCache;
     if (!oldContent) {
-      oldCache = { directives: { ignoreFile: false }, stripped: [], lex: { codeLines: [], refCodeLines: [] }, fns: [] };
+      oldCache = {
+        directives: { ignoreFile: false },
+        stripped: [],
+        lex: { codeLines: [], refCodeLines: [], commentLines: [], codeWithStringsLines: [] },
+        fns: [],
+      };
       return oldCache;
     }
     const directives = oldDirectives ?? parseFileDirectives(oldContent);
     const lex = scanFileLex(oldContent, ext);
     const stripped = lex.codeLines;
-    const fns = JS_TS_EXT_SET.has(ext) ? scanFunctions(oldContent, ext, directives, stripped) : [];
+    const fns = needFns ? scanFunctions(oldContent, ext, directives, stripped) : [];
     oldCache = { directives, stripped, lex, fns };
     return oldCache;
   };
 
   const ctx = {
-    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newLex, newFns,
-    config, inConfigRoots, sizeExclude, getOldCtx, denyErrors, askReasons,
+    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newLex,
+    newCodeWithStringsLines: newLex.codeWithStringsLines, newFns, config,
+    inConfigRoots, inSizeScope: sizeScope, sizeExclude, getOldCtx, denyErrors, askReasons,
   };
+  checkProjectedFnSizeAndComplexity(ctx);
   checkProjectedPlaceholders(ctx);
   checkProjectedTestIntegrity(ctx);
   evaluatePreEditHardcoding(ctx);
