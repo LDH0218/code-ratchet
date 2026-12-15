@@ -5,9 +5,13 @@ import { makeContractError } from './contracts.mjs';
 import { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN } from './profiles.mjs';
 import { reconcileBudgets } from './reconcile.mjs';
 import {
-  DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, TS_DECL_EXCLUDES,
+  DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, JS_TS_EXTS, TS_DECL_EXCLUDES,
 } from './rules.mjs';
 import { measureDirectiveBudget } from './surgery.mjs';
+
+const GEN20_POLYGLOT_SYMBOL_EXTS = new Set(['.py', '.rs', '.go']);
+const GEN20_NEW_FN_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
+const GEN21_JS_TS_EXTS = new Set(JS_TS_EXTS);
 
 function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields) {
   const addedDeadExports = Boolean(detected.deadExports && !config.deadExports);
@@ -290,6 +294,50 @@ function mergeDetectedPatterns(config, detected, addedRules) {
   return newlyAddedRuleIds;
 }
 
+function freezeCleanSymbolEntries(section, curMap, kind, dirtyFiles, changes, extSet, mergeExisting = false) {
+  if (!section || typeof section !== 'object' || section.enabled === false || section.mode === 'off') return;
+  const baseline = section.baseline ?? {};
+  let mutated = false;
+  for (const [file, syms] of Object.entries(curMap ?? {})) {
+    if (!extSet.has(path.extname(file).toLowerCase()) || dirtyFiles?.has(file)) continue;
+    if (!mergeExisting && baseline[file] !== undefined) continue;
+    const prevSet = new Set(baseline[file] ?? []);
+    const added = [...new Set(syms)].filter(sym => !prevSet.has(sym)).sort();
+    if (added.length === 0) continue;
+    baseline[file] = [...new Set([...prevSet, ...added])].sort();
+    mutated = true;
+    for (const sym of added) changes.push({ kind, key: `${file}::${sym}`, from: null, to: 'baseline' });
+  }
+  if (mutated) section.baseline = baseline;
+}
+
+function freezeCleanFnMetrics(section, mapField, curMap, kind, dirtyFiles, changes) {
+  if (!section || typeof section !== 'object' || section.enabled === false) return;
+  const baseline = section[mapField] ?? {};
+  let mutated = false;
+  for (const [key, val] of Object.entries(curMap ?? {})) {
+    const file = String(key).split('::')[0];
+    if (!GEN20_NEW_FN_EXTS.has(path.extname(file).toLowerCase())) continue;
+    if (dirtyFiles?.has(file) || baseline[key] !== undefined) continue;
+    baseline[key] = val;
+    mutated = true;
+    changes.push({ kind, key, from: null, to: val });
+  }
+  if (mutated) section[mapField] = baseline;
+}
+
+function freezeGen20PolyglotBaseline(nextConfig, m, prevEngineGen, dirtyFiles, changes) {
+  if (prevEngineGen < 20) {
+    freezeCleanSymbolEntries(nextConfig.deadExports, m.currentDeadExports, 'deadExports', dirtyFiles, changes, GEN20_POLYGLOT_SYMBOL_EXTS);
+    freezeCleanSymbolEntries(nextConfig.thinShim, m.currentThinShims, 'thinShim', dirtyFiles, changes, GEN20_POLYGLOT_SYMBOL_EXTS);
+    freezeCleanFnMetrics(nextConfig.functionSize, 'maxLines', m.currentMaxFnLines, 'functionSize', dirtyFiles, changes);
+    freezeCleanFnMetrics(nextConfig.complexity, 'maxScores', m.currentMaxComplexity, 'complexity', dirtyFiles, changes);
+  }
+  if (prevEngineGen < 21) {
+    freezeCleanSymbolEntries(nextConfig.deadExports, m.currentDeadExports, 'deadExports', dirtyFiles, changes, GEN21_JS_TS_EXTS, true);
+  }
+}
+
 function computeUpgradedConfig(root, config, options, deps) {
   const { stackTags, config: detected } = deps.detectProjectProfile(root);
   const allowSizeRaise = Boolean(options.allowSizeRaise);
@@ -318,7 +366,7 @@ function computeUpgradedConfig(root, config, options, deps) {
   const dirBudget = refreshDirectiveBudget
     ? measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], deps.relPath)
     : undefined;
-  const gitChanged = flags.prevEngineGen < 17 && typeof deps.listGitChangedRelFiles === 'function'
+  const gitChanged = flags.prevEngineGen < 21 && typeof deps.listGitChangedRelFiles === 'function'
     ? deps.listGitChangedRelFiles(root)
     : null;
   const freezeGen17Unmasked = flags.prevEngineGen < 17 && !gitChanged?.gitError;
@@ -354,6 +402,9 @@ function computeUpgradedConfig(root, config, options, deps) {
     },
     dirBudget
   );
+  if (!gitChanged?.gitError) {
+    freezeGen20PolyglotBaseline(nextConfig, m, flags.prevEngineGen, gen17DirtyFiles, changes);
+  }
 
   return { config: nextConfig, stackTags, addedRules, upgradedFields, changes };
 }

@@ -252,6 +252,36 @@ function reconcileDocSyncBaseline(next, measurement, policy, changes) {
   next.docSync = { ...curCfg, baseline: { paths: nextPaths, scripts: nextScripts, handoff: nextHandoff } };
 }
 
+function reconcileBoundariesBaseline(next, measurement, policy, changes) {
+  if (!next.boundaries || next.boundaries === 'off') return;
+  const curCfg = typeof next.boundaries === 'string'
+    ? { mode: next.boundaries, noCycles: true, baseline: { edges: {}, cycles: [] } }
+    : next.boundaries;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedBoundaries));
+  const nextEdges = reconcileSymbolBaselineMap(
+    curCfg.baseline?.edges ?? {}, measurement.currentBoundaryEdges ?? {}, 'boundaries', acceptAll, changes
+  );
+  const prevCycles = curCfg.baseline?.cycles ?? [];
+  let nextCycles = prevCycles;
+  if (!measurement.cyclesSkipped) {
+    const curCycles = measurement.currentBoundaryCycles ?? [];
+    const curCycleSet = new Set(curCycles);
+    nextCycles = acceptAll
+      ? [...new Set(curCycles)].sort()
+      : [...new Set(prevCycles.filter(c => curCycleSet.has(c)))].sort();
+    const prevSet = new Set(prevCycles);
+    const nextSet = new Set(nextCycles);
+    for (const c of nextCycles) {
+      if (!prevSet.has(c)) changes.push({ kind: 'boundariesCycle', ruleId: 'boundaries', key: c, from: null, to: 'baseline' });
+    }
+    for (const c of prevCycles) {
+      if (!nextSet.has(c)) changes.push({ kind: 'boundariesCycle', ruleId: 'boundaries', key: c, from: 'baseline', to: null });
+    }
+  }
+  next.boundaries = { ...curCfg, baseline: { edges: nextEdges, cycles: nextCycles } };
+}
+
 function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
   const freezeMts = isUpgrade && Boolean(policy.freezeNewMtsCts);
   const lowered = isUpgrade && Boolean(policy.loweredFnDefaultCap);
@@ -362,6 +392,7 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   reconcileSyncIoBaseline(next, measurement, policy, changes);
   reconcileNoUndefBaseline(next, measurement, policy, changes);
   reconcileDocSyncBaseline(next, measurement, policy, changes);
+  reconcileBoundariesBaseline(next, measurement, policy, changes);
 
   if (isUpdate) {
     if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;

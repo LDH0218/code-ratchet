@@ -31,6 +31,7 @@ import {
   shouldBypassHook,
 } from './hook-proto.mjs';
 import { extractBaselineCountsFromConfig } from './fleet-scorecard.mjs';
+import { getSeamProdExts } from './languages/registry.mjs';
 import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
 import {
   DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, TS_DECL_EXCLUDES,
@@ -48,9 +49,7 @@ export {
 };
 
 const MAX_HOOK_TIGHTEN_FILES = 400;
-const SEAM_PROD_EXTS = new Set([
-  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rs', '.go', '.vue', '.svelte',
-]);
+const SEAM_PROD_EXTS = new Set(getSeamProdExts());
 
 function countModifiedProdFiles(dir, changed) {
   if (!changed || changed.size === 0) return 0;

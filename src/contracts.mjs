@@ -1,3 +1,4 @@
+import { validateBoundariesSection } from './boundaries-schema.mjs';
 import { scanCommentSlicesByLine } from './lexer.mjs';
 
 export function makeContractError(code, message) {
@@ -418,6 +419,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['syncIo', validateSyncIoSection],
     ['noUndef', validateNoUndefSection],
     ['docSync', validateDocSyncSection],
+    ['boundaries', validateBoundariesSection],
     ['commit', validateCommitSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {
@@ -539,7 +541,7 @@ export function parseFileDirectives(content, ext = '') {
       }
     }
 
-    for (const mIgn of comment.matchAll(/\bratchet-ignore(?!-file)(?::([A-Za-z0-9_-]+))?\b/g)) {
+    for (const mIgn of comment.matchAll(/\bratchet-ignore(?!-file)(?::([A-Za-z0-9_-]+(?::[A-Za-z0-9_.-]+)?))?\b/g)) {
       inlineIgnores++;
       const ruleId = mIgn[1] ?? null;
       const cur = inlineIgnoresByLine.get(lineNum);

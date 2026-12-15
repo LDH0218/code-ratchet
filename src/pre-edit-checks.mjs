@@ -1,3 +1,4 @@
+import { evaluatePreEditBoundaries } from './boundaries.mjs';
 import { measureFunctionComplexity } from './complexity.mjs';
 import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
@@ -5,6 +6,7 @@ import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDe
 import { evaluatePreEditDocSync } from './doc-sync.mjs';
 import { fileMatchesRule } from './evaluate.mjs';
 import { evaluateAddedTextHardcoding, evaluatePreEditHardcoding } from './hardcoding.mjs';
+import { getDefaultSourceExts, getMarkupExts } from './languages/registry.mjs';
 import { scanFileLex } from './lexer.mjs';
 import {
   JS_TS_EXTS, defaultComplexityCapForFile, defaultFnCapForFile, isInRoots, isSizeExemptPath,
@@ -17,9 +19,9 @@ import {
   evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
 } from './test-integrity.mjs';
 
-const DEFAULT_SOURCE_EXTS = [...JS_TS_EXTS, '.vue', '.svelte', '.rs', '.go', '.py', '.css', '.scss'];
+const DEFAULT_SOURCE_EXTS = getDefaultSourceExts();
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
-const MARKUP_EXTS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.html']);
+const MARKUP_EXTS = new Set(getMarkupExts());
 
 function formatPatternPreview(hits, rule) {
   return hits
@@ -287,14 +289,14 @@ export function checkAddedTextHygiene(target, addedLines, config, state) {
 
 export function checkProjectedFileGuardrails(params) {
   const {
-    rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
+    root, rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
     sizeExclude, denyErrors, askReasons,
   } = params;
   if (ext.toLowerCase() === '.md') {
     evaluatePreEditDocSync({ rel, ext, oldContent, config, denyErrors });
     return;
   }
-  const parsedNewDirectives = parseFileDirectives(projectedContent);
+  const parsedNewDirectives = parseFileDirectives(projectedContent, ext);
   if (parsedNewDirectives.ignoreFile && oldDirectives?.ignoreFile) return;
   // Never let an unapproved ratchet-ignore-file added in this edit skip hard deny checks
   const newDirectives = parsedNewDirectives.ignoreFile ? { ...parsedNewDirectives, ignoreFile: false } : parsedNewDirectives;
@@ -317,7 +319,7 @@ export function checkProjectedFileGuardrails(params) {
       };
       return oldCache;
     }
-    const directives = oldDirectives ?? parseFileDirectives(oldContent);
+    const directives = oldDirectives ?? parseFileDirectives(oldContent, ext);
     const lex = scanFileLex(oldContent, ext);
     const stripped = lex.codeLines;
     const fns = needFns ? scanFunctions(oldContent, ext, directives, stripped) : [];
@@ -326,7 +328,7 @@ export function checkProjectedFileGuardrails(params) {
   };
 
   const ctx = {
-    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newLex,
+    root, rel, ext, oldContent, projectedContent, newDirectives, newStripped, newLex,
     newCodeWithStringsLines: newLex.codeWithStringsLines, newFns, config,
     inConfigRoots, inSizeScope: sizeScope, sizeExclude, getOldCtx, denyErrors, askReasons,
   };
@@ -335,6 +337,7 @@ export function checkProjectedFileGuardrails(params) {
   checkProjectedTestIntegrity(ctx);
   evaluatePreEditHardcoding(ctx);
   evaluatePreEditSyncIo(ctx);
+  evaluatePreEditBoundaries(ctx);
   checkProjectedPatternsAndMarkup(ctx);
   checkProjectedTestBackdoorExports(ctx);
 }

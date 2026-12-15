@@ -1,189 +1,36 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { suggestBoundariesForProject } from './boundaries.mjs';
 import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES, detectCommitModules } from './commit-plan.mjs';
 import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_AGENT_DOC_LINES } from './doc-sync.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './fragmentation.mjs';
 import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './hardcoding.mjs';
+import {
+  buildSystemsPatterns, LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN,
+} from './languages/builtin-systems.mjs';
+import { buildWebPatterns } from './languages/builtin-web.mjs';
+import {
+  detectProjectLanguages, getDefaultTestPathExcludes, getLogicExts, getMarkupExts, getStylesheetExts,
+} from './languages/registry.mjs';
 import { hasRootTsCheckJs, JS_ESM_UNCHECKED_EXTS } from './no-undef.mjs';
 import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES,
-  isTestFilePath, JS_TS_EXTS, JS_TS_LOGIC_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
+  isTestFilePath, JS_TS_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
 } from './rules.mjs';
 
-export const LEGACY_RUST_SILENT_DISCARD_PATTERN = '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)';
-export const RUST_SILENT_DISCARD_PATTERN =
-  '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)(?!.*\\.(?:send|try_send|send_replace)\\s*\\()';
-const SVG_INLINE_BLOAT_PATTERN =
-  '(?:\\bd\\s*=\\s*["\']\\s*[Mm]\\s*[-+.\\d][^"\'\\n]{215,}["\']|' +
-  '\\bpoints\\s*=\\s*["\']\\s*[-+.\\d][^"\'\\n]{215,}["\']|' +
-  '<svg\\b(?=[^\\n]{180,})[^\\n]*<(?:path|g|rect|circle|ellipse|polygon|polyline|line|text|/svg)\\b)';
+export { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN };
+
+const STACK_TAG_SKIP_IDS = new Set(['css', 'html', 'yaml-toml']);
+const RUST_TEST_STOP = '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)';
+const CANDIDATE_ROOT_DIRS = [
+  'src', 'src-tauri/src', 'crates', 'internal', 'cmd', 'pkg', 'app',
+  'backend', 'server', 'services', 'lib', 'packages',
+];
 
 function hasAnyExt(files, exts) {
   const set = new Set(exts);
-  return files.some(f => set.has(path.extname(f)));
-}
-
-function detectThemeHints(root) {
-  const hints = {};
-  const candidates = ['src/index.css', 'src/app.css', 'src/globals.css', 'app/globals.css', 'src/styles/globals.css'];
-  for (const rel of candidates) {
-    const full = path.join(root, rel);
-    if (!fs.existsSync(full)) continue;
-    const css = fs.readFileSync(full, 'utf8');
-    for (const m of css.matchAll(/--text-([a-z0-9-]+)\s*:\s*(\d+(?:\.\d+)?px)\s*;/gi)) {
-      hints[`text-[${m[2]}]`] = `text-${m[1]}`;
-    }
-    for (const m of css.matchAll(/--radius-([a-z0-9-]+)\s*:\s*(\d+(?:\.\d+)?px)\s*;/gi)) {
-      hints[`rounded-[${m[2]}]`] = `rounded-${m[1]}`;
-    }
-  }
-  if (!hints['rounded-[14px]']) hints['rounded-[14px]'] = 'rounded-xl';
-  return hints;
-}
-
-function buildWebAndRustPatterns(ctx) {
-  const { root, roots, frontendSizeRoots, hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs, hasRust } = ctx;
-  const patterns = [];
-  if (hasTailwind) {
-    const twPattern =
-      '(?<![\\w-])(text|rounded|p|px|py|pt|pr|pb|pl|m|mx|my|mt|mr|mb|ml|' +
-      'gap|gap-x|gap-y|space-x|space-y|h|w|min-h|max-h|min-w|max-w)' +
-      '-\\[\\d+(?:\\.\\d+)?(?:px|rem|em)\\]';
-    patterns.push({
-      id: 'tailwind-arbitrary-px',
-      description: 'Disallow new Tailwind arbitrary px/rem values (prefer theme tokens)',
-      roots: frontendSizeRoots.length ? frontendSizeRoots : roots,
-      extensions: ['.tsx', '.jsx', '.vue', '.svelte', '.ts', '.js'],
-      pattern: twPattern,
-      hints: detectThemeHints(root),
-      budget: {},
-    });
-  } else if (hasCss && hasMarkup) {
-    patterns.push({
-      id: 'css-important',
-      description: 'Disallow new !important overrides',
-      roots,
-      extensions: ['.css', '.scss', '.vue', '.svelte'],
-      pattern: '!important\\b',
-      budget: {},
-    });
-  }
-  if (hasTs) {
-    patterns.push({
-      id: 'ts-explicit-any',
-      description: 'Disallow new explicit any annotations',
-      roots,
-      extensions: [...TS_ONLY_EXTS],
-      exclude: [...TS_DECL_EXCLUDES],
-      pattern: '(?::\\s*any\\b|\\bas\\s+any\\b)',
-      budget: {},
-    });
-  }
-  if (hasJsOrTs) {
-    const emptyCatchPattern =
-      '(?:\\bcatch\\s*(?:\\([^)]*\\))?\\s*\\{\\s*\\}|' +
-      '\\.catch\\s*\\(\\s*(?:\\(\\s*\\)|[A-Za-z_$][\\w$]*)\\s*=>\\s*\\{\\s*\\}\\s*\\))';
-    patterns.push({
-      id: 'ts-empty-catch',
-      description: 'Disallow empty catch blocks or silent Promise catch handlers',
-      roots,
-      extensions: [...JS_TS_EXTS],
-      exclude: ['.test.', '.spec.', '__tests__/', 'tests/'],
-      pattern: emptyCatchPattern,
-      budget: {},
-    });
-  }
-  if (hasJsOrTs || hasMarkup) {
-    patterns.push({
-      id: 'svg-inline-bloat',
-      description: 'Disallow hardcoded long SVG path/points strings or bulky inline <svg> blocks in source code',
-      message:
-        'Keep vector assets out of code: move static illustrations to standalone .svg in assets/ or data/, ' +
-        'load long paths from JSON/data, or refactor dynamic SVG into structured data + small primitives + .map()',
-      roots,
-      extensions: [...JS_TS_EXTS, '.vue', '.svelte'],
-      exclude: ['.test.', '.spec.', '__tests__/', 'tests/', '/test/', ...TS_DECL_EXCLUDES, '.gen.'],
-      pattern: SVG_INLINE_BLOAT_PATTERN,
-      budget: {},
-    });
-  }
-  if (hasRust) {
-    const rustStop = '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)';
-    patterns.push(
-      {
-        id: 'rust-unwrap',
-        description: 'Disallow new .unwrap() in production Rust code (use ?, unwrap_or, or explicit error handling)',
-        roots,
-        extensions: ['.rs'],
-        exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs'],
-        stopAtPattern: rustStop,
-        pattern: '\\.unwrap\\s*\\(\\s*\\)',
-        budget: {},
-      },
-      {
-        id: 'rust-silent-discard',
-        description: 'Disallow new silent Result/error discards (let _ = ...) in production Rust code (exempts channel send/try_send)',
-        roots,
-        extensions: ['.rs'],
-        exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs'],
-        stopAtPattern: rustStop,
-        pattern: RUST_SILENT_DISCARD_PATTERN,
-        budget: {},
-      }
-    );
-  }
-  return patterns;
-}
-
-function buildBackendPatterns(ctx, maxLineChars) {
-  const { roots, effectiveSizeRoots, hasGo, hasPython } = ctx;
-  const patterns = [];
-  if (hasGo) {
-    patterns.push({
-      id: 'go-panic',
-      description: 'Disallow new panic() in Go business logic (return error instead)',
-      roots,
-      extensions: ['.go'],
-      exclude: ['_test.go', 'cmd/'],
-      pattern: '\\bpanic\\s*\\(',
-      budget: {},
-    });
-  }
-  if (hasPython) {
-    patterns.push(
-      {
-        id: 'python-bare-except',
-        description: 'Disallow new bare except: clauses (catch specific Exception types)',
-        roots,
-        extensions: ['.py'],
-        exclude: ['tests/', 'test_', '_test.py'],
-        pattern: '^\\s*except\\s*:',
-        budget: {},
-      },
-      {
-        id: 'python-bare-type-ignore',
-        description: 'Disallow new bare # type: ignore without error codes',
-        roots,
-        extensions: ['.py'],
-        skipCommentLines: false,
-        pattern: '#\\s*type:\\s*ignore(?!\\[)',
-        budget: {},
-      }
-    );
-  }
-  patterns.push({
-    id: 'long-line',
-    description: `Disallow overly long lines (> ${maxLineChars} chars) in logic files (excludes JSX/TSX templates)`,
-    roots: effectiveSizeRoots,
-    extensions: [...JS_TS_LOGIC_EXTS, '.rs', '.go', '.py'],
-    exclude: ['tests/', '_tests.rs', 'tests.rs', '_test.rs', '_test.go', '_test.py', '/test_', '.test.', '.spec.', ...TS_DECL_EXCLUDES, '.gen.'],
-    stopAtPattern: '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)',
-    skipCommentLines: true,
-    pattern: `^.{${maxLineChars + 1},}$`,
-    budget: {},
-  });
-  return patterns;
+  return files.some(f => set.has(path.extname(f).toLowerCase()));
 }
 
 function readPackageJsonSafe(root) {
@@ -196,25 +43,73 @@ function readPackageJsonSafe(root) {
   }
 }
 
+function buildLongLinePattern(effectiveSizeRoots, maxLineChars) {
+  const exclude = [...new Set(['tests/', ...getDefaultTestPathExcludes(), ...TS_DECL_EXCLUDES, '.gen.'])];
+  return {
+    id: 'long-line',
+    description: `Disallow overly long lines (> ${maxLineChars} chars) in logic files (excludes JSX/TSX templates)`,
+    roots: effectiveSizeRoots,
+    extensions: getLogicExts(),
+    exclude,
+    stopAtPattern: RUST_TEST_STOP,
+    skipCommentLines: true,
+    pattern: `^.{${maxLineChars + 1},}$`,
+    budget: {},
+  };
+}
+
+function detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts) {
+  const detectedLangs = detectProjectLanguages(root, nonExemptFiles, allDeps);
+  const detectedIds = new Set(detectedLangs.map(l => l.id));
+
+  const hasTailwind = Boolean(allDeps.tailwindcss || allDeps['@tailwindcss/vite'] || allDeps['@tailwindcss/postcss']);
+  const hasTs = detectedIds.has('typescript') || hasAnyExt(allFiles, TS_ONLY_EXTS);
+  const hasJsOrTs = hasTs || detectedIds.has('javascript') || hasAnyExt(allFiles, JS_TS_EXTS);
+  const tauriLibPath = path.join(root, 'src-tauri', 'src', 'lib.rs');
+  const hasTauri =
+    fs.existsSync(tauriLibPath) && fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
+  const hasRust = detectedIds.has('rust') || hasTauri;
+  const hasGo = detectedIds.has('go');
+  const hasPython = detectedIds.has('python');
+  const hasCCpp = detectedIds.has('c-cpp');
+  const hasMarkup = hasAnyExt(allFiles, [...markupExts]);
+  const hasCss = detectedIds.has('css') || hasAnyExt(allFiles, getStylesheetExts());
+
+  const tagSet = new Set();
+  if (hasTailwind) tagSet.add('tailwind');
+  if (hasTs) tagSet.add('typescript');
+  if (hasMarkup) tagSet.add('frontend-markup');
+  if (hasTauri) tagSet.add('tauri');
+  if (hasRust) tagSet.add('rust');
+  for (const lang of detectedLangs) {
+    if (!STACK_TAG_SKIP_IDS.has(lang.id)) tagSet.add(lang.id);
+  }
+
+  return {
+    stackTags: [...tagSet],
+    hasJsOrTs,
+    hasSymbolGuardLang: hasJsOrTs || hasPython || hasRust || hasGo,
+    hasMarkup,
+    hasTauri,
+    flags: {
+      hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs,
+      hasRust, hasGo, hasPython, hasCCpp,
+    },
+  };
+}
+
 export function detectProjectProfileWithDeps(root, deps) {
-  const { walkSourceFiles, relPath, isSizeExemptPath, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES, MARKUP_EXTS } = deps;
+  const { walkSourceFiles, relPath, isSizeExemptPath, CURRENT_ENGINE_GEN, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES } = deps;
   const { DEFAULT_MAX_LINES, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_LINE_CHARS } = deps;
+  const markupExts = deps.MARKUP_EXTS ?? getMarkupExts();
 
   const pkg = readPackageJsonSafe(root);
   const allDeps = { ...(pkg?.dependencies ?? {}), ...(pkg?.devDependencies ?? {}) };
 
-  const candidateDirs = [
-    'src', 'src-tauri/src', 'crates', 'internal', 'cmd', 'pkg', 'app',
-    'backend', 'server', 'services', 'lib', 'packages',
-  ];
-  const discoveredRoots = candidateDirs.filter(d => fs.existsSync(path.join(root, d)));
+  const discoveredRoots = CANDIDATE_ROOT_DIRS.filter(d => fs.existsSync(path.join(root, d)));
   const roots = discoveredRoots.length > 0 ? discoveredRoots : ['.'];
 
   const allFiles = walkSourceFiles(root, roots, DEFAULT_SOURCE_EXTS);
-  const hasTailwind = Boolean(allDeps.tailwindcss || allDeps['@tailwindcss/vite'] || allDeps['@tailwindcss/postcss']);
-  const hasTs =
-    fs.existsSync(path.join(root, 'tsconfig.json')) || Boolean(allDeps.typescript) || hasAnyExt(allFiles, TS_ONLY_EXTS);
-  const hasJsOrTs = hasTs || hasAnyExt(allFiles, ['.js', '.jsx', '.mjs', '.cjs']);
   const nonExemptFiles = relPath && isSizeExemptPath
     ? allFiles.filter(f => !isSizeExemptPath(relPath(root, f), DEFAULT_SIZE_EXCLUDES))
     : allFiles;
@@ -223,18 +118,8 @@ export function detectProjectProfileWithDeps(root, deps) {
     return !/\.config\.[mc]?[jt]sx?$/.test(base) && !isTestFilePath(relPath ? relPath(root, f) : f);
   });
   const hasUncheckedJs = hasAnyExt(jsSourceFiles, JS_ESM_UNCHECKED_EXTS) && !hasRootTsCheckJs(root);
-  const tauriLibPath = path.join(root, 'src-tauri', 'src', 'lib.rs');
-  const hasTauri =
-    fs.existsSync(tauriLibPath) && fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
-  const hasRust = fs.existsSync(path.join(root, 'Cargo.toml')) || hasTauri || hasAnyExt(allFiles, ['.rs']);
-  const hasGo = fs.existsSync(path.join(root, 'go.mod')) || hasAnyExt(allFiles, ['.go']);
-  const hasPython =
-    fs.existsSync(path.join(root, 'pyproject.toml')) ||
-    fs.existsSync(path.join(root, 'requirements.txt')) ||
-    hasAnyExt(nonExemptFiles, ['.py']);
-  const hasMarkup = hasAnyExt(allFiles, [...MARKUP_EXTS]);
-  const hasCss = hasAnyExt(allFiles, ['.css', '.scss']);
 
+  const stack = detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts);
   const frontendSizeRoots = fs.existsSync(path.join(root, 'src', 'features'))
     ? ['src/features']
     : discoveredRoots.includes('src')
@@ -242,24 +127,17 @@ export function detectProjectProfileWithDeps(root, deps) {
       : [];
   const fileSizeRoots = [...new Set([...frontendSizeRoots, ...roots.filter(r => r !== 'src')])];
   const effectiveSizeRoots = fileSizeRoots.length > 0 ? fileSizeRoots : roots;
-  const ctx = {
-    root, roots, frontendSizeRoots, effectiveSizeRoots,
-    hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs, hasRust, hasGo, hasPython,
-  };
-  const patterns = [...buildWebAndRustPatterns(ctx), ...buildBackendPatterns(ctx, DEFAULT_MAX_LINE_CHARS)];
 
-  const stackTags = [
-    hasTailwind && 'tailwind',
-    hasTs && 'typescript',
-    hasMarkup && 'frontend-markup',
-    hasTauri && 'tauri',
-    hasRust && 'rust',
-    hasGo && 'go',
-    hasPython && 'python',
-  ].filter(Boolean);
+  const patternCtx = { root, roots, frontendSizeRoots, effectiveSizeRoots, ...stack.flags };
+  const patterns = [
+    ...buildWebPatterns(patternCtx),
+    ...buildSystemsPatterns(patternCtx),
+    buildLongLinePattern(effectiveSizeRoots, DEFAULT_MAX_LINE_CHARS),
+  ];
+  const suggestedBoundaries = suggestBoundariesForProject(root, discoveredRoots);
 
   return {
-    stackTags,
+    stackTags: stack.stackTags,
     config: {
       version: 1,
       engineGen: CURRENT_ENGINE_GEN,
@@ -285,10 +163,14 @@ export function detectProjectProfileWithDeps(root, deps) {
         tierMaxScores: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY),
         maxScores: {},
       },
-      ...(hasJsOrTs
+      ...(stack.hasSymbolGuardLang
         ? {
             deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
             thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
+          }
+        : {}),
+      ...(stack.hasJsOrTs
+        ? {
             syncIo: { mode: 'error', scope: 'async', exclude: [], baseline: {} },
           }
         : {}),
@@ -341,8 +223,9 @@ export function detectProjectProfileWithDeps(root, deps) {
         exclude: [],
         baseline: { paths: {}, scripts: {}, handoff: {} },
       },
-      nestedButton: hasMarkup,
-      ...(hasTauri
+      ...(suggestedBoundaries ? { boundaries: suggestedBoundaries } : {}),
+      nestedButton: stack.hasMarkup,
+      ...(stack.hasTauri
         ? { tauriIpc: { rustEntry: 'src-tauri/src/lib.rs', srcRoot: 'src', contractsFile: 'src/lib/contracts.ts' } }
         : {}),
       patterns,
