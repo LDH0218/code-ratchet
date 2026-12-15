@@ -85,14 +85,16 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
   };
 }
 
-function upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields) {
+function upgradeGen7UiErgonomics(config, detected, prevEngineGen, upgradedFields) {
   if (prevEngineGen >= 7) return;
   if (config.functionSize && !config.functionSize.tierMaxLines) {
-    config.functionSize = { ...config.functionSize, tierMaxLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES) };
+    const fnTiers = detected.functionSize?.tierMaxLines ?? DEFAULT_TIER_MAX_FN_LINES;
+    config.functionSize = { ...config.functionSize, tierMaxLines: structuredClone(fnTiers) };
     upgradedFields.push('functionSize.tierMaxLines');
   }
   if (config.complexity && !config.complexity.tierMaxScores) {
-    config.complexity = { ...config.complexity, tierMaxScores: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY) };
+    const compTiers = detected.complexity?.tierMaxScores ?? DEFAULT_TIER_MAX_COMPLEXITY;
+    config.complexity = { ...config.complexity, tierMaxScores: structuredClone(compTiers) };
     upgradedFields.push('complexity.tierMaxScores');
   }
   if (Array.isArray(config.fileSize?.exclude) && config.fileSize.exclude.includes('/generated/') && !config.fileSize.exclude.includes('/generated*/')) {
@@ -244,7 +246,7 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   if (addedFnSize) {
     config.functionSize = {
       enabled: true, defaultMaxLines: deps.DEFAULT_MAX_FN_LINES,
-      tierMaxLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES), maxLines: {},
+      tierMaxLines: structuredClone(detected.functionSize?.tierMaxLines ?? DEFAULT_TIER_MAX_FN_LINES), maxLines: {},
     };
     upgradedFields.push('functionSize');
   } else if (prevEngineGen < 6 && config.functionSize.enabled !== false && config.functionSize.defaultMaxLines === 160) {
@@ -258,12 +260,12 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
   if (addedComplexity) {
     config.complexity = {
       enabled: true, defaultMaxScore: deps.DEFAULT_MAX_COMPLEXITY,
-      tierMaxScores: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY), maxScores: {},
+      tierMaxScores: structuredClone(detected.complexity?.tierMaxScores ?? DEFAULT_TIER_MAX_COMPLEXITY), maxScores: {},
     };
     upgradedFields.push('complexity');
   }
 
-  upgradeGen7UiErgonomics(config, prevEngineGen, upgradedFields);
+  upgradeGen7UiErgonomics(config, detected, prevEngineGen, upgradedFields);
   upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedFields);
   upgradeGen9CliffWatermarks(config, prevEngineGen, deps, upgradedFields);
   const freezeNewMtsCts = upgradeGen10MtsCtsSupport(config, prevEngineGen, upgradedFields);

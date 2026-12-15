@@ -11,7 +11,8 @@ import {
 } from './languages/builtin-systems.mjs';
 import { buildWebPatterns } from './languages/builtin-web.mjs';
 import {
-  detectProjectLanguages, getDefaultTestPathExcludes, getLogicExts, getMarkupExts, getStylesheetExts,
+  detectProjectLanguages, getDefaultTestPathExcludes, getLanguageByExt, getLanguageById,
+  getLogicExts, getMarkupExts, getStylesheetExts,
 } from './languages/registry.mjs';
 import { hasRootTsCheckJs, JS_ESM_UNCHECKED_EXTS } from './no-undef.mjs';
 import {
@@ -27,6 +28,20 @@ const CANDIDATE_ROOT_DIRS = [
   'src', 'src-tauri/src', 'crates', 'internal', 'cmd', 'pkg', 'app',
   'backend', 'server', 'services', 'lib', 'packages',
 ];
+const TEST_SCAN_DIRS = ['tests', 'Tests', 'test', '__tests__', 'e2e'];
+const UNIVERSAL_TEST_EXCLUDES = ['.test.', '.spec.', '/tests/', '/Tests/', '/__tests__/'];
+const UNIVERSAL_GEN_EXCLUDES = ['.gen.', '.pb.', '_generated.', '/generated*/', '/migrations/'];
+const LANG_SIZE_EXCLUDES = {
+  typescript: [
+    'dto.ts', 'dto.mts', 'dto.cts', 'contracts.ts', 'contracts.mts', 'contracts.cts',
+    'schema.ts', 'schema.mts', 'schema.cts', 'types.ts', 'types.mts', 'types.cts',
+    ...TS_DECL_EXCLUDES,
+  ],
+  rust: ['_tests.rs', 'tests.rs', '_test.rs', 'dto.rs', 'schema.rs'],
+  go: ['_test.go', 'dto.go'],
+  python: ['_test.py', '/test_', 'dto.py'],
+  'c-cpp': ['_test.c', '_test.cc', '_test.cpp', '_test.cxx'],
+};
 
 function hasAnyExt(files, exts) {
   const set = new Set(exts);
@@ -43,15 +58,60 @@ function readPackageJsonSafe(root) {
   }
 }
 
-function buildLongLinePattern(effectiveSizeRoots, maxLineChars) {
-  const exclude = [...new Set(['tests/', ...getDefaultTestPathExcludes(), ...TS_DECL_EXCLUDES, '.gen.'])];
+function filterTierMap(tiers, extSet) {
+  const out = {};
+  for (const [ext, cap] of Object.entries(tiers)) {
+    if (extSet.has(ext)) out[ext] = cap;
+  }
+  return out;
+}
+
+function resolveScopedLists(activeLangIds, testOnlyLangIds, defaultSourceExts, defaultSizeExcludes) {
+  const allScopedLangIds = new Set([...activeLangIds, ...testOnlyLangIds]);
+  if (allScopedLangIds.size === 0) {
+    return {
+      isFallback: true,
+      extensions: [...defaultSourceExts],
+      tierMaxLines: structuredClone(DEFAULT_TIER_MAX_LINES),
+      tierMaxFnLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES),
+      tierMaxComplexity: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY),
+      sizeExcludes: [...defaultSizeExcludes],
+      logicExts: getLogicExts(),
+      longLineExcludes: [...new Set(['tests/', ...getDefaultTestPathExcludes(), ...TS_DECL_EXCLUDES, '.gen.'])],
+    };
+  }
+  const extensions = defaultSourceExts.filter(ext => allScopedLangIds.has(getLanguageByExt(ext)?.id));
+  const prodExtSet = new Set(defaultSourceExts.filter(ext => activeLangIds.has(getLanguageByExt(ext)?.id)));
+  const extSet = new Set(extensions);
+  const langExcludes = [];
+  const longLineLangExcludes = [];
+  for (const id of allScopedLangIds) {
+    if (LANG_SIZE_EXCLUDES[id]) langExcludes.push(...LANG_SIZE_EXCLUDES[id]);
+    const lang = getLanguageById(id);
+    if (lang?.testPathExcludes?.length) longLineLangExcludes.push(...lang.testPathExcludes);
+  }
+  if (allScopedLangIds.has('typescript')) longLineLangExcludes.push(...TS_DECL_EXCLUDES);
+  return {
+    isFallback: false,
+    extensions,
+    tierMaxLines: filterTierMap(DEFAULT_TIER_MAX_LINES, prodExtSet.size > 0 ? prodExtSet : extSet),
+    tierMaxFnLines: filterTierMap(DEFAULT_TIER_MAX_FN_LINES, prodExtSet.size > 0 ? prodExtSet : extSet),
+    tierMaxComplexity: filterTierMap(DEFAULT_TIER_MAX_COMPLEXITY, prodExtSet.size > 0 ? prodExtSet : extSet),
+    sizeExcludes: [...new Set([...UNIVERSAL_TEST_EXCLUDES, ...langExcludes, ...UNIVERSAL_GEN_EXCLUDES])],
+    logicExts: getLogicExts().filter(ext => (prodExtSet.size > 0 ? prodExtSet : extSet).has(ext)),
+    longLineExcludes: [...new Set(['tests/', ...longLineLangExcludes, ...UNIVERSAL_TEST_EXCLUDES, '.gen.'])],
+  };
+}
+
+function buildLongLinePattern(effectiveSizeRoots, maxLineChars, scoped, includeRustStop) {
+  if (scoped.logicExts.length === 0) return null;
   return {
     id: 'long-line',
     description: `Disallow overly long lines (> ${maxLineChars} chars) in logic files (excludes JSX/TSX templates)`,
     roots: effectiveSizeRoots,
-    extensions: getLogicExts(),
-    exclude,
-    stopAtPattern: RUST_TEST_STOP,
+    extensions: scoped.logicExts,
+    exclude: scoped.longLineExcludes,
+    ...(includeRustStop ? { stopAtPattern: RUST_TEST_STOP } : {}),
     skipCommentLines: true,
     pattern: `^.{${maxLineChars + 1},}$`,
     budget: {},
@@ -72,8 +132,20 @@ function detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts)
   const hasGo = detectedIds.has('go');
   const hasPython = detectedIds.has('python');
   const hasCCpp = detectedIds.has('c-cpp');
+  const hasVue = detectedIds.has('vue') || hasAnyExt(allFiles, ['.vue']);
+  const hasSvelte = detectedIds.has('svelte') || hasAnyExt(allFiles, ['.svelte']);
   const hasMarkup = hasAnyExt(allFiles, [...markupExts]);
   const hasCss = detectedIds.has('css') || hasAnyExt(allFiles, getStylesheetExts());
+
+  const activeLangIds = new Set();
+  if (hasJsOrTs) { activeLangIds.add('typescript'); activeLangIds.add('javascript'); }
+  if (hasVue) activeLangIds.add('vue');
+  if (hasSvelte) activeLangIds.add('svelte');
+  if (hasCss) activeLangIds.add('css');
+  if (hasRust) activeLangIds.add('rust');
+  if (hasGo) activeLangIds.add('go');
+  if (hasPython) activeLangIds.add('python');
+  if (hasCCpp) activeLangIds.add('c-cpp');
 
   const tagSet = new Set();
   if (hasTailwind) tagSet.add('tailwind');
@@ -87,6 +159,7 @@ function detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts)
 
   return {
     stackTags: [...tagSet],
+    activeLangIds,
     hasJsOrTs,
     hasSymbolGuardLang: hasJsOrTs || hasPython || hasRust || hasGo,
     hasMarkup,
@@ -119,7 +192,20 @@ export function detectProjectProfileWithDeps(root, deps) {
   });
   const hasUncheckedJs = hasAnyExt(jsSourceFiles, JS_ESM_UNCHECKED_EXTS) && !hasRootTsCheckJs(root);
 
+  const extraTestRoots = roots.includes('.')
+    ? []
+    : TEST_SCAN_DIRS.filter(d => !roots.includes(d) && fs.existsSync(path.join(root, d)));
+  const extraTestFiles = extraTestRoots.length > 0
+    ? walkSourceFiles(root, extraTestRoots, DEFAULT_SOURCE_EXTS)
+    : [];
+  const testOnlyLangIds = new Set();
+  for (const f of extraTestFiles) {
+    const lang = getLanguageByExt(path.extname(f));
+    if (lang) testOnlyLangIds.add(lang.id);
+  }
+
   const stack = detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts);
+  const scoped = resolveScopedLists(stack.activeLangIds, testOnlyLangIds, DEFAULT_SOURCE_EXTS, DEFAULT_SIZE_EXCLUDES);
   const frontendSizeRoots = fs.existsSync(path.join(root, 'src', 'features'))
     ? ['src/features']
     : discoveredRoots.includes('src')
@@ -129,10 +215,13 @@ export function detectProjectProfileWithDeps(root, deps) {
   const effectiveSizeRoots = fileSizeRoots.length > 0 ? fileSizeRoots : roots;
 
   const patternCtx = { root, roots, frontendSizeRoots, effectiveSizeRoots, ...stack.flags };
+  const longLineRule = buildLongLinePattern(
+    effectiveSizeRoots, DEFAULT_MAX_LINE_CHARS, scoped, stack.flags.hasRust || scoped.isFallback
+  );
   const patterns = [
     ...buildWebPatterns(patternCtx),
     ...buildSystemsPatterns(patternCtx),
-    buildLongLinePattern(effectiveSizeRoots, DEFAULT_MAX_LINE_CHARS),
+    ...(longLineRule ? [longLineRule] : []),
   ];
   const suggestedBoundaries = suggestBoundariesForProject(root, discoveredRoots);
 
@@ -142,25 +231,25 @@ export function detectProjectProfileWithDeps(root, deps) {
       version: 1,
       engineGen: CURRENT_ENGINE_GEN,
       roots,
-      extensions: DEFAULT_SOURCE_EXTS,
-      ignore: ['src-tauri/target', 'scripts'],
+      extensions: scoped.extensions,
+      ignore: stack.hasTauri || stack.flags.hasRust || scoped.isFallback ? ['src-tauri/target', 'scripts'] : ['scripts'],
       fileSize: {
         defaultMaxLines: DEFAULT_MAX_LINES,
-        tierMaxLines: structuredClone(DEFAULT_TIER_MAX_LINES),
+        tierMaxLines: scoped.tierMaxLines,
         roots: effectiveSizeRoots,
-        exclude: DEFAULT_SIZE_EXCLUDES,
+        exclude: scoped.sizeExcludes,
         maxLines: {},
       },
       functionSize: {
         enabled: true,
         defaultMaxLines: DEFAULT_MAX_FN_LINES,
-        tierMaxLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES),
+        tierMaxLines: scoped.tierMaxFnLines,
         maxLines: {},
       },
       complexity: {
         enabled: true,
         defaultMaxScore: DEFAULT_MAX_COMPLEXITY,
-        tierMaxScores: structuredClone(DEFAULT_TIER_MAX_COMPLEXITY),
+        tierMaxScores: scoped.tierMaxComplexity,
         maxScores: {},
       },
       ...(stack.hasSymbolGuardLang

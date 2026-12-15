@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { scanFileLex, stripCodeByLine } from './lexer.mjs';
-import { JS_TS_EXTS, isTestFilePath, matchesPathPattern } from './rules.mjs';
+import { JS_TS_EXTS, isTestFileContent, isTestFilePath, matchesPathPattern } from './rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
-import { resolveJsTsCandidatesByGraph } from './dead-exports-graph.mjs';
+import { partitionCorpusFiles, resolveJsTsCandidatesByGraph } from './dead-exports-graph.mjs';
 import {
   POLYGLOT_EXTRA_SYMBOL_EXTS,
   extractPolyglotNamedExports,
@@ -59,7 +59,7 @@ function hasPathStem(rel, stems) {
 }
 
 export function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
-  if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
+  if (isSizeExemptPathFn(rel, sizeExcludes) || isTestFilePath(rel)) return true;
   if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
   if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;
   const ext = path.extname(rel).toLowerCase();
@@ -70,7 +70,7 @@ export function isDeadExportExemptPath(rel, sizeExcludes, isSizeExemptPathFn, ex
 }
 
 function isThinShimExemptPath(rel, sizeExcludes, isSizeExemptPathFn, extraExclude = []) {
-  if (isSizeExemptPathFn(rel, sizeExcludes)) return true;
+  if (isSizeExemptPathFn(rel, sizeExcludes) || isTestFilePath(rel)) return true;
   if (BUILTIN_DEAD_EXCLUDES.some(ex => matchesPathPattern(rel, ex))) return true;
   if (extraExclude.some(ex => matchesPathPattern(rel, ex))) return true;
   const ext = path.extname(rel).toLowerCase();
@@ -444,6 +444,7 @@ function collectExportCandidates(targetFiles, root, deadCfg, relPathFn, cache) {
     const rel = relPathFn(root, file);
     const entry = getFileLexEntry(file, rel, cache);
     const ext = path.extname(rel).toLowerCase();
+    if (isTestFileContent(entry.content, ext)) continue;
     const rawFound = POLYGLOT_EXTRA_SET.has(ext)
       ? extractPolyglotNamedExports(entry.content, ext, entry.directives, entry.strippedLines, entry.lex)
       : extractNamedExports(entry.content, entry.directives, entry.strippedLines);
@@ -518,9 +519,7 @@ function scanDeadExportTargets(root, deadCfg, options, cache) {
   }
   const corpusFiles = walkReferenceCorpus(root, allRoots, ignore, relPath, corpusExts);
   const testRefByKey = new Map();
-  const prodCorpus = [], testCorpus = [];
-  if (deadCfg.testOnlyMode === 'off') prodCorpus.push(...corpusFiles);
-  else for (const file of corpusFiles) (isTestFilePath(relPath(root, file)) ? testCorpus : prodCorpus).push(file);
+  const { prodCorpus, testCorpus } = partitionCorpusFiles(corpusFiles, root, relPath, cache, deadCfg.testOnlyMode);
   const activeTestMap = deadCfg.testOnlyMode === 'off' ? null : testRefByKey;
   const runTokenPass = cands => {
     resolveCandidatePass(cands, prodCorpus, root, relPath, cache);

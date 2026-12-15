@@ -2,12 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createProjectResolver, extractFileImports } from './imports/index.mjs';
 import { scanFileLex } from './lexer.mjs';
+import { isTestFileContent, isTestFilePath } from './rules.mjs';
 
 const JS_TS_GRAPH_EXTS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.vue', '.svelte']);
 const JS_TS_CAND_EXTS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx']);
 const SFC_EXTS = new Set(['.vue', '.svelte']);
 const ENTRY_PROBES = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 const ROOT_INDEX_RE = /^(?:src\/)?index\.[cm]?[jt]sx?$/i;
+const TEST_INFRA_PATH_RE = /(?:^|[/_.-])(?:test[-_]?helpers?|test[-_]?utils?|fixtures?|mocks?|stubs?|fakes?|harness|testing|testkit|support)(?:[/_.-]|$)/i;
+const TEST_TOOLING_ROOT_RE = /^(?:tools|scripts|qa|bench|fixtures|mocks|support)\//i;
 const STOP_KW_RE = /^(?:import|export|function|class|const|let|var|return|interface|enum|namespace|default)$/;
 const escapeRe = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const symRe = sym => new RegExp(`(?<![A-Za-z0-9_$])${escapeRe(sym)}(?![A-Za-z0-9_$])`);
@@ -120,15 +123,90 @@ function recordExportBinding(trimmed, target, out) {
     if (item.alias !== 'default') out.namedReexports.push({ exportedName: item.alias, target, origName: item.origName });
   }
 }
-function collectCallWildcards(strLines, specMap, resolver, out) {
+function resolveDynamicSpec(rel, raw, specMap, resolver) {
+  if (!raw) return null;
+  if (specMap.has(raw)) return specMap.get(raw);
+  if (raw.startsWith('/')) return resolvePkgEntryPath(resolver, raw.slice(1));
+  if (raw.startsWith('./') || raw.startsWith('../')) {
+    const dir = path.posix.dirname(rel);
+    return resolvePkgEntryPath(resolver, dir === '.' ? raw : path.posix.join(dir, raw));
+  }
+  const alias = resolver.resolveAlias(raw);
+  if (alias) return resolvePkgEntryPath(resolver, alias);
+  return /^[A-Za-z0-9_./-]+\.[cm]?[jt]sx?$/.test(raw) ? resolvePkgEntryPath(resolver, raw) : null;
+}
+function sliceBalanced(text, openPos, openCh, closeCh) {
+  let depth = 0, quote = null;
+  for (let i = openPos; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh && --depth === 0) return text.slice(openPos + 1, i);
+  }
+  return null;
+}
+function splitTopLevelItems(text) {
+  const items = [];
+  let start = 0, depth = 0, quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) { items.push(text.slice(start, i)); start = i + 1; }
+  }
+  items.push(text.slice(start));
+  return items;
+}
+function extractDynamicImportTarget(expr, rel, specMap, resolver) {
+  const idx = expr.search(/(?<![.\w$])\bimport\s*\(/);
+  if (idx === -1) return null;
+  const openPos = expr.indexOf('(', idx);
+  const inner = sliceBalanced(expr, openPos, '(', ')');
+  if (!inner) return null;
+  const lit = inner.match(/(['"])([^'"\n]+)\1/);
+  return lit ? resolveDynamicSpec(rel, lit[2], specMap, resolver) : null;
+}
+function collectDynamicBindingWildcards(strText, rel, specMap, resolver, out) {
+  if (!strText.includes('import')) return;
+  for (const m of strText.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?import\s*\(/g)) {
+    const inner = sliceBalanced(strText, m.index + m[0].length - 1, '(', ')');
+    const lit = inner?.match(/(['"])([^'"\n]+)\1/);
+    const target = lit ? resolveDynamicSpec(rel, lit[2], specMap, resolver) : null;
+    if (target) { out.importedTargets.add(target); out.wildcards.push({ target, nsAlias: m[1] }); }
+  }
+  for (const m of strText.matchAll(/\b(?:const|let|var)\s*\[([^\]]+)\]\s*=\s*await\s+Promise\.all\s*\(\s*\[/g)) {
+    const rhs = sliceBalanced(strText, m.index + m[0].length - 1, '[', ']');
+    if (!rhs) continue;
+    const lhsNames = m[1].split(',').map(s => s.trim());
+    const rhsItems = splitTopLevelItems(rhs);
+    const len = Math.min(lhsNames.length, rhsItems.length);
+    for (let i = 0; i < len; i++) {
+      if (!/^[A-Za-z_$][\w$]*$/.test(lhsNames[i])) continue;
+      const target = extractDynamicImportTarget(rhsItems[i], rel, specMap, resolver);
+      if (target) { out.importedTargets.add(target); out.wildcards.push({ target, nsAlias: lhsNames[i] }); }
+    }
+  }
+}
+function collectCallWildcards(strLines, rel, specMap, resolver, out) {
   for (const line of strLines) {
     if (!line.includes('require') && !line.includes('import') && !line.includes('ssrLoadModule')) continue;
     for (const m of line.matchAll(/(?:(?<![.\w$])\b(?:require|import)|\bssrLoadModule)\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g)) {
-      const raw = m[2];
-      const target = specMap.get(raw) ?? (raw.startsWith('/') ? resolvePkgEntryPath(resolver, raw.slice(1)) : null);
+      const target = resolveDynamicSpec(rel, m[2], specMap, resolver);
       if (target) { out.importedTargets.add(target); out.wildcards.push({ target, nsAlias: null }); }
     }
   }
+  collectDynamicBindingWildcards(strLines.join('\n'), rel, specMap, resolver, out);
 }
 function parseJsTsBindings(content, rel, ext, resolver, lex) {
   const out = { importedTargets: new Set(), direct: [], wildcards: [], namedReexports: [], starReexports: [], nsReexports: [], hasDynamic: false };
@@ -139,7 +217,7 @@ function parseJsTsBindings(content, rel, ext, resolver, lex) {
     if (e.kind === 'internal' && e.target) specMap.set(e.raw, e.target);
   }
   out.hasDynamic = findNonLiteralDynamicImport(sfcLex.codeLines, sfcLex.codeWithStringsLines);
-  collectCallWildcards(sfcLex.codeWithStringsLines, specMap, resolver, out);
+  collectCallWildcards(sfcLex.codeWithStringsLines, rel, specMap, resolver, out);
   if (specMap.size === 0) return out;
   const codeText = sfcLex.codeLines.join('\n'), fromSpecsByLine = collectFromSpecsByLine(sfcLex.codeWithStringsLines, specMap);
   const lineCursor = new Map();
@@ -171,8 +249,10 @@ function fileNeedsGraphParse(raw, candidateRe) {
   return candidateRe.test(raw);
 }
 function recordFileBindings(graph, rel, b, isTest) {
+  graph.parsedRels.add(rel);
   for (const t of b.importedTargets) {
     graph.importedTargets.add(t);
+    if (t !== rel) addMapSet(isTest ? graph.testImporters : graph.prodImporters, t, rel);
     if (isTest && t !== rel) addMapArr(graph.testWildcards, t, { callerRel: rel, nsAlias: null });
   }
   if (b.hasDynamic) (isTest ? graph.globalWildcardTest : graph.globalWildcardProd).push(rel);
@@ -203,6 +283,7 @@ function buildGraphData(prodCorpus, testCorpus, ctx, resolver, candidateRe) {
     importedTargets: new Set(), prodDirect: new Map(), testDirect: new Map(), prodWildcards: new Map(),
     testWildcards: new Map(), namedReexports: new Map(), starReexports: new Map(), nsReexports: new Map(),
     namedReexportsByBarrel: new Map(), globalWildcardProd: [], globalWildcardTest: [],
+    prodImporters: new Map(), testImporters: new Map(), parsedRels: new Set(),
     prodRels: [], allRels: new Set(), fileByRel: new Map(),
   };
   for (const file of prodCorpus) scanCorpusFile(graph, file, false, ctx, resolver, candidateRe);
@@ -221,8 +302,11 @@ function getCallerRefText(callerRel, graph, ctx) {
   const entry = ctx.getEntry(file, callerRel, ctx.lexCache);
   return entry.refText ?? entry.strippedText ?? '';
 }
-const hasNsDynamicAccess = (refText, nsAlias) =>
-  Boolean(nsAlias && new RegExp(`(?:\\b${escapeRe(nsAlias)}\\s*\\[|\\.\\.\\.\\s*${escapeRe(nsAlias)}\\b)`).test(refText));
+const hasNsDynamicAccess = (refText, nsAlias) => {
+  if (!nsAlias) return false;
+  const id = escapeRe(nsAlias);
+  return new RegExp(`(?:\\b${id}\\s*\\[|\\.\\.\\.\\s*${id}\\b|\\bObject\\.assign\\s*\\([^;\\n]*\\b${id}\\b)`).test(refText);
+};
 function expandWildcardTargets(wildcardMap, starReexports) {
   const expanded = new Map();
   for (const [target, callers] of wildcardMap) {
@@ -352,6 +436,113 @@ function propagateTestDemand(graph, candidateByName, ctx) {
   }
 }
 
+function stemNeedleForRel(rel) {
+  const base = path.posix.basename(rel, path.posix.extname(rel));
+  if (base.toLowerCase() !== 'index') return base;
+  const dir = path.posix.basename(path.posix.dirname(rel));
+  return dir && dir !== '.' ? dir : base;
+}
+function expandReverseImporters(graph, owners, prodCorpus, testCorpus, ctx, resolver) {
+  const unparsed = [];
+  for (const file of prodCorpus) {
+    const rel = ctx.relPathFn(ctx.root, file), ext = path.extname(rel).toLowerCase();
+    if (!graph.parsedRels.has(rel) && JS_TS_GRAPH_EXTS.has(ext)) unparsed.push({ file, rel, ext, isTest: false });
+  }
+  for (const file of testCorpus) {
+    const rel = ctx.relPathFn(ctx.root, file), ext = path.extname(rel).toLowerCase();
+    if (!graph.parsedRels.has(rel) && JS_TS_GRAPH_EXTS.has(ext)) unparsed.push({ file, rel, ext, isTest: true });
+  }
+  const seen = new Set(owners);
+  let frontier = [...owners];
+  for (let hop = 0; hop < 6 && frontier.length > 0 && unparsed.length > 0; hop++) {
+    const needles = [...new Set(frontier.map(stemNeedleForRel).filter(Boolean))];
+    const nextFrontier = [];
+    for (let i = unparsed.length - 1; i >= 0; i--) {
+      const item = unparsed[i];
+      const raw = ctx.lexCache.get(item.rel)?.content ?? readRawSafe(item.file);
+      if (!raw || (!raw.includes('import') && !raw.includes('from') && !raw.includes('require') && !raw.includes('ssrLoadModule'))) {
+        unparsed.splice(i, 1);
+        continue;
+      }
+      if (!needles.some(n => raw.includes(n))) continue;
+      unparsed.splice(i, 1);
+      const entry = ctx.getEntry(item.file, item.rel, ctx.lexCache);
+      const b = parseJsTsBindings(entry.content, item.rel, item.ext, resolver, entry.lex);
+      recordFileBindings(graph, item.rel, b, item.isTest);
+      if (!item.isTest && [...b.importedTargets].some(t => seen.has(t)) && !seen.has(item.rel)) {
+        seen.add(item.rel);
+        nextFrontier.push(item.rel);
+      }
+    }
+    for (const rel of frontier) {
+      for (const p of graph.prodImporters.get(rel) ?? []) {
+        if (!seen.has(p)) { seen.add(p); nextFrontier.push(p); }
+      }
+    }
+    frontier = nextFrontier;
+  }
+}
+function isTestOnlyInfrastructure(rel, graph, pkgEntries) {
+  if (pkgEntries.has(rel) || ROOT_INDEX_RE.test(rel)) return false;
+  const directProd = graph.prodImporters.get(rel), directTest = graph.testImporters.get(rel);
+  if ((directProd?.size ?? 0) + (directTest?.size ?? 0) === 0) return false;
+  const testImporters = new Set(), visited = new Set([rel]), q = [rel];
+  let viaHelper = false;
+  while (q.length > 0) {
+    const cur = q.shift();
+    for (const t of graph.testImporters.get(cur) ?? []) testImporters.add(t);
+    for (const p of graph.prodImporters.get(cur) ?? []) {
+      if (pkgEntries.has(p) || ROOT_INDEX_RE.test(p)) return false;
+      const pCount = (graph.prodImporters.get(p)?.size ?? 0) + (graph.testImporters.get(p)?.size ?? 0);
+      if (pCount === 0) return false;
+      viaHelper = true;
+      if (!visited.has(p)) { visited.add(p); q.push(p); }
+    }
+  }
+  if (testImporters.size === 0) return false;
+  return testImporters.size >= 2 || viaHelper || TEST_INFRA_PATH_RE.test(rel) || TEST_TOOLING_ROOT_RE.test(rel);
+}
+function exemptTestOnlyInfraModules(graph, pkgEntries, jsTs, prodCorpus, testCorpus, ctx, resolver) {
+  if (!ctx.testRefByKey || ctx.testRefByKey.size === 0 || jsTs.size === 0) return;
+  const owners = new Set();
+  for (const k of ctx.testRefByKey.keys()) {
+    const rel = k.slice(0, k.lastIndexOf('::'));
+    if (!pkgEntries.has(rel) && !ROOT_INDEX_RE.test(rel)) owners.add(rel);
+  }
+  if (owners.size === 0) return;
+  expandReverseImporters(graph, owners, prodCorpus, testCorpus, ctx, resolver);
+  const exempt = new Set();
+  for (const rel of owners) if (isTestOnlyInfrastructure(rel, graph, pkgEntries)) exempt.add(rel);
+  if (exempt.size === 0) return;
+  for (const k of [...ctx.testRefByKey.keys()]) {
+    const sep = k.lastIndexOf('::');
+    const rel = k.slice(0, sep), sym = k.slice(sep + 2);
+    if (!exempt.has(rel)) continue;
+    ctx.testRefByKey.delete(k);
+    const relSet = jsTs.get(sym);
+    if (relSet) {
+      relSet.delete(rel);
+      if (relSet.size === 0) jsTs.delete(sym);
+    }
+  }
+}
+function partitionCorpusFiles(corpusFiles, root, relPath, cache, testOnlyMode) {
+  const prodCorpus = [], testCorpus = [];
+  if (testOnlyMode === 'off') { prodCorpus.push(...corpusFiles); return { prodCorpus, testCorpus }; }
+  for (const file of corpusFiles) {
+    const rel = relPath(root, file);
+    if (isTestFilePath(rel)) { testCorpus.push(file); continue; }
+    const ext = path.extname(rel).toLowerCase();
+    let raw = cache.get(rel)?.content;
+    if (raw === undefined && (JS_TS_GRAPH_EXTS.has(ext) || ext === '.py')) {
+      raw = readRawSafe(file);
+      if (raw !== null) cache.set(rel, { content: raw });
+    }
+    (raw && isTestFileContent(raw, ext) ? testCorpus : prodCorpus).push(file);
+  }
+  return { prodCorpus, testCorpus };
+}
+
 function resolveJsTsCandidatesByGraph(candidateByName, prodCorpus, testCorpus, ctx) {
   const jsTs = new Map(), poly = new Map();
   for (const [sym, owners] of candidateByName) {
@@ -369,6 +560,7 @@ function resolveJsTsCandidatesByGraph(candidateByName, prodCorpus, testCorpus, c
     }
     propagateProdDemand(graph, pkgEntries, jsTs, ctx);
     propagateTestDemand(graph, jsTs, ctx);
+    exemptTestOnlyInfraModules(graph, pkgEntries, jsTs, prodCorpus, testCorpus, ctx, resolver);
   }
   if (poly.size > 0 && ctx.resolvePolyglot) ctx.resolvePolyglot(poly);
   candidateByName.clear();
@@ -376,4 +568,4 @@ function resolveJsTsCandidatesByGraph(candidateByName, prodCorpus, testCorpus, c
     for (const [sym, owners] of map) candidateByName.set(sym, new Set([...(candidateByName.get(sym) ?? []), ...owners]));
   }
 }
-export { resolveJsTsCandidatesByGraph };
+export { partitionCorpusFiles, resolveJsTsCandidatesByGraph };

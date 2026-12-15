@@ -145,8 +145,38 @@ export function isInRoots(rel, roots) {
   });
 }
 
+const TEST_HELPER_DIR_RE = /(?:^|\/)(?:test[-_]helpers|test[-_]utils|__fixtures__|__mocks__)\//i;
+const JS_TEST_EXT_SET = new Set(JS_TS_EXTS);
+const JS_TEST_IMPORT_RE = new RegExp(
+  '^[ \\t]*(?:' +
+    'import\\s+(?:type\\s+)?(?:[^;\'"\\n]*?\\s+from\\s+|\\{[^;{}]{0,240}\\}\\s+from\\s+)?' +
+    '[\'"](?:node:test|vitest|@jest\\/globals|bun:test|@playwright\\/test|ava|tap)[\'"]' +
+    '|(?:(?:const|let|var)\\s+[^=;\\n]{1,80}=\\s*)?require\\s*\\(\\s*' +
+    '[\'"](?:node:test|vitest|@jest\\/globals|bun:test|@playwright\\/test|ava|tap)[\'"]\\s*\\)' +
+    ')',
+  'm'
+);
+const PY_TEST_IMPORT_RE = /^[ \t]*(?:import\s+(?:pytest|unittest)\b|from\s+(?:pytest|unittest)(?:\.[A-Za-z0-9_]+)?\s+import\b)/m;
+
 export function isTestFilePath(rel) {
-  return isSizeExemptPath(rel, TEST_PATH_EXCLUDES) || matchesPathPattern(rel, '/test/') || matchesPathPattern(rel, '/e2e/');
+  return (
+    isSizeExemptPath(rel, TEST_PATH_EXCLUDES) ||
+    matchesPathPattern(rel, '/test/') ||
+    matchesPathPattern(rel, '/e2e/') ||
+    TEST_HELPER_DIR_RE.test(rel)
+  );
+}
+
+export function isTestFileContent(content, ext = '') {
+  if (typeof content !== 'string' || !content) return false;
+  const lower = String(ext || '').toLowerCase();
+  const isJs = !lower || JS_TEST_EXT_SET.has(lower);
+  const isPy = !lower || lower === '.py';
+  if (!isJs && !isPy) return false;
+  const head = content.split('\n', 40).join('\n');
+  if (isJs && JS_TEST_IMPORT_RE.test(head)) return true;
+  if (isPy && PY_TEST_IMPORT_RE.test(head)) return true;
+  return false;
 }
 
 export function placeholderSizeExcludes(sizeExclude = DEFAULT_SIZE_EXCLUDES) {
