@@ -9,11 +9,11 @@ Zero-dependency architecture boundaries, topology audit & quality ratchet (`.rat
 
 ## Non-Obvious Gotchas
 - **Never add standalone `gemini` CLI**: `GLOBAL_HARNESSES` covers 9 targets (`antigravity` included); tests assert standalone `gemini` is absent.
-- **Single-source `/ratchet` templates**: Edit only `commands/ratchet.md` and `skills/ratchet/SKILL.md` (`src/installer.mjs` specializes them at install time).
+- **Single-source `/ratchet` templates**: Edit only `commands/ratchet.md` and `skills/ratchet/SKILL.md` (`src/hooks/installer.mjs` specializes them at install time).
 - **Visual self-check on `assets/logo.svg`**: Rasterize to PNG and inspect dark/light contrast after any SVG edit.
 - **Harnesses, dual `hooks.json`, & 4-manifest version sync**: Load `.agents/skills/harness-release-sync/SKILL.md`.
 
 ## Safety & Architectural Boundaries
 - **Zero npm dependencies**: Never add `dependencies`; runtime copies raw into `~/.code-ratchet/runtime/` (Node `>=18` built-ins only).
-- **Stop Hook stays sub-10ms & fail-open**: Never run whole-repo topology `audit` or `layout` checks inside `Stop Hook`; `src/hook.mjs` must fail-open with retry loop guards.
+- **Stop Hook stays sub-10ms & fail-open**: Never run whole-repo topology `audit` or `layout` checks inside `Stop Hook`; `src/hooks/hook.mjs` must fail-open with retry loop guards.
 - **Test home isolation**: Every `installHarness` / `uninstallHarness` test must pass a temp `homeDir`—never touch real `~/.claude`, `~/.codex`, or `~/.gemini`.
