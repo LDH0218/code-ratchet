@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { extractCCppImports, isKnownCCppStdlib } from './c-cpp.mjs';
 import { extractGoImports, isKnownGoStdlib } from './go.mjs';
-import { extractJsTsImports, normalizeNodeBuiltin } from './js-ts.mjs';
+import { extractJsTsImports, listJsTsWorkspacePackageDirs, normalizeNodeBuiltin } from './js-ts.mjs';
 import { extractPythonImports } from './python.mjs';
 import { extractRustImports } from './rust.mjs';
 
@@ -213,6 +213,7 @@ export function createProjectResolver(root, options = {}) {
     cache: {
       jsTs: undefined,
       jsTsWorkspace: undefined,
+      jsTsWorkspaceDirs: undefined,
       python: undefined,
       go: new Map(),
       rust: new Map(),
@@ -248,4 +249,4 @@ export function extractFileImports(content, rel, ext, resolver, precomputedLex =
   return [];
 }
 
-export { isKnownCCppStdlib, isKnownGoStdlib, normalizeNodeBuiltin };
+export { isKnownCCppStdlib, isKnownGoStdlib, listJsTsWorkspacePackageDirs, normalizeNodeBuiltin };

@@ -445,4 +445,65 @@ test('Contract 39: Lightweight Import-Graph JS/TS deadExports (#6-Lite)', () => 
     assert.equal(res.ok, false);
     assertErrors(res.errors, [/\[dead-exports\] plugin\.js:\d+ 'unusedPluginFn'/], [/\binstallPlugin\b/, /\bMODULES\b/], 'manifest dynamic import');
   });
+
+  // 5. Locally-used TS companion types/interfaces (TS4023) & monorepo contracts / public workspace / bin entries
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'mono-root', private: true, workspaces: ['packages/*', 'apps/*'] }),
+      'packages/contracts/package.json': JSON.stringify({
+        name: '@mono/contracts', private: true, exports: { '.': './src/index.ts' },
+      }),
+      'packages/contracts/src/index.ts': "export * from './pack.ts';\n",
+      'packages/contracts/src/pack.ts': 'export interface ExternalSpiContract { id: string }\nexport const ExternalSchema = { ok: true };\n',
+      'packages/public-sdk/package.json': JSON.stringify({
+        name: '@mono/public-sdk', exports: { '.': './dist/entry.js' },
+      }),
+      'packages/public-sdk/src/entry.ts': 'export function publishedApi() { return 1; }\n',
+      'packages/engine/package.json': JSON.stringify({
+        name: '@mono/engine', private: true, exports: { '.': './src/index.ts' },
+      }),
+      'packages/engine/src/index.ts': "export * from './runner.ts';\n",
+      'packages/engine/src/runner.ts': [
+        'export interface RunOptions { dryRun: boolean }',
+        'export type RunResult = { ok: boolean };',
+        'export type ForgottenDeadType = { neverUsed: true };',
+        'type AliasOpt = string;',
+        'export type { AliasOpt };',
+        'export function localOnlyRuntime(x: AliasOpt) { return x; }',
+        'export function runEngine(opts: RunOptions): RunResult { return { ok: Boolean(localOnlyRuntime(String(opts.dryRun))) }; }',
+      ].join('\n'),
+      'apps/cli/package.json': JSON.stringify({ name: '@mono/cli', private: true, bin: { mono: './src/main.ts' } }),
+      'apps/cli/src/main.ts': "import { runEngine } from '@mono/engine';\nexport function cliMain() { return runEngine({ dryRun: true }); }\n",
+      'apps/web/package.json': JSON.stringify({ name: '@mono/web', private: true }),
+      'apps/web/src/dead-ui.ts': 'export function unusedLabel() { return "x"; }\n',
+    });
+    writeConfig(repo, makeConfig({
+      engineGen: 22,
+      roots: ['packages', 'apps'],
+      extensions: ['.ts'],
+      deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
+    }));
+
+    const res = runCheck(repo);
+    assert.equal(res.ok, false);
+    assertErrors(
+      res.errors,
+      [
+        /\[dead-exports\] packages\/engine\/src\/runner\.ts:\d+ 'ForgottenDeadType'/,
+        /\[dead-exports\] packages\/engine\/src\/runner\.ts:\d+ 'localOnlyRuntime'/,
+        /\[dead-exports\] apps\/web\/src\/dead-ui\.ts:\d+ 'unusedLabel'/,
+      ],
+      [
+        /\bExternalSpiContract\b/,
+        /\bExternalSchema\b/,
+        /\bpublishedApi\b/,
+        /\bRunOptions\b/,
+        /\bRunResult\b/,
+        /\bAliasOpt\b/,
+        /\brunEngine\b/,
+        /\bcliMain\b/,
+      ],
+      'TS companion types & monorepo contracts/workspace entries'
+    );
+  });
 });

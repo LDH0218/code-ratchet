@@ -41,7 +41,11 @@ function collectP0DeadExports(config, m, p0Items, p3Items) {
         tier: 'P0', source: 'frozen', kind: localOnly ? 'local-only-export' : 'dead-export',
         file, symbol: sym, line: resolvedLine, testFile: null,
         target, current: present ? 1 : 0, baseline: 1, cap: 0, reducible: present ? 1 : 0, stale: !present,
-        action: localOnly ? "drop 'export' to keep private" : 'delete unused export',
+        action: !present
+          ? 'already cleaned (auto-tightenable via code-ratchet check)'
+          : localOnly
+            ? "drop 'export' to keep private"
+            : 'delete unused export',
       });
     }
   }

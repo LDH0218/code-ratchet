@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createProjectResolver, extractFileImports } from '../imports/index.mjs';
+import { createProjectResolver, extractFileImports, listJsTsWorkspacePackageDirs } from '../imports/index.mjs';
 import { scanFileLex } from '../lexer.mjs';
 import { isTestFileContent, isTestFilePath } from '../rules.mjs';
 
@@ -23,27 +23,52 @@ function collectPkgStrings(val, out) {
   if (Array.isArray(val)) for (const item of val) collectPkgStrings(item, out);
   else if (val && typeof val === 'object') for (const v of Object.values(val)) collectPkgStrings(v, out);
 }
-function resolvePkgEntryPath(resolver, raw) {
-  const norm = resolver.normalizePosix(raw);
+function resolvePkgEntryPath(resolver, raw, baseRel = '.') {
+  const joined = baseRel === '.' ? raw : path.posix.join(baseRel, raw);
+  const norm = resolver.normalizePosix(joined);
   if (!norm || norm.startsWith('..')) return null;
-  if (resolver.isFile(norm)) return norm;
-  if (path.posix.extname(norm)) return null;
-  return ENTRY_PROBES.map(e => `${norm}${e}`).find(c => resolver.isFile(c))
-    ?? ENTRY_PROBES.map(e => `${norm}/index${e}`).find(c => resolver.isFile(c)) ?? null;
+  const cands = [norm];
+  if (/(?:^|\/)(?:dist|build)\//.test(norm) && !resolver.isFile(norm)) {
+    cands.push(norm.replace(/(^|\/)(?:dist|build)\//, '$1src/'));
+  }
+  for (const cand of cands) {
+    if (resolver.isFile(cand)) return cand;
+    const ext = path.posix.extname(cand);
+    if (ext && /^\.[cm]?js$/i.test(ext)) {
+      const stem = cand.slice(0, -ext.length);
+      const tsHit = ENTRY_PROBES.map(e => `${stem}${e}`).find(c => resolver.isFile(c));
+      if (tsHit) return tsHit;
+    } else if (!ext) {
+      const hit = ENTRY_PROBES.map(e => `${cand}${e}`).find(c => resolver.isFile(c))
+        ?? ENTRY_PROBES.map(e => `${cand}/index${e}`).find(c => resolver.isFile(c));
+      if (hit) return hit;
+    }
+  }
+  return null;
 }
-function collectPackageEntries(resolver, allRels) {
-  const pkg = resolver.readJsonc(path.join(resolver.root, 'package.json')), entries = new Set();
-  if (!pkg) return entries;
+function addPkgFieldsToEntries(resolver, pkg, baseRel, fields, allRels, entries) {
   const rawPaths = [];
-  for (const field of ['main', 'module', 'bin', 'exports']) if (pkg[field] !== undefined) collectPkgStrings(pkg[field], rawPaths);
+  for (const field of fields) if (pkg[field] !== undefined) collectPkgStrings(pkg[field], rawPaths);
   for (const raw of rawPaths) {
     if (raw.includes('*')) {
-      const pat = resolver.normalizePosix(raw);
+      const pat = resolver.normalizePosix(baseRel === '.' ? raw : path.posix.join(baseRel, raw));
       for (const rel of allRels) if (resolver.matchPattern(rel, pat) !== null) entries.add(rel);
       continue;
     }
-    const resolved = resolvePkgEntryPath(resolver, raw);
+    const resolved = resolvePkgEntryPath(resolver, raw, baseRel);
     if (resolved) entries.add(resolved);
+  }
+}
+function collectPackageEntries(resolver, allRels) {
+  const entries = new Set();
+  const rootPkg = resolver.readJsonc(path.join(resolver.root, 'package.json'));
+  if (rootPkg) addPkgFieldsToEntries(resolver, rootPkg, '.', ['main', 'module', 'bin', 'exports'], allRels, entries);
+  for (const wsDir of listJsTsWorkspacePackageDirs(resolver)) {
+    if (wsDir === '.') continue;
+    const wsPkg = resolver.readJsonc(path.join(resolver.root, wsDir, 'package.json'));
+    if (!wsPkg) continue;
+    const fields = wsPkg.private === true ? ['bin'] : ['main', 'module', 'bin', 'exports'];
+    addPkgFieldsToEntries(resolver, wsPkg, wsDir, fields, allRels, entries);
   }
   return entries;
 }

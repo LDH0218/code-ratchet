@@ -30,6 +30,7 @@ const BUILTIN_DEAD_EXCLUDES = [
   '.test.', '.spec.', '/tests/', '/Tests/', '/test/', '/__tests__/', '/e2e/',
   '.stories.', '.story.', '.d.ts', '.d.mts', '.d.cts', '.gen.', '.pb.',
   '_generated.', '/generated*/', '/migrations/', '/components/ui/',
+  '/contracts/', '/schemas/', '/dto/',
 ];
 
 const CORPUS_IGNORED_DIRS = new Set([
@@ -149,6 +150,7 @@ function parseExportListEntries(strippedLines, startIdx, directives) {
     isLineIgnoredByDirective(directives, startLineNum - 1, 'dead-exports');
 
   const { inside, lineOffsets, endIdx, isReexport } = collectExportListChunk(strippedLines, startIdx);
+  const headerTypeOnly = /^export\s+type\s*\{/.test(strippedLines[startIdx]?.trim() ?? '');
   let offset = 0;
   for (const rawPart of inside.split(',')) {
     const partStart = inside.indexOf(rawPart, offset);
@@ -163,8 +165,9 @@ function parseExportListEntries(strippedLines, startIdx, directives) {
       headerIgnored ||
       isLineIgnoredByDirective(directives, lineNum, 'dead-exports') ||
       isLineIgnoredByDirective(directives, lineNum - 1, 'dead-exports');
+    const isTypeOnly = !isReexport && (headerTypeOnly || /^type\s+/.test(cleaned));
     if (!ignored) {
-      entries.push({ name: exportedName, localName: m[1], line: lineNum, fromList: true, isReexport });
+      entries.push({ name: exportedName, localName: m[1], line: lineNum, fromList: true, isReexport, isTypeOnly });
     }
   }
   return { entries, endIdx };
@@ -175,6 +178,7 @@ function recordExportEntry(map, entry) {
   const prev = map.get(entry.name);
   if (prev) {
     prev.declCount += 1;
+    prev.isTypeOnly = Boolean(prev.isTypeOnly && entry.isTypeOnly);
     return;
   }
   map.set(entry.name, {
@@ -184,6 +188,7 @@ function recordExportEntry(map, entry) {
     declCount: 1,
     fromList: Boolean(entry.fromList),
     isReexport: Boolean(entry.isReexport),
+    isTypeOnly: Boolean(entry.isTypeOnly),
   });
 }
 
@@ -191,7 +196,8 @@ function extractDirectExportOnLine(trimmed, lineNum, ignored, byName) {
   if (ignored) return;
   const mDirect = trimmed.match(DIRECT_EXPORT_RE) || trimmed.match(NAMESPACE_REEXPORT_RE);
   if (mDirect) {
-    recordExportEntry(byName, { name: mDirect[1], line: lineNum });
+    const isTypeOnly = /^export\s+(?:declare\s+)?(?:type|interface)\b/.test(trimmed);
+    recordExportEntry(byName, { name: mDirect[1], line: lineNum, isTypeOnly });
     return;
   }
   const mDestruct = trimmed.match(DESTRUCTURED_EXPORT_RE);
@@ -476,7 +482,7 @@ function classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache, tes
       if (!candidateByName.get(exp.name)?.has(rel)) continue;
       const testFile = testRefByKey.get(`${rel}::${exp.name}`) ?? null;
       const localOnly = isUsedLocallyInFile(exp, strippedText);
-      if (exp.implicitExport && localOnly) continue;
+      if ((exp.implicitExport || exp.isTypeOnly) && localOnly) continue;
       if (testFile) {
         if (deadCfg.testOnlyMode === 'error') {
           hardDead.push({ name: exp.name, line: exp.line, localOnly, testFile });

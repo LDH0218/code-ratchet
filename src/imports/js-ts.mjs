@@ -209,19 +209,30 @@ function addWorkspaceMemberEntries(resolver, pkgDirRel, entries) {
   }
 }
 
-function getJsTsWorkspaceEntries(resolver) {
-  if (resolver.cache.jsTsWorkspace !== undefined) return resolver.cache.jsTsWorkspace;
+export function listJsTsWorkspacePackageDirs(resolver) {
+  if (resolver.cache.jsTsWorkspaceDirs !== undefined) return resolver.cache.jsTsWorkspaceDirs;
   const patterns = readWorkspacePatterns(resolver);
   if (patterns.length === 0) {
-    resolver.cache.jsTsWorkspace = [];
-    return resolver.cache.jsTsWorkspace;
+    resolver.cache.jsTsWorkspaceDirs = [];
+    return resolver.cache.jsTsWorkspaceDirs;
   }
   const memberDirs = new Set();
   for (const pat of patterns) {
     for (const dir of expandJsWorkspaceDirs(resolver, pat)) memberDirs.add(dir);
   }
+  resolver.cache.jsTsWorkspaceDirs = [...memberDirs].sort();
+  return resolver.cache.jsTsWorkspaceDirs;
+}
+
+function getJsTsWorkspaceEntries(resolver) {
+  if (resolver.cache.jsTsWorkspace !== undefined) return resolver.cache.jsTsWorkspace;
+  const memberDirs = listJsTsWorkspacePackageDirs(resolver);
+  if (memberDirs.length === 0) {
+    resolver.cache.jsTsWorkspace = [];
+    return resolver.cache.jsTsWorkspace;
+  }
   const entries = [];
-  for (const dir of [...memberDirs].sort()) addWorkspaceMemberEntries(resolver, dir, entries);
+  for (const dir of memberDirs) addWorkspaceMemberEntries(resolver, dir, entries);
   resolver.cache.jsTsWorkspace = sortPatternEntries(entries);
   return resolver.cache.jsTsWorkspace;
 }
