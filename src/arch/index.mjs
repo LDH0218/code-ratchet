@@ -4,8 +4,15 @@ import { performance } from 'node:perf_hooks';
 import { readValidatedConfig } from '../config-io.mjs';
 import { CONFIG_NAME } from '../config-io.mjs';
 import { analyzeGraphHealth, GOD_MODULE_FANOUT_THRESHOLD } from './graph-health.mjs';
+import { assessRecastReadiness } from './recast.mjs';
 import { analyzeTopology } from './topology.mjs';
 export { buildArchitectureBrief, formatArchitectureBrief } from './brief.mjs';
+export {
+  assessRecastReadiness,
+  buildRecastDossier,
+  formatRecastReport,
+  loadRecastPlaybook,
+} from './recast.mjs';
 
 const SEVERITY_RANK = { high: 0, medium: 1, info: 2 };
 
@@ -72,6 +79,12 @@ export function analyzeArchitecture(root, options = {}) {
   findings.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) || a.id.localeCompare(b.id));
 
   const verdict = computeVerdict(findings);
+  const recastSignal = assessRecastReadiness({
+    findings,
+    nonCodeDirs: topology.nonCodeDirs,
+    dataCoupling: topology.dataCoupling,
+    graph,
+  });
   const highCount = findings.filter(f => f.severity === 'high').length;
   const mediumCount = findings.filter(f => f.severity === 'medium').length;
   const infoCount = findings.filter(f => f.severity === 'info').length;
@@ -81,6 +94,7 @@ export function analyzeArchitecture(root, options = {}) {
     root: resolvedRoot,
     elapsedMs,
     verdict,
+    recastSignal,
     counts: { high: highCount, medium: mediumCount, info: infoCount, total: findings.length },
     summary: `${verdict} (high=${highCount}, medium=${mediumCount}, info=${infoCount}; files=${topology.stats.totalFiles}, code=${topology.stats.codeFiles})`,
     stats: {
@@ -111,6 +125,13 @@ export function formatArchTriageLines(arch, options = {}) {
       `[arch-triage] ARCHITECTURE-FIRST (${arch.counts.high} high, ${arch.counts.medium} medium structural issue(s) · ${arch.elapsedMs}ms) — ` +
         'resolve structural data/directory boundaries BEFORE bulk P0-P3 code cleanup!'
     );
+    if (arch.recastSignal?.recommended) {
+      const sig = arch.recastSignal;
+      lines.push(
+        `  [recast-candidate] Multi-axis structural rot (score=${sig.score}, axes=${sig.axes.join('+')}) — ` +
+          "offer user choice: incremental .ratchet.json patch OR 'code-ratchet recast' (Kernel Recast 5-stage rebuild)."
+      );
+    }
   } else {
     lines.push(
       `[arch-triage] BALANCED (${arch.counts.medium} medium, ${arch.counts.info} info structural note(s) · ${arch.elapsedMs}ms)`

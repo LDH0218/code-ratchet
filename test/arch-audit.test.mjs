@@ -10,14 +10,25 @@ import {
 } from '../src/core.mjs';
 import {
   analyzeArchitecture,
+  assessRecastReadiness,
   buildArchitectureBrief,
+  buildRecastDossier,
   formatArchitectureBrief,
   formatArchitectureReport,
+  formatArchTriageLines,
+  formatRecastReport,
+  loadRecastPlaybook,
 } from '../src/arch/index.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
+import {
+  buildCodexSkillMarkdown,
+  buildSlashCommandMarkdown,
+  installHarness,
+  uninstallHarness,
+} from '../src/hooks/installer.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -381,7 +392,8 @@ test('Arch Contract 5: X-Ray signals (mutualFolders, sparseCrossLinks, mixedRole
     // Brief object & CLI text/json modes
     const brief = buildArchitectureBrief(arch);
     assert.ok(brief.focalFiles.length >= 2 && brief.focalFiles.length <= 8);
-    assert.equal(brief.rubric.length, 4);
+    assert.equal(brief.rubric.length, 5);
+    assert.ok(brief.rubric.some(r => r.id === 'recast-vs-patch'));
     const briefText = formatArchitectureBrief(arch).join('\n');
     assert.match(briefText, /Architecture X-Ray Brief/);
     assert.match(briefText, /Must-Read Focal Files/);
@@ -492,5 +504,97 @@ test('Arch Contract 6: JS/TS monorepo workspace resolution (@scope/pkg + subpath
     assert.equal(check.ok, false, 'boundaries must catch cross-package @mono/storage and @mono/contracts/user imports');
     assert.ok(check.errors.some(e => e.includes('web-no-storage')), `got: ${check.errors.join('\n')}`);
     assert.ok(check.errors.some(e => e.includes('web-no-user-subpath')), `got: ${check.errors.join('\n')}`);
+  });
+});
+
+test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast dossier, single-source playbook & Codex bundling', () => {
+  // 7A. Multi-axis rotten monolith triggers recast-candidate while preserving ARCHITECTURE-FIRST verdict
+  withTempDir(repo => {
+    const tracked = {
+      'package.json': JSON.stringify({ name: 'rotten-mono', main: 'lib/index.ts' }),
+      'lib/core/base.ts': 'export const BASE = 1;\n',
+      'lib/index.ts': 'import { BASE } from "./core/base";\nexport { loadItems } from "./store/loader";\nexport const B = BASE;\n',
+      'lib/store/loader.ts': 'import fs from "node:fs";\nimport { BASE } from "../core/base";\nexport function loadItems() { return fs.readFileSync("data/curated/items.json", "utf8") + BASE; }\n',
+      'app/page.tsx': 'import { loadItems } from "../lib/index";\nimport { BASE } from "../lib/core/base";\nexport default function Page() { fetch("/data/generated/cache.json"); return loadItems() + BASE; }\n',
+      'scripts/gen.mjs': 'import fs from "node:fs";\nfs.writeFileSync("data/generated/out.json", "{}");\n',
+    };
+    for (let i = 0; i < 15; i++) tracked[`data/curated/item-${i}.json`] = `{"id":${i}}\n`;
+    for (let i = 0; i < 6; i++) tracked[`data/notes/doc-${i}.md`] = `# doc ${i}\n`;
+    writeFiles(repo, tracked);
+    gitInitAndCommit(repo, ['.']);
+
+    const untracked = {};
+    for (let i = 0; i < 20; i++) untracked[`data/generated/out-${i}.json`] = '{"gen":true}\n';
+    for (let i = 0; i < 6; i++) untracked[`data/media/img-${i}.png`] = 'PNG';
+    untracked['data/runtime.sqlite'] = 'SQLITE';
+    writeFiles(repo, untracked);
+
+    const arch = analyzeArchitecture(repo);
+    assert.equal(arch.verdict, 'ARCHITECTURE-FIRST');
+    assert.equal(arch.recastSignal.level, 'recommended');
+    assert.equal(arch.recastSignal.recommended, true);
+    assert.ok(arch.recastSignal.axes.includes('data-swamp'));
+    assert.ok(arch.recastSignal.axes.includes('cross-layer-data'));
+
+    const triageText = formatArchTriageLines(arch).join('\n');
+    assert.match(triageText, /\[recast-candidate\]/);
+    assert.match(triageText, /code-ratchet recast/);
+
+    const briefText = formatArchitectureBrief(arch).join('\n');
+    assert.match(briefText, /Recast Escalation Signal/);
+    assert.match(briefText, /recast-vs-patch/);
+
+    // Read-only `code-ratchet recast` CLI (JSON + text) emits dossier + bundled playbook without touching disk
+    const cliJson = JSON.parse(execFileSync(process.execPath, [CLI, 'recast', repo, '--json'], { encoding: 'utf8' }));
+    assert.equal(cliJson.verdict, 'ARCHITECTURE-FIRST');
+    assert.equal(cliJson.recastSignal.recommended, true);
+    assert.ok(cliJson.pathologies.length >= 2);
+    assert.ok(cliJson.dataDomains.some(d => d.dir === 'data'));
+    assert.ok(cliJson.hardAssetCandidates.some(h => h.folder === 'lib/core'));
+    assert.match(cliJson.playbook, /Stage 1/);
+    assert.match(cliJson.playbook, /Stage 5/);
+    assert.equal(fs.existsSync(path.join(repo, '.ratchet.json')), false, 'recast must remain 100% read-only');
+
+    const cliText = execFileSync(process.execPath, [CLI, 'recast', repo], { encoding: 'utf8' });
+    assert.match(cliText, /Kernel Recast Dossier: ARCHITECTURE-FIRST · recast=RECOMMENDED/);
+    assert.match(cliText, /Kernel Recast Playbook/);
+    assert.match(cliText, /Stage 1 · Pathology Triage & 5-Nail Lock-In/);
+    const dossier = buildRecastDossier(arch, { includePlaybook: false });
+    assert.equal(dossier.playbook, undefined);
+    assert.ok(formatRecastReport(dossier).some(l => l.includes('Kernel Recast Dossier')));
+  });
+
+  // 7B. Clean & single-axis repos must NOT cry wolf with recast recommendations
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'single-axis', main: 'src/index.mjs' }),
+      'src/index.mjs': 'export const ok = true;\n',
+    });
+    for (let i = 0; i < 6; i++) writeFiles(repo, { [`tmp/out-${i}.json`]: '{}' });
+    const arch = analyzeArchitecture(repo);
+    assert.equal(arch.recastSignal.level, 'none');
+    assert.equal(arch.recastSignal.recommended, false);
+    assert.equal(assessRecastReadiness({ findings: [], dataCoupling: [], graph: {} }).level, 'none');
+  });
+
+  // 7C. Bundled single-source playbook & templates (zero extra top-level skills + Codex copy/uninstall)
+  const loaded = loadRecastPlaybook();
+  assert.ok(loaded.path.endsWith(path.join('skills', 'ratchet', 'recast-playbook.md')));
+  assert.match(loaded.content, /4 Non-Negotiable Architectural Iron Laws/);
+  for (const [label, md] of [
+    ['commands/ratchet.md', buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
+    ['skills/ratchet/SKILL.md', buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
+  ]) {
+    assert.ok(md.includes('/ratchet recast') && md.includes('recast-candidate'), `${label} must wire /ratchet recast choice gate`);
+  }
+
+  withTempDir(fakeHome => {
+    installHarness('codex', { homeDir: fakeHome });
+    const codexPlaybook = path.join(fakeHome, '.codex', 'skills', 'ratchet', 'recast-playbook.md');
+    assert.ok(fs.existsSync(codexPlaybook), 'Codex install must bundle recast-playbook.md inside skills/ratchet/');
+    const topSkills = fs.readdirSync(path.join(fakeHome, '.codex', 'skills'));
+    assert.deepEqual(topSkills, ['ratchet'], 'Must not register a second global skill');
+    uninstallHarness('codex', { homeDir: fakeHome });
+    assert.equal(fs.existsSync(codexPlaybook), false, 'Codex uninstall must remove skills/ratchet/ completely');
   });
 });

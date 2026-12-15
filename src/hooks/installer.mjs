@@ -13,6 +13,7 @@ import {
   buildSlashCommandMarkdown,
   CORE_PATH,
   PKG_ROOT,
+  RECAST_PLAYBOOK_PATH,
   quoteCmdPath,
 } from './installer-templates.mjs';
 
@@ -261,6 +262,10 @@ function installCodexHarness(home, binPath) {
   writeTextAtomic(cfgPath, content ? `${content}\n\n${block}\n` : `${block}\n`);
   fs.rmSync(path.join(home, '.codex', 'prompts', 'ratchet.md'), { force: true });
   writeTextAtomic(path.join(home, '.codex', 'skills', 'ratchet', 'SKILL.md'), buildCodexSkillMarkdown(binPath));
+  writeTextAtomic(
+    path.join(home, '.codex', 'skills', 'ratchet', 'recast-playbook.md'),
+    fs.readFileSync(RECAST_PLAYBOOK_PATH, 'utf8')
+  );
   return { target: 'codex', path: cfgPath, slashCommand: '/ratchet', installed: true, note: 'Run /hooks once in Codex TUI to trust the hook.' };
 }
 

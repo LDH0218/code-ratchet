@@ -29,6 +29,14 @@ const REVIEW_RUBRIC = [
       'Every finding MUST cite exact files + edges/paths and end with a concrete Hard Cutover refactor and/or a deterministic .ratchet.json rule ' +
       '(boundaries deny/denyPaths/denyTransitive/noCycles or CLI-only layout). Reject generic maintainability fluff.',
   },
+  {
+    id: 'recast-vs-patch',
+    lens: 'Patch vs. Kernel Recast escalation gate',
+    prompt:
+      'If multi-axis structural rot (code/data entanglement, pervasive cross-layer coupling, tangled domain monolith) makes incremental patching ' +
+      'negative-ROI, STOP before bulk cleanup, cite concrete evidence, and offer the user a choice: ' +
+      '(A) incremental .ratchet.json locks + P0-P3 cleanup, or (B) Kernel Recast via `code-ratchet recast`.',
+  },
 ];
 
 function addFocalReason(map, file, reason, weight) {
@@ -100,6 +108,7 @@ export function buildArchitectureBrief(arch, options = {}) {
   const g = arch.graph ?? {};
   return {
     verdict: arch.verdict,
+    recastSignal: arch.recastSignal ?? null,
     summary: arch.summary,
     elapsedMs: arch.elapsedMs,
     stats: arch.stats,
@@ -144,6 +153,15 @@ export function formatArchitectureBrief(arch, options = {}) {
     `  Shape : ${s.totalFiles} files (${s.codeFiles} code, ${s.nonCodeFiles} non-code, ${s.rootLooseFiles} root) · ` +
       `${mb(s.totalBytes)} disk · ${s.codeModules} prod modules · ${s.ioSpreadFiles} IO files · ${s.orphanFiles} orphans`,
   ];
+
+  if (brief.recastSignal && brief.recastSignal.level !== 'none') {
+    const sig = brief.recastSignal;
+    appendSection(lines, 'Recast Escalation Signal', [
+      `- level=${sig.level.toUpperCase()} (score=${sig.score}, axes=${sig.axes.join('+')})`,
+      ...sig.triggers.map(t => `- trigger: ${t}`),
+      '- choice: Offer the user (A) incremental .ratchet.json locks + P0-P3 cleanup OR (B) full Kernel Recast via `code-ratchet recast`.',
+    ]);
+  }
 
   appendSection(
     lines,

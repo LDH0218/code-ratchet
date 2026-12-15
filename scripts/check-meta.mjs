@@ -92,8 +92,19 @@ const slashMd = buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mj
 const skillMd = buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
 assert.ok(slashMd.includes('${ARGUMENTS:-check}'), 'Slash command must default to auto-evolving check');
 assert.ok(slashMd.includes('approve'), 'Slash command must reference approve sign-off command');
+assert.ok(slashMd.includes('recast'), 'Slash command must reference recast escalation command');
 assert.ok(slashMd.includes('ratchet-max-lines'), 'Slash command must preserve escape hatch guidance');
+assert.ok(skillMd.includes('recast'), 'Codex skill must reference recast escalation command');
 assert.ok(skillMd.includes('ratchet-max-lines'), 'Codex skill must preserve escape hatch guidance');
+
+const recastPlaybookPath = path.join(ROOT, 'skills', 'ratchet', 'recast-playbook.md');
+assert.ok(fs.existsSync(recastPlaybookPath), 'Missing bundled skills/ratchet/recast-playbook.md');
+const recastPlaybook = fs.readFileSync(recastPlaybookPath, 'utf8');
+assert.ok(recastPlaybook.includes('Stage 1') && recastPlaybook.includes('Stage 5'), 'Recast playbook must include Stage 1..5');
+const skillDirs = fs.readdirSync(path.join(ROOT, 'skills'), { withFileTypes: true })
+  .filter(ent => ent.isDirectory() && fs.existsSync(path.join(ROOT, 'skills', ent.name, 'SKILL.md')))
+  .map(ent => ent.name);
+assert.deepEqual(skillDirs, ['ratchet'], `Expected single bundled skill ['ratchet'], got ${JSON.stringify(skillDirs)}`);
 
 const stalePromptRe = /\/ratchet\s+(?:init|tighten|upgrade|update|sync)\b|\btighten\b/i;
 for (const prompt of parsed[1].data.suggestedPrompts ?? []) {

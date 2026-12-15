@@ -15,8 +15,10 @@ import {
 import {
   analyzeArchitecture,
   buildArchitectureBrief,
+  buildRecastDossier,
   formatArchitectureBrief,
   formatArchitectureReport,
+  formatRecastReport,
 } from '../src/arch/index.mjs';
 import { buildCommitPlanForRepo, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { formatCommitPlanText } from '../src/hooks/commit-plan.mjs';
@@ -49,6 +51,7 @@ const COMMAND_FLAGS = {
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   audit: new Set(['help', 'brief', 'verbose', 'json', 'out']),
+  recast: new Set(['help', 'json', 'out']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   'commit-plan': new Set(['help', 'json', 'out']),
@@ -132,6 +135,8 @@ Usage:
                              Show repo ratchet status, cross-repo fleet audit (--all), ROI debt tiers (--debt), & harnesses
   code-ratchet audit [dir] [--brief] [--verbose] [--json] [--out <file>]
                              Read-only architecture & topology triage (--brief emits compact AI review X-Ray packet)
+  code-ratchet recast [dir] [--json] [--out <file>]
+                             Read-only Kernel Recast Dossier + bundled 5-stage microkernel rebuild playbook
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
@@ -330,6 +335,18 @@ function handleAudit(root, flags) {
   }
   if (emitJsonOrOut(flags, arch, { verdict: arch.verdict, findings: arch.counts.total })) return;
   for (const line of formatArchitectureReport(arch, { verbose: Boolean(flags.verbose) })) console.log(line);
+}
+
+function handleRecast(root, flags) {
+  const arch = analyzeArchitecture(root);
+  const dossier = buildRecastDossier(arch);
+  const extra = {
+    verdict: dossier.verdict,
+    recastLevel: dossier.recastSignal.level,
+    recommended: dossier.recastSignal.recommended,
+  };
+  if (emitJsonOrOut(flags, dossier, extra)) return;
+  for (const line of formatRecastReport(dossier)) console.log(line);
 }
 
 function handleCommitPlan(root, flags) {
@@ -555,6 +572,7 @@ export async function main(argv = process.argv.slice(2)) {
 
     const root = path.resolve(dirArg ?? process.cwd());
     if (cmd === 'audit') return handleAudit(root, flags);
+    if (cmd === 'recast') return handleRecast(root, flags);
     if (cmd === 'commit-plan') return handleCommitPlan(root, flags);
     if (cmd === 'commit-gate') return handleCommitGate(positional, flags);
     if (cmd === 'init') return handleInit(root, flags);
