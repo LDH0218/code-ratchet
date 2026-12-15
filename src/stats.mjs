@@ -1,25 +1,71 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 const STATS_FILENAME = 'code-ratchet.stats.json';
 const KNOWN_REPOS_FILENAME = 'known-repos.json';
+const INTERNAL_ERRORS_FILENAME = 'internal-errors.json';
 const STATS_VERSION = 1;
 const MAX_RECENT_EVENTS = 30;
 const MAX_DAILY_DAYS = 14;
+const MAX_GLOBAL_INTERNAL_ERRORS = 20;
+const MAX_ERROR_SIGNATURE_CHARS = 160;
 const REGISTRY_SYNC_INTERVAL_MS = 60 * 60 * 1000;
+const SKIP_REASONS = new Set([
+  'session-skip', 'git-timeout', 'untrusted-extra', 'invalid-config',
+  'oxlint-missing', 'oxlint-error', 'no-target-files',
+]);
+const HOOK_WHOLE_SKIP_REASONS = new Set(['session-skip', 'git-timeout', 'invalid-config']);
+
+function isValidGitDir(dirPath) {
+  try {
+    if (!fs.statSync(dirPath).isDirectory()) return false;
+    if (!fs.statSync(path.join(dirPath, 'HEAD')).isFile()) return false;
+    try {
+      if (fs.statSync(path.join(dirPath, 'objects')).isDirectory()) return true;
+    } catch {
+      /* fallback to commondir check for worktrees */
+    }
+    try {
+      if (fs.statSync(path.join(dirPath, 'commondir')).isFile()) return true;
+    } catch {
+      /* neither objects nor commondir exists */
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function writeJsonFileAtomic(targetPath, data, mode = 0o644) {
+  const dir = path.dirname(targetPath);
+  const rand = crypto.randomBytes(4).toString('hex');
+  const tmp = path.join(dir, `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.${rand}.tmp`);
+  try {
+    const fd = fs.openSync(tmp, 'wx', mode);
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, targetPath);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
 
 export function resolveGitDir(root) {
   const dotGit = path.join(root, '.git');
   try {
     const st = fs.statSync(dotGit);
-    if (st.isDirectory()) return dotGit;
+    if (st.isDirectory()) return isValidGitDir(dotGit) ? dotGit : null;
     if (st.isFile()) {
       const text = fs.readFileSync(dotGit, 'utf8').trim();
       const match = text.match(/^gitdir:\s*(.+)$/i);
       if (match) {
         const resolved = path.resolve(root, match[1].trim());
-        if (fs.statSync(resolved).isDirectory()) return resolved;
+        if (isValidGitDir(resolved)) return resolved;
       }
     }
   } catch {
@@ -30,44 +76,25 @@ export function resolveGitDir(root) {
 
 function createEmptyStats(nowIso) {
   return {
-    v: STATS_VERSION,
-    since: nowIso,
-    lastRunAt: nowIso,
-    lastBlockedAt: null,
+    v: STATS_VERSION, since: nowIso, lastRunAt: nowIso, lastBlockedAt: null,
     runs: { hook: 0, preEdit: 0, commitGate: 0, cli: 0 },
-    hookPass: 0,
-    hookBlocked: 0,
-    hookBypassed: 0,
-    commitGatePass: 0,
-    commitGateBlocked: 0,
-    preEditAllow: 0,
-    preEditBlocked: 0,
-    preEditAsked: 0,
-    approvals: 0,
-    approvalsByRule: {},
-    tightenedByRule: {},
-    baselineInitial: {},
-    seamChecks: 0,
-    noUndefSkippedCount: 0,
-    lastNoUndefSkippedReason: null,
-    totalViolationsCaught: 0,
-    byRule: {},
-    autoTightens: 0,
-    baselinesTightened: 0,
-    autoUpgrades: 0,
-    surgicalHints: 0,
-    lastScanMs: null,
-    lastRegistryAt: null,
-    daily: {},
-    recent: [],
+    hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
+    commitGatePass: 0, commitGateBlocked: 0, preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
+    approvals: 0, approvalsByRule: {}, tightenedByRule: {}, baselineInitial: {},
+    seamChecks: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
+    internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0, maxPreEditMs: 0, slowPreEditCount: 0,
+    totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
+    autoUpgrades: 0, surgicalHints: 0, lastScanMs: null, lastRegistryAt: null, daily: {}, recent: [],
   };
 }
 
 function isEphemeralTmpRepo(root) {
   const norm = path.resolve(root);
   const tmp = path.resolve(os.tmpdir());
+  const posixNorm = norm.split(path.sep).join('/');
   return norm === tmp || norm.startsWith(`${tmp}${path.sep}`) ||
-    norm.startsWith('/tmp/') || norm.startsWith('/private/tmp/') || norm.startsWith('/private/var/folders/');
+    norm.startsWith('/tmp/') || norm.startsWith('/private/tmp/') || norm.startsWith('/private/var/folders/') ||
+    posixNorm.includes('/.gemini/antigravity/worktrees/');
 }
 
 /**
@@ -114,10 +141,8 @@ export function readKnownRepos(options = {}) {
 export function writeKnownRepos(repos, options = {}) {
   const regPath = resolveKnownReposPath(options.homeDir);
   try {
-    fs.mkdirSync(path.dirname(regPath), { recursive: true });
-    const tmp = `${regPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify({ v: STATS_VERSION, repos }, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmp, regPath);
+    fs.mkdirSync(path.dirname(regPath), { recursive: true, mode: 0o700 });
+    writeJsonFileAtomic(regPath, { v: STATS_VERSION, repos }, 0o600);
   } catch {
     /* fail-open on read-only home dir */
   }
@@ -180,16 +205,32 @@ function extractFilesFromErrors(errors) {
   return [...files];
 }
 
-function bumpDailyBucket(stats, nowIso, field, delta = 1) {
+function ensureDailyBucket(stats, nowIso) {
   const day = nowIso.slice(0, 10);
   if (!stats.daily || typeof stats.daily !== 'object') stats.daily = {};
   const bucket = stats.daily[day] ?? {};
-  bucket[field] = (bucket[field] ?? 0) + delta;
   stats.daily[day] = bucket;
   const days = Object.keys(stats.daily).sort();
   if (days.length > MAX_DAILY_DAYS) {
     for (const oldDay of days.slice(0, days.length - MAX_DAILY_DAYS)) delete stats.daily[oldDay];
   }
+  return bucket;
+}
+
+function bumpDailyBucket(stats, nowIso, field, delta = 1) {
+  const bucket = ensureDailyBucket(stats, nowIso);
+  bucket[field] = (bucket[field] ?? 0) + delta;
+}
+
+function setDailyMax(stats, nowIso, field, value) {
+  const bucket = ensureDailyBucket(stats, nowIso);
+  bucket[field] = Math.max(bucket[field] ?? 0, value);
+}
+
+function bumpDailySkipReason(stats, nowIso, reason) {
+  const bucket = ensureDailyBucket(stats, nowIso);
+  if (!bucket.skipReasons || typeof bucket.skipReasons !== 'object') bucket.skipReasons = {};
+  bucket.skipReasons[reason] = (bucket.skipReasons[reason] ?? 0) + 1;
 }
 
 export function readRepoStats(root) {
@@ -307,6 +348,7 @@ function recordBypassOutcome(stats, source, nowIso, event, errors) {
     at: nowIso,
     source,
     kind: 'bypassed',
+    bypassed: true,
     detail: event.detail || 'retry cap / active guard bypassed',
     ...(rules.length > 0 ? { rules } : {}),
     ...(files.length > 0 ? { files } : {}),
@@ -369,17 +411,163 @@ function applyOutcome(stats, source, nowIso, event) {
     });
     return;
   }
+  const isWholeSkip = Boolean(event.skipped) || (
+    !('blocked' in event) &&
+    typeof event.skipReason === 'string' &&
+    HOOK_WHOLE_SKIP_REASONS.has(event.skipReason)
+  );
+  if (isWholeSkip) {
+    if (source === 'hook') {
+      stats.hookSkipped = (stats.hookSkipped ?? 0) + 1;
+      bumpDailyBucket(stats, nowIso, 'hookSkipped');
+    }
+    return;
+  }
   if (source === 'hook') { stats.hookPass = (stats.hookPass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'hookPass'); }
   else if (source === 'pre-edit') { stats.preEditAllow = (stats.preEditAllow ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'preEditAllow'); }
   else if (source === 'commit-gate') { stats.commitGatePass = (stats.commitGatePass ?? 0) + 1; bumpDailyBucket(stats, nowIso, 'commitGatePass'); }
   recordTightenDetails(stats, nowIso, source, event);
 }
 
+function sanitizeErrorText(raw) {
+  let s = String(raw ?? '').split(/[\r\n]/)[0].replace(/\s+/g, ' ').trim();
+  const home = os.homedir();
+  if (home && home.length > 1) s = s.split(home).join('~');
+  s = s.replace(/(?:\/(?:Users|home)\/[^/\\\s:'")]+|[A-Za-z]:\\Users\\[^/\\\s:'")]+)/gi, '~');
+  s = s.replace(/file:\/\/[^\s:'")]+[/\\]([^/\\\s:'")]+)/g, '$1');
+  s = s.replace(/(?:~|[A-Za-z]:)?(?:[/\\][^/\\\s:'")]+)+[/\\]([^/\\\s:'")]+)/g, '$1');
+  return s || 'unknown error';
+}
+
+function extractStackLocation(error) {
+  const stack = error && typeof error === 'object' && typeof error.stack === 'string' ? error.stack : '';
+  if (!stack) return null;
+  let fallback = null;
+  for (const rawLine of stack.split('\n').slice(1)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('at ')) continue;
+    const m = line.match(/([^/\\\s()]+):(\d+):(\d+)\)?$/);
+    if (!m) continue;
+    const loc = `${m[1]}:${m[2]}`;
+    if (!line.includes('node:internal/') && !line.includes('internal/')) return loc;
+    if (!fallback) fallback = loc;
+  }
+  return fallback;
+}
+
+function formatSanitizedErrorSignature(error) {
+  const rawName = error && typeof error === 'object' && error.name ? String(error.name) : 'Error';
+  const errName = rawName.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 32) || 'Error';
+  const rawMsg = error && typeof error === 'object' && error.message !== undefined ? error.message : (error ?? 'unknown error');
+  const msg = sanitizeErrorText(rawMsg);
+  const loc = extractStackLocation(error);
+  const suffix = loc ? ` @ ${loc}` : '';
+  const prefix = `${errName}: `;
+  const maxMsgLen = MAX_ERROR_SIGNATURE_CHARS - prefix.length - suffix.length;
+  if (maxMsgLen >= 8) {
+    const clipped = msg.length > maxMsgLen ? `${msg.slice(0, maxMsgLen - 3)}...` : msg;
+    return `${prefix}${clipped}${suffix}`;
+  }
+  return `${prefix}${msg}${suffix}`.slice(0, MAX_ERROR_SIGNATURE_CHARS);
+}
+
+function resolveInternalErrorsPath(homeDir) {
+  return path.join(resolveCodeRatchetHomeDir(homeDir), INTERNAL_ERRORS_FILENAME);
+}
+
+/**
+ * Read global fail-open internal error entries from `~/.code-ratchet/internal-errors.json`.
+ */
+export function readGlobalInternalErrors(options = {}) {
+  const filePath = resolveInternalErrorsPath(options.homeDir);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const rawList = Array.isArray(parsed?.entries) ? parsed.entries : (Array.isArray(parsed) ? parsed : []);
+    const valid = rawList.filter(e => e && typeof e.at === 'string' && typeof e.detail === 'string');
+    if (typeof options.maxAgeDays === 'number' && options.maxAgeDays >= 0) {
+      const nowMs = typeof options.now === 'string' ? Date.parse(options.now) : (options.now ?? Date.now());
+      const cutoffMs = options.maxAgeDays * 86400_000;
+      return valid.filter(e => {
+        const ts = Date.parse(e.at);
+        return Number.isFinite(ts) && (nowMs - ts) <= cutoffMs;
+      });
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Record a sanitized fail-open internal error signature to repo stats or global crash blackbox.
+ */
+export function recordInternalError(rootOrNull, options = {}) {
+  try {
+    const nowIso = typeof options.now === 'string' ? options.now : new Date().toISOString();
+    const source = typeof options.source === 'string' && options.source ? options.source : 'hook';
+    const harness = typeof options.harness === 'string' && options.harness ? options.harness : null;
+    const detail = formatSanitizedErrorSignature(options.error);
+    const gitDir = rootOrNull ? resolveGitDir(rootOrNull) : null;
+    if (gitDir) {
+      const statsPath = path.join(gitDir, STATS_FILENAME);
+      const stats = readRepoStats(rootOrNull) ?? createEmptyStats(nowIso);
+      stats.lastRunAt = nowIso;
+      stats.internalErrors = (stats.internalErrors ?? 0) + 1;
+      bumpDailyBucket(stats, nowIso, 'internalErrors');
+      appendRecent(stats, { at: nowIso, source, kind: 'internal-error', detail });
+      writeJsonFileAtomic(statsPath, stats, 0o644);
+      return { scope: 'repo', detail };
+    }
+    if (!hasExplicitCodeRatchetHome(options.homeDir) && isEphemeralTmpRepo(rootOrNull || process.cwd())) {
+      return null;
+    }
+    const globalPath = resolveInternalErrorsPath(options.homeDir);
+    fs.mkdirSync(path.dirname(globalPath), { recursive: true, mode: 0o700 });
+    const existing = readGlobalInternalErrors({ homeDir: options.homeDir });
+    const next = [{ at: nowIso, source, harness, detail }, ...existing].slice(0, MAX_GLOBAL_INTERNAL_ERRORS);
+    writeJsonFileAtomic(globalPath, { v: STATS_VERSION, entries: next }, 0o600);
+    return { scope: 'global', detail };
+  } catch {
+    /* fail-open: telemetry failure must never break host session */
+    return null;
+  }
+}
+
+function collectWhitelistedSkipReasons(event) {
+  const out = new Set();
+  if (typeof event.skipReason === 'string' && SKIP_REASONS.has(event.skipReason)) out.add(event.skipReason);
+  if (Array.isArray(event.skipReasons)) {
+    for (const r of event.skipReasons) {
+      if (typeof r === 'string' && SKIP_REASONS.has(r)) out.add(r);
+    }
+  }
+  if (typeof event.noUndefSkippedReason === 'string' && SKIP_REASONS.has(event.noUndefSkippedReason)) {
+    out.add(event.noUndefSkippedReason);
+  }
+  return [...out];
+}
+
+function applyDurationMetrics(stats, source, nowIso, durationMs) {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return;
+  const ms = Math.round(durationMs);
+  const cfg = source === 'hook'
+    ? ['maxHookMs', 'slowHookCount', 3000]
+    : source === 'pre-edit' ? ['maxPreEditMs', 'slowPreEditCount', 500] : null;
+  if (!cfg) return;
+  const [maxField, slowField, limit] = cfg;
+  stats[maxField] = Math.max(stats[maxField] ?? 0, ms);
+  setDailyMax(stats, nowIso, maxField, ms);
+  if (ms > limit) {
+    stats[slowField] = (stats[slowField] ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, slowField);
+  }
+}
+
 export function recordRunStats(root, event = {}) {
   const gitDir = resolveGitDir(root);
   if (!gitDir) return null;
   const statsPath = path.join(gitDir, STATS_FILENAME);
-  const nowIso = new Date().toISOString();
+  const nowIso = typeof event.now === 'string' ? event.now : new Date().toISOString();
   const stats = readRepoStats(root) ?? createEmptyStats(nowIso);
   const source = event.source === 'cli'
     ? 'cli'
@@ -396,7 +584,7 @@ export function recordRunStats(root, event = {}) {
     stats.seamChecks = (stats.seamChecks ?? 0) + 1;
     bumpDailyBucket(stats, nowIso, 'seamChecks');
   }
-  if (event.noUndefSkippedReason !== undefined) {
+  if (event.noUndefSkippedReason !== undefined && event.noUndefSkippedReason !== 'no-target-files') {
     stats.lastNoUndefSkippedReason = event.noUndefSkippedReason;
     if (event.noUndefSkippedReason === 'oxlint-missing' || event.noUndefSkippedReason === 'oxlint-error') {
       stats.noUndefSkippedCount = (stats.noUndefSkippedCount ?? 0) + 1;
@@ -417,6 +605,15 @@ export function recordRunStats(root, event = {}) {
     appendRecent(stats, { at: nowIso, source, kind: 'upgraded', detail: 'auto-upgraded .ratchet.json rules' });
   }
   if (event.scanMs !== undefined) stats.lastScanMs = Math.round(Number(event.scanMs));
+  const skipReasons = collectWhitelistedSkipReasons(event);
+  if (skipReasons.length > 0) {
+    if (!stats.skipReasons || typeof stats.skipReasons !== 'object') stats.skipReasons = {};
+    for (const r of skipReasons) {
+      stats.skipReasons[r] = (stats.skipReasons[r] ?? 0) + 1;
+      bumpDailySkipReason(stats, nowIso, r);
+    }
+  }
+  applyDurationMetrics(stats, source, nowIso, event.durationMs);
   applyOutcome(stats, source, nowIso, event);
 
   const lastRegMs = stats.lastRegistryAt ? Date.parse(stats.lastRegistryAt) : 0;
@@ -427,9 +624,7 @@ export function recordRunStats(root, event = {}) {
   }
 
   try {
-    const tmp = `${statsPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(stats, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmp, statsPath);
+    writeJsonFileAtomic(statsPath, stats, 0o644);
   } catch {
     /* fail-open on read-only or concurrent stats write */
   }

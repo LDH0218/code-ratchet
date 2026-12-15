@@ -2448,13 +2448,14 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
         ).stdout
       );
 
-    // 1. Mid-edit refactoring & boy-scout checks (function-size, boy-scout, complexity, fragmentation, thin-shim, long-line) are deferred to Stop-hook so multi-step edits never deadlock
+    // 1. Direction 1 enforces in-memory function-size & complexity in PreToolUse while deferring boy-scout, fragmentation, thin-shim, and long-line to Stop-hook
     const fnRes = runPreEdit(
       'src/app.ts',
       '  return v0 + a;',
       `${Array.from({ length: 12 }, (_, i) => `  const extra_${i} = ${i};`).join('\n')}\n  return v0 + a;`
     );
-    assert.equal(fnRes.decision, 'allow');
+    assert.equal(fnRes.decision, 'deny');
+    assert.match(fnRes.reason, /\[pre-edit:function-size\]/);
 
     const tinyShrinkOk = runPreEdit('src/legacy.ts', '  const l0 = 0;\n  const l1 = 1;\n  const l2 = 2;', '  const l0 = 0;');
     assert.equal(tinyShrinkOk.decision, 'allow');
@@ -2467,7 +2468,9 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
       '  return 0;',
       '}',
     ].join('\n');
-    assert.equal(runPreEdit('src/app.ts', 'export const helper = (x: number) => x;', deepBody).decision, 'allow');
+    const compRes = runPreEdit('src/app.ts', 'export const helper = (x: number) => x;', deepBody);
+    assert.equal(compRes.decision, 'deny');
+    assert.match(compRes.reason, /\[pre-edit:complexity\]/);
 
     const fragParams = runPreEdit(
       'src/app.ts',
@@ -4391,14 +4394,14 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     const reconciledMissing = reconcileBudgets(cfgWithBase, skippedM, { mode: 'tighten' });
     assert.deepEqual(reconciledMissing.config.noUndef.baseline, { 'src/app.mjs': 1 });
 
-    // Local stub oxlint returning invalid output -> oxlint-error preserves baseline instead of silent 0
+    // Trusted local stub oxlint returning invalid output -> oxlint-error preserves baseline instead of silent 0
     const binDir = path.join(repo, 'node_modules', '.bin');
     fs.mkdirSync(binDir, { recursive: true });
     const fakeOx = path.join(binDir, 'oxlint');
     fs.writeFileSync(fakeOx, '#!/usr/bin/env node\nconsole.error("invalid config");\nprocess.exit(2);\n');
     fs.chmodSync(fakeOx, 0o755);
     const errMeasure = measureNoUndef(repo, cfgWithBase, {
-      walkSourceFiles: fakeWalker, relPath: (r, p) => path.relative(r, p),
+      walkSourceFiles: fakeWalker, relPath: (r, p) => path.relative(r, p), trustLocalBins: true,
     });
     assert.equal(errMeasure.noUndefSkippedReason, 'oxlint-error');
     const reconciledErr = reconcileBudgets(cfgWithBase, errMeasure, { mode: 'tighten' });
@@ -4413,9 +4416,8 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     );
     assert.equal(upgradeMissing.config.noUndef.baselinePending, true);
 
-    // Local mock oxlint returning valid JSON diagnostics (works even in CI without global oxlint)
-    const mockDir = path.join(repo, 'node_modules', '.bin');
-    fs.mkdirSync(mockDir, { recursive: true });
+    // PATH-resolved mock oxlint returning valid JSON diagnostics (works in CI without global oxlint & respects S-02)
+    const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-mockox-'));
     const mockOx = path.join(mockDir, 'oxlint');
     fs.writeFileSync(
       mockOx,
@@ -4437,40 +4439,46 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
       ].join('\n')
     );
     fs.chmodSync(mockOx, 0o755);
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      `${JSON.stringify({
-        roots: ['src'],
-        fileSize: { defaultMaxLines: 700, maxLines: {} },
-        noUndef: { mode: 'auto', baselinePending: true, exclude: [], baseline: {} },
-      }, null, 2)}\n`
-    );
-    const pendingWarn = runCheck(repo, { readOnly: true });
-    assert.equal(pendingWarn.ok, true);
-    assert.ok(pendingWarn.warnings.some(w => w.includes('initial baseline is pending')));
-    // Writable check auto-freezes pending baseline even when autoTighten: false
-    const noAutoCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
-    noAutoCfg.autoTighten = false;
-    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(noAutoCfg, null, 2)}\n`);
-    execFileSync(process.execPath, [CLI_PATH, 'check', repo], {
-      env: { ...process.env, CODE_RATCHET_HOME: path.join(repo, '.cli-home') },
-      stdio: 'ignore',
-    });
-    const frozenByCli = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
-    assert.equal(frozenByCli.noUndef.baselinePending, undefined);
-    assert.equal(frozenByCli.noUndef.baseline['src/app.mjs'], 1);
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockDir}${path.delimiter}${prevPath}`;
+    try {
+      fs.writeFileSync(
+        path.join(repo, '.ratchet.json'),
+        `${JSON.stringify({
+          roots: ['src'],
+          fileSize: { defaultMaxLines: 700, maxLines: {} },
+          noUndef: { mode: 'auto', baselinePending: true, exclude: [], baseline: {} },
+        }, null, 2)}\n`
+      );
+      const pendingWarn = runCheck(repo, { readOnly: true });
+      assert.equal(pendingWarn.ok, true);
+      assert.ok(pendingWarn.warnings.some(w => w.includes('initial baseline is pending')));
+      // Writable check auto-freezes pending baseline even when autoTighten: false
+      const noAutoCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+      noAutoCfg.autoTighten = false;
+      fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(noAutoCfg, null, 2)}\n`);
+      execFileSync(process.execPath, [CLI_PATH, 'check', repo], {
+        env: { ...process.env, CODE_RATCHET_HOME: path.join(repo, '.cli-home') },
+        stdio: 'ignore',
+      });
+      const frozenByCli = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+      assert.equal(frozenByCli.noUndef.baselinePending, undefined);
+      assert.equal(frozenByCli.noUndef.baseline['src/app.mjs'], 1);
 
-    fs.writeFileSync(path.join(repo, 'src/app.mjs'), 'export function f() { return legacyMissingGlobal() + freshMissingRef(); }\n');
-    const mockFail = runCheck(repo, { readOnly: true });
-    assert.equal(mockFail.ok, false);
-    assert.ok(mockFail.errors.some(e => e.includes('[no-undef]') && e.includes('src/app.mjs: 2 > baseline 1')));
-    fs.writeFileSync(
-      path.join(repo, 'src/app.mjs'),
-      'export function f() {\n  return legacyMissingGlobal() +\n    freshMissingRef(); // ratchet-ignore:no-undef\n}\n'
-    );
-    assert.equal(runCheck(repo, { readOnly: true }).ok, true);
-    fs.rmSync(mockDir, { recursive: true, force: true });
-    fs.rmSync(path.join(repo, '.ratchet.json'), { force: true });
+      fs.writeFileSync(path.join(repo, 'src/app.mjs'), 'export function f() { return legacyMissingGlobal() + freshMissingRef(); }\n');
+      const mockFail = runCheck(repo, { readOnly: true });
+      assert.equal(mockFail.ok, false);
+      assert.ok(mockFail.errors.some(e => e.includes('[no-undef]') && e.includes('src/app.mjs: 2 > baseline 1')));
+      fs.writeFileSync(
+        path.join(repo, 'src/app.mjs'),
+        'export function f() {\n  return legacyMissingGlobal() +\n    freshMissingRef(); // ratchet-ignore:no-undef\n}\n'
+      );
+      assert.equal(runCheck(repo, { readOnly: true }).ok, true);
+    } finally {
+      process.env.PATH = prevPath;
+      fs.rmSync(mockDir, { recursive: true, force: true });
+      fs.rmSync(path.join(repo, '.ratchet.json'), { force: true });
+    }
     fs.writeFileSync(path.join(repo, 'src/app.mjs'), 'export function f() { return legacyMissingGlobal(); }\n');
 
     const realProbe = measureNoUndef(repo, cfgWithBase, { walkSourceFiles: fakeWalker, relPath: (r, p) => path.relative(r, p) });

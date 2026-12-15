@@ -4,20 +4,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFiles, runCheck } from './core.mjs';
+import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFilesDetailed, resolveContainedPath, runCheck } from './core.mjs';
 import { analyzeDebt } from './debt.mjs';
 import {
-  buildFleetScorecard, extractBaselineCountsFromConfig, formatFleetScorecardLines,
+  buildFleetScorecard, collectHealthAnomalies, extractBaselineCountsFromConfig,
+  formatFleetScorecardLines, summarizeRecentHealth,
 } from './fleet-scorecard.mjs';
 import { resolveNoUndefConfig } from './no-undef.mjs';
 import { scanFunctions } from './scanner.mjs';
 import {
-  hasExplicitCodeRatchetHome, parseErrorLocation, readKnownRepos, readRepoStats,
+  hasExplicitCodeRatchetHome, parseErrorLocation, readGlobalInternalErrors, readKnownRepos, readRepoStats,
   resolveCodeRatchetHomeDir, writeKnownRepos,
 } from './stats.mjs';
 
 const SLOW_SCAN_MS = 5000;
 const DORMANT_REPO_DAYS = 7;
+const BYPASS_WINDOW_MS = 7 * 86400_000;
 const FLEET_CACHE_FILENAME = 'fleet-cache.json';
 const FLEET_CACHE_VERSION = 1;
 const MAX_HASHED_FILE_BYTES = 512 * 1024;
@@ -38,8 +40,9 @@ function readCachedFileLines(repoPath, relFile, fileCache) {
   if (!relFile) return null;
   let lines = fileCache.get(relFile);
   if (lines === undefined) {
+    const safePath = resolveContainedPath(repoPath, relFile);
     try {
-      lines = fs.readFileSync(path.join(repoPath, relFile), 'utf8').split('\n');
+      lines = safePath ? fs.readFileSync(safePath, 'utf8').split('\n') : null;
     } catch {
       lines = null;
     }
@@ -71,13 +74,13 @@ function resolveSymbolLine(repoPath, relFile, symbol, fileCache) {
   return fn?.startLine ?? null;
 }
 
-function summarizeRecentDaily(stats, todayIso) {
+function summarizeRecentDaily(stats, todayIso, health) {
   const daily = stats?.daily;
   if (!daily || typeof daily !== 'object') return null;
   const today = todayIso.slice(0, 10);
   const yestDate = new Date(Date.parse(`${today}T00:00:00Z`) - 86400_000).toISOString().slice(0, 10);
   const out = {
-    hookPass: 0, hookBlocked: 0, hookBypassed: 0,
+    hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     commitGatePass: 0, commitGateBlocked: 0, seamChecks: 0,
     approvals: 0, autoTightens: 0, violations: 0,
@@ -89,7 +92,14 @@ function summarizeRecentDaily(stats, todayIso) {
     hasAny = true;
     for (const field of Object.keys(out)) out[field] += b[field] ?? 0;
   }
-  return hasAny ? out : null;
+  if (!hasAny) return null;
+  return {
+    ...out,
+    maxHookMs: health.maxHookMs,
+    maxPreEditMs: health.maxPreEditMs,
+    internalErrors7d: health.internalErrors7d,
+    skipReasons2d: health.skipReasons2d,
+  };
 }
 
 function formatBypassDetail(latest, totalBypassed) {
@@ -137,18 +147,22 @@ function collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairS
   }
 }
 
-function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies) {
+function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, nowMs = Date.now()) {
   if (!stats) return;
   const recent = Array.isArray(stats.recent) ? stats.recent : [];
-  const bypasses = recent.filter(e => e.kind === 'bypassed');
-  if (bypasses.length > 0 || (stats.hookBypassed ?? 0) > 0) {
+  const bypasses = recent.filter(e => {
+    if (e?.kind !== 'bypassed') return false;
+    const ts = Date.parse(e.at);
+    return Number.isFinite(ts) && (nowMs - ts) <= BYPASS_WINDOW_MS;
+  });
+  if (bypasses.length > 0) {
     anomalies.push({
       kind: 'HOOK_BYPASS_FRICTION',
       severity: 'high',
       repo: repoName,
       path: repoPath,
-      count: stats.hookBypassed ?? bypasses.length,
-      detail: formatBypassDetail(bypasses[0], stats.hookBypassed),
+      count: bypasses.length,
+      detail: formatBypassDetail(bypasses[0], bypasses.length),
       evidence: bypasses.slice(0, 3).map(e => ({ at: e.at, files: e.files ?? [], samples: e.samples ?? [] })),
     });
   }
@@ -302,13 +316,19 @@ function readFleetCache(homeDir) {
 
 function writeFleetCache(entries, homeDir) {
   const cachePath = path.join(resolveCodeRatchetHomeDir(homeDir), FLEET_CACHE_FILENAME);
+  const tmp = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    const tmp = `${cachePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify({ v: FLEET_CACHE_VERSION, entries }, null, 2)}\n`, 'utf8');
     fs.renameSync(tmp, cachePath);
   } catch {
     /* fail-open on read-only home dir */
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore cleanup */
+    }
   }
 }
 
@@ -355,7 +375,12 @@ function computeWorktreeHash(repoPath, changedSet) {
     hash.update(rel);
     hash.update('\0');
     try {
-      const full = path.join(repoPath, rel);
+      const full = resolveContainedPath(repoPath, rel);
+      if (!full) {
+        hash.update('missing');
+        hash.update('\0');
+        continue;
+      }
       const st = fs.statSync(full);
       if (st.isFile() && st.size <= MAX_HASHED_FILE_BYTES) {
         hash.update(fs.readFileSync(full));
@@ -371,11 +396,15 @@ function computeWorktreeHash(repoPath, changedSet) {
 }
 
 function computeRepoGitState(repoPath) {
-  const changed = listGitChangedRelFiles(repoPath);
+  const gitRes = listGitChangedRelFilesDetailed(repoPath);
   const cfgStamp = readConfigStamp(repoPath);
-  if (changed === null) {
+  if (gitRes.status === 'error') {
+    throw new Error(`git status failed: ${gitRes.error}`);
+  }
+  if (gitRes.status === 'not-git') {
     return { hasGit: false, headSha: null, lastCommitTs: null, dirtyFiles: null, worktreeHash: null, cfgStamp };
   }
+  const changed = gitRes.files;
   const headSha = runGitQuery(repoPath, ['rev-parse', 'HEAD']);
   const tsRaw = runGitQuery(repoPath, ['log', '-1', '--format=%ct']);
   const lastCommitTs = tsRaw && /^\d+$/.test(tsRaw) ? Number(tsRaw) : null;
@@ -406,7 +435,9 @@ function readRepoConfigSafe(repoPath) {
 
 function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
   const statAnomalies = [];
-  collectStatAnomalies(repoName, repoPath, stats, cfg, statAnomalies);
+  collectStatAnomalies(repoName, repoPath, stats, cfg, statAnomalies, Date.parse(nowIso));
+  const health = summarizeRecentHealth(stats, nowIso);
+  if (stats) collectHealthAnomalies(repoName, repoPath, health, statAnomalies);
   const statsSummary = stats ? {
     since: String(stats.since ?? '').slice(0, 10),
     lastRunAt: stats.lastRunAt,
@@ -414,6 +445,7 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     hookPass: stats.hookPass ?? 0,
     hookBlocked: stats.hookBlocked ?? 0,
     hookBypassed: stats.hookBypassed ?? 0,
+    hookSkipped: stats.hookSkipped ?? 0,
     preEditAllow: stats.preEditAllow ?? 0,
     preEditBlocked: stats.preEditBlocked ?? 0,
     preEditAsked: stats.preEditAsked ?? 0,
@@ -421,6 +453,12 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     commitGateBlocked: stats.commitGateBlocked ?? 0,
     seamChecks: stats.seamChecks ?? 0,
     lastNoUndefSkippedReason: stats.lastNoUndefSkippedReason ?? null,
+    internalErrors: stats.internalErrors ?? 0,
+    internalErrors7d: health.internalErrors7d,
+    skipReasons: stats.skipReasons ?? {},
+    skipReasons2d: health.skipReasons2d,
+    maxHookMs: stats.maxHookMs ?? 0,
+    maxPreEditMs: stats.maxPreEditMs ?? 0,
     approvals: stats.approvals ?? 0,
     approvalsByRule: stats.approvalsByRule ?? {},
     tightenedByRule: stats.tightenedByRule ?? {},
@@ -431,7 +469,7 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
   } : null;
   const nuCfg = resolveNoUndefConfig(cfg?.noUndef);
   return {
-    recent2d: summarizeRecentDaily(stats, nowIso),
+    recent2d: summarizeRecentDaily(stats, nowIso, health),
     statsSummary,
     baselineCounts: extractBaselineCountsFromConfig(cfg),
     noUndefMode: nuCfg.mode,
@@ -459,10 +497,14 @@ function buildRepoFromCache(cached, repoPath, gitState, cacheReason, nowIso) {
 function inspectSingleRepo(repoPath, nowIso, options, gitState) {
   const name = path.basename(repoPath);
   const t0 = performance.now();
-  const checkRes = runCheck(repoPath, { readOnly: true, skipExtraChecks: options.skipExtraChecks !== false });
+  const checkRes = runCheck(repoPath, {
+    readOnly: true,
+    skipExtraChecks: options.skipExtraChecks !== false,
+    includeMeasurement: true,
+  });
   const scanMs = Math.round(performance.now() - t0);
   const stats = readRepoStats(repoPath);
-  const debt = analyzeDebt(repoPath);
+  const debt = analyzeDebt(repoPath, { measurement: checkRes.measurement });
   const cfg = readRepoConfigSafe(repoPath);
   const fileCache = new Map();
   const scanAnomalies = [];
@@ -507,7 +549,7 @@ export function collectFleetDiagnostics(options = {}) {
 
   const canUseCache = Boolean(hasExplicitCodeRatchetHome(options.homeDir) || !explicitRepos);
   const cacheEntries = canUseCache ? readFleetCache(options.homeDir) : {};
-  const nextCacheEntries = {};
+  const nextCacheEntries = explicitRepos ? { ...cacheEntries } : {};
   const engineSig = computeEngineSignature();
   let cacheDirty = stalePaths.length > 0;
 
@@ -553,12 +595,27 @@ export function collectFleetDiagnostics(options = {}) {
   }
   if (canUseCache && cacheDirty) writeFleetCache(nextCacheEntries, options.homeDir);
 
+  const globalInternalErrors = canUseCache
+    ? readGlobalInternalErrors({ homeDir: options.homeDir, maxAgeDays: 7, now: nowIso })
+    : [];
+  if (globalInternalErrors.length > 0) {
+    collectHealthAnomalies('global', null, {
+      isGlobal: true,
+      internalErrors7d: globalInternalErrors.length,
+      recentInternalErrors: globalInternalErrors,
+    }, anomalies);
+  }
+
+  const failCount = repos.filter(r => !r.ok).length;
+  const hasScanError = anomalies.some(a => a.kind === 'REPO_SCAN_ERROR');
   return {
+    ok: failCount === 0 && !hasScanError,
     generatedAt: nowIso,
     repoCount: repos.length,
     passCount: repos.filter(r => r.ok).length,
-    failCount: repos.filter(r => !r.ok).length,
+    failCount,
     anomalyCount: anomalies.length,
+    globalInternalErrors,
     scorecard: buildFleetScorecard(repos),
     repos,
     anomalies,
@@ -582,6 +639,7 @@ function formatEvidencePreviewLines(ev) {
   }
   else if (ev.samples?.length) lines.push(`        ${ev.samples[0]}`);
   else if (ev.sample) lines.push(`        ${ev.sample}`);
+  else if (ev.detail) lines.push(`        ${ev.detail}`);
   if (ev.snippet) {
     for (const sLine of ev.snippet.split('\n')) lines.push(`          | ${sLine}`);
   }
@@ -592,7 +650,7 @@ function formatEvidencePreviewLines(ev) {
  * Render fleet diagnostics and evidence-backed self-audit anomaly signals into terminal-ready lines.
  */
 export function formatFleetDiagnosticsReport(fleet) {
-  if (!fleet || fleet.repoCount === 0) {
+  if (!fleet || (fleet.repoCount === 0 && (fleet.anomalies?.length ?? 0) === 0)) {
     return [
       '[code-ratchet] Fleet Self-Audit: 0 registered repos yet.',
       '  Run check, status, or any hook inside a configured repo to register it automatically.',

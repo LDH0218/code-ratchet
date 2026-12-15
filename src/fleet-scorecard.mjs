@@ -164,3 +164,131 @@ export function formatFleetScorecardLines(scorecard) {
   }
   return lines;
 }
+
+function mergeSkipReasons2d(daily, days2d) {
+  const out = {};
+  for (const day of days2d) {
+    const sr = daily?.[day]?.skipReasons;
+    if (!sr || typeof sr !== 'object') continue;
+    for (const [k, v] of Object.entries(sr)) {
+      if (typeof v === 'number' && v > 0) out[k] = (out[k] ?? 0) + v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Aggregate 2-day latency/skip health and 7-day fail-open internal error signals from repo stats.
+ */
+export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) {
+  const daily = stats?.daily && typeof stats.daily === 'object' ? stats.daily : {};
+  const todayStr = nowIso.slice(0, 10);
+  const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
+  const dayKey = offset => new Date(todayMs - offset * 86400_000).toISOString().slice(0, 10);
+  const days2d = [dayKey(0), dayKey(1)];
+  const days7d = [0, 1, 2, 3, 4, 5, 6].map(dayKey);
+
+  let hookPass2d = 0;
+  let hookBlocked2d = 0;
+  let hookBypassed2d = 0;
+  let hookSkipped2d = 0;
+  let maxHookMs = 0;
+  let maxPreEditMs = 0;
+  for (const d of days2d) {
+    const b = daily[d];
+    if (!b) continue;
+    hookPass2d += b.hookPass ?? 0;
+    hookBlocked2d += b.hookBlocked ?? 0;
+    hookBypassed2d += b.hookBypassed ?? 0;
+    hookSkipped2d += b.hookSkipped ?? 0;
+    maxHookMs = Math.max(maxHookMs, b.maxHookMs ?? 0);
+    maxPreEditMs = Math.max(maxPreEditMs, b.maxPreEditMs ?? 0);
+  }
+  const skipReasons2d = mergeSkipReasons2d(daily, days2d);
+  const accountedSkips = Math.max(
+    hookSkipped2d,
+    (skipReasons2d['session-skip'] ?? 0) + (skipReasons2d['git-timeout'] ?? 0) + (skipReasons2d['invalid-config'] ?? 0)
+  );
+  const hookRuns2d = hookPass2d + hookBlocked2d + hookBypassed2d + accountedSkips;
+
+  let dailyErrors7d = 0;
+  for (const d of days7d) dailyErrors7d += daily[d]?.internalErrors ?? 0;
+  const nowMs = Date.parse(nowIso);
+  const recentInternalErrors = (Array.isArray(stats?.recent) ? stats.recent : [])
+    .filter(e => e?.kind === 'internal-error' && Number.isFinite(Date.parse(e.at)) && (nowMs - Date.parse(e.at)) <= 7 * 86400_000)
+    .slice(0, 5)
+    .map(e => ({ at: e.at, source: e.source ?? 'hook', detail: e.detail }));
+  const internalErrors7d = Math.max(dailyErrors7d, recentInternalErrors.length);
+
+  return {
+    hookSkipped: hookSkipped2d,
+    hookRuns2d,
+    maxHookMs,
+    maxPreEditMs,
+    skipReasons2d,
+    internalErrors7d,
+    recentInternalErrors,
+  };
+}
+
+/**
+ * Emit backwards-compatible self-health anomaly signals (`HOOK_INTERNAL_ERROR`, `HOOK_SKIP_ANOMALY`, `SLOW_HOOK_RUNTIME`).
+ */
+export function collectHealthAnomalies(repoName, repoPath, health, anomalies) {
+  if (!health) return;
+  if ((health.internalErrors7d ?? 0) >= 1) {
+    const label = health.isGlobal ? 'global fail-open error(s)' : 'internal fail-open error(s)';
+    anomalies.push({
+      kind: 'HOOK_INTERNAL_ERROR',
+      severity: 'high',
+      repo: repoName,
+      path: repoPath,
+      count: health.internalErrors7d,
+      detail: `${health.internalErrors7d} ${label} in last 7d`,
+      evidence: (health.recentInternalErrors ?? []).slice(0, 5),
+    });
+  }
+  if (health.isGlobal) return;
+
+  const skips = health.skipReasons2d ?? {};
+  const gitTimeout = skips['git-timeout'] ?? 0;
+  const invalidConfig = skips['invalid-config'] ?? 0;
+  const oxlintError = skips['oxlint-error'] ?? 0;
+  const sessionSkip = skips['session-skip'] ?? 0;
+  const untrustedExtra = skips['untrusted-extra'] ?? 0;
+  const sessionRatioHit = sessionSkip >= 3 && health.hookRuns2d > 0 && sessionSkip > health.hookRuns2d / 2;
+  const hasMediumSkip = gitTimeout >= 1 || invalidConfig >= 1 || oxlintError >= 1 || sessionRatioHit;
+  if (hasMediumSkip || untrustedExtra >= 1) {
+    const parts = [];
+    if (gitTimeout >= 1) parts.push(`git-timeout=${gitTimeout}`);
+    if (invalidConfig >= 1) parts.push(`invalid-config=${invalidConfig}`);
+    if (oxlintError >= 1) parts.push(`oxlint-error=${oxlintError}`);
+    if (sessionRatioHit) parts.push(`session-skip=${sessionSkip}/${health.hookRuns2d}`);
+    if (untrustedExtra >= 1) parts.push(`untrusted-extra=${untrustedExtra}`);
+    anomalies.push({
+      kind: 'HOOK_SKIP_ANOMALY',
+      severity: hasMediumSkip ? 'medium' : 'info',
+      repo: repoName,
+      path: repoPath,
+      skipReasons2d: skips,
+      detail: `hook skips in last 2d: ${parts.join(', ')}`,
+    });
+  }
+
+  const maxHookMs = health.maxHookMs ?? 0;
+  const maxPreEditMs = health.maxPreEditMs ?? 0;
+  if (maxHookMs > 3000 || maxPreEditMs > 500) {
+    const parts = [];
+    if (maxHookMs > 3000) parts.push(`maxHookMs=${maxHookMs}ms (>3000ms)`);
+    if (maxPreEditMs > 500) parts.push(`maxPreEditMs=${maxPreEditMs}ms (>500ms)`);
+    anomalies.push({
+      kind: 'SLOW_HOOK_RUNTIME',
+      severity: 'medium',
+      repo: repoName,
+      path: repoPath,
+      maxHookMs,
+      maxPreEditMs,
+      detail: `slow hook runtime in last 2d: ${parts.join(', ')}`,
+    });
+  }
+}
