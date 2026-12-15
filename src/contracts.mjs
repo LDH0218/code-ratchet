@@ -115,6 +115,7 @@ function validatePatternRule(rule, idx, prefix) {
     }
   }
   if (rule.budget !== undefined) assertIntMap(rule.budget, `${label}.budget`, true);
+  if (rule.message !== undefined) assertNonEmptyString(rule.message, `${label}.message`);
   if (rule.roots !== undefined) assertStringArray(rule.roots, `${label}.roots`, { nonEmpty: true });
   if (rule.extensions !== undefined) assertStringArray(rule.extensions, `${label}.extensions`);
   if (rule.exclude !== undefined) assertStringArray(rule.exclude, `${label}.exclude`);
@@ -351,6 +352,27 @@ function validateHardcodingSection(hc, prefix) {
   }
 }
 
+function validateDocSyncSection(docSync, prefix) {
+  const label = `${prefix}.docSync`;
+  const validModes = ['off', 'warn', 'error'];
+  if (typeof docSync === 'boolean') return;
+  if (typeof docSync === 'string') return assertModeEnum(docSync, label, validModes);
+  assertPlainObject(docSync, label);
+  if (docSync.mode !== undefined) assertModeEnum(docSync.mode, `${label}.mode`, validModes);
+  if (docSync.docs !== undefined) assertStringArray(docSync.docs, `${label}.docs`);
+  if (docSync.maxAgentDocLines !== undefined && docSync.maxAgentDocLines !== 0) {
+    assertPositiveInt(docSync.maxAgentDocLines, `${label}.maxAgentDocLines`);
+  }
+  for (const k of ['blockHandoff', 'checkScripts', 'checkPaths']) assertOptionalBool(docSync[k], `${label}.${k}`);
+  if (docSync.exclude !== undefined) assertStringArray(docSync.exclude, `${label}.exclude`);
+  if (docSync.baseline !== undefined) {
+    assertPlainObject(docSync.baseline, `${label}.baseline`);
+    for (const bk of ['paths', 'scripts', 'handoff']) {
+      if (docSync.baseline[bk] !== undefined) assertIntMap(docSync.baseline[bk], `${label}.baseline.${bk}`, true);
+    }
+  }
+}
+
 export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   assertPlainObject(raw, sourceLabel);
   if (raw.version !== undefined) assertPositiveInt(raw.version, `${sourceLabel}.version`);
@@ -395,6 +417,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['hardcoding', validateHardcodingSection],
     ['syncIo', validateSyncIoSection],
     ['noUndef', validateNoUndefSection],
+    ['docSync', validateDocSyncSection],
     ['commit', validateCommitSection],
     ['directiveBudget', validateDirectiveBudget],
   ]) {

@@ -69,10 +69,15 @@ function upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFie
     config.noUndef = structuredClone(detected.noUndef);
     upgradedFields.push('noUndef');
   }
+  const addedDocSync = Boolean(detected.docSync && config.docSync === undefined);
+  if (addedDocSync) {
+    config.docSync = structuredClone(detected.docSync);
+    upgradedFields.push('docSync');
+  }
   return {
     addedDeadExports, upgradedDeadExportsStrict, addedThinShim, addedPlaceholder,
     addedTestIntegrity, addedDuplicateCode, addedFragmentation, addedHardcoding,
-    addedCommit, addedSyncIo, addedNoUndef,
+    addedCommit, addedSyncIo, addedNoUndef, addedDocSync,
   };
 }
 
@@ -338,6 +343,7 @@ function computeUpgradedConfig(root, config, options, deps) {
       addedHardcoding: flags.addedHardcoding,
       addedSyncIo: flags.addedSyncIo,
       addedNoUndef: flags.addedNoUndef,
+      addedDocSync: flags.addedDocSync,
       freezeNewMtsCts: flags.freezeNewMtsCts,
       freezeGen17Unmasked,
       gen17DirtyFiles,

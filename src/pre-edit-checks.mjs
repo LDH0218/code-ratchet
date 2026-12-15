@@ -2,6 +2,7 @@ import { measureFunctionComplexity } from './complexity.mjs';
 import { getFnComplexityCap, parseFileDirectives } from './contracts.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
 import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDeadExportsConfig } from './dead-exports.mjs';
+import { evaluatePreEditDocSync } from './doc-sync.mjs';
 import { fileMatchesRule } from './evaluate.mjs';
 import { evaluateAddedTextHardcoding, evaluatePreEditHardcoding } from './hardcoding.mjs';
 import { scanFileLex } from './lexer.mjs';
@@ -10,6 +11,7 @@ import {
   isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots,
 } from './rules.mjs';
 import { scanPlaceholdersInFile } from './slop.mjs';
+import { detectFnInlineSvgHint } from './surgery.mjs';
 import { evaluatePreEditSyncIo } from './sync-io.mjs';
 import {
   evaluateTestIntegrityDelta, isTestIntegrityTarget, resolveTestIntegrityConfig, scanTestIntegrityInFile,
@@ -49,7 +51,10 @@ function checkProjectedPatternsAndMarkup(ctx) {
       : 0;
     const allowed = Math.max(rule.budget?.[rel] ?? 0, oldCount);
     if (hits.length > allowed) {
-      denyErrors.push(`[pre-edit:${rule.id}] ${rel}: projected ${hits.length} > allowed ${allowed} (${formatPatternPreview(hits, rule)})`);
+      const msgSuffix = rule.message ? ` — ${rule.message}` : '';
+      denyErrors.push(
+        `[pre-edit:${rule.id}] ${rel}: projected ${hits.length} > allowed ${allowed} (${formatPatternPreview(hits, rule)})${msgSuffix}`
+      );
     }
   }
 
@@ -150,8 +155,17 @@ function matchOldFnForEntry(fn, occIdx, newList, oldList) {
   return occIdx < oldList.length ? oldList[occIdx] : null;
 }
 
+function formatPreEditFnSizeError(fnKey, fn, allowed, projectedContent) {
+  const svgHint = detectFnInlineSvgHint(projectedContent, fn);
+  return (
+    `[pre-edit:function-size] ${fnKey}: ${fn.lines} lines > allowed ${allowed} lines ` +
+    "(split cohesive sub-steps or ask user for '// ratchet-max-fn-lines: <N>')" +
+    (svgHint ? `\n    ${svgHint}` : '')
+  );
+}
+
 function checkProjectedFnSizeAndComplexity(ctx) {
-  const { rel, ext, oldContent, newDirectives, newStripped, newFns, config, inSizeScope, getOldCtx, denyErrors } = ctx;
+  const { rel, ext, oldContent, projectedContent, newDirectives, newStripped, newFns, config, inSizeScope, getOldCtx, denyErrors } = ctx;
   if (!inSizeScope || newFns.length === 0) return;
   const checkFnSize = config.functionSize?.enabled !== false;
   const checkComp = Boolean(config.complexity && config.complexity.enabled !== false);
@@ -181,10 +195,7 @@ function checkProjectedFnSizeAndComplexity(ctx) {
         const oldFn = matchOldFnForEntry(fn, occIdx, newList, getOldByName().get(fn.name));
         const allowed = Math.max(baseCap, oldFn?.lines ?? 0);
         if (fn.lines > allowed) {
-          denyErrors.push(
-            `[pre-edit:function-size] ${fnKey}: ${fn.lines} lines > allowed ${allowed} lines ` +
-              "(split cohesive sub-steps or ask user for '// ratchet-max-fn-lines: <N>')"
-          );
+          denyErrors.push(formatPreEditFnSizeError(fnKey, fn, allowed, projectedContent));
         }
       }
     }
@@ -276,9 +287,13 @@ export function checkAddedTextHygiene(target, addedLines, config, state) {
 
 export function checkProjectedFileGuardrails(params) {
   const {
-    rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
+    root, rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
     sizeExclude, denyErrors, askReasons,
   } = params;
+  if (ext.toLowerCase() === '.md') {
+    evaluatePreEditDocSync({ root, rel, ext, oldContent, projectedContent, config, denyErrors });
+    return;
+  }
   const parsedNewDirectives = parseFileDirectives(projectedContent);
   if (parsedNewDirectives.ignoreFile && oldDirectives?.ignoreFile) return;
   // Never let an unapproved ratchet-ignore-file added in this edit skip hard deny checks

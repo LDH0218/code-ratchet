@@ -11,6 +11,9 @@ import { suggestFileSplit, suggestFunctionSplit } from './surgery.mjs';
 
 const TRUSTED_CHECKS_FILENAME = 'trusted-checks.json';
 const TRUSTED_CHECKS_VERSION = 1;
+const SVG_LONG_LINE_RE = /<svg\b|<path\b|\bd\s*=\s*["']\s*[Mm]\s*[-+.\d]|\bpoints\s*=\s*["']\s*[-+.\d]/;
+const SVG_LONG_LINE_FIX =
+  'break long SVG <path d="..."> attributes across lines or move static SVG/path data to external .svg / JSON in assets/ or data/';
 
 function resolveRepoRealpath(root) {
   const abs = path.resolve(root);
@@ -190,7 +193,12 @@ function evaluatePatternEntry(root, entry, filterRelSet, errors, tightenHints) {
     const current = counts[key] ?? 0;
     const allowed = rule.budget?.[key] ?? 0;
     if (current > allowed) {
-      errors.push(`[${rule.id}] ${key}: ${current} > baseline ${allowed}\n    examples: ${formatPatternExamples(details[key], rule.hints)}`);
+      const hasSvgLongLine =
+        !rule.message && rule.id === 'long-line' && (details[key] ?? []).some(h => SVG_LONG_LINE_RE.test(h.match));
+      const fixSuffix = rule.message ? ` — ${rule.message}` : (hasSvgLongLine ? ` — ${SVG_LONG_LINE_FIX}` : '');
+      errors.push(
+        `[${rule.id}] ${key}: ${current} > baseline ${allowed}${fixSuffix}\n    examples: ${formatPatternExamples(details[key], rule.hints)}`
+      );
     } else if (current < allowed) {
       tightenHints.push(`${rule.id} · ${key} reduced to ${current} (baseline ${allowed})`);
     }

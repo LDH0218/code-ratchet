@@ -12,6 +12,8 @@ const GO_FN_RE = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
 const JS_FN_RE = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/;
 const JS_CONST_HEAD_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)/;
 const LONG_LINE_RE = /^\^\.\{(\d+),\}\$$/;
+const SVG_PRIMITIVE_TAG_RE = /<(?:path|rect|circle|ellipse|polygon|polyline|line|text)\b/g;
+const SVG_INLINE_BLOCK_PRIMITIVE_CAP = 25;
 const MAX_ARROW_LINE_LEN = 4096;
 const REGEX_CACHE_MAX = 256;
 const regexCache = new Map();
@@ -318,6 +320,73 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
   return fns;
 }
 
+function countSvgTagDelta(rawLine, inOpeningSvgTag) {
+  let opens = 0;
+  let nextInOpen = inOpeningSvgTag;
+  if (nextInOpen) {
+    const closeIdx = rawLine.indexOf('>');
+    if (closeIdx !== -1) {
+      if (closeIdx > 0 && rawLine[closeIdx - 1] === '/') opens -= 1;
+      nextInOpen = false;
+    }
+  }
+  for (const m of rawLine.matchAll(/<svg\b/g)) {
+    const gt = rawLine.indexOf('>', m.index + 4);
+    if (gt === -1) {
+      opens += 1;
+      nextInOpen = true;
+    } else if (rawLine[gt - 1] !== '/') {
+      opens += 1;
+    }
+  }
+  const closes = (rawLine.match(/<\/svg\s*>/g) ?? []).length;
+  return { delta: opens - closes, nextInOpen };
+}
+
+function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines) {
+  const hits = [];
+  let svgDepth = 0;
+  let inOpeningSvgTag = false;
+  let startLine = 0;
+  let ignored = false;
+  let primitives = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+    if (stopRe && stopRe.test(rawLine)) break;
+    if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(rawLine)) continue;
+    const prevDepth = svgDepth;
+    const { delta, nextInOpen } = countSvgTagDelta(rawLine, inOpeningSvgTag);
+    inOpeningSvgTag = nextInOpen;
+    if (prevDepth === 0 && delta > 0) {
+      startLine = i + 1;
+      ignored =
+        isLineIgnoredByDirective(directives, startLine, rule.id) ||
+        isLineIgnoredByDirective(directives, startLine - 1, rule.id);
+      primitives = 0;
+    }
+    svgDepth = Math.max(0, prevDepth + delta);
+    if (prevDepth > 0 || svgDepth > 0) {
+      const m = rawLine.match(SVG_PRIMITIVE_TAG_RE);
+      if (m) primitives += m.length;
+    }
+    if (prevDepth > 0 && svgDepth === 0) {
+      if (!ignored && primitives >= SVG_INLINE_BLOCK_PRIMITIVE_CAP && !existingHitLines.has(startLine)) {
+        hits.push({ line: startLine, match: `<svg> block (${primitives} hardcoded primitives)` });
+      }
+      primitives = 0;
+    }
+  }
+  return hits;
+}
+
+function finalizePatternHits(hits, content, lines, directives, rule, stopRe) {
+  if (rule.id !== 'svg-inline-bloat' || !content.includes('<svg')) return hits;
+  const existingHitLines = new Set(hits.map(h => h.line));
+  const scanLines = lines ?? content.split('\n');
+  hits.push(...scanInlineSvgBlocks(scanLines, directives, rule, stopRe, existingHitLines));
+  return hits;
+}
+
 /**
  * Scan a source file against a single pattern rule, honoring comments and inline ignore directives.
  */
@@ -336,7 +405,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   let stripped = precomputedStripped ?? null;
   if (!longLineMinLen && !stopRe && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
     const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/g/g, ''));
-    if (!quickRe.test(content)) return [];
+    if (!quickRe.test(content)) return finalizePatternHits([], content, null, directives, rule, stopRe);
   }
   const hits = [];
   const lines = content.split('\n');
@@ -366,7 +435,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
       hits.push({ line: i + 1, match: m[0] });
     }
   }
-  return hits;
+  return finalizePatternHits(hits, content, lines, directives, rule, stopRe);
 }
 
 /**

@@ -227,7 +227,31 @@ function scoreClusterCandidate(seed, graph, totalLines, cap) {
   return { members, clusterLines, externalRefs, score };
 }
 
+const SVG_HINT_PRIMITIVE_RE = /<(?:path|rect|circle|ellipse|polygon|polyline|line|text)\b/g;
+
+function detectInlineSvgHint(text) {
+  if (!text || !text.includes('<svg')) return null;
+  const matches = text.match(SVG_HINT_PRIMITIVE_RE);
+  const count = matches ? matches.length : 0;
+  if (count < 12) return null;
+  return (
+    `svg hint: detected hardcoded inline <svg> (${count} primitives) — ` +
+    'move static illustrations to standalone .svg in assets/ or data/, ' +
+    'or refactor dynamic SVG into structured data + primitive helpers (SvgFrame/Arrow/Label) + .map()'
+  );
+}
+
+export function detectFnInlineSvgHint(content, fn) {
+  if (!content || !fn || !content.includes('<svg')) return null;
+  const lines = content.split('\n');
+  const startIdx = Math.max(0, fn.startLine - 1);
+  const endIdx = Math.min(lines.length, startIdx + fn.lines);
+  return detectInlineSvgHint(lines.slice(startIdx, endIdx).join('\n'));
+}
+
 export function suggestFileSplit(relFile, content, ext, fns, cap) {
+  const svgHint = detectInlineSvgHint(content);
+  if (svgHint) return svgHint;
   if (!fns || fns.length < 2) return null;
   const totalLines = content.split('\n').length;
   const graph = buildCallGraphNodes(fns, content, ext);
@@ -251,6 +275,8 @@ export function suggestFileSplit(relFile, content, ext, fns, cap) {
 
 export function suggestFunctionSplit(content, fn) {
   if (!fn || fn.lines < 40) return null;
+  const fnSvgHint = detectFnInlineSvgHint(content, fn);
+  if (fnSvgHint) return fnSvgHint;
   const lines = content.split('\n');
   const startIdx = fn.startLine;
   const endIdx = Math.min(lines.length, fn.startLine + fn.lines - 1);

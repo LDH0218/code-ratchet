@@ -480,7 +480,7 @@ function checkSingleOperation(op, root, config, state) {
   const projectedIgnoreFile = hasProjected ? parseFileDirectives(op.projectedContent).ignoreFile : false;
   if (hasProjected) {
     checkProjectedFileGuardrails({
-      rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
+      root, rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
       config, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), inSizeScope, sizeExclude, denyErrors, askReasons,
     });
   }

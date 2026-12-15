@@ -231,6 +231,27 @@ function reconcileNoUndefBaseline(next, measurement, policy, changes) {
   next.noUndef = nextSection;
 }
 
+function reconcileDocSyncBaseline(next, measurement, policy, changes) {
+  if (!next.docSync || next.docSync === 'off') return;
+  const curCfg = next.docSync === true
+    ? { mode: 'error', baseline: { paths: {}, scripts: {}, handoff: {} } }
+    : typeof next.docSync === 'string'
+      ? { mode: next.docSync, baseline: { paths: {}, scripts: {}, handoff: {} } }
+      : next.docSync;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
+  const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDocSync));
+  const nextPaths = reconcileKeyedWatermarks(
+    curCfg.baseline?.paths ?? {}, measurement.currentDocPaths ?? {}, 'docSyncPaths', { acceptAll }, changes
+  );
+  const nextScripts = reconcileKeyedWatermarks(
+    curCfg.baseline?.scripts ?? {}, measurement.currentDocScripts ?? {}, 'docSyncScripts', { acceptAll }, changes
+  );
+  const nextHandoff = reconcileKeyedWatermarks(
+    curCfg.baseline?.handoff ?? {}, measurement.currentDocHandoffs ?? {}, 'docSyncHandoff', { acceptAll }, changes
+  );
+  next.docSync = { ...curCfg, baseline: { paths: nextPaths, scripts: nextScripts, handoff: nextHandoff } };
+}
+
 function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
   const freezeMts = isUpgrade && Boolean(policy.freezeNewMtsCts);
   const lowered = isUpgrade && Boolean(policy.loweredFnDefaultCap);
@@ -340,6 +361,7 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   reconcileHardcodingBaseline(next, measurement, policy, changes);
   reconcileSyncIoBaseline(next, measurement, policy, changes);
   reconcileNoUndefBaseline(next, measurement, policy, changes);
+  reconcileDocSyncBaseline(next, measurement, policy, changes);
 
   if (isUpdate) {
     if (directiveBudget && Object.keys(directiveBudget).length > 0) next.directiveBudget = directiveBudget;

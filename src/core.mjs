@@ -8,6 +8,7 @@ import {
   getFnComplexityCap, makeContractError, parseFileDirectives, parseRatchetConfig,
 } from './contracts.mjs';
 import { evaluateDeadExportsAndShims, measureDeadExportsAndShims } from './dead-exports.mjs';
+import { evaluateDocSync, measureDocSync } from './doc-sync.mjs';
 import {
   evaluateComplexityBudgets, evaluatePatternBudgets, evaluateSizeBudgets,
   fileMatchesRule, isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck,
@@ -38,7 +39,7 @@ export {
   reconcileBudgets, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 17;
+export const CURRENT_ENGINE_GEN = 18;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT_MS = 3000;
@@ -464,12 +465,13 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   const noUndefMetrics = measureNoUndef(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe, ...measureOpts,
   });
+  const docSyncMetrics = measureDocSync(root, config, { readFileSafe });
 
   return {
     isPartial: Boolean(filterRelSet),
     sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
     ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics,
-    ...hardcodingMetrics, ...syncIoMetrics, ...noUndefMetrics,
+    ...hardcodingMetrics, ...syncIoMetrics, ...noUndefMetrics, ...docSyncMetrics,
     nestedIssues, patternResults,
     oversizedWarnings: [...new Set(oversizeWarnings)],
   };
@@ -508,6 +510,11 @@ export function initConfig(root) {
       if (m.noUndefSkippedReason === 'oxlint-missing' || m.noUndefSkippedReason === 'oxlint-error') {
         config.noUndef.baselinePending = true;
       }
+    }
+    if (config.docSync && typeof config.docSync === 'object') {
+      config.docSync.baseline = {
+        paths: m.currentDocPaths, scripts: m.currentDocScripts, handoff: m.currentDocHandoffs,
+      };
     }
     for (let i = 0; i < config.patterns.length; i++) {
       config.patterns[i].budget = m.patternResults[i].counts;
@@ -621,6 +628,7 @@ export function runCheck(root, options = {}) {
   }
   evaluateSyncIo(m, config, filterRelSet, errors, tightenHints, warnings);
   evaluateNoUndef(m, config, filterRelSet, errors, tightenHints, warnings, options);
+  evaluateDocSync(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   const uncalibratedCommit =
     !options.isHook &&
     !options.skipWarnings &&

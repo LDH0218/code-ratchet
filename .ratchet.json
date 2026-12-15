@@ -180,6 +180,41 @@
       "skipCommentLines": true,
       "pattern": "^.{161,}$",
       "budget": {}
+    },
+    {
+      "id": "svg-inline-bloat",
+      "description": "Disallow hardcoded long SVG path/points strings or bulky inline <svg> blocks in source code",
+      "message": "Keep vector assets out of code: move static illustrations to standalone .svg in assets/ or data/, load long paths from JSON/data, or refactor dynamic SVG into structured data + small primitives + .map()",
+      "roots": [
+        "src",
+        "bin/code-ratchet.mjs",
+        "scripts"
+      ],
+      "extensions": [
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".vue",
+        ".svelte"
+      ],
+      "exclude": [
+        ".test.",
+        ".spec.",
+        "__tests__/",
+        "tests/",
+        "/test/",
+        ".d.ts",
+        ".d.mts",
+        ".d.cts",
+        ".gen."
+      ],
+      "pattern": "(?:\\bd\\s*=\\s*[\"']\\s*[Mm]\\s*[-+.\\d][^\"'\\n]{215,}[\"']|\\bpoints\\s*=\\s*[\"']\\s*[-+.\\d][^\"'\\n]{215,}[\"']|<svg\\b(?=[^\\n]{180,})[^\\n]*<(?:path|g|rect|circle|ellipse|polygon|polyline|line|text|/svg)\\b)",
+      "budget": {}
     }
   ],
   "extraChecks": [
@@ -189,7 +224,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 17,
+  "engineGen": 18,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
@@ -205,13 +240,19 @@
     "ignore": [],
     "baseline": {}
   },
-  "thinShim": "warn",
+  "thinShim": {
+    "mode": "warn",
+    "baseline": {}
+  },
   "placeholder": {
     "enabled": true,
     "exclude": [],
     "baseline": {}
   },
-  "duplicateCode": "warn",
+  "duplicateCode": {
+    "mode": "warn",
+    "baseline": []
+  },
   "fragmentation": {
     "mode": "error",
     "maxParams": 7,

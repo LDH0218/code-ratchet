@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES, detectCommitModules } from './commit-plan.mjs';
 import { makeContractError } from './contracts.mjs';
+import { DEFAULT_MAX_AGENT_DOC_LINES } from './doc-sync.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './fragmentation.mjs';
 import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './hardcoding.mjs';
 import { hasRootTsCheckJs, JS_ESM_UNCHECKED_EXTS } from './no-undef.mjs';
@@ -13,6 +14,10 @@ import {
 export const LEGACY_RUST_SILENT_DISCARD_PATTERN = '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)';
 export const RUST_SILENT_DISCARD_PATTERN =
   '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)(?!.*\\.(?:send|try_send|send_replace)\\s*\\()';
+const SVG_INLINE_BLOAT_PATTERN =
+  '(?:\\bd\\s*=\\s*["\']\\s*[Mm]\\s*[-+.\\d][^"\'\\n]{215,}["\']|' +
+  '\\bpoints\\s*=\\s*["\']\\s*[-+.\\d][^"\'\\n]{215,}["\']|' +
+  '<svg\\b(?=[^\\n]{180,})[^\\n]*<(?:path|g|rect|circle|ellipse|polygon|polyline|line|text|/svg)\\b)';
 
 function hasAnyExt(files, exts) {
   const set = new Set(exts);
@@ -86,6 +91,20 @@ function buildWebAndRustPatterns(ctx) {
       extensions: [...JS_TS_EXTS],
       exclude: ['.test.', '.spec.', '__tests__/', 'tests/'],
       pattern: emptyCatchPattern,
+      budget: {},
+    });
+  }
+  if (hasJsOrTs || hasMarkup) {
+    patterns.push({
+      id: 'svg-inline-bloat',
+      description: 'Disallow hardcoded long SVG path/points strings or bulky inline <svg> blocks in source code',
+      message:
+        'Keep vector assets out of code: move static illustrations to standalone .svg in assets/ or data/, ' +
+        'load long paths from JSON/data, or refactor dynamic SVG into structured data + small primitives + .map()',
+      roots,
+      extensions: [...JS_TS_EXTS, '.vue', '.svelte'],
+      exclude: ['.test.', '.spec.', '__tests__/', 'tests/', '/test/', ...TS_DECL_EXCLUDES, '.gen.'],
+      pattern: SVG_INLINE_BLOAT_PATTERN,
       budget: {},
     });
   }
@@ -312,6 +331,15 @@ export function detectProjectProfileWithDeps(root, deps) {
         allowMixedPaths: ['.ratchet.json'],
         tooLargeExclude: [],
         modules: detectCommitModules(root),
+      },
+      docSync: {
+        mode: 'error',
+        maxAgentDocLines: DEFAULT_MAX_AGENT_DOC_LINES,
+        blockHandoff: true,
+        checkScripts: true,
+        checkPaths: true,
+        exclude: [],
+        baseline: { paths: {}, scripts: {}, handoff: {} },
       },
       nestedButton: hasMarkup,
       ...(hasTauri

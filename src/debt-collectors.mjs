@@ -1,3 +1,4 @@
+import { resolveDocSyncConfig } from './doc-sync.mjs';
 import { resolveFragmentationConfig } from './fragmentation.mjs';
 import { formatHardcodingSpreadGuidance, resolveHardcodingConfig } from './hardcoding.mjs';
 import { resolveNoUndefConfig } from './no-undef.mjs';
@@ -312,6 +313,51 @@ function collectP1NoUndef(config, m, items) {
   }
 }
 
+function collectP1DocSync(config, m, items) {
+  const docCfg = resolveDocSyncConfig(config.docSync);
+  if (docCfg.mode === 'off') return;
+  for (const [docRel, baseline] of Object.entries(docCfg.baseline.paths ?? {})) {
+    if (baseline <= 0) continue;
+    const hits = m.docPathDetails?.[docRel] ?? [];
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'doc-sync-path', ruleId: 'doc-sync:path',
+      file: docRel, line: hits[0]?.line ?? null, target: `doc-sync:path · ${docRel}`,
+      current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
+      examples: hits.slice(0, 3).map(h => `L${h.line} '${h.detail}'`),
+      action: hits.length > 0 ? 'update or remove missing repo path refs in doc' : 'already fixed (auto-tightenable)',
+    });
+  }
+  for (const [docRel, baseline] of Object.entries(docCfg.baseline.scripts ?? {})) {
+    if (baseline <= 0) continue;
+    const hits = m.docScriptDetails?.[docRel] ?? [];
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'doc-sync-script', ruleId: 'doc-sync:script',
+      file: docRel, line: hits[0]?.line ?? null, target: `doc-sync:script · ${docRel}`,
+      current: hits.length, baseline, cap: 0, reducible: hits.length, stale: hits.length === 0,
+      examples: hits.slice(0, 3).map(h => `L${h.line} '${h.detail}'`),
+      action: hits.length > 0 ? 'update or remove stale npm/pnpm/yarn script refs' : 'already fixed (auto-tightenable)',
+    });
+  }
+  for (const [docRel, baseline] of Object.entries(docCfg.baseline.handoff ?? {})) {
+    if (baseline <= 0) continue;
+    const live = m.currentDocHandoffs?.[docRel] ?? 0;
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'doc-sync-handoff', ruleId: 'doc-sync:handoff',
+      file: docRel, line: 1, target: `doc-sync:handoff · ${docRel}`,
+      current: live, baseline, cap: 0, reducible: live, stale: live === 0,
+      action: live > 0 ? `delete static ${docRel}` : 'already deleted (auto-tightenable)',
+    });
+  }
+  for (const item of m.docBloatFiles ?? []) {
+    items.push({
+      tier: 'P1', source: 'yellow-zone', kind: 'doc-bloat', ruleId: 'doc-bloat',
+      file: item.file, line: 1, target: `doc-bloat · ${item.file}`,
+      current: item.lines, baseline: null, cap: item.cap, reducible: item.lines - item.cap, stale: false,
+      action: `slim ${item.file} <= ${item.cap} lines and move procedures into skills/`,
+    });
+  }
+}
+
 function collectP1Items(config, m) {
   const byRuleId = new Map((m.patternResults ?? []).map(pr => [pr.rule.id, pr]));
   const items = [];
@@ -319,6 +365,7 @@ function collectP1Items(config, m) {
   collectP1Fragmentation(config, m, items);
   collectP1SyncIo(config, m, items);
   collectP1NoUndef(config, m, items);
+  collectP1DocSync(config, m, items);
   for (const rule of config.patterns ?? []) {
     const pr = byRuleId.get(rule.id);
     for (const [file, baseline] of Object.entries(rule.budget ?? {})) {

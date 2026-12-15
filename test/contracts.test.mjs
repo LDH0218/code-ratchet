@@ -36,7 +36,7 @@ import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/commit-guard.mjs';
 import { detectCommitModules } from '../src/commit-plan.mjs';
 import { analyzeDebt } from '../src/debt.mjs';
-import { installGitHook } from '../src/installer.mjs';
+import { buildCodexSkillMarkdown, buildSlashCommandMarkdown, installGitHook } from '../src/installer.mjs';
 import { formatDebtReport } from '../src/debt-format.mjs';
 import { collectFleetDiagnostics, formatFleetDiagnosticsReport } from '../src/fleet.mjs';
 import { buildFleetScorecard } from '../src/fleet-scorecard.mjs';
@@ -4735,5 +4735,311 @@ test('Contract 30: fleet scorecard aggregates boy-scout:hardcoding catches under
     assert.deepEqual(nextMods.lib?.paths, ['lib/**']);
     assert.deepEqual(nextMods.scripts?.paths, ['scripts/**']);
     assert.equal(nextMods.core, undefined, 'scripts/** must not be duplicated into core');
+  });
+});
+
+test('Contract 31: SVG inline bloat guardrails, patterns[].message rendering, contextual SVG hints, and Gen-18 auto-upgrade', () => {
+  // 1. Crash Early schema validation on patterns[].message
+  for (const badMsg of ['', '   ', 123, null]) {
+    assert.throws(
+      () => parseRatchetConfig({ patterns: [{ id: 'custom-rule', pattern: 'foo', message: badMsg }] }),
+      err => err?.code === 'VALIDATION_ERROR',
+      `expected VALIDATION_ERROR for message=${JSON.stringify(badMsg)}`
+    );
+  }
+  assert.doesNotThrow(() =>
+    parseRatchetConfig({ patterns: [{ id: 'custom-rule', pattern: 'foo', message: 'Use bar() instead.' }] })
+  );
+
+  // 2. Prompt templates stay synced with SVG discipline & svg-inline-bloat escape hatch
+  const slashMd = buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
+  const skillMd = buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
+  for (const [label, md] of [['commands/ratchet.md', slashMd], ['skills/ratchet/SKILL.md', skillMd]]) {
+    assert.ok(md.includes('svg-inline-bloat'), `${label} must reference svg-inline-bloat`);
+    assert.ok(md.includes('SvgFrame') && md.includes('.map()'), `${label} must include data-driven SVG guidance`);
+  }
+
+  const longPathD = `M10 20 ${Array.from({ length: 36 }, (_, i) => `L${i * 10} ${i * 5}`).join(' ')} Z`;
+  const longPoints = Array.from({ length: 42 }, (_, i) => `${i * 10},${i * 5}`).join(' ');
+  const packedSvg = `<svg viewBox="0 0 800 600">${Array.from({ length: 8 }, (_, i) => `<rect x="${i}" y="${i}" width="10" height="10" />`).join('')}</svg>`;
+  assert.ok(longPathD.length > 220 && longPoints.length > 220 && packedSvg.length > 180);
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    // Clean valid SVGs: 30 tiny icon components + data-driven .map() chart + multiline <svg> with long className + self-closing <svg/>
+    const cleanIcons = [
+      ...Array.from({ length: 30 }, (_, i) =>
+        `export function Icon${i}() {\n  return <svg viewBox="0 0 24 24"><path d="M5 12h14" /></svg>;\n}`
+      ),
+      'export function EmptyFrame() {',
+      '  return (',
+      '    <svg',
+      '      viewBox="0 0 24 24"',
+      '    />',
+      '  );',
+      '}',
+      'export function DataDrivenDiagram({ nodes }: { nodes: Array<{ id: string; x: number; y: number }> }) {',
+      `  const cls = "${'w-full '.repeat(35)}";`,
+      '  return (',
+      '    <svg viewBox="0 0 600 400" className="w-full h-auto text-slate-500 border border-slate-200 rounded-xl shadow-sm bg-white transition-colors duration-200 ease-in-out hover:border-slate-300 focus:outline-none">',
+      '      <g data-cls={cls}>',
+      '        {nodes.map(n => <circle key={n.id} cx={n.x} cy={n.y} r={4} />)}',
+      '      </g>',
+      '    </svg>',
+      '  );',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'Icons.tsx'), `${cleanIcons}\n`);
+
+    // Legacy Gen-17 repo with 1 pre-existing hardcoded SVG upgrades cleanly to Gen-18 and freezes baseline
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      `export const LEGACY_SVG = \`\n  <path d="${longPathD}" />\n\`;\n`
+    );
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        engineGen: 17,
+        roots: ['src'],
+        extensions: ['.ts', '.tsx'],
+        fileSize: { defaultMaxLines: 700, roots: ['src'], maxLines: {} },
+        patterns: [],
+      }, null, 2)
+    );
+
+    const up = evolveRepoConfig(repo);
+    assert.equal(up.engineGen, CURRENT_ENGINE_GEN);
+    const svgRule = up.patterns.find(p => p.id === 'svg-inline-bloat');
+    assert.ok(svgRule && svgRule.message, 'Gen-18 upgrade must install svg-inline-bloat with FIX message');
+    assert.equal(svgRule.budget['src/legacy.ts'], 1, 'legacy hardcoded SVG must be frozen on Gen-18 upgrade');
+    assert.equal(svgRule.budget['src/Icons.tsx'], undefined, 'clean icons + data-driven SVG must have 0 hits');
+
+    const postUpgradeCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(postUpgradeCheck.ok, true, `upgraded repo must stay green, got: ${postUpgradeCheck.errors.join('; ')}`);
+
+    const debt = analyzeDebt(repo);
+    assert.ok(debt.tiers.P1.items.some(i => i.ruleId === 'svg-inline-bloat' && i.file === 'src/legacy.ts'));
+
+    const runPreWrite = (relPath, content) => {
+      const payload = {
+        cwd: repo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, relPath), Content: content } },
+      };
+      return JSON.parse(evaluatePreEditResult(JSON.stringify(payload), { harness: 'antigravity' }).stdout);
+    };
+
+    // 3. PreToolUse + runCheck block long <path d>, long points, packed single-line <svg>, and >=25-primitive <svg> blocks
+    const badPathTsx = `export function BadCard() {\n  return <svg viewBox="0 0 100 100"><path d="${longPathD}" /></svg>;\n}\n`;
+    const prePathRes = runPreWrite('src/BadCard.tsx', badPathTsx);
+    assert.equal(prePathRes.decision, 'deny');
+    assert.match(prePathRes.reason, /\[pre-edit:svg-inline-bloat\]/);
+    assert.match(prePathRes.reason, /standalone \.svg in assets\/ or data\//);
+
+    const badBlockLines = [
+      'export function HardcodedIllustration() {',
+      '  return (',
+      '    <svg',
+      '      viewBox="0 0 800 600"',
+      '    >',
+      ...Array.from({ length: 26 }, (_, i) => `      <rect x="${i * 10}" y="0" width="8" height="8" />`),
+      '    </svg>',
+      '  );',
+      '}',
+    ].join('\n');
+    const preBlockRes = runPreWrite('src/BadBlock.tsx', `${badBlockLines}\n`);
+    assert.equal(preBlockRes.decision, 'deny');
+    assert.match(preBlockRes.reason, /\[pre-edit:svg-inline-bloat\].*26 hardcoded primitives/);
+
+    // Verify all 4 forms in runCheck (including points="..." and packed single-line <svg> in .ts template)
+    fs.writeFileSync(path.join(repo, 'src', 'bad-cases.ts'), [
+      `export const A = \`\n  <path d="${longPathD}" />\n\`;`,
+      `export const B = \`\n  <polygon points="${longPoints}" />\n\`;`,
+      `export const C = \`${packedSvg}\`;`,
+      'export function renderBulk() {',
+      '  return `<svg viewBox="0 0 400 400">',
+      ...Array.from({ length: 25 }, (_, i) => `    <circle cx="${i}" cy="${i}" r="2" />`),
+      '  </svg>`;',
+      '}',
+    ].join('\n'));
+    const badCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(badCheck.ok, false);
+    const svgErr = badCheck.errors.find(e => e.includes('[svg-inline-bloat] src/bad-cases.ts: 4 > baseline 0'));
+    assert.ok(svgErr, `expected 4 svg-inline-bloat hits, got: ${badCheck.errors.join('\n')}`);
+    assert.match(svgErr, /standalone \.svg in assets\/ or data\//);
+    const longLineSvgErr = badCheck.errors.find(e => e.includes('[long-line] src/bad-cases.ts'));
+    assert.ok(longLineSvgErr && longLineSvgErr.includes('external .svg / JSON'), `expected SVG hint on long-line, got: ${longLineSvgErr}`);
+
+    // Inline ignore suppresses block hit cleanly
+    fs.writeFileSync(path.join(repo, 'src', 'bad-cases.ts'), [
+      'export function allowedBulk() {',
+      '  return (',
+      '    // ratchet-ignore:svg-inline-bloat',
+      '    `<svg viewBox="0 0 400 400">',
+      ...Array.from({ length: 25 }, (_, i) => `      <circle cx="${i}" cy="${i}" r="2" />`),
+      '    </svg>`',
+      '  );',
+      '}',
+    ].join('\n'));
+    const ignoredCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.ok(!ignoredCheck.errors.some(e => e.includes('[svg-inline-bloat]')));
+    fs.rmSync(path.join(repo, 'src', 'bad-cases.ts'), { force: true });
+
+    // 4. Contextual svg hint on oversized function-size & file-size (both PreToolUse and runCheck)
+    const oversizedSvgFn = [
+      'export function HugeSvgCanvas() {',
+      '  const body = `<svg viewBox="0 0 800 600">',
+      ...Array.from({ length: 14 }, (_, i) => `    <g>\n      <path d="M0 ${i} L10 ${i}" />\n    </g>`),
+      ...Array.from({ length: 160 }, (_, i) => `    <!-- filler ${i} -->`),
+      '  </svg>`;',
+      '  return body;',
+      '}',
+    ].join('\n');
+    const preFnRes = runPreWrite('src/HugeSvgCanvas.ts', `${oversizedSvgFn}\n`);
+    assert.equal(preFnRes.decision, 'deny');
+    assert.match(preFnRes.reason, /\[pre-edit:function-size\][\s\S]*svg hint:.*SvgFrame\/Arrow\/Label/);
+
+    fs.writeFileSync(path.join(repo, 'src', 'HugeSvgCanvas.ts'), `${oversizedSvgFn}\n`);
+    const sizeCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(sizeCheck.ok, false);
+    assert.ok(
+      sizeCheck.errors.some(e => e.includes('[function-size] src/HugeSvgCanvas.ts::HugeSvgCanvas') && e.includes('svg hint:')),
+      `expected svg hint in function-size error, got: ${sizeCheck.errors.join('\n')}`
+    );
+  });
+});
+
+test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scripts, HANDOFF.md, doc-bloat, PreToolUse, Stop reminder)', () => {
+  for (const badDocCfg of [
+    { docSync: { mode: 'strict' } },
+    { docSync: { maxAgentDocLines: -1 } },
+    { docSync: { blockHandoff: 'yes' } },
+    { docSync: { baseline: { paths: { 'README.md': -1 } } } },
+  ]) {
+    assert.throws(() => parseRatchetConfig(badDocCfg), err => err?.code === 'VALIDATION_ERROR', JSON.stringify(badDocCfg));
+  }
+  assert.doesNotThrow(() =>
+    parseRatchetConfig({
+      docSync: {
+        mode: 'error',
+        maxAgentDocLines: 150,
+        blockHandoff: true,
+        checkScripts: true,
+        checkPaths: true,
+        exclude: ['docs/archive/**'],
+        baseline: { paths: { 'README.md': 1 }, scripts: {}, handoff: {} },
+      },
+    })
+  );
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
+      name: 'doc-sync-demo',
+      version: '1.0.0',
+      scripts: { build: 'echo build', test: 'echo test' },
+    }, null, 2));
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'unused-later.ts'), 'export const later = 1;\n');
+    fs.writeFileSync(path.join(repo, 'docs', 'guide.md'), [
+      '# Guide',
+      'See [real module](../src/real.ts) and `src/unused-later.ts`.',
+      'External https://example.com/missing.ts and `~/.claude/settings.json` and `path/to/example.ts` are ignored.',
+      '```ts',
+      "import { x } from './not-a-doc-link.ts';",
+      '```',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'README.md'), [
+      '# Demo',
+      'Read [Guide](./docs/guide.md) and legacy [Old](./src/legacy-missing.ts).',
+      '```bash',
+      'npm run build',
+      'npm run legacy-script',
+      '```',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 165 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
+    execSync('git init -q', { cwd: repo });
+    execSync('git add . && git -c user.name="t" -c user.email="t@t" commit -qm init', { cwd: repo });
+
+    // 1. initConfig freezes pre-existing broken path/script baselines without failing, while surfacing doc-bloat + P1 debt
+    const { config } = initConfig(repo);
+    assert.equal(config.docSync.baseline.paths['README.md'], 1);
+    assert.equal(config.docSync.baseline.scripts['README.md'], 1);
+    assert.equal(config.docSync.baseline.paths['docs/guide.md'], undefined);
+
+    const initialCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(initialCheck.ok, true, `frozen doc baseline must pass, got: ${initialCheck.errors.join('\n')}`);
+    assert.ok(initialCheck.warnings.some(w => w.includes('[doc-bloat]') && w.includes('AGENTS.md')));
+    const debt = analyzeDebt(repo);
+    assert.ok(debt.tiers.P1.items.some(i => i.ruleId === 'doc-sync:path' && i.file === 'README.md'));
+    assert.ok(debt.tiers.P1.items.some(i => i.ruleId === 'doc-sync:script' && i.file === 'README.md'));
+    assert.ok(debt.tiers.P1.items.some(i => i.ruleId === 'doc-bloat' && i.file === 'AGENTS.md'));
+
+    // 2. Deleting a code file referenced in docs/guide.md is caught even under changedOnly Stop check
+    fs.rmSync(path.join(repo, 'src', 'unused-later.ts'));
+    const changedOnlyCheck = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['src/unused-later.ts']),
+      skipExtraChecks: true,
+    });
+    assert.equal(changedOnlyCheck.ok, false);
+    assert.ok(changedOnlyCheck.errors.some(e => e.includes('[doc-sync:path] docs/guide.md') && e.includes('src/unused-later.ts')));
+    execSync('git checkout -- src/unused-later.ts', { cwd: repo, stdio: 'ignore' });
+
+    // 3. Removing a script referenced in README.md increases missing script count beyond baseline -> blocked
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
+      name: 'doc-sync-demo',
+      version: '1.0.0',
+      scripts: { test: 'echo test' },
+    }, null, 2));
+    const deadScriptCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(deadScriptCheck.ok, false);
+    assert.ok(deadScriptCheck.errors.some(e => e.includes('[doc-sync:script] README.md: 2 > baseline 1') || e.includes('[doc-sync:script] README.md: 2')));
+    execSync('git checkout -- package.json', { cwd: repo, stdio: 'ignore' });
+
+    // 4. PreToolUse blocks creating HANDOFF.md and blocks adding a broken link to README.md
+    const preHandoff = JSON.parse(evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'write_file', args: { Path: path.join(repo, 'HANDOFF.md'), Content: '# Handoff\n' } },
+    }), { harness: 'antigravity' }).stdout);
+    assert.equal(preHandoff.decision, 'deny');
+    assert.match(preHandoff.reason, /\[pre-edit:doc-sync\].*HANDOFF\.md/);
+
+    const badReadme = `${fs.readFileSync(path.join(repo, 'README.md'), 'utf8')}\nSee [broken](./src/never-existed.ts).\n`;
+    const preBadDoc = JSON.parse(evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'write_file', args: { Path: path.join(repo, 'README.md'), Content: badReadme } },
+    }), { harness: 'antigravity' }).stdout);
+    assert.equal(preBadDoc.decision, 'deny');
+    assert.match(preBadDoc.reason, /\[pre-edit:doc-sync\] README\.md/);
+
+    // 5. Fixing legacy dead refs auto-tightens docSync baseline to empty
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Demo\nRead [Guide](./docs/guide.md).\n```bash\nnpm run build\n```\n');
+    const fixedCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(fixedCheck.ok, true);
+    assert.ok(fixedCheck.tightenHints.some(h => h.includes('doc-sync:path README.md')));
+    assert.ok(fixedCheck.tightenHints.some(h => h.includes('doc-sync:script README.md')));
+    const tightened = tightenConfig(repo);
+    assert.deepEqual(tightened.config.docSync.baseline.paths, {});
+    assert.deepEqual(tightened.config.docSync.baseline.scripts, {});
+
+    // 6. Stop hook emits non-blocking [doc-sync] reminder when package.json changes without doc updates
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Short\n- Keep it slim.\n');
+    execSync('git add . && git -c user.name="t" -c user.email="t@t" commit -qm clean', { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
+      name: 'doc-sync-demo',
+      version: '1.0.1',
+      scripts: { build: 'echo build', test: 'echo test' },
+    }, null, 2));
+    const stopRes = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
+    assert.equal(stopRes.exitCode, 0);
+    assert.equal(stopRes.stdout, '');
+    assert.match(stopRes.stderr ?? '', /\[doc-sync\] Entry\/manifest files changed without doc updates/);
   });
 });
