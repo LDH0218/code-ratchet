@@ -5,11 +5,11 @@ description: Protocol matrix and release checklist for adding or modifying AI co
 
 # Harness Protocol & Release Sync Reference
 
-Load this skill when modifying hook adapters (`src/hook.mjs`, `src/pre-edit.mjs`), installer targets (`src/installer.mjs`), plugin manifests, or cutting a release.
+Load this skill when modifying hook adapters (`src/hooks/hook.mjs`, `src/hooks/pre-edit.mjs`), installer targets (`src/hooks/installer.mjs`), plugin manifests, or cutting a release.
 
 ## 1. Enforcement Protocol Matrix
 
-### Stop / Idle Hooks (`src/hook.mjs`, `src/hook-proto.mjs`)
+### Stop / Idle Hooks (`src/hooks/hook.mjs`, `src/hooks/hook-proto.mjs`)
 
 | Target | Trigger Event | Allow Output | Block Output | Loop Guard |
 | :--- | :--- | :--- | :--- | :--- |
@@ -24,7 +24,7 @@ Load this skill when modifying hook adapters (`src/hook.mjs`, `src/pre-edit.mjs`
 | `windsurf` | `pre_run_command` (`~/.codeium/windsurf/hooks.json`) | empty (`exit 0`) | `stderr` + `exit 2` | Only gates commands matching `\bgit\s+commit\b` |
 | `kiro` | `Stop` (`~/.kiro/hooks/code-ratchet.json`) | empty (`exit 0`) | `stderr` + `exit 2` | `stop_hook_active === true` |
 
-### PreToolUse Write-Gate (`scripts/pre-edit-hook.mjs`, `src/pre-edit.mjs`)
+### PreToolUse Write-Gate (`scripts/pre-edit-hook.mjs`, `src/hooks/pre-edit.mjs`)
 
 | Target | Matched Tools | Allow Output | Deny / Ask Output |
 | :--- | :--- | :--- | :--- |
@@ -39,8 +39,8 @@ Load this skill when modifying hook adapters (`src/hook.mjs`, `src/pre-edit.mjs`
 
 ## 3. Checklist for Adding / Updating a Harness
 
-1. `src/hook-proto.mjs`, `src/hook.mjs` & `src/pre-edit.mjs`: Update `HARNESS_PROTOCOLS` / `DETECT_ORDER` and pre-edit formatters; never add standalone `gemini` CLI.
-2. `src/installer.mjs`: Update `GLOBAL_HARNESSES`, `installHarness()`, `uninstallHarness()`, and `detectInstalledHarnesses()`. Reuse `buildSlashCommandMarkdown()` / `buildCodexSkillMarkdown()`.
+1. `src/hooks/hook-proto.mjs`, `src/hooks/hook.mjs` & `src/hooks/pre-edit.mjs`: Update `HARNESS_PROTOCOLS` / `DETECT_ORDER` and pre-edit formatters; never add standalone `gemini` CLI.
+2. `src/hooks/installer.mjs`: Update `GLOBAL_HARNESSES`, `installHarness()`, `uninstallHarness()`, and `detectInstalledHarnesses()`. Reuse `buildSlashCommandMarkdown()` / `buildCodexSkillMarkdown()`.
 3. `bin/code-ratchet.mjs`: Update `GLOBAL_HARNESS_FLAGS`, `COMMAND_FLAGS`, and `printHelp()`.
 4. `test/contracts.test.mjs` & `test/ratchet.test.mjs`: Add protocol assertions and isolated `homeDir` install/uninstall tests.
 
