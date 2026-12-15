@@ -12,6 +12,7 @@ const DEFAULT_DUP_MIN_BODY_LINES = 8;
 const DEFAULT_DUP_MIN_TOKENS = 40;
 const CACHE_VERSION = 1;
 const CACHE_FILENAME = 'code-ratchet.cache.json';
+const MAX_CACHE_ENTRIES = 10000;
 
 const RUST_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
 const PLACEHOLDER_THROW_RE =
@@ -56,24 +57,79 @@ function findMatchingDelim(str, openIdx, openCh, closeCh) {
   return -1;
 }
 
+function findBraceSigStart(joined) {
+  if (!/^(?:export\s+)?const\s+/.test(joined.trimStart())) return 0;
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = 0; i < joined.length; i++) {
+    const ch = joined[i];
+    if (ch === '<') angle++;
+    else if (ch === '>' && angle > 0) angle--;
+    else if (ch === '(') paren++;
+    else if (ch === ')' && paren > 0) paren--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']' && bracket > 0) bracket--;
+    else if (ch === '{') brace++;
+    else if (ch === '}' && brace > 0) brace--;
+    else if (ch === '=' && joined[i + 1] !== '>' && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      return i + 1;
+    }
+  }
+  return 0;
+}
+
+function findBodyOpenBraceAfterSig(joined, startPos, isArrowFn) {
+  let prevNonWs = '';
+  let sawArrow = false;
+  let paren = 0;
+  let angle = 0;
+  for (let i = startPos; i < joined.length; i++) {
+    const ch = joined[i];
+    if (/\s/.test(ch)) continue;
+    if (paren > 0) {
+      if (ch === '(') paren++;
+      else if (ch === ')') paren--;
+      prevNonWs = ch;
+      continue;
+    }
+    if (ch === '<') { angle++; prevNonWs = ch; continue; }
+    if (ch === '>' && angle > 0) { angle--; prevNonWs = ch; continue; }
+    if (ch === '(') { paren = 1; prevNonWs = ch; continue; }
+    if (ch === '=' && joined[i + 1] === '>') { sawArrow = true; i++; prevNonWs = '>'; continue; }
+    if (ch === ';') return -1;
+    if (ch === '{' && angle === 0) {
+      if (prevNonWs === ':' || prevNonWs === '|' || prevNonWs === '&' || (isArrowFn && !sawArrow)) {
+        const end = findMatchingDelim(joined, i, '{', '}');
+        if (end === -1) return -1;
+        i = end;
+        prevNonWs = '}';
+        continue;
+      }
+      return i;
+    }
+    if (sawArrow) return -1;
+    prevNonWs = ch;
+  }
+  return -1;
+}
+
 function extractBraceFunctionBody(bodyLines, ext) {
   if (ext === '.py') return bodyLines.slice(1).join('\n');
   const joined = bodyLines.join('\n');
-  const openParen = joined.indexOf('(');
-  if (openParen !== -1) {
+  const isConstArrow = /^(?:export\s+)?const\s+/.test(joined.trimStart());
+  const sigStart = findBraceSigStart(joined);
+  let scanPos = sigStart;
+  const openParen = joined.indexOf('(', sigStart);
+  const arrowFirst = joined.indexOf('=>', sigStart);
+  const braceFirst = joined.indexOf('{', sigStart);
+  if (openParen !== -1 && (arrowFirst === -1 || openParen < arrowFirst) && (braceFirst === -1 || openParen < braceFirst)) {
     const closeParen = findMatchingDelim(joined, openParen, '(', ')');
     if (closeParen === -1) return null;
-    const firstBrace = joined.indexOf('{', closeParen + 1);
-    const arrowIdx = joined.indexOf('=>', closeParen + 1);
-    const openBrace =
-      arrowIdx !== -1 && (firstBrace === -1 || arrowIdx < firstBrace)
-        ? joined.indexOf('{', arrowIdx + 2)
-        : firstBrace;
-    if (openBrace === -1) return null;
-    const closeBrace = findMatchingDelim(joined, openBrace, '{', '}');
-    return closeBrace === -1 ? null : joined.slice(openBrace + 1, closeBrace);
+    scanPos = closeParen + 1;
   }
-  const openBrace = joined.indexOf('{');
+  const openBrace = findBodyOpenBraceAfterSig(joined, scanPos, isConstArrow);
   if (openBrace === -1) return null;
   const closeBrace = findMatchingDelim(joined, openBrace, '{', '}');
   return closeBrace === -1 ? null : joined.slice(openBrace + 1, closeBrace);
@@ -101,7 +157,7 @@ function isEmptyExportedStub(codeLines, fn, ext, directives) {
 }
 
 export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives, precomputedLex) {
-  const directives = precomputedDirectives ?? parseFileDirectives(content);
+  const directives = precomputedDirectives ?? parseFileDirectives(content, ext);
   if (directives.ignoreFile) return [];
   const rawLines = content.split('\n');
   const lex = precomputedLex ?? scanLinesLex(rawLines, { includeHtml: true, ext });
@@ -191,7 +247,7 @@ function resolveDuplicateCodeConfig(raw) {
   };
 }
 
-export function formatDuplicatePairKey(a, b) {
+function formatDuplicatePairKey(a, b) {
   const left = `${a.file}::${a.name}`;
   const right = `${b.file}::${b.name}`;
   return left <= right ? `${left}<==>${right}` : `${right}<==>${left}`;
@@ -221,11 +277,23 @@ function readDiskDupCache(cachePath, dupCfg) {
   return null;
 }
 
+function readFileOrNull(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 function writeDiskDupCache(cachePath, dupCfg, filesMap) {
   if (!cachePath) return;
   try {
+    const entries = Object.entries(filesMap);
+    const capped = entries.length > MAX_CACHE_ENTRIES
+      ? Object.fromEntries(entries.slice(0, MAX_CACHE_ENTRIES))
+      : filesMap;
     const payload = JSON.stringify({
-      v: CACHE_VERSION, minLines: dupCfg.minLines, minTokens: dupCfg.minTokens, files: filesMap,
+      v: CACHE_VERSION, minLines: dupCfg.minLines, minTokens: dupCfg.minTokens, files: capped,
     });
     const tmp = `${cachePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, payload, 'utf8');
@@ -238,8 +306,9 @@ function writeDiskDupCache(cachePath, dupCfg, filesMap) {
 function getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn) {
   let entry = cache.get(rel);
   if (!entry) {
-    const content = fs.readFileSync(file, 'utf8');
-    const directives = parseFileDirectives(content);
+    const content = readFileOrNull(file);
+    if (content === null) return null;
+    const directives = parseFileDirectives(content, ext);
     const lex = scanFileLex(content, ext);
     entry = {
       content,
@@ -252,7 +321,7 @@ function getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn) {
     };
     cache.set(rel, entry);
   }
-  if (!entry.directives) entry.directives = parseFileDirectives(entry.content);
+  if (!entry.directives) entry.directives = parseFileDirectives(entry.content, ext);
   if (!entry.lex) {
     const lex = scanFileLex(entry.content, ext);
     entry.lex = lex;
@@ -271,7 +340,7 @@ function getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn) {
 
 function fingerprintFileFunctions(file, rel, ext, dupCfg, cache, scanFunctionsFn) {
   const entry = getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn);
-  if (entry.directives.ignoreFile) return [];
+  if (!entry || entry.directives.ignoreFile) return [];
   const minBodyLines = Math.min(DEFAULT_DUP_MIN_BODY_LINES, Math.max(4, dupCfg.minLines - 2));
   const out = [];
   for (const fn of entry.fns) {
@@ -293,16 +362,21 @@ function statSafe(file) {
   }
 }
 
+function isValidCachedFileEntry(cached, st) {
+  if (!cached || cached.m !== st.mtimeMs || cached.s !== st.size || !Array.isArray(cached.fns)) return false;
+  return cached.fns.every(f => f && typeof f === 'object' && typeof f.hash === 'string' && typeof f.line === 'number');
+}
+
 function loadOrComputeFileFns(file, rel, dupCfg, state) {
   const st = statSafe(file);
   const cached = st && state.diskFiles?.[rel];
-  if (cached && cached.m === st.mtimeMs && cached.s === st.size) {
+  if (isValidCachedFileEntry(cached, st)) {
     state.nextDiskFiles[rel] = cached;
     return cached.fns.map(f => ({ file: rel, ...f }));
   }
   if (state.anchorRe && !state.forceCacheBuild) {
-    const raw = state.lexCache.get(rel)?.content ?? fs.readFileSync(file, 'utf8');
-    if (!state.anchorRe.test(raw)) return [];
+    const raw = state.lexCache.get(rel)?.content ?? readFileOrNull(file);
+    if (raw === null || !state.anchorRe.test(raw)) return [];
   }
   const recs = fingerprintFileFunctions(file, rel, path.extname(rel), dupCfg, state.lexCache, state.scanFunctions);
   if (st) {
@@ -345,13 +419,11 @@ function buildPairsFromGroups(groups) {
 function collectDuplicatePairs(root, config, dupCfg, options, lexCache) {
   const { walkSourceFiles, relPath, isSizeExemptPath, scanFunctions, filterRelSet, changedFilterSet } = options;
   const sizeExclude = config.fileSize?.exclude ?? [];
-  const allEligible = walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? []).filter(
-    file => {
-      const rel = relPath(root, file);
-      if (isSizeExemptPath(rel, sizeExclude)) return false;
-      return !dupCfg.exclude.some(ex => matchesPathPattern(rel, ex));
-    }
-  );
+  const filterEligible = files => files.filter(file => {
+    const rel = relPath(root, file);
+    if (isSizeExemptPath(rel, sizeExclude)) return false;
+    return !dupCfg.exclude.some(ex => matchesPathPattern(rel, ex));
+  });
 
   const cachePath = resolveGitCachePath(root);
   const diskFiles = readDiskDupCache(cachePath, dupCfg);
@@ -380,9 +452,11 @@ function collectDuplicatePairs(root, config, dupCfg, options, lexCache) {
   if (scopeSet) {
     targetHashes = new Set();
     const targetRecs = [];
-    for (const file of allEligible) {
+    const targetFiles = filterEligible(
+      walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? [], scopeSet)
+    );
+    for (const file of targetFiles) {
       const rel = relPath(root, file);
-      if (!scopeSet.has(rel)) continue;
       for (const rec of loadOrComputeFileFns(file, rel, dupCfg, state)) {
         targetHashes.add(rec.hash);
         targetRecs.push(rec);
@@ -393,12 +467,23 @@ function collectDuplicatePairs(root, config, dupCfg, options, lexCache) {
     if (!diskFiles) state.anchorRe = buildAnchorRegex(targetRecs);
   }
 
+  const allEligible = filterEligible(
+    walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? [])
+  );
+  const eligibleRelSet = new Set();
   for (const file of allEligible) {
     const rel = relPath(root, file);
+    eligibleRelSet.add(rel);
     if (scopeSet && scopeSet.has(rel)) continue;
     for (const rec of loadOrComputeFileFns(file, rel, dupCfg, state)) {
       if (targetHashes && !targetHashes.has(rec.hash)) continue;
       addRec(rec);
+    }
+  }
+  for (const cachedRel of Object.keys(state.nextDiskFiles)) {
+    if (!eligibleRelSet.has(cachedRel)) {
+      delete state.nextDiskFiles[cachedRel];
+      state.cacheDirty = true;
     }
   }
 
@@ -431,6 +516,7 @@ export function measureSlopAndDuplicates(root, config, options) {
       const rel = relPath(root, file);
       const ext = path.extname(rel);
       const entry = getOrBuildFullEntry(file, rel, ext, cache, scanFunctions);
+      if (!entry) continue;
       const hits = scanPlaceholdersInFile(entry.content, ext, entry.fns, entry.directives, entry.lex);
       if (hits.length > 0) {
         currentPlaceholders[rel] = hits.length;

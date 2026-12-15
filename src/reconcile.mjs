@@ -4,6 +4,8 @@ import { DEFAULT_MAX_FN_LINES } from './rules.mjs';
 
 const isMtsCtsPath = p => typeof p === 'string' && (p.endsWith('.mts') || p.endsWith('.cts'));
 const isMtsCtsKey = key => isMtsCtsPath(String(key).split('::')[0]);
+const isCleanGen17Key = (key, policy) =>
+  Boolean(policy.freezeGen17Unmasked && !(policy.gen17DirtyFiles?.has(String(key).split('::')[0])));
 
 function reconcileKeyedWatermarks(prevMap, curMap, kind, opts, changes) {
   const nextMap = {};
@@ -95,18 +97,22 @@ function reconcileDeadExportsBaseline(next, measurement, policy, changes) {
 }
 
 function reconcileThinShimBaseline(next, measurement, policy, changes) {
-  if (!next.thinShim || typeof next.thinShim !== 'object' || next.thinShim.mode === 'off') return;
+  if (!next.thinShim || next.thinShim === 'off') return;
+  const curCfg = typeof next.thinShim === 'string' ? { mode: next.thinShim, baseline: {} } : next.thinShim;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedThinShim));
   const freezeNewFile = policy.mode === 'upgrade' && policy.freezeNewMtsCts ? isMtsCtsPath : null;
   const nextBase = reconcileSymbolBaselineMap(
-    next.thinShim.baseline ?? {}, measurement.currentThinShims ?? {}, 'thinShim', acceptAll, changes, freezeNewFile
+    curCfg.baseline ?? {}, measurement.currentThinShims ?? {}, 'thinShim', acceptAll, changes, freezeNewFile
   );
-  next.thinShim = { ...next.thinShim, baseline: nextBase };
+  next.thinShim = { ...curCfg, baseline: nextBase };
 }
 
 function reconcileDuplicateBaseline(next, measurement, policy, changes) {
-  if (!next.duplicateCode || typeof next.duplicateCode !== 'object' || next.duplicateCode.mode === 'off') return;
-  const prevList = next.duplicateCode.baseline ?? [];
+  if (!next.duplicateCode || next.duplicateCode === 'off') return;
+  const curCfg = typeof next.duplicateCode === 'string' ? { mode: next.duplicateCode, baseline: [] } : next.duplicateCode;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
+  const prevList = curCfg.baseline ?? [];
   const curList = measurement.currentDuplicatePairs ?? [];
   const curSet = new Set(curList);
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDuplicateCode));
@@ -126,7 +132,7 @@ function reconcileDuplicateBaseline(next, measurement, policy, changes) {
   for (const k of prevList) {
     if (!nextSet.has(k)) changes.push({ kind: 'duplicateCode', key: k, from: 'baseline', to: null });
   }
-  next.duplicateCode = { ...next.duplicateCode, baseline: deduped };
+  next.duplicateCode = { ...curCfg, baseline: deduped };
 }
 
 function reconcilePlaceholderBaseline(next, measurement, policy, changes) {
@@ -140,63 +146,84 @@ function reconcilePlaceholderBaseline(next, measurement, policy, changes) {
 }
 
 function reconcileTestIntegrityBaseline(next, measurement, policy, changes) {
-  if (!next.testIntegrity || typeof next.testIntegrity !== 'object' || next.testIntegrity.enabled === false) return;
-  const prevBase = next.testIntegrity.baseline ?? {};
+  if (!next.testIntegrity || next.testIntegrity === false) return;
+  const curCfg = next.testIntegrity === true ? { enabled: true, baseline: {} } : next.testIntegrity;
+  if (typeof curCfg !== 'object' || curCfg.enabled === false) return;
+  const prevBase = curCfg.baseline ?? {};
   const curMap = measurement.currentTestSkips ?? {};
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedTestIntegrity));
   const nextBase = reconcileKeyedWatermarks(prevBase, curMap, 'testIntegrity', { acceptAll }, changes);
-  next.testIntegrity = { ...next.testIntegrity, baseline: nextBase };
+  next.testIntegrity = { ...curCfg, baseline: nextBase };
 }
 
 function reconcileFragmentationBaseline(next, measurement, policy, changes) {
-  if (!next.fragmentation || typeof next.fragmentation !== 'object' || next.fragmentation.mode === 'off') return;
-  const prevBase = next.fragmentation.baseline ?? {};
+  if (!next.fragmentation || next.fragmentation === 'off') return;
+  const curCfg = typeof next.fragmentation === 'string' ? { mode: next.fragmentation, baseline: {} } : next.fragmentation;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
+  const prevBase = curCfg.baseline ?? {};
   const curMap = measurement.currentSignatureBloat ?? {};
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedFragmentation));
-  const freezeNewIf = policy.mode === 'upgrade' && policy.freezeNewMtsCts ? (_, key) => isMtsCtsKey(key) : null;
+  const freezeMts = policy.mode === 'upgrade' && Boolean(policy.freezeNewMtsCts);
+  const freezeGen17 = policy.mode === 'upgrade' && Boolean(policy.freezeGen17Unmasked);
+  const freezeNewIf = (freezeMts || freezeGen17)
+    ? (_, key) => (freezeMts && isMtsCtsKey(key)) || (freezeGen17 && isCleanGen17Key(key, policy))
+    : null;
   const nextBase = reconcileKeyedWatermarks(prevBase, curMap, 'fragmentation', { acceptAll, freezeNewIf }, changes);
-  next.fragmentation = { ...next.fragmentation, baseline: nextBase };
+  next.fragmentation = { ...curCfg, baseline: nextBase };
 }
 
 function reconcileHardcodingBaseline(next, measurement, policy, changes) {
-  if (!next.hardcoding || typeof next.hardcoding !== 'object' || next.hardcoding.mode === 'off') return;
+  if (!next.hardcoding || next.hardcoding === 'off') return;
+  const curCfg = typeof next.hardcoding === 'string'
+    ? { mode: next.hardcoding, baseline: { files: {}, spread: {} } }
+    : next.hardcoding;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedHardcoding));
   const freezeNewIf = policy.mode === 'upgrade' && policy.freezeNewMtsCts ? (_, key) => isMtsCtsPath(key) : null;
   const nextFiles = reconcileKeyedWatermarks(
-    next.hardcoding.baseline?.files ?? {}, measurement.currentHardcodingFiles ?? {}, 'hardcoding', { acceptAll, freezeNewIf }, changes
+    curCfg.baseline?.files ?? {}, measurement.currentHardcodingFiles ?? {}, 'hardcoding', { acceptAll, freezeNewIf }, changes
   );
   const nextSpread = reconcileKeyedWatermarks(
-    next.hardcoding.baseline?.spread ?? {}, measurement.currentHardcodingSpread ?? {}, 'hardcodingSpread', { acceptAll }, changes
+    curCfg.baseline?.spread ?? {}, measurement.currentHardcodingSpread ?? {}, 'hardcodingSpread', { acceptAll }, changes
   );
-  next.hardcoding = { ...next.hardcoding, baseline: { files: nextFiles, spread: nextSpread } };
+  next.hardcoding = { ...curCfg, baseline: { files: nextFiles, spread: nextSpread } };
 }
 
 function reconcileSyncIoBaseline(next, measurement, policy, changes) {
-  if (!next.syncIo || typeof next.syncIo !== 'object' || next.syncIo.mode === 'off') return;
+  if (!next.syncIo || next.syncIo === 'off') return;
+  const curCfg = next.syncIo === true
+    ? { mode: 'error', baseline: {} }
+    : typeof next.syncIo === 'string' ? { mode: next.syncIo, baseline: {} } : next.syncIo;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedSyncIo));
   const freezeNewIf = policy.mode === 'upgrade' && policy.freezeNewMtsCts ? (_, key) => isMtsCtsPath(key) : null;
   const nextBase = reconcileKeyedWatermarks(
-    next.syncIo.baseline ?? {}, measurement.currentSyncIo ?? {}, 'syncIo', { acceptAll, freezeNewIf }, changes
+    curCfg.baseline ?? {}, measurement.currentSyncIo ?? {}, 'syncIo', { acceptAll, freezeNewIf }, changes
   );
-  next.syncIo = { ...next.syncIo, baseline: nextBase };
+  next.syncIo = { ...curCfg, baseline: nextBase };
 }
 
 function reconcileNoUndefBaseline(next, measurement, policy, changes) {
-  if (!next.noUndef || typeof next.noUndef !== 'object' || next.noUndef.mode === 'off') return;
+  if (!next.noUndef || next.noUndef === 'off') return;
+  const curCfg = next.noUndef === true
+    ? { mode: 'auto', baseline: {} }
+    : typeof next.noUndef === 'string' ? { mode: next.noUndef, baseline: {} } : next.noUndef;
+  if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
   const skipped = Boolean(measurement.noUndefSkippedReason);
-  const wasPending = Boolean(next.noUndef.baselinePending);
-  if (skipped) {
-    if (policy.mode === 'upgrade' && Boolean(policy.addedNoUndef) && !wasPending) {
-      next.noUndef = { ...next.noUndef, baselinePending: true };
+  const isPartial = Boolean(measurement.noUndefPartial || measurement.isPartial || measurement.filterRelSet || policy.isPartial);
+  const wasPending = Boolean(curCfg.baselinePending);
+  if (skipped || (wasPending && isPartial)) {
+    if (skipped && policy.mode === 'upgrade' && Boolean(policy.addedNoUndef) && !wasPending) {
+      next.noUndef = { ...curCfg, baselinePending: true };
       changes.push({ kind: 'noUndef', key: '<pending>', from: null, to: 'pending' });
     }
     return;
   }
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedNoUndef)) || wasPending;
   const nextBase = reconcileKeyedWatermarks(
-    next.noUndef.baseline ?? {}, measurement.currentNoUndef ?? {}, 'noUndef', { acceptAll }, changes
+    curCfg.baseline ?? {}, measurement.currentNoUndef ?? {}, 'noUndef', { acceptAll }, changes
   );
-  const nextSection = { ...next.noUndef, baseline: nextBase };
+  const nextSection = { ...curCfg, baseline: nextBase };
   if (wasPending) {
     delete nextSection.baselinePending;
     changes.push({ kind: 'noUndef', key: '<pending>', from: 'pending', to: 'frozen' });
@@ -207,10 +234,14 @@ function reconcileNoUndefBaseline(next, measurement, policy, changes) {
 function buildFnSizeReconcileOpts(isUpdate, isUpgrade, policy) {
   const freezeMts = isUpgrade && Boolean(policy.freezeNewMtsCts);
   const lowered = isUpgrade && Boolean(policy.loweredFnDefaultCap);
+  const freezeGen17 = isUpgrade && Boolean(policy.freezeGen17Unmasked);
   return {
     acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedFnSize) || Boolean(policy.allowSizeRaise))),
-    freezeNewIf: (lowered || freezeMts)
-      ? (lines, key) => (lowered && lines <= policy.oldFnDefaultCap) || (freezeMts && isMtsCtsKey(key))
+    freezeNewIf: (lowered || freezeMts || freezeGen17)
+      ? (lines, key) =>
+          (lowered && lines <= policy.oldFnDefaultCap) ||
+          (freezeMts && isMtsCtsKey(key)) ||
+          (freezeGen17 && isCleanGen17Key(key, policy))
       : null,
   };
 }
@@ -286,9 +317,12 @@ export function reconcileBudgets(config, measurement, policy, directiveBudget) {
   }
 
   if (next.complexity && next.complexity.enabled !== false) {
+    const freezeGen17 = isUpgrade && Boolean(policy.freezeGen17Unmasked);
     const nextComp = reconcileKeyedWatermarks(next.complexity.maxScores ?? {}, measurement.currentMaxComplexity ?? {}, 'complexity', {
       acceptAll: isUpdate || (isUpgrade && (Boolean(policy.addedComplexity) || Boolean(policy.allowSizeRaise))),
-      freezeNewIf: freezeMts ? (_, key) => isMtsCtsKey(key) : null,
+      freezeNewIf: (freezeMts || freezeGen17)
+        ? (_, key) => (freezeMts && isMtsCtsKey(key)) || (freezeGen17 && isCleanGen17Key(key, policy))
+        : null,
     }, changes);
     next.complexity = {
       enabled: true, defaultMaxScore: next.complexity.defaultMaxScore ?? DEFAULT_MAX_COMPLEXITY,

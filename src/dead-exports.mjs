@@ -30,11 +30,13 @@ const CORPUS_IGNORED_DIRS = new Set([
 ]);
 
 const DIRECT_EXPORT_RE =
-  /^export\s+(?:declare\s+)?(?:(?:async|abstract|const)\s+)*(?:function\s*\*?|const|let|var|class|type|interface|enum|namespace)\s+([A-Za-z_$][\w$]*)\b/;
+  /^export\s+(?:declare\s+)?(?:(?:async|abstract|const)\s+)*(?:function\s*\*?|const|let|var|class|type|interface|enum|namespace)\s+([A-Za-z_$][\w$]*)(?![A-Za-z0-9_$])/;
 const DESTRUCTURED_EXPORT_RE = /^export\s+(?:declare\s+)?(?:const|let|var)\s*(\{[^}]*\}|\[[^\]]*\])\s*=/;
 const NAMESPACE_REEXPORT_RE = /^export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\b/;
 const EXPORT_LIST_START_RE = /^export\s+(?:type\s+)?\{/;
 const IDENT_RE = /^[A-Za-z_$][\w$]*$/;
+const SYM_BOUNDARY_PRE = '(?<![A-Za-z0-9_$])';
+const SYM_BOUNDARY_POST = '(?![A-Za-z0-9_$])';
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -219,7 +221,7 @@ export function extractNamedExports(content, precomputedDirectives, precomputedS
 
 function isUsedLocallyInFile(exp, strippedText) {
   const target = exp.fromList && !exp.isReexport ? exp.localName : exp.name;
-  const matches = strippedText.match(new RegExp(`\\b${escapeRegExp(target)}\\b`, 'g'));
+  const matches = strippedText.match(new RegExp(`${SYM_BOUNDARY_PRE}${escapeRegExp(target)}${SYM_BOUNDARY_POST}`, 'g'));
   const count = matches ? matches.length : 0;
   const baselineHits = exp.fromList && !exp.isReexport ? exp.declCount + 1 : exp.declCount;
   return count > baselineHits;
@@ -245,7 +247,8 @@ function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn) {
   const corpusIgnore = (ignorePaths ?? []).filter(p => !/^(?:scripts|tests?|__tests__|e2e)\/?$/.test(p));
   const isIgnored = rel =>
     corpusIgnore.some(prefix => {
-      const clean = prefix.replace(/\/$/, '');
+      if (prefix.includes('*')) return matchesPathPattern(rel, prefix);
+      const clean = prefix.replace(/^(?:\.\/)+/, '').replace(/\/$/, '');
       return rel === clean || rel.startsWith(`${clean}/`);
     });
 
@@ -271,6 +274,7 @@ function walkReferenceCorpus(root, extraRoots, ignorePaths, relPathFn) {
   for (const r of extraRoots ?? []) {
     const abs = path.resolve(root, r);
     if (!fs.existsSync(abs)) continue;
+    if (isIgnored(relPathFn(root, abs))) continue;
     if (fs.statSync(abs).isFile() && REF_CORPUS_EXTS.has(path.extname(abs))) out.push(abs);
   }
   return [...new Set(out)].sort();
@@ -296,16 +300,29 @@ function markExternalHit(sym, rel, candidateByName, unresolved, testRefByKey = n
   return true;
 }
 
+function readFileOrNull(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function buildCandidateSymbolRegex(names) {
+  return new RegExp(`${SYM_BOUNDARY_PRE}(?:${[...names].map(escapeRegExp).join('|')})${SYM_BOUNDARY_POST}`, 'g');
+}
+
 function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn, lexCache, testRefByKey = null) {
   const unresolved = new Set(candidateByName.keys());
   if (unresolved.size === 0) return;
-  let combinedRe = new RegExp(`\\b(?:${[...unresolved].map(escapeRegExp).join('|')})\\b`, 'g');
+  let combinedRe = buildCandidateSymbolRegex(unresolved);
 
   for (const file of corpusFiles) {
     if (unresolved.size === 0) break;
     const rel = relPathFn(root, file);
     const cached = lexCache.get(rel);
-    const raw = cached?.content ?? fs.readFileSync(file, 'utf8');
+    const raw = cached?.content ?? readFileOrNull(file);
+    if (raw === null) continue;
     combinedRe.lastIndex = 0;
     if (!combinedRe.test(raw)) continue;
 
@@ -316,7 +333,7 @@ function resolveCandidateRefsFast(candidateByName, corpusFiles, root, relPathFn,
       if (markExternalHit(m[0], rel, candidateByName, unresolved, testRefByKey)) removedAny = true;
     }
     if (removedAny && unresolved.size > 0) {
-      combinedRe = new RegExp(`\\b(?:${[...unresolved].map(escapeRegExp).join('|')})\\b`, 'g');
+      combinedRe = buildCandidateSymbolRegex(unresolved);
     }
   }
 }
@@ -342,7 +359,7 @@ function resolveCandidateRefsFull(candidateByName, corpusFiles, root, relPathFn,
 
 function getRefStrippedText(file, rel, cached, rawContent = null) {
   if (cached?.refText !== undefined) return cached.refText;
-  const content = rawContent ?? cached?.content ?? fs.readFileSync(file, 'utf8');
+  const content = rawContent ?? cached?.content ?? readFileOrNull(file) ?? '';
   let refText;
   if (!content.includes('${') && cached?.strippedText !== undefined) {
     refText = cached.strippedText;
@@ -361,11 +378,12 @@ function getRefStrippedText(file, rel, cached, rawContent = null) {
 }
 
 function getFileLexEntry(file, rel, lexCache) {
+  const ext = path.extname(rel);
   let entry = lexCache.get(rel);
   if (entry) {
-    if (!entry.directives) entry.directives = parseFileDirectives(entry.content);
+    if (!entry.directives) entry.directives = parseFileDirectives(entry.content, ext);
     if (!entry.lex) {
-      const lex = scanFileLex(entry.content, path.extname(rel));
+      const lex = scanFileLex(entry.content, ext);
       entry.lex = lex;
       entry.strippedLines ??= lex.codeLines;
       entry.strippedText ??= lex.codeLines.join('\n');
@@ -376,9 +394,9 @@ function getFileLexEntry(file, rel, lexCache) {
     }
     return entry;
   }
-  const content = fs.readFileSync(file, 'utf8');
-  const directives = parseFileDirectives(content);
-  const lex = scanFileLex(content, path.extname(rel));
+  const content = readFileOrNull(file) ?? '';
+  const directives = parseFileDirectives(content, ext);
+  const lex = scanFileLex(content, ext);
   entry = {
     content,
     directives,

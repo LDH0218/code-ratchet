@@ -58,8 +58,8 @@ const PY_ENV_FALLBACK_RE = new RegExp(
   'g'
 );
 const RUST_ENV_READ_RE = /(?:(?:std::)?env::var(?:_os)?|option_env!)\s*\(\s*"([A-Z][A-Z0-9_]*)"\s*\)/g;
-const RUST_ENV_FALLBACK_RE =
-  /(?:std::)?env::var\s*\(\s*"([A-Z][A-Z0-9_]*)"\s*\)\s*\.unwrap_or(?:_else)?\s*\([^)\n]*(?:"([^"\\\n]+)"|(\d+(?:\.\d+)?))[^)\n]*\)/g;
+const RUST_ENV_FALLBACK_HEAD_RE = /(?:std::)?env::var\s*\(\s*"([A-Z][A-Z0-9_]*)"\s*\)\s*\.unwrap_or(?:_else)?\s*\(/g;
+const RUST_FALLBACK_VAL_RE = /"([^"\\\n]+)"|\b(\d+(?:\.\d+)?)\b/;
 const GO_ENV_READ_RE = /os\.(?:Getenv|LookupEnv)\s*\(\s*"([A-Z][A-Z0-9_]*)"\s*\)/g;
 const SWIFT_ENV_READ_RE = /ProcessInfo\.processInfo\.environment\s*\[\s*"([A-Z][A-Z0-9_]*)"\s*\]/g;
 
@@ -114,9 +114,10 @@ function unescapeSimple(raw) {
 
 function extractLineStringLiterals(line) {
   const out = [];
+  const unclosed = { "'": false, '"': false, '`': false };
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
-    if (ch !== "'" && ch !== '"' && ch !== '`') continue;
+    if ((ch !== "'" && ch !== '"' && ch !== '`') || unclosed[ch]) continue;
     let end = -1;
     let hasInterpolation = false;
     for (let j = i + 1; j < line.length; j++) {
@@ -124,7 +125,10 @@ function extractLineStringLiterals(line) {
       if (ch === '`' && line[j] === '$' && line[j + 1] === '{') hasInterpolation = true;
       if (line[j] === ch) { end = j; break; }
     }
-    if (end === -1) continue;
+    if (end === -1) {
+      unclosed[ch] = true;
+      continue;
+    }
     out.push({ value: unescapeSimple(line.slice(i + 1, end)), quote: ch, start: i, end, hasInterpolation });
     i = end;
   }
@@ -193,6 +197,26 @@ function detectRegexEnvFallbacks(re, line, seenKeys, hits, ctx) {
   }
 }
 
+function detectRustEnvFallbacks(line, seenKeys, hits, lineNum, rel, ignoreList) {
+  RUST_ENV_FALLBACK_HEAD_RE.lastIndex = 0;
+  for (const m of line.matchAll(RUST_ENV_FALLBACK_HEAD_RE)) {
+    const envKey = m[1];
+    if (!envKey || isStandardEnvVar(envKey) || seenKeys.has(envKey) || isIgnoredKey(`env:${envKey}`, rel, ignoreList)) continue;
+    let depth = 1;
+    let end = -1;
+    for (let j = m.index + m[0].length; j < line.length; j++) {
+      if (line[j] === '(') depth++;
+      else if (line[j] === ')' && --depth === 0) { end = j; break; }
+    }
+    if (end === -1) continue;
+    const valMatch = line.slice(m.index + m[0].length, end).match(RUST_FALLBACK_VAL_RE);
+    if (!valMatch) continue;
+    const val = valMatch[1] ?? valMatch[2];
+    seenKeys.add(envKey);
+    hits.push({ line: lineNum, kind: 'env-fallback', detail: `${envKey} -> ${val}` });
+  }
+}
+
 function detectEnvFallbacksOnLine(line, ext, lineNum, rel, hcCfg, hits) {
   if (!hcCfg.envFallback) return;
   const seenKeys = new Set();
@@ -200,7 +224,7 @@ function detectEnvFallbacksOnLine(line, ext, lineNum, rel, hcCfg, hits) {
   if (ext === '.py') {
     detectRegexEnvFallbacks(PY_ENV_FALLBACK_RE, line, seenKeys, hits, { lineNum, rel, ignoreList: hcCfg.ignore, valueGroups: [2, 3, 4, 5, 6, 7] });
   } else if (ext === '.rs') {
-    detectRegexEnvFallbacks(RUST_ENV_FALLBACK_RE, line, seenKeys, hits, { lineNum, rel, ignoreList: hcCfg.ignore, valueGroups: [2, 3] });
+    detectRustEnvFallbacks(line, seenKeys, hits, lineNum, rel, hcCfg.ignore);
   }
 }
 
@@ -237,7 +261,7 @@ function scanHardcodingInFile(content, ext, precomputedDirectives, options = {})
   const family = langFamilyForExt(ext);
   if (hcCfg.mode === 'off') return { singleHits: [], spreadRefs: new Map(), family };
 
-  const directives = precomputedDirectives ?? parseFileDirectives(content);
+  const directives = precomputedDirectives ?? parseFileDirectives(content, ext);
   if (directives.ignoreFile) return { singleHits: [], spreadRefs: new Map(), family };
 
   const rawLines = content.split('\n');
@@ -263,14 +287,23 @@ function scanHardcodingInFile(content, ext, precomputedDirectives, options = {})
   return { singleHits, spreadRefs, family };
 }
 
+function readFileOrNull(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache) {
   let entry = lexCache?.get(rel);
   if (!entry) {
-    const content = fs.readFileSync(file, 'utf8');
+    const content = readFileOrNull(file);
+    if (content === null) return { singleHits: [], spreadRefs: new Map(), family: langFamilyForExt(ext) };
     const lex = scanFileLex(content, ext);
     entry = {
       content,
-      directives: parseFileDirectives(content),
+      directives: parseFileDirectives(content, ext),
       lex,
       strippedLines: lex.codeLines,
       strippedText: lex.codeLines.join('\n'),
@@ -279,7 +312,7 @@ function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache) {
     };
     lexCache?.set(rel, entry);
   }
-  if (!entry.directives) entry.directives = parseFileDirectives(entry.content);
+  if (!entry.directives) entry.directives = parseFileDirectives(entry.content, ext);
   if (!entry.hardcoding) {
     entry.hardcoding = scanHardcodingInFile(entry.content, ext, entry.directives, {
       config: hcCfg, rel, codeWithStringsLines: entry.codeWithStringsLines ?? entry.lex?.codeWithStringsLines,
@@ -331,8 +364,8 @@ function scanPeerSpreadFiles(state) {
     if (scopeSet.has(rel)) continue;
     const ext = path.extname(rel);
     if (!targetFamilies.has(langFamilyForExt(ext))) continue;
-    const raw = lexCache?.get(rel)?.content ?? fs.readFileSync(file, 'utf8');
-    if (!needleRe.test(raw)) continue;
+    const raw = lexCache?.get(rel)?.content ?? readFileOrNull(file);
+    if (raw === null || !needleRe.test(raw)) continue;
     if (lexCache && !lexCache.has(rel)) lexCache.set(rel, { content: raw });
     const res = getOrScanFileEntry(file, rel, ext, hcCfg, lexCache);
     for (const ref of res.spreadRefs.values()) {
@@ -351,15 +384,18 @@ export function measureHardcoding(root, config, options) {
 
   const { walkSourceFiles, relPath, filterRelSet, changedFilterSet, lexCache } = options;
   const scopeSet = filterRelSet ?? changedFilterSet;
-  const allEligible = walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? []).filter(f => {
+  const filterTargets = files => files.filter(f => {
     const rel = relPath(root, f);
     return isHardcodingTarget(rel, path.extname(rel), config, hcCfg);
   });
+  const targetFiles = filterTargets(
+    walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? [], scopeSet ?? null)
+  );
+  if (targetFiles.length === 0) return empty;
 
   const currentHardcodingFiles = {};
   const hardcodingFileDetails = {};
   const buckets = new Map();
-  const targetFiles = scopeSet ? allEligible.filter(f => scopeSet.has(relPath(root, f))) : allEligible;
   const targetKeys = scopeSet ? new Set() : null;
   const targetFamilies = scopeSet ? new Set() : null;
   const needles = [];
@@ -381,6 +417,9 @@ export function measureHardcoding(root, config, options) {
   }
 
   if (scopeSet && targetKeys.size > 0) {
+    const allEligible = filterTargets(
+      walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? [])
+    );
     scanPeerSpreadFiles({ root, allEligible, scopeSet, targetKeys, targetFamilies, needles, hcCfg, relPath, lexCache, buckets });
   }
 
@@ -540,13 +579,20 @@ export function formatHardcodingWarnings(m, config) {
 }
 
 export function evaluatePreEditHardcoding(ctx) {
-  const { rel, ext, oldContent, projectedContent, newDirectives, config, getOldCtx, denyErrors } = ctx;
+  const { rel, ext, oldContent, projectedContent, newDirectives, newLex, newCodeWithStringsLines, config, getOldCtx, denyErrors } = ctx;
   const hcCfg = resolveHardcodingConfig(config.hardcoding);
   if (hcCfg.mode !== 'error' || !isHardcodingTarget(rel, ext, config, hcCfg)) return;
 
-  const newScan = scanHardcodingInFile(projectedContent, ext, newDirectives, { config: hcCfg, rel });
+  const newScan = scanHardcodingInFile(projectedContent, ext, newDirectives, {
+    config: hcCfg, rel, codeWithStringsLines: newCodeWithStringsLines ?? newLex?.codeWithStringsLines,
+  });
+  if (newScan.singleHits.length === 0) return;
+
+  const oldCtx = oldContent ? getOldCtx() : null;
   const oldScan = oldContent
-    ? scanHardcodingInFile(oldContent, ext, getOldCtx().directives, { config: hcCfg, rel })
+    ? scanHardcodingInFile(oldContent, ext, oldCtx.directives, {
+        config: hcCfg, rel, codeWithStringsLines: oldCtx.lex?.codeWithStringsLines,
+      })
     : { singleHits: [] };
 
   const allowedSingle = Math.max(hcCfg.baseline.files[rel] ?? 0, oldScan.singleHits.length);

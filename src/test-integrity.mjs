@@ -124,24 +124,7 @@ function detectTautologyOnLine(line, ext) {
   return list.some(re => re.test(line));
 }
 
-function extractBraceBodySpan(codeLines, startIdx, requireCallbackPrefix = false) {
-  let openLine = -1;
-  let openCol = -1;
-  let sawCallback = !requireCallbackPrefix;
-  for (let k = startIdx; k < Math.min(codeLines.length, startIdx + 6); k++) {
-    const seg = codeLines[k] ?? '';
-    if (requireCallbackPrefix && (seg.includes('=>') || /\bfunction\b/.test(seg))) sawCallback = true;
-    const idx = seg.indexOf('{');
-    if (idx !== -1) {
-      if (!sawCallback) return null;
-      openLine = k;
-      openCol = idx;
-      break;
-    }
-    if (k > startIdx && seg.trim().endsWith(';')) return null;
-  }
-  if (openLine === -1) return null;
-
+function extractDelimitedBraceBody(codeLines, openLine, openCol) {
   let depth = 0;
   let body = '';
   for (let k = openLine; k < codeLines.length; k++) {
@@ -161,6 +144,103 @@ function extractBraceBodySpan(codeLines, startIdx, requireCallbackPrefix = false
       }
     }
     body += '\n';
+  }
+  return null;
+}
+
+function extractArrowExprBody(codeLines, startLine, startCol, initParenDepth) {
+  let depth = initParenDepth;
+  let braceDepth = 0;
+  let body = '';
+  for (let k = startLine; k < Math.min(codeLines.length, startLine + 8); k++) {
+    const seg = codeLines[k] ?? '';
+    for (let c = k === startLine ? startCol : 0; c < seg.length; c++) {
+      const ch = seg[c];
+      if (ch === '{') braceDepth++;
+      else if (ch === '}' && braceDepth > 0) braceDepth--;
+      else if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth <= 0 && braceDepth === 0) return { body, endIdx: k };
+      } else if (ch === ',' && depth === 1 && braceDepth === 0) {
+        return { body, endIdx: k };
+      }
+      body += ch;
+    }
+    body += '\n';
+  }
+  return { body, endIdx: startLine };
+}
+
+function findNextNonWsPos(codeLines, startLine, startCol, maxLine) {
+  for (let k = startLine; k < maxLine; k++) {
+    const seg = codeLines[k] ?? '';
+    for (let c = k === startLine ? startCol : 0; c < seg.length; c++) {
+      if (!/\s/.test(seg[c])) return { line: k, col: c, ch: seg[c] };
+    }
+  }
+  return null;
+}
+
+function extractJsTestCallbackBody(codeLines, startIdx) {
+  const maxLine = Math.min(codeLines.length, startIdx + 12);
+  let callParen = 0;
+  let inFnSig = false;
+  let fnParen = 0;
+  let waitFnBody = false;
+
+  for (let k = startIdx; k < maxLine; k++) {
+    const seg = codeLines[k] ?? '';
+    for (let c = 0; c < seg.length; c++) {
+      const ch = seg[c];
+      if (waitFnBody) {
+        if (ch === '{') return extractDelimitedBraceBody(codeLines, k, c);
+        if (ch === ';' || (ch === ')' && --callParen <= 0)) return null;
+        continue;
+      }
+      if (inFnSig) {
+        if (ch === '(') { fnParen++; callParen++; }
+        else if (ch === ')') {
+          callParen--;
+          if (fnParen > 0 && --fnParen === 0) { inFnSig = false; waitFnBody = true; }
+        }
+        continue;
+      }
+      if (ch === '(') { callParen++; continue; }
+      if (ch === ')') { if (--callParen <= 0) return null; continue; }
+      if (callParen !== 1) continue;
+      if (ch === '=' && seg[c + 1] === '>') {
+        const nextPos = findNextNonWsPos(codeLines, k, c + 2, maxLine);
+        if (!nextPos) return null;
+        return nextPos.ch === '{'
+          ? extractDelimitedBraceBody(codeLines, nextPos.line, nextPos.col)
+          : extractArrowExprBody(codeLines, nextPos.line, nextPos.col, callParen);
+      }
+      if (ch === 'f' && seg.startsWith('function', c) && !/[\w$]/.test(seg[c - 1] ?? '') && !/[\w$]/.test(seg[c + 8] ?? '')) {
+        inFnSig = true;
+        c += 7;
+      }
+    }
+  }
+  return null;
+}
+
+function extractBraceBodySpan(codeLines, startIdx, requireCallbackPrefix = false) {
+  if (requireCallbackPrefix) return extractJsTestCallbackBody(codeLines, startIdx);
+  let parenDepth = 0;
+  let sawParen = false;
+  for (let k = startIdx; k < Math.min(codeLines.length, startIdx + 8); k++) {
+    const seg = codeLines[k] ?? '';
+    for (let c = 0; c < seg.length; c++) {
+      const ch = seg[c];
+      if (ch === '(') { parenDepth++; sawParen = true; }
+      else if (ch === ')' && parenDepth > 0) parenDepth--;
+      else if (ch === '{' && parenDepth === 0 && (sawParen || !seg.includes('('))) {
+        return extractDelimitedBraceBody(codeLines, k, c);
+      } else if (k > startIdx && ch === ';' && parenDepth === 0) {
+        return null;
+      }
+    }
   }
   return null;
 }
@@ -229,7 +309,7 @@ function inspectBlockAtLine(codeLines, i, ext, tiCfg, hits, warnings) {
 export function scanTestIntegrityInFile(content, ext, precomputedDirectives, precomputedLex, options = {}) {
   const tiCfg = resolveTestIntegrityConfig(options.config);
   if (!tiCfg.enabled) return { hits: [], warnings: [] };
-  const directives = precomputedDirectives ?? parseFileDirectives(content);
+  const directives = precomputedDirectives ?? parseFileDirectives(content, ext);
   if (directives.ignoreFile) return { hits: [], warnings: [] };
 
   const rawLines = content.split('\n');
@@ -291,7 +371,7 @@ export function measureTestIntegrity(root, config, options) {
     if (!entry) {
       const content = fs.readFileSync(file, 'utf8');
       if (ext === '.rs' && !isTest && !content.includes('#[cfg(')) continue;
-      const directives = parseFileDirectives(content);
+      const directives = parseFileDirectives(content, ext);
       const lex = scanLinesLex(content, { includeHtml: false, ext });
       entry = { content, directives, lex, strippedLines: lex.codeLines, strippedText: lex.codeLines.join('\n') };
       lexCache?.set(rel, entry);
