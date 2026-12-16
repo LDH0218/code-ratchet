@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,8 +17,10 @@ import {
   formatArchitectureBrief,
   formatArchitectureReport,
   formatArchTriageLines,
+  formatMineReport,
   formatRecastReport,
   loadRecastPlaybook,
+  mineBugHistory,
 } from '../src/arch/index.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
@@ -893,4 +896,332 @@ test('Arch Contract 9: Python venv, site-packages/dist-packages, and pyvenv.cfg 
       `only real missing src/env/ path should be flagged: ${JSON.stringify(res.measurement.docPathDetails['README.md'])}`
     );
   });
+});
+
+function gitCommit(repo, files, message) {
+  writeFiles(repo, files);
+  execFileSync('git', ['add', ...Object.keys(files)], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=tester', '-c', 'user.email=tester@example.com', 'commit', '-q', '-m', message], { cwd: repo });
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+}
+
+function expectedSplit(hash) {
+  const digest = crypto.createHash('sha256').update(hash).digest('hex');
+  return Number.parseInt(digest.slice(0, 8), 16) % 4 === 0 ? 'holdout' : 'dev';
+}
+
+test('Arch Contract 10: mineBugHistory classifies logic-fix vs structural-fix, recurrenceClusters, suspectIntro, and negativeControls', () => {
+  withTempDir(repo => {
+    execSync('git init -q', { cwd: repo });
+    // Base commit introducing initial prod files & runtime script
+    const introHash = gitCommit(repo, {
+      'src/auth/oauth.ts': 'export function handleCallback(err: string) {\n  if (err) return err;\n  const legacyFlag = true;\n  return validateState(legacyFlag);\n}\n',
+      'src/core/lock.ts': 'export function dropLock() {\n  const legacyA = 1;\n  const legacyB = 2;\n  return legacyA + legacyB;\n}\n',
+      'src/core/mixed.ts': 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\n',
+      'src/perp-arb/tape.mjs': 'export function writeTape() { return 0o644; }\n',
+      'src/perp-arb/ws-pool.mjs': 'export function sendWs(ws: any) { return ws.send(); }\n',
+      'ops/setup.sh': '#!/usr/bin/env bash\nchmod 0755 /data/arb\n',
+      'README.md': '# Demo\n',
+    }, 'feat(core): bootstrap runtime modules');
+
+    // Second author commit modifying only lines 3-4 of mixed.ts (to test split-ownership suspectIntro -> null)
+    gitCommit(repo, {
+      'src/core/mixed.ts': 'export const a = 1;\nexport const b = 2;\nexport const c = 30;\nexport const d = 40;\n',
+    }, 'feat(core): tune mixed constants c and d');
+
+    // Clean negative controls (files NOT subsequently touched by any logic-fix)
+    const cleanFeatHash = gitCommit(repo, {
+      'src/perp-arb/metrics.mjs': 'export const metrics = () => ({ ok: true });\n',
+    }, 'feat(perp-arb): add clean metrics exporter');
+    const cleanRefactorHash = gitCommit(repo, {
+      'src/core/clean-helper.ts': 'export const helper = (v: number) => v * 2;\n',
+    }, 'refactor(core): tidy clean helper formatting');
+
+    // Dirty feat (file WILL be touched by a later logic-fix -> MUST be excluded from negativeControls)
+    const dirtyFeatHash = gitCommit(repo, {
+      'src/perp-arb/ws-pool.mjs': 'export function sendWs(ws: any) { return ws.send("v2"); }\n',
+    }, 'feat(perp-arb): send v2 payloads over ws');
+
+    // Structural-fix commits (non-prod only + keylo-style cycle/boundary/facade/host-trait refactors)
+    const structuralFixtures = [
+      [{ 'README.md': '# Demo v2\n', 'test/sample.test.mjs': 'export const t = 1;\n' }, 'fix(docs): clarify README and sample test'],
+      [{ 'src/core/host.ts': 'export interface OrchestratorHost {}\n' }, 'fix(core): expose OrchestratorHost trait and zero boundaries cycle baseline'],
+      [{ 'src/core/cycle.ts': 'export const acyclic = true;\n' }, 'fix(engines): break login_profiles <-> state dependency cycle'],
+      [{ 'src/core/facade.ts': 'export const thin = true;\n' }, 'fix(browser): thin mcp/computer facade to eliminate mod <-> submodule cycles'],
+      [{ 'src/core/layer.ts': 'export const layer = 1;\n' }, 'fix(engines): sever keylo_core cross-layer imports and lock boundary'],
+      [{ 'src/core/ctx.ts': 'export const ctx = {};\n' }, 'fix(core): extract orchestrator ctx, actor_state, and acyclic leaf helpers'],
+      [{ 'src/core/team.ts': 'export const team = 1;\n' }, 'fix(core): decouple mcp/team from state and orchestrator via TeamHost'],
+    ];
+    const structuralHashes = structuralFixtures.map(([files, msg]) => gitCommit(repo, files, msg));
+
+    // Logic-fix commits: concentrated blame, pure addition, split blame, safety overrides, permissions & WS themes
+    const concentratedFixHash = gitCommit(repo, {
+      'src/auth/oauth.ts': 'export function handleCallback(err: string) {\n  validateState();\n  if (err) return err;\n  return "ok";\n}\n',
+    }, 'fix(engines): validate OAuth callback state before checking error query param');
+
+    const pureAddFixHash = gitCommit(repo, {
+      'src/core/lock.ts': 'export function dropLock() {\n  const legacyA = 1;\n  const legacyB = 2;\n  return legacyA + legacyB;\n}\nexport function unlockOnDrop() { return true; }\n',
+    }, 'fix(core): explicitly unlock HostLock in Drop to avoid fork() flock race');
+
+    const splitBlameFixHash = gitCommit(repo, {
+      'src/core/mixed.ts': 'export const a = 100;\nexport const b = 200;\nexport const c = 300;\nexport const d = 400;\n',
+    }, 'fix(core): harden TOCTOU file writes across mixed state');
+
+    const safetyOverride1 = gitCommit(repo, {
+      'src/core/deadline.ts': 'export const waitCancelled = true;\n',
+    }, 'fix(daemon): use wait_cancelled and checked_deadline_after in keylod and lock ratchet rules');
+
+    const safetyOverride2 = gitCommit(repo, {
+      'src/auth/argv.ts': 'export const redactArgv = true;\n',
+    }, 'fix(engines): migrate engines to shared safety primitives and block secret tokens in argv');
+
+    const permFix1 = gitCommit(repo, {
+      'src/perp-arb/tape.mjs': 'export function writeTape() { return 0o660; }\n',
+    }, 'fix(perp-arb): write tape gzip files with 0660 group-writable permissions');
+
+    const permFix2 = gitCommit(repo, {
+      'ops/setup.sh': '#!/usr/bin/env bash\nchmod 2775 /data/arb\n',
+    }, 'fix(ops): align perp-arb data dir to arb-ops 2775');
+
+    const wsFix1 = gitCommit(repo, {
+      'src/perp-arb/ws-pool.mjs': 'export function sendWs(ws: any) { if (ws.readyState !== 1) return false; return ws.send("v2"); }\n',
+    }, 'fix(perp-arb): WS readyState guards and reconnect re-seed');
+
+    const wsFix2 = gitCommit(repo, {
+      'src/perp-arb/ws-pool.mjs': 'export function sendWs(ws: any) { if (ws.readyState !== 1) return false; return ws.send("dedup"); }\n',
+    }, 'fix(perp-arb): enforce unconditional per-venue dedup in HlMarketWsPool');
+
+    const nonWsFix = gitCommit(repo, {
+      'src/news-trading/poller.mjs': 'export const poll = () => true;\n',
+    }, 'fix(news-trading): prune closed ledger rows and persist poll offset');
+
+    const logicHashes = [
+      concentratedFixHash, pureAddFixHash, splitBlameFixHash, safetyOverride1, safetyOverride2,
+      permFix1, permFix2, wsFix1, wsFix2, nonWsFix,
+    ];
+
+    const report = mineBugHistory(repo, { split: 'all', limit: 60, sinceDays: 90 });
+
+    // 1. Classification precision
+    const logicSet = new Set(report.logicFixes.map(c => c.hash));
+    const structSet = new Set(report.structuralFixes.map(c => c.hash));
+    for (const h of structuralHashes) {
+      assert.ok(structSet.has(h), `expected structural-fix for ${h}`);
+      assert.ok(!logicSet.has(h), `structural commit ${h} must not be in logicFixes`);
+    }
+    for (const h of logicHashes) {
+      assert.ok(logicSet.has(h), `expected logic-fix for ${h}`);
+      assert.ok(!structSet.has(h), `logic commit ${h} must not be in structuralFixes`);
+    }
+
+    // 2. suspectIntro: pure addition -> null, split blame (50%) -> null, concentrated single-commit -> low confidence introHash
+    const pureAddItem = report.logicFixes.find(c => c.hash === pureAddFixHash);
+    assert.equal(pureAddItem.suspectIntro, null, 'pure addition fix must never call blame or invent suspectIntro');
+
+    const splitItem = report.logicFixes.find(c => c.hash === splitBlameFixHash);
+    assert.equal(splitItem.suspectIntro, null, '50/50 multi-commit deleted lines must return suspectIntro=null');
+
+    const concItem = report.logicFixes.find(c => c.hash === concentratedFixHash);
+    assert.ok(concItem.suspectIntro, 'concentrated deletion from single non-merge commit must attach suspectIntro');
+    assert.equal(concItem.suspectIntro.hash, introHash);
+    assert.equal(concItem.suspectIntro.confidence, 'low');
+    assert.equal(concItem.suspectIntro.matchedLines, concItem.suspectIntro.totalDeletedLines);
+    assert.ok(concItem.suspectIntro.totalDeletedLines >= 2);
+
+    // 3. recurrenceClusters: file hotspot, meaningful subdir hotspot, and themes (permissions, ws, concurrency-lock)
+    const fileCluster = report.recurrenceClusters.find(c => c.kind === 'file' && c.key === 'src/perp-arb/ws-pool.mjs');
+    assert.ok(fileCluster && fileCluster.count === 2, `expected ws-pool.mjs file cluster x2: ${JSON.stringify(report.recurrenceClusters)}`);
+    const dirCluster = report.recurrenceClusters.find(c => c.kind === 'dir' && c.key === 'src/perp-arb');
+    assert.ok(dirCluster && dirCluster.count >= 3, `expected src/perp-arb dir cluster: ${JSON.stringify(report.recurrenceClusters)}`);
+    assert.ok(
+      !report.recurrenceClusters.some(c => c.kind === 'dir' && (c.key === '.' || c.key === 'src')),
+      'generic dirs "." and "src" must be excluded from dir clusters'
+    );
+    assert.ok(
+      report.recurrenceClusters.some(c => c.kind === 'theme' && c.theme === 'permissions' && c.count >= 2),
+      `expected permissions theme cluster: ${JSON.stringify(report.recurrenceClusters)}`
+    );
+    const wsCluster = report.recurrenceClusters.find(c => c.kind === 'theme' && c.theme === 'ws' && c.count >= 2);
+    assert.ok(wsCluster, `expected ws theme cluster: ${JSON.stringify(report.recurrenceClusters)}`);
+    assert.ok(!wsCluster.commits.includes(nonWsFix.slice(0, 7)), 'news-trading scope must not false-match ws theme');
+    assert.ok(
+      report.recurrenceClusters.some(c => c.kind === 'theme' && c.theme === 'concurrency-lock' && c.count >= 2),
+      `expected concurrency-lock theme cluster: ${JSON.stringify(report.recurrenceClusters)}`
+    );
+
+    // 4. negativeControls: clean feat/refactor kept; later-fixed feat excluded
+    const negSet = new Set(report.negativeControls.map(c => c.hash));
+    assert.ok(negSet.has(cleanFeatHash), 'clean feat in overlapping prod dir must appear in negativeControls');
+    assert.ok(negSet.has(cleanRefactorHash), 'clean refactor in overlapping prod dir must appear in negativeControls');
+    assert.ok(!negSet.has(dirtyFeatHash), 'feat touching file later fixed by logic-fix must be excluded from negativeControls');
+
+    // 5. Read-only & unconfigured ratchetCoverage
+    assert.equal(report.ratchetCoverage.configured, false);
+    assert.equal(fs.existsSync(path.join(repo, '.ratchet.json')), false, 'mineBugHistory must never write .ratchet.json');
+  });
+});
+
+test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <4KB formatter, coverage, CLI & Crash Early', () => {
+  withTempDir(repo => {
+    execSync('git init -q', { cwd: repo });
+    writeConfig(repo, makeBaseConfig({
+      roots: ['src'],
+      patterns: [{ id: 'no-raw-mode', pattern: '0o644', budget: {} }],
+      boundaries: { mode: 'error', noCycles: { enabled: true, mode: 'error' }, rules: [{ id: 'r1', from: 'src/a/**', deny: ['src/b/**'] }] },
+      layout: { mode: 'error', rules: [{ id: 'l1', dir: 'src', maxEntries: 50 }] },
+      extraChecks: [{ name: 'unit-smoke', command: 'echo ok' }],
+    }));
+    gitCommit(repo, {
+      '.ratchet.json': fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'),
+      'src/mod/base.mjs': 'export const base = 1;\n',
+    }, 'chore(repo): init config and base module');
+
+    // Create logic-fixes & clean negativeControls until both dev and holdout splits are guaranteed populated (zero flake)
+    const uniqueFileByHash = new Map();
+    let logicDevCnt = 0;
+    let logicHoldoutCnt = 0;
+    for (let i = 0; i < 40 && (i < 16 || logicDevCnt < 2 || logicHoldoutCnt < 2); i++) {
+      const rel = `src/mod/bug-unique-${i}.mjs`;
+      const h = gitCommit(
+        repo,
+        { [rel]: `export const bug${i} = ${i};\n` },
+        `fix(mod): resolve runtime ws reconnect race failure case #${i} with extended diagnostic context for budget check`
+      );
+      uniqueFileByHash.set(h, rel);
+      if (expectedSplit(h) === 'holdout') logicHoldoutCnt++;
+      else logicDevCnt++;
+    }
+    let negDevCnt = 0;
+    let negHoldoutCnt = 0;
+    for (let i = 0; i < 40 && (i < 8 || negDevCnt < 2 || negHoldoutCnt < 2); i++) {
+      const rel = `src/mod/clean-unique-${i}.mjs`;
+      const h = gitCommit(
+        repo,
+        { [rel]: `export const clean${i} = ${i};\n` },
+        `feat(mod): implement deterministic pure feature #${i}`
+      );
+      uniqueFileByHash.set(h, rel);
+      if (expectedSplit(h) === 'holdout') negHoldoutCnt++;
+      else negDevCnt++;
+    }
+
+    const dev = mineBugHistory(repo, { split: 'dev', limit: 60, sinceDays: 90 });
+    const holdout = mineBugHistory(repo, { split: 'holdout', limit: 60, sinceDays: 90 });
+    const all = mineBugHistory(repo, { split: 'all', limit: 60, sinceDays: 90 });
+
+    // Deterministic partition invariants
+    assert.ok(dev.logicFixes.length > 0 && holdout.logicFixes.length > 0, 'both dev and holdout logicFixes must be non-empty');
+    assert.ok(dev.negativeControls.length > 0 && holdout.negativeControls.length > 0, 'both dev and holdout negativeControls must be non-empty');
+    assert.equal(dev.logicFixes.length + holdout.logicFixes.length, all.logicFixes.length);
+    assert.equal(dev.negativeControls.length + holdout.negativeControls.length, all.negativeControls.length);
+    assert.equal(dev.holdout.withheld, true);
+    assert.equal(dev.holdout.logicFixes, holdout.logicFixes.length);
+    assert.equal(dev.holdout.negativeControls, holdout.negativeControls.length);
+    assert.match(dev.holdout.command, /--split holdout$/);
+    assert.equal(holdout.holdout.withheld, false);
+
+    for (const item of all.logicFixes) {
+      assert.equal(item.split, expectedSplit(item.hash), `split formula mismatch for ${item.hash}`);
+    }
+    for (const item of all.negativeControls) {
+      assert.equal(item.split, expectedSplit(item.hash), `neg-control split mismatch for ${item.hash}`);
+    }
+
+    // STRICT ZERO-LEAKAGE: zero holdout hashes, shortHashes, subjects, or unique files in dev JSON or text
+    const devJsonStr = JSON.stringify(dev);
+    const devLines = formatMineReport(dev);
+    const devText = devLines.join('\n');
+    const holdoutLines = formatMineReport(holdout);
+    const holdoutText = holdoutLines.join('\n');
+
+    for (const hItem of [...holdout.logicFixes, ...holdout.negativeControls]) {
+      const uniqueFile = uniqueFileByHash.get(hItem.hash);
+      assert.ok(!devJsonStr.includes(hItem.hash), `dev JSON leaked holdout hash ${hItem.hash}`);
+      assert.ok(!devJsonStr.includes(hItem.shortHash), `dev JSON leaked holdout shortHash ${hItem.shortHash}`);
+      assert.ok(!devJsonStr.includes(hItem.subject), `dev JSON leaked holdout subject ${hItem.subject}`);
+      assert.ok(!devJsonStr.includes(uniqueFile), `dev JSON leaked holdout file ${uniqueFile}`);
+      assert.ok(!devText.includes(hItem.shortHash), `dev text leaked holdout shortHash ${hItem.shortHash}`);
+      assert.ok(!devText.includes(hItem.subject), `dev text leaked holdout subject ${hItem.subject}`);
+      assert.ok(!devText.includes(uniqueFile), `dev text leaked holdout file ${uniqueFile}`);
+    }
+
+    // < 4KB UTF-8 formatter budget for both dev and holdout
+    assert.ok(Buffer.byteLength(devText, 'utf8') <= 4096, `dev text exceeded 4KB: ${Buffer.byteLength(devText, 'utf8')}`);
+    assert.ok(Buffer.byteLength(holdoutText, 'utf8') <= 4096, `holdout text exceeded 4KB: ${Buffer.byteLength(holdoutText, 'utf8')}`);
+    assert.match(devText, /Holdout\s*:\s*WITHHELD/);
+    assert.match(devText, /--split holdout/);
+    assert.match(devText, /REVIEW\.md/);
+    assert.match(holdoutText, /BLIND EVAL SPLIT|holdout/i);
+
+    // Configured .ratchet.json coverage summary
+    assert.equal(dev.ratchetCoverage.configured, true);
+    assert.equal(dev.ratchetCoverage.boundaries.enabled, true);
+    assert.equal(dev.ratchetCoverage.boundaries.ruleCount, 1);
+    assert.equal(dev.ratchetCoverage.boundaries.noCycles, true);
+    assert.equal(dev.ratchetCoverage.layout.enabled, true);
+    assert.equal(dev.ratchetCoverage.layout.ruleCount, 1);
+    assert.deepEqual(dev.ratchetCoverage.patterns.ids, ['no-raw-mode']);
+    assert.deepEqual(dev.ratchetCoverage.extraChecks, ['unit-smoke']);
+    assert.ok(dev.ratchetCoverage.ruleCount >= 4);
+
+    // CLI mine end-to-end (--json, --out, text)
+    const outFile = path.join(repo, '.tmp-mine-out.json');
+    try {
+      const cliJson = JSON.parse(execFileSync(process.execPath, [CLI, 'mine', repo, '--split', 'dev', '--limit', '40', '--since', '30', '--json'], { encoding: 'utf8' }));
+      assert.equal(cliJson.split, 'dev');
+      assert.equal(cliJson.holdout.withheld, true);
+      assert.equal(cliJson.logicFixes.length, dev.logicFixes.length);
+
+      const cliOutSummary = JSON.parse(execFileSync(process.execPath, [CLI, 'mine', repo, '--split', 'holdout', '--json', '--out', outFile], { encoding: 'utf8' }));
+      assert.equal(cliOutSummary.ok, true);
+      assert.equal(JSON.parse(fs.readFileSync(outFile, 'utf8')).logicFixes.length, holdout.logicFixes.length);
+
+      const cliText = execFileSync(process.execPath, [CLI, 'mine', repo, '--split', 'dev'], { encoding: 'utf8' });
+      assert.ok(Buffer.byteLength(cliText, 'utf8') <= 4100);
+      assert.match(cliText, /Bug-History Exam/);
+    } finally {
+      fs.rmSync(outFile, { force: true });
+    }
+  });
+
+  // Crash Early API & CLI validation (table-driven)
+  withTempDir(nonGitDir => {
+    const apiBadCases = [
+      () => mineBugHistory('', {}),
+      () => mineBugHistory(path.join(nonGitDir, 'does-not-exist'), {}),
+      () => mineBugHistory(nonGitDir, {}),
+      () => mineBugHistory(ROOT, { split: 'train' }),
+      () => mineBugHistory(ROOT, { limit: 0 }),
+      () => mineBugHistory(ROOT, { limit: 501 }),
+      () => mineBugHistory(ROOT, { limit: 1.5 }),
+      () => mineBugHistory(ROOT, { sinceDays: 0 }),
+      () => mineBugHistory(ROOT, { sinceDays: 3651 }),
+      () => mineBugHistory(ROOT, { sinceDays: Number.NaN }),
+    ];
+    for (const fn of apiBadCases) {
+      assert.throws(fn, err => err?.code === 'INVALID_ARGUMENT', `expected INVALID_ARGUMENT for ${fn.toString()}`);
+    }
+  });
+
+  const cliBadArgvs = [
+    ['mine', ROOT, '--split', 'bogus'],
+    ['mine', ROOT, '--limit', '0'],
+    ['mine', ROOT, '--limit', '501'],
+    ['mine', ROOT, '--since', '0'],
+    ['mine', ROOT, '--since', '4000'],
+    ['mine', ROOT, '--unknown-flag'],
+  ];
+  for (const argv of cliBadArgvs) {
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [CLI, ...argv, '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      failed = true;
+      assert.equal(err.status, 2, `expected exit 2 for ${argv.join(' ')}`);
+      const payload = JSON.parse(String(err.stdout || '{}'));
+      assert.equal(payload.ok, false);
+      assert.equal(payload.error?.code, 'INVALID_ARGUMENT');
+    }
+    assert.ok(failed, `CLI should reject invalid args: ${argv.join(' ')}`);
+  }
 });
