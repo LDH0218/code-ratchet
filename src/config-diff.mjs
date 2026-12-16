@@ -517,6 +517,7 @@ function diffGuardBaseline(name, kind, oldBase, newBase, relaxations) {
     diffNumericMap(oldBase?.paths, newBase?.paths, `${name}.baseline.paths`, relaxations);
     diffNumericMap(oldBase?.scripts, newBase?.scripts, `${name}.baseline.scripts`, relaxations);
     diffNumericMap(oldBase?.handoff, newBase?.handoff, `${name}.baseline.handoff`, relaxations);
+    diffNumericMap(oldBase?.bloat, newBase?.bloat, `${name}.baseline.bloat`, relaxations);
   }
 }
 

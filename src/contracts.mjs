@@ -369,7 +369,7 @@ function validateDocSyncSection(docSync, prefix) {
   if (docSync.exclude !== undefined) assertStringArray(docSync.exclude, `${label}.exclude`);
   if (docSync.baseline !== undefined) {
     assertPlainObject(docSync.baseline, `${label}.baseline`);
-    for (const bk of ['paths', 'scripts', 'handoff']) {
+    for (const bk of ['paths', 'scripts', 'handoff', 'bloat']) {
       if (docSync.baseline[bk] !== undefined) assertIntMap(docSync.baseline[bk], `${label}.baseline.${bk}`, true);
     }
   }

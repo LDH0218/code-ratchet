@@ -204,7 +204,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 23,
+  "engineGen": 24,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
@@ -331,7 +331,8 @@
     "baseline": {
       "paths": {},
       "scripts": {},
-      "handoff": {}
+      "handoff": {},
+      "bloat": {}
     }
   },
   "layout": {

@@ -410,6 +410,40 @@ function freezeGen20PolyglotBaseline(nextConfig, m, prevEngineGen, dirtyFiles, c
   }
 }
 
+function freezeGen24DocSyncBaseline(root, nextConfig, m, prevEngineGen, dirtyFiles, changes) {
+  if (prevEngineGen >= 24) return;
+  const ds = nextConfig.docSync;
+  if (!ds || typeof ds !== 'object' || ds.mode === 'off') return;
+  const base = {
+    paths: { ...(ds.baseline?.paths ?? {}) },
+    scripts: { ...(ds.baseline?.scripts ?? {}) },
+    handoff: { ...(ds.baseline?.handoff ?? {}) },
+    bloat: { ...(ds.baseline?.bloat ?? {}) },
+  };
+  const hasDeletedDirty = dirtyFiles && [...dirtyFiles].some(f => !fs.existsSync(path.join(root, f)));
+  const hasManifestDirty = Boolean(dirtyFiles?.has('package.json') || dirtyFiles?.has('Makefile'));
+  const buckets = [
+    ['paths', m.currentDocPaths, 'docSyncPaths', Boolean(hasDeletedDirty)],
+    ['scripts', m.currentDocScripts, 'docSyncScripts', hasManifestDirty],
+    ['handoff', m.currentDocHandoffs, 'docSyncHandoff', false],
+    ['bloat', m.currentDocBloat, 'docSyncBloat', false],
+  ];
+  let mutated = false;
+  for (const [field, curMap, kind, skipAll] of buckets) {
+    if (skipAll) continue;
+    for (const [docRel, val] of Object.entries(curMap ?? {})) {
+      if (dirtyFiles?.has(docRel)) continue;
+      const prev = base[field][docRel] ?? 0;
+      if (val > prev) {
+        base[field][docRel] = val;
+        mutated = true;
+        changes.push({ kind, key: docRel, from: prev || null, to: val });
+      }
+    }
+  }
+  if (mutated) nextConfig.docSync = { ...ds, baseline: base };
+}
+
 function computeUpgradedConfig(root, config, options, deps) {
   const { stackTags, config: detected } = deps.detectProjectProfile(root);
   const allowSizeRaise = Boolean(options.allowSizeRaise);
@@ -438,7 +472,7 @@ function computeUpgradedConfig(root, config, options, deps) {
   const dirBudget = refreshDirectiveBudget
     ? measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], deps.relPath)
     : undefined;
-  const gitChanged = flags.prevEngineGen < 23 && typeof deps.listGitChangedRelFiles === 'function'
+  const gitChanged = flags.prevEngineGen < 24 && typeof deps.listGitChangedRelFiles === 'function'
     ? deps.listGitChangedRelFiles(root)
     : null;
   const freezeGen17Unmasked = flags.prevEngineGen < 17 && !gitChanged?.gitError;
@@ -478,6 +512,7 @@ function computeUpgradedConfig(root, config, options, deps) {
   if (!gitChanged?.gitError) {
     freezeGen20PolyglotBaseline(nextConfig, m, flags.prevEngineGen, gen17DirtyFiles, changes);
     seedGen23BoundarySccs(nextConfig, m, flags.prevEngineGen, gen17DirtyFiles, changes);
+    freezeGen24DocSyncBaseline(root, nextConfig, m, flags.prevEngineGen, gen17DirtyFiles, changes);
   }
 
   return { config: nextConfig, stackTags, addedRules, upgradedFields, changes };

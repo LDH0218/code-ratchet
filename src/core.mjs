@@ -46,7 +46,7 @@ export {
   resolveContainedPath, walkSourceFiles, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 23;
+export const CURRENT_ENGINE_GEN = 24;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 
@@ -355,7 +355,10 @@ function applyInitialBaselines(config, m) {
     ['hardcoding', { files: m.currentHardcodingFiles, spread: m.currentHardcodingSpread }],
     ['syncIo', m.currentSyncIo],
     ['noUndef', m.currentNoUndef],
-    ['docSync', { paths: m.currentDocPaths, scripts: m.currentDocScripts, handoff: m.currentDocHandoffs }],
+    ['docSync', {
+      paths: m.currentDocPaths, scripts: m.currentDocScripts,
+      handoff: m.currentDocHandoffs, bloat: m.currentDocBloat,
+    }],
     ['boundaries', boundariesBaseline],
     ['layout', m.currentLayout],
   ];

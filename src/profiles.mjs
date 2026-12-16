@@ -380,7 +380,7 @@ function buildDefaultRatchetConfig(root, ctx) {
       checkScripts: true,
       checkPaths: true,
       exclude: [],
-      baseline: { paths: {}, scripts: {}, handoff: {} },
+      baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} },
     },
     ...(suggestedBoundaries ? { boundaries: suggestedBoundaries } : {}),
     nestedButton: stack.hasMarkup,

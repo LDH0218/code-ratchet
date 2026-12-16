@@ -3,7 +3,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { readValidatedConfig } from '../config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
-import { shouldEmitDocSyncReminder } from '../guards/doc-sync.mjs';
+import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import {
   CONFIG_NAME,
   isIgnoredRelPath,
@@ -152,7 +152,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
     }
     const prodCount = countModifiedProdFiles(dir, changed);
     const hasSeamReminder = prodCount >= 3;
-    const hasDocSyncReminder = shouldEmitDocSyncReminder(changed, parsedCfg, dir);
+    const docSyncReminder = collectDocSyncReminder(changed, parsedCfg, dir);
     recordRunStats(dir, {
       source: 'hook',
       blocked: false,
@@ -161,6 +161,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
       tightenedChanges,
       baselineSnapshot,
       seamCheck: hasSeamReminder,
+      docSyncReminder: docSyncReminder?.kind ?? null,
       noUndefSkippedReason: res.noUndefSkippedReason ?? null,
       skipReasons,
       durationMs: elapsedMs(),
@@ -174,11 +175,8 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
           '(sync I/O, hidden network/side-effects, unit/metric parity & guard order).'
       );
     }
-    if (hasDocSyncReminder) {
-      notes.push(
-        '[code-ratchet] [doc-sync] Entry/manifest files changed without doc updates — ' +
-          'verify README/AGENTS.md scripts and paths stay current.'
-      );
+    if (docSyncReminder) {
+      notes.push(docSyncReminder.message);
     }
     if (notes.length > 0) {
       return { errors: [], diag: notes.join('\n') };

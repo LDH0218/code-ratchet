@@ -235,9 +235,9 @@ function reconcileNoUndefBaseline(next, measurement, policy, changes) {
 function reconcileDocSyncBaseline(next, measurement, policy, changes) {
   if (!next.docSync || next.docSync === 'off') return;
   const curCfg = next.docSync === true
-    ? { mode: 'error', baseline: { paths: {}, scripts: {}, handoff: {} } }
+    ? { mode: 'error', baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} } }
     : typeof next.docSync === 'string'
-      ? { mode: next.docSync, baseline: { paths: {}, scripts: {}, handoff: {} } }
+      ? { mode: next.docSync, baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} } }
       : next.docSync;
   if (typeof curCfg !== 'object' || curCfg.mode === 'off') return;
   const acceptAll = policy.mode === 'update' || (policy.mode === 'upgrade' && Boolean(policy.addedDocSync));
@@ -250,7 +250,13 @@ function reconcileDocSyncBaseline(next, measurement, policy, changes) {
   const nextHandoff = reconcileKeyedWatermarks(
     curCfg.baseline?.handoff ?? {}, measurement.currentDocHandoffs ?? {}, 'docSyncHandoff', { acceptAll }, changes
   );
-  next.docSync = { ...curCfg, baseline: { paths: nextPaths, scripts: nextScripts, handoff: nextHandoff } };
+  const nextBloat = reconcileKeyedWatermarks(
+    curCfg.baseline?.bloat ?? {}, measurement.currentDocBloat ?? {}, 'docSyncBloat', { acceptAll }, changes
+  );
+  next.docSync = {
+    ...curCfg,
+    baseline: { paths: nextPaths, scripts: nextScripts, handoff: nextHandoff, bloat: nextBloat },
+  };
 }
 
 const sortBaselineSccs = list =>

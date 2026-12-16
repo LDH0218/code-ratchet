@@ -889,7 +889,7 @@ test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-
     assert.equal(evolved.autoUpgraded, true);
     const upCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
     assert.equal(upCfg.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(CURRENT_ENGINE_GEN, 23);
+    assert.equal(CURRENT_ENGINE_GEN, 24);
     assert.deepEqual(upCfg.boundaries.baseline.sccs, [
       { nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 3 },
     ]);
