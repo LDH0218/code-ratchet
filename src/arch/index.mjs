@@ -163,7 +163,7 @@ export function formatArchTriageLines(arch, options = {}) {
       const sig = arch.recastSignal;
       lines.push(
         `  [recast-candidate] Multi-axis structural rot (score=${sig.score}, axes=${sig.axes.join('+')}) — ` +
-          "offer user choice: incremental .ratchet.json patch OR 'code-ratchet recast' (Kernel Recast 5-stage rebuild)."
+          "offer user choice: incremental .ratchet.json patch OR 'code-ratchet audit --recast' (Kernel Recast 5-stage rebuild)."
       );
     }
   } else {

@@ -53,9 +53,7 @@ const COMMAND_FLAGS = {
   init: new Set(['help', 'json', 'out']),
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
-  audit: new Set(['help', 'brief', 'verbose', 'json', 'out']),
-  recast: new Set(['help', 'json', 'out']),
-  mine: new Set(['help', 'limit', 'since', 'split', 'json', 'out']),
+  audit: new Set(['help', 'brief', 'recast', 'mine', 'limit', 'since', 'split', 'verbose', 'json', 'out']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   'commit-plan': new Set(['help', 'json', 'out']),
@@ -124,6 +122,15 @@ export function validateCommandArgs(cmd, flags) {
       );
     }
   }
+  if (cmd === 'audit') {
+    const activeModes = [flags.brief, flags.recast, flags.mine].filter(Boolean).length;
+    if (activeModes > 1) {
+      throw makeContractError('INVALID_ARGUMENT', 'Cannot combine --brief, --recast, and --mine');
+    }
+    if ((flags.limit !== undefined || flags.since !== undefined || flags.split !== undefined) && !flags.mine) {
+      throw makeContractError('INVALID_ARGUMENT', 'Flags --limit, --since, and --split require --mine');
+    }
+  }
   if (flags.split !== undefined && !['dev', 'holdout', 'all'].includes(String(flags.split))) {
     throw makeContractError(
       'INVALID_ARGUMENT',
@@ -157,20 +164,18 @@ Usage:
                              Human sign-off: bless added ratchet-* directives & re-sample baselines
   code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
                              Show repo ratchet status, cross-repo fleet audit (--all), ROI debt tiers (--debt), & harnesses
-  code-ratchet audit [dir] [--brief] [--verbose] [--json] [--out <file>]
-                             Read-only architecture & topology triage (--brief emits compact AI review X-Ray packet)
-  code-ratchet recast [dir] [--json] [--out <file>]
-                             Read-only Kernel Recast Dossier + bundled 5-stage microkernel rebuild playbook
-  code-ratchet mine [dir] [--limit <N>] [--since <days>] [--split dev|holdout|all] [--json] [--out <file>]
-                             Read-only git bug-history exam generator (dev/holdout split, clusters & neg-controls)
+  code-ratchet audit [dir] [--brief | --recast | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]]
+                             [--verbose] [--json] [--out <file>]
+                             Read-only architecture & history triage: full report (default), --brief X-Ray packet,
+                             --recast Kernel Recast dossier + playbook, or --mine git bug-history exam
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
                              --copilot | --git-hook)
   code-ratchet uninstall [options]
                              Cleanly remove installed hooks
-  code-ratchet commit-plan [dir] [--json] [--out <file>]
-                             Cluster dirty files into atomic module commit batches & message templates
+
+Agent/hook plumbing (invoked by /ratchet or hooks): commit-plan, commit-gate, hook
 `);
 }
 
@@ -352,19 +357,7 @@ function handleCheck(root, flags) {
   renderCheckOutcome(res, evolve, autoTightened, isReadOnly, debt, flags);
 }
 
-function handleAudit(root, flags) {
-  const arch = analyzeArchitecture(root);
-  if (flags.brief) {
-    const brief = buildArchitectureBrief(arch);
-    if (emitJsonOrOut(flags, brief, { verdict: brief.verdict, focalFiles: brief.focalFiles.length })) return;
-    for (const line of formatArchitectureBrief(arch)) console.log(line);
-    return;
-  }
-  if (emitJsonOrOut(flags, arch, { verdict: arch.verdict, findings: arch.counts.total })) return;
-  for (const line of formatArchitectureReport(arch, { verbose: Boolean(flags.verbose) })) console.log(line);
-}
-
-function handleRecast(root, flags) {
+function handleAuditRecast(root, flags) {
   const arch = analyzeArchitecture(root);
   const dossier = buildRecastDossier(arch);
   const extra = {
@@ -376,7 +369,7 @@ function handleRecast(root, flags) {
   for (const line of formatRecastReport(dossier)) console.log(line);
 }
 
-function handleMine(root, flags) {
+function handleAuditMine(root, flags) {
   const opts = {};
   if (flags.limit !== undefined) opts.limit = Number(flags.limit);
   if (flags.since !== undefined) opts.sinceDays = Number(flags.since);
@@ -390,6 +383,20 @@ function handleMine(root, flags) {
   };
   if (emitJsonOrOut(flags, report, extra)) return;
   for (const line of formatMineReport(report)) console.log(line);
+}
+
+function handleAudit(root, flags) {
+  if (flags.recast) return handleAuditRecast(root, flags);
+  if (flags.mine) return handleAuditMine(root, flags);
+  const arch = analyzeArchitecture(root);
+  if (flags.brief) {
+    const brief = buildArchitectureBrief(arch);
+    if (emitJsonOrOut(flags, brief, { verdict: brief.verdict, focalFiles: brief.focalFiles.length })) return;
+    for (const line of formatArchitectureBrief(arch)) console.log(line);
+    return;
+  }
+  if (emitJsonOrOut(flags, arch, { verdict: arch.verdict, findings: arch.counts.total })) return;
+  for (const line of formatArchitectureReport(arch, { verbose: Boolean(flags.verbose) })) console.log(line);
 }
 
 function handleCommitPlan(root, flags) {
@@ -615,8 +622,6 @@ export async function main(argv = process.argv.slice(2)) {
 
     const root = path.resolve(dirArg ?? process.cwd());
     if (cmd === 'audit') return handleAudit(root, flags);
-    if (cmd === 'recast') return handleRecast(root, flags);
-    if (cmd === 'mine') return handleMine(root, flags);
     if (cmd === 'commit-plan') return handleCommitPlan(root, flags);
     if (cmd === 'commit-gate') return handleCommitGate(positional, flags);
     if (cmd === 'init') return handleInit(root, flags);

@@ -525,7 +525,7 @@ test('Arch Contract 6: JS/TS monorepo workspace resolution (@scope/pkg + subpath
   });
 });
 
-test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast dossier, single-source playbook & Codex bundling', () => {
+test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI audit --recast dossier, single-source playbook & Codex bundling', () => {
   // 7A. Multi-axis rotten monolith triggers recast-candidate while preserving ARCHITECTURE-FIRST verdict
   withTempDir(repo => {
     const tracked = {
@@ -556,14 +556,15 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast 
 
     const triageText = formatArchTriageLines(arch).join('\n');
     assert.match(triageText, /\[recast-candidate\]/);
-    assert.match(triageText, /code-ratchet recast/);
+    assert.match(triageText, /code-ratchet audit --recast/);
 
     const briefText = formatArchitectureBrief(arch).join('\n');
     assert.match(briefText, /Recast Escalation Signal/);
     assert.match(briefText, /recast-vs-patch/);
+    assert.match(briefText, /code-ratchet audit --recast/);
 
-    // Read-only `code-ratchet recast` CLI (JSON + text) emits dossier + bundled playbook without touching disk
-    const cliJson = JSON.parse(execFileSync(process.execPath, [CLI, 'recast', repo, '--json'], { encoding: 'utf8' }));
+    // Read-only `code-ratchet audit --recast` CLI (JSON + text) emits dossier + bundled playbook without touching disk
+    const cliJson = JSON.parse(execFileSync(process.execPath, [CLI, 'audit', repo, '--recast', '--json'], { encoding: 'utf8' }));
     assert.equal(cliJson.verdict, 'ARCHITECTURE-FIRST');
     assert.equal(cliJson.recastSignal.recommended, true);
     assert.ok(cliJson.pathologies.length >= 2);
@@ -571,9 +572,9 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast 
     assert.ok(cliJson.hardAssetCandidates.some(h => h.folder === 'lib/core'));
     assert.match(cliJson.playbook, /Stage 1/);
     assert.match(cliJson.playbook, /Stage 5/);
-    assert.equal(fs.existsSync(path.join(repo, '.ratchet.json')), false, 'recast must remain 100% read-only');
+    assert.equal(fs.existsSync(path.join(repo, '.ratchet.json')), false, 'audit --recast must remain 100% read-only');
 
-    const cliText = execFileSync(process.execPath, [CLI, 'recast', repo], { encoding: 'utf8' });
+    const cliText = execFileSync(process.execPath, [CLI, 'audit', repo, '--recast'], { encoding: 'utf8' });
     assert.match(cliText, /Kernel Recast Dossier: ARCHITECTURE-FIRST · recast=RECOMMENDED/);
     assert.match(cliText, /Kernel Recast Playbook/);
     assert.match(cliText, /Stage 1 · Pathology Triage & 5-Nail Lock-In/);
@@ -581,6 +582,20 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast 
     const dossier = buildRecastDossier(arch, { includePlaybook: false });
     assert.equal(dossier.playbook, undefined);
     assert.ok(formatRecastReport(dossier).some(l => l.includes('Kernel Recast Dossier')));
+
+    // Hard Cutover: removed top-level `code-ratchet recast` must fail loudly with exit 2 / INVALID_ARGUMENT
+    let legacyRecastFailed = false;
+    try {
+      execFileSync(process.execPath, [CLI, 'recast', repo, '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      legacyRecastFailed = true;
+      assert.equal(err.status, 2);
+      const payload = JSON.parse(String(err.stdout || '{}'));
+      assert.equal(payload.ok, false);
+      assert.equal(payload.error?.code, 'INVALID_ARGUMENT');
+      assert.match(payload.error?.message ?? '', /Unknown command: recast/);
+    }
+    assert.ok(legacyRecastFailed, 'removed top-level recast command must fail with INVALID_ARGUMENT');
   });
 
   // 7B. Clean, single-axis & flat-test-dir repos must NOT cry wolf with recast recommendations
@@ -1055,8 +1070,9 @@ test('Arch Contract 10: mineBugHistory classifies logic-fix vs structural-fix, r
     assert.ok(negSet.has(cleanRefactorHash), 'clean refactor in overlapping prod dir must appear in negativeControls');
     assert.ok(!negSet.has(dirtyFeatHash), 'feat touching file later fixed by logic-fix must be excluded from negativeControls');
 
-    // 5. Read-only & unconfigured ratchetCoverage
+    // 5. Read-only, unconfigured ratchetCoverage & canonical audit --mine holdout command
     assert.equal(report.ratchetCoverage.configured, false);
+    assert.match(report.holdout.command, /^code-ratchet audit .+ --mine --split holdout$/);
     assert.equal(fs.existsSync(path.join(repo, '.ratchet.json')), false, 'mineBugHistory must never write .ratchet.json');
   });
 });
@@ -1117,7 +1133,7 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
     assert.equal(dev.holdout.withheld, true);
     assert.equal(dev.holdout.logicFixes, holdout.logicFixes.length);
     assert.equal(dev.holdout.negativeControls, holdout.negativeControls.length);
-    assert.match(dev.holdout.command, /--split holdout$/);
+    assert.match(dev.holdout.command, /^code-ratchet audit .+ --mine --split holdout$/);
     assert.equal(holdout.holdout.withheld, false);
 
     for (const item of all.logicFixes) {
@@ -1149,7 +1165,7 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
     assert.ok(Buffer.byteLength(devText, 'utf8') <= 4096, `dev text exceeded 4KB: ${Buffer.byteLength(devText, 'utf8')}`);
     assert.ok(Buffer.byteLength(holdoutText, 'utf8') <= 4096, `holdout text exceeded 4KB: ${Buffer.byteLength(holdoutText, 'utf8')}`);
     assert.match(devText, /Holdout\s*:\s*WITHHELD/);
-    assert.match(devText, /--split holdout/);
+    assert.match(devText, /code-ratchet audit .+ --mine --split holdout/);
     assert.match(devText, /REVIEW\.md/);
     assert.match(holdoutText, /BLIND EVAL SPLIT|holdout/i);
 
@@ -1164,21 +1180,31 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
     assert.deepEqual(dev.ratchetCoverage.extraChecks, ['unit-smoke']);
     assert.ok(dev.ratchetCoverage.ruleCount >= 4);
 
-    // CLI mine end-to-end (--json, --out, text)
+    // CLI audit --mine end-to-end (--json, --out, text)
     const outFile = path.join(repo, '.tmp-mine-out.json');
     try {
-      const cliJson = JSON.parse(execFileSync(process.execPath, [CLI, 'mine', repo, '--split', 'dev', '--limit', '40', '--since', '30', '--json'], { encoding: 'utf8' }));
+      const cliJson = JSON.parse(execFileSync(
+        process.execPath,
+        [CLI, 'audit', repo, '--mine', '--split', 'dev', '--limit', '40', '--since', '30', '--json'],
+        { encoding: 'utf8' }
+      ));
       assert.equal(cliJson.split, 'dev');
       assert.equal(cliJson.holdout.withheld, true);
+      assert.match(cliJson.holdout.command, /^code-ratchet audit .+ --mine --split holdout$/);
       assert.equal(cliJson.logicFixes.length, dev.logicFixes.length);
 
-      const cliOutSummary = JSON.parse(execFileSync(process.execPath, [CLI, 'mine', repo, '--split', 'holdout', '--json', '--out', outFile], { encoding: 'utf8' }));
+      const cliOutSummary = JSON.parse(execFileSync(
+        process.execPath,
+        [CLI, 'audit', repo, '--mine', '--split', 'holdout', '--json', '--out', outFile],
+        { encoding: 'utf8' }
+      ));
       assert.equal(cliOutSummary.ok, true);
       assert.equal(JSON.parse(fs.readFileSync(outFile, 'utf8')).logicFixes.length, holdout.logicFixes.length);
 
-      const cliText = execFileSync(process.execPath, [CLI, 'mine', repo, '--split', 'dev'], { encoding: 'utf8' });
+      const cliText = execFileSync(process.execPath, [CLI, 'audit', repo, '--mine', '--split', 'dev'], { encoding: 'utf8' });
       assert.ok(Buffer.byteLength(cliText, 'utf8') <= 4100);
       assert.match(cliText, /Bug-History Exam/);
+      assert.match(cliText, /code-ratchet audit .+ --mine --split holdout/);
     } finally {
       fs.rmSync(outFile, { force: true });
     }
@@ -1203,15 +1229,25 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
     }
   });
 
-  const cliBadArgvs = [
-    ['mine', ROOT, '--split', 'bogus'],
-    ['mine', ROOT, '--limit', '0'],
-    ['mine', ROOT, '--limit', '501'],
-    ['mine', ROOT, '--since', '0'],
-    ['mine', ROOT, '--since', '4000'],
-    ['mine', ROOT, '--unknown-flag'],
+  const cliBadCases = [
+    { argv: ['audit', ROOT, '--mine', '--split', 'bogus'], match: /Unsupported --split/ },
+    { argv: ['audit', ROOT, '--mine', '--limit', '0'], match: /Invalid --limit/ },
+    { argv: ['audit', ROOT, '--mine', '--limit', '501'], match: /Invalid --limit/ },
+    { argv: ['audit', ROOT, '--mine', '--since', '0'], match: /Invalid --since/ },
+    { argv: ['audit', ROOT, '--mine', '--since', '4000'], match: /Invalid --since/ },
+    { argv: ['audit', ROOT, '--mine', '--unknown-flag'], match: /Unknown or unsupported flag/ },
+    { argv: ['audit', ROOT, '--brief', '--mine'], match: /Cannot combine --brief, --recast, and --mine/ },
+    { argv: ['audit', ROOT, '--recast', '--mine'], match: /Cannot combine --brief, --recast, and --mine/ },
+    { argv: ['audit', ROOT, '--brief', '--recast'], match: /Cannot combine --brief, --recast, and --mine/ },
+    { argv: ['audit', ROOT, '--brief', '--recast', '--mine'], match: /Cannot combine --brief, --recast, and --mine/ },
+    { argv: ['audit', ROOT, '--split', 'dev'], match: /Flags --limit, --since, and --split require --mine/ },
+    { argv: ['audit', ROOT, '--limit', '10'], match: /Flags --limit, --since, and --split require --mine/ },
+    { argv: ['audit', ROOT, '--since', '30'], match: /Flags --limit, --since, and --split require --mine/ },
+    { argv: ['audit', ROOT, '--brief', '--split', 'dev'], match: /Flags --limit, --since, and --split require --mine/ },
+    { argv: ['mine', ROOT], match: /Unknown command: mine/ },
+    { argv: ['recast', ROOT], match: /Unknown command: recast/ },
   ];
-  for (const argv of cliBadArgvs) {
+  for (const { argv, match } of cliBadCases) {
     let failed = false;
     try {
       execFileSync(process.execPath, [CLI, ...argv, '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1221,6 +1257,7 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
       const payload = JSON.parse(String(err.stdout || '{}'));
       assert.equal(payload.ok, false);
       assert.equal(payload.error?.code, 'INVALID_ARGUMENT');
+      assert.match(payload.error?.message ?? '', match, `unexpected error message for ${argv.join(' ')}`);
     }
     assert.ok(failed, `CLI should reject invalid args: ${argv.join(' ')}`);
   }

@@ -460,7 +460,7 @@ function collectSampledCommits(commits, limit) {
 }
 
 /**
- * Read-only git bug-history exam generator (`code-ratchet mine [dir]`).
+ * Read-only git bug-history exam generator (`code-ratchet audit [dir] --mine`).
  * Never modifies `.ratchet.json` or anything in the target repository.
  */
 export function mineBugHistory(root, options = {}) {
@@ -499,7 +499,7 @@ export function mineBugHistory(root, options = {}) {
     },
     holdout: {
       withheld: split === 'dev', logicFixes: holdoutLogic.length, negativeControls: holdoutNeg.length,
-      command: `code-ratchet mine ${displayDir} --split holdout`,
+      command: `code-ratchet audit ${displayDir} --mine --split holdout`,
     },
     ratchetCoverage, recurrenceClusters, logicFixes, structuralFixes, negativeControls: visibleNeg,
   };
@@ -578,7 +578,7 @@ export function formatMineReport(report) {
     '1) Confirm sampled logic-fix positives & recurrence clusters above.',
     '2) /correct ladder first: seal mechanical bugs in types, .ratchet.json (boundaries/layout/patterns), or tests.',
     '3) Distill only static-unreachable semantic/concurrency hazards into a 1-screen REVIEW.md.',
-    '4) Blind-check REVIEW.md against dev + neg-controls, then run `--split holdout` to verify generalization.',
+    '4) Blind-check REVIEW.md against dev + neg-controls, then run `--mine --split holdout` to verify generalization.',
   ];
   const truncHint = '... truncated to fit <4KB budget; pass --json or --out <file> for full report';
   const headerBytes = Buffer.byteLength(headerLines.join('\n'), 'utf8');

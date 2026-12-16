@@ -35,7 +35,7 @@ const REVIEW_RUBRIC = [
     prompt:
       'If multi-axis structural rot (code/data entanglement, pervasive cross-layer coupling, tangled domain monolith) makes incremental patching ' +
       'negative-ROI, STOP before bulk cleanup, cite concrete evidence, and offer the user a choice: ' +
-      '(A) incremental .ratchet.json locks + P0-P3 cleanup, or (B) Kernel Recast via `code-ratchet recast`.',
+      '(A) incremental .ratchet.json locks + P0-P3 cleanup, or (B) Kernel Recast via `code-ratchet audit --recast`.',
   },
 ];
 
@@ -169,7 +169,7 @@ export function formatArchitectureBrief(arch, options = {}) {
     appendSection(lines, 'Recast Escalation Signal', [
       `- level=${sig.level.toUpperCase()} (score=${sig.score}, axes=${sig.axes.join('+')})`,
       ...sig.triggers.map(t => `- trigger: ${t}`),
-      '- choice: Offer the user (A) incremental .ratchet.json locks + P0-P3 cleanup OR (B) full Kernel Recast via `code-ratchet recast`.',
+      '- choice: Offer the user (A) incremental .ratchet.json locks + P0-P3 cleanup OR (B) full Kernel Recast via `code-ratchet audit --recast`.',
     ]);
   }
 
