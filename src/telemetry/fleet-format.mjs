@@ -37,6 +37,23 @@ function formatEvidencePreviewLines(ev) {
   return lines;
 }
 
+function formatSignedDelta(n) {
+  const num = Number(n ?? 0);
+  return num >= 0 ? `+${num}` : String(num);
+}
+
+function formatTrendLine(trend) {
+  if (!trend?.previousDate || !trend.delta) return null;
+  const d = trend.delta;
+  return (
+    `  Trend vs ${trend.previousDate}: ` +
+    `fail ${formatSignedDelta(d.failCount)} · ` +
+    `signals ${formatSignedDelta(d.anomalyCount)} (high ${formatSignedDelta(d.highAnomalies)}) · ` +
+    `debt P0 ${formatSignedDelta(d.debtP0)} P1 ${formatSignedDelta(d.debtP1)} P2 ${formatSignedDelta(d.debtP2)} · ` +
+    `tightened ${formatSignedDelta(d.baselinesTightened)}`
+  );
+}
+
 /**
  * Render fleet diagnostics and evidence-backed self-audit anomaly signals into terminal-ready lines.
  */
@@ -51,6 +68,8 @@ export function formatFleetDiagnosticsReport(fleet) {
     `[code-ratchet] Fleet Self-Audit (${fleet.repoCount} repo(s): ` +
     `${fleet.passCount} PASS, ${fleet.failCount} FAIL, ${fleet.anomalyCount} signal(s))`;
   const lines = [summaryHeader];
+  const trendLine = formatTrendLine(fleet.trend);
+  if (trendLine) lines.push(trendLine);
   for (const r of fleet.repos) {
     const statusTag = r.ok ? 'PASS' : `FAIL(${r.errorCount})`;
     const cleanTag = r.dirtyFiles === 0 ? 'clean' : r.dirtyFiles === null ? 'no-git' : `${r.dirtyFiles} dirty`;

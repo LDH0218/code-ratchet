@@ -93,6 +93,13 @@ export function bumpDailySkipReason(stats, nowIso, reason) {
   bucket.skipReasons[reason] = (bucket.skipReasons[reason] ?? 0) + 1;
 }
 
+function bumpDailyRuleCount(stats, nowIso, mapField, rule) {
+  if (!nowIso || !rule) return;
+  const bucket = ensureDailyBucket(stats, nowIso);
+  if (!bucket[mapField] || typeof bucket[mapField] !== 'object') bucket[mapField] = {};
+  bucket[mapField][rule] = (bucket[mapField][rule] ?? 0) + 1;
+}
+
 export function appendRecent(stats, entry) {
   stats.recent = [entry, ...(Array.isArray(stats.recent) ? stats.recent : [])].slice(0, MAX_RECENT_EVENTS);
 }
@@ -133,12 +140,13 @@ function recordTightenDetails(stats, nowIso, source, event) {
   }
 }
 
-function applyRuleCountList(stats, field, list) {
+function applyRuleCountList(stats, field, list, nowIso = null) {
   if (!stats[field] || typeof stats[field] !== 'object') stats[field] = {};
   if (!Array.isArray(list)) return;
   for (const item of list) {
     const rule = toCanonicalRule(item);
     stats[field][rule] = (stats[field][rule] ?? 0) + 1;
+    if (nowIso && field === 'approvalsByRule') bumpDailyRuleCount(stats, nowIso, 'approvalsByRule', rule);
   }
 }
 
@@ -149,7 +157,7 @@ function recordApprovalOutcome(stats, source, nowIso, event, isOnboarding) {
   } else {
     stats.approvals = (stats.approvals ?? 0) + 1;
     bumpDailyBucket(stats, nowIso, 'approvals');
-    applyRuleCountList(stats, 'approvalsByRule', Array.isArray(event.approvedRules) ? event.approvedRules : event.kinds);
+    applyRuleCountList(stats, 'approvalsByRule', Array.isArray(event.approvedRules) ? event.approvedRules : event.kinds, nowIso);
   }
   const kinds = Array.isArray(event.kinds) ? event.kinds.slice(0, 6) : [];
   const samples = Array.isArray(event.samples) ? event.samples.slice(0, 5) : [];
@@ -164,11 +172,12 @@ function recordApprovalOutcome(stats, source, nowIso, event, isOnboarding) {
   });
 }
 
-function tallyErrorsByRule(stats, errors, countHints) {
+function tallyErrorsByRule(stats, errors, countHints, nowIso = null) {
   const ruleSet = new Set();
   for (const err of errors) {
     for (const rule of extractRuleTags(err)) {
       stats.byRule[rule] = (stats.byRule[rule] ?? 0) + 1;
+      if (nowIso) bumpDailyRuleCount(stats, nowIso, 'byRule', rule);
       ruleSet.add(rule);
     }
     if (countHints && (String(err).includes('surgical split hint:') || String(err).includes('surgical fn hint:'))) {
@@ -212,7 +221,7 @@ export function applyOutcome(stats, source, nowIso, event) {
     stats.lastBlockedAt = nowIso;
     stats.totalViolationsCaught = (stats.totalViolationsCaught ?? 0) + errors.length;
     bumpDailyBucket(stats, nowIso, 'violations', errors.length);
-    const rules = tallyErrorsByRule(stats, errors, true);
+    const rules = tallyErrorsByRule(stats, errors, true, nowIso);
     const files = extractFilesFromErrors(errors);
     const samples = summarizeErrorSamples(errors);
     const preview = rules.slice(0, 4).join(', ');
@@ -228,7 +237,7 @@ export function applyOutcome(stats, source, nowIso, event) {
   if (event.asked) {
     stats.preEditAsked = (stats.preEditAsked ?? 0) + 1;
     bumpDailyBucket(stats, nowIso, 'preEditAsked');
-    const rules = tallyErrorsByRule(stats, errors, false);
+    const rules = tallyErrorsByRule(stats, errors, false, nowIso);
     const files = extractFilesFromErrors(errors);
     const samples = summarizeErrorSamples(errors);
     const preview = rules.slice(0, 4).join(', ');

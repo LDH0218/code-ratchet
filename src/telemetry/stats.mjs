@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   appendRecent, applyOutcome, bumpDailyBucket, bumpDailySkipReason, setDailyMax,
 } from './stats-outcomes.mjs';
-import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir, resolveGitDir } from '../repo-walk.mjs';
+import { hasExplicitCodeRatchetHome, isEphemeralTmpRepo, resolveCodeRatchetHomeDir, resolveGitDir } from '../env-paths.mjs';
 
 const STATS_FILENAME = 'code-ratchet.stats.json';
 const KNOWN_REPOS_FILENAME = 'known-repos.json';
@@ -48,15 +48,6 @@ function createEmptyStats(nowIso) {
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
     autoUpgrades: 0, surgicalHints: 0, lastScanMs: null, lastRegistryAt: null, daily: {}, recent: [],
   };
-}
-
-function isEphemeralTmpRepo(root) {
-  const norm = path.resolve(root);
-  const tmp = path.resolve(os.tmpdir());
-  const posixNorm = norm.split(path.sep).join('/');
-  return norm === tmp || norm.startsWith(`${tmp}${path.sep}`) ||
-    norm.startsWith('/tmp/') || norm.startsWith('/private/tmp/') || norm.startsWith('/private/var/folders/') ||
-    posixNorm.includes('/.gemini/antigravity/worktrees/');
 }
 
 /**
@@ -143,11 +134,16 @@ function extractStackLocation(error) {
   for (const rawLine of stack.split('\n').slice(1)) {
     const line = rawLine.trim();
     if (!line.startsWith('at ')) continue;
-    const m = line.match(/([^/\\\s()]+):(\d+):(\d+)\)?$/);
-    if (!m) continue;
-    const loc = `${m[1]}:${m[2]}`;
-    if (!line.includes('node:internal/') && !line.includes('internal/')) return loc;
-    if (!fallback) fallback = loc;
+    const isInternal = line.includes('node:internal/') || line.includes('internal/');
+    if (!isInternal) {
+      const m = line.match(/([^/\\\s()]+):(\d+):(\d+)\)?$/);
+      if (m) return `${m[1]}:${m[2]}`;
+      continue;
+    }
+    if (!fallback) {
+      const im = line.match(/((?:node:)?internal\/[^\s():]+):(\d+):(\d+)\)?$/);
+      if (im) fallback = `${im[1]}:${im[2]}`;
+    }
   }
   return fallback;
 }

@@ -1,3 +1,6 @@
+export const RADAR_WINDOW_DAYS = 2;
+export const RADAR_WINDOW_MS = RADAR_WINDOW_DAYS * 86400_000;
+
 const SCORECARD_RULE_GROUPS = [
   { id: 'sync-io', label: 'sync-io', byRuleKeys: ['sync-io', 'pre-edit:sync-io'], canonicalKeys: ['sync-io'] },
   { id: 'no-undef', label: 'no-undef', byRuleKeys: ['no-undef'], canonicalKeys: ['no-undef'] },
@@ -143,16 +146,26 @@ export function classifyApproveChanges(changes, prevCfg, prevStats) {
   return { onboardingChanges, overrideChanges, tightenedChanges };
 }
 
+function computePrecisionMetrics(caught, approvals) {
+  const totalSignal = caught + approvals;
+  const overrideRate = totalSignal > 0 ? Number((approvals / totalSignal).toFixed(4)) : null;
+  const precisionPct = overrideRate !== null ? Math.round((1 - overrideRate) * 1000) / 10 : null;
+  return { overrideRate, precisionPct };
+}
+
 function aggregateRuleMetrics(repos, group) {
   let caught = 0;
   let approvals = 0;
   let onboarded = 0;
+  let caught2d = 0;
+  let approvals2d = 0;
   let current = 0;
   let initial = 0;
   let tightened = 0;
 
   for (const repo of repos) {
     const s = repo.statsSummary;
+    const r2d = repo.recent2d;
     const keys = group.canonicalKeys ?? [group.id];
     let repoTightened = 0;
     if (s) {
@@ -164,6 +177,10 @@ function aggregateRuleMetrics(repos, group) {
       }
       tightened += repoTightened;
     }
+    if (r2d) {
+      caught2d += sumGroupCaught(r2d.byRule, group);
+      for (const k of keys) approvals2d += r2d.approvalsByRule?.[k] ?? 0;
+    }
     const curVal = repo.baselineCounts?.[group.id] ?? 0;
     const recordedInit = s?.baselineInitial?.[group.id];
     const initVal = recordedInit !== undefined ? Math.max(recordedInit, curVal) : curVal + repoTightened;
@@ -171,9 +188,8 @@ function aggregateRuleMetrics(repos, group) {
     initial += initVal;
   }
 
-  const totalSignal = caught + approvals;
-  const overrideRate = totalSignal > 0 ? Number((approvals / totalSignal).toFixed(4)) : null;
-  const precisionPct = overrideRate !== null ? Math.round((1 - overrideRate) * 1000) / 10 : null;
+  const { overrideRate, precisionPct } = computePrecisionMetrics(caught, approvals);
+  const recent2dMetrics = computePrecisionMetrics(caught2d, approvals2d);
   const reduced = Math.max(tightened, initial - current);
   const burnPct = initial > 0 ? Math.round(((initial - current) / initial) * 1000) / 10 : null;
 
@@ -185,6 +201,7 @@ function aggregateRuleMetrics(repos, group) {
     onboarded,
     overrideRate,
     precisionPct,
+    recent2d: { caught: caught2d, approvals: approvals2d, ...recent2dMetrics },
     baseline: { initial, current, reduced, tightened, burnPct },
   };
 }
@@ -240,11 +257,11 @@ function buildRuleRepoBreakdown(repos, group) {
   const keys = group.canonicalKeys ?? [group.id];
   const rows = [];
   for (const repo of repos) {
-    const s = repo.statsSummary;
-    if (!s) continue;
-    const caught = sumGroupCaught(s.byRule, group);
+    const r2d = repo.recent2d;
+    if (!r2d) continue;
+    const caught = sumGroupCaught(r2d.byRule, group);
     let approvals = 0;
-    for (const k of keys) approvals += s.approvalsByRule?.[k] ?? 0;
+    for (const k of keys) approvals += r2d.approvalsByRule?.[k] ?? 0;
     if (approvals > 0) rows.push({ repoName: repo.name, approvals, caught });
   }
   return rows
@@ -253,29 +270,31 @@ function buildRuleRepoBreakdown(repos, group) {
 }
 
 /**
- * Emit global `LOW_RULE_PRECISION` anomaly signals when a scorecard rule accumulates >= 3 overrides at >= 40% override rate.
+ * Emit global `LOW_RULE_PRECISION` anomaly signals when a rule accumulates >= 3 overrides at >= 40% override rate in the recent radar window.
  */
 export function collectPrecisionAnomalies(repos, scorecard, anomalies) {
   if (!scorecard || !Array.isArray(scorecard.rules)) return;
   const groupsById = new Map(SCORECARD_RULE_GROUPS.map(g => [g.id, g]));
   for (const r of scorecard.rules) {
-    if (!(r.approvals >= 3 && r.overrideRate !== null && r.overrideRate >= 0.4)) continue;
+    const w = r.recent2d;
+    if (!w || !(w.approvals >= 3 && w.overrideRate !== null && w.overrideRate >= 0.4)) continue;
     const group = groupsById.get(r.id);
     const breakdown = group ? buildRuleRepoBreakdown(repos, group) : [];
-    const total = r.caught + r.approvals;
+    const total = w.caught + w.approvals;
     anomalies.push({
       kind: 'LOW_RULE_PRECISION',
-      severity: r.approvals >= 10 && r.overrideRate >= 0.5 ? 'high' : 'medium',
+      severity: w.approvals >= 10 && w.overrideRate >= 0.5 ? 'high' : 'medium',
       repo: 'global',
       path: null,
       rule: r.id,
-      precisionPct: r.precisionPct,
-      approvals: r.approvals,
-      caught: r.caught,
-      overrideRate: r.overrideRate,
+      windowDays: RADAR_WINDOW_DAYS,
+      precisionPct: w.precisionPct,
+      approvals: w.approvals,
+      caught: w.caught,
+      overrideRate: w.overrideRate,
       detail:
-        `rule '${r.label}' precision dropped to ${r.precisionPct}% (${r.approvals}/${total} overrides) ` +
-        '— investigate false positives or baseline churn',
+        `rule '${r.label}' precision dropped to ${w.precisionPct}% (${w.approvals}/${total} overrides) ` +
+        `in last ${RADAR_WINDOW_DAYS}d — investigate false positives or baseline churn`,
       evidence: breakdown.map(b => ({ detail: `${b.repoName}: approvals=${b.approvals}, caught=${b.caught}` })),
     });
   }
@@ -308,12 +327,12 @@ export function formatFleetScorecardLines(scorecard) {
   return lines;
 }
 
-function mergeSkipReasons2d(daily, days2d) {
+function mergeDailyMap(daily, days, field) {
   const out = {};
-  for (const day of days2d) {
-    const sr = daily?.[day]?.skipReasons;
-    if (!sr || typeof sr !== 'object') continue;
-    for (const [k, v] of Object.entries(sr)) {
+  for (const day of days) {
+    const map = daily?.[day]?.[field];
+    if (!map || typeof map !== 'object') continue;
+    for (const [k, v] of Object.entries(map)) {
       if (typeof v === 'number' && v > 0) out[k] = (out[k] ?? 0) + v;
     }
   }
@@ -321,20 +340,20 @@ function mergeSkipReasons2d(daily, days2d) {
 }
 
 /**
- * Aggregate 2-day latency/skip health and 7-day fail-open internal error signals from repo stats.
+ * Aggregate 2-day latency, skip, rule precision, and fail-open internal error signals from repo stats.
  */
 export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) {
   const daily = stats?.daily && typeof stats.daily === 'object' ? stats.daily : {};
   const todayStr = nowIso.slice(0, 10);
   const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
   const dayKey = offset => new Date(todayMs - offset * 86400_000).toISOString().slice(0, 10);
-  const days2d = [dayKey(0), dayKey(1)];
-  const days7d = [0, 1, 2, 3, 4, 5, 6].map(dayKey);
+  const days2d = Array.from({ length: RADAR_WINDOW_DAYS }, (_, i) => dayKey(i));
 
   let hookPass2d = 0;
   let hookBlocked2d = 0;
   let hookBypassed2d = 0;
   let hookSkipped2d = 0;
+  let dailyErrors2d = 0;
   let maxHookMs = 0;
   let maxPreEditMs = 0;
   for (const d of days2d) {
@@ -344,24 +363,25 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
     hookBlocked2d += b.hookBlocked ?? 0;
     hookBypassed2d += b.hookBypassed ?? 0;
     hookSkipped2d += b.hookSkipped ?? 0;
+    dailyErrors2d += b.internalErrors ?? 0;
     maxHookMs = Math.max(maxHookMs, b.maxHookMs ?? 0);
     maxPreEditMs = Math.max(maxPreEditMs, b.maxPreEditMs ?? 0);
   }
-  const skipReasons2d = mergeSkipReasons2d(daily, days2d);
+  const skipReasons2d = mergeDailyMap(daily, days2d, 'skipReasons');
+  const byRule2d = mergeDailyMap(daily, days2d, 'byRule');
+  const approvalsByRule2d = mergeDailyMap(daily, days2d, 'approvalsByRule');
   const accountedSkips = Math.max(
     hookSkipped2d,
     (skipReasons2d['session-skip'] ?? 0) + (skipReasons2d['git-timeout'] ?? 0) + (skipReasons2d['invalid-config'] ?? 0)
   );
   const hookRuns2d = hookPass2d + hookBlocked2d + hookBypassed2d + accountedSkips;
 
-  let dailyErrors7d = 0;
-  for (const d of days7d) dailyErrors7d += daily[d]?.internalErrors ?? 0;
   const nowMs = Date.parse(nowIso);
   const recentInternalErrors = (Array.isArray(stats?.recent) ? stats.recent : [])
-    .filter(e => e?.kind === 'internal-error' && Number.isFinite(Date.parse(e.at)) && (nowMs - Date.parse(e.at)) <= 7 * 86400_000)
+    .filter(e => e?.kind === 'internal-error' && Number.isFinite(Date.parse(e.at)) && (nowMs - Date.parse(e.at)) <= RADAR_WINDOW_MS)
     .slice(0, 5)
     .map(e => ({ at: e.at, source: e.source ?? 'hook', detail: e.detail }));
-  const internalErrors7d = Math.max(dailyErrors7d, recentInternalErrors.length);
+  const internalErrors2d = Math.max(dailyErrors2d, recentInternalErrors.length);
 
   return {
     hookSkipped: hookSkipped2d,
@@ -369,25 +389,27 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
     maxHookMs,
     maxPreEditMs,
     skipReasons2d,
-    internalErrors7d,
+    byRule2d,
+    approvalsByRule2d,
+    internalErrors2d,
     recentInternalErrors,
   };
 }
 
 /**
- * Emit backwards-compatible self-health anomaly signals (`HOOK_INTERNAL_ERROR`, `HOOK_SKIP_ANOMALY`, `SLOW_HOOK_RUNTIME`).
+ * Emit self-health anomaly signals (`HOOK_INTERNAL_ERROR`, `HOOK_SKIP_ANOMALY`, `SLOW_HOOK_RUNTIME`).
  */
 export function collectHealthAnomalies(repoName, repoPath, health, anomalies) {
   if (!health) return;
-  if ((health.internalErrors7d ?? 0) >= 1) {
+  if ((health.internalErrors2d ?? 0) >= 1) {
     const label = health.isGlobal ? 'global fail-open error(s)' : 'internal fail-open error(s)';
     anomalies.push({
       kind: 'HOOK_INTERNAL_ERROR',
       severity: 'high',
       repo: repoName,
       path: repoPath,
-      count: health.internalErrors7d,
-      detail: `${health.internalErrors7d} ${label} in last 7d`,
+      count: health.internalErrors2d,
+      detail: `${health.internalErrors2d} ${label} in last ${RADAR_WINDOW_DAYS}d`,
       evidence: (health.recentInternalErrors ?? []).slice(0, 5),
     });
   }

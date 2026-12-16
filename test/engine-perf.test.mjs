@@ -92,6 +92,54 @@ test('S-01: extraChecks enforces skipExtraChecks, readOnly, and hook trust store
       const trustedHookRes = runCheck(repo, { isHook: true, homeDir });
       assert.equal(trustedHookRes.ok, true);
       assert.equal(fs.existsSync(marker), true, 'trusted extraCheck should execute in hook mode');
+
+      // 5. Interactive CLI `check` persists trust for hook mode; --readonly and --skip-extra do not
+      const cliRepo = path.join(sandbox, 'cli-repo');
+      const cliHome = path.join(sandbox, 'cli-home');
+      const cliMarker = path.join(sandbox, 'cli-extra.txt');
+      const cliCmd = `node -e "require('fs').writeFileSync(process.env.RATCHET_CLI_MARKER, 'cli-ran')"`;
+      const cliBin = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'code-ratchet.mjs');
+      const cliEnv = { ...process.env, CODE_RATCHET_HOME: cliHome, RATCHET_CLI_MARKER: cliMarker };
+      delete cliEnv.CI;
+      fs.mkdirSync(path.join(cliRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(cliRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+      fs.writeFileSync(path.join(cliRepo, '.ratchet.json'), `${JSON.stringify({
+        roots: ['src'],
+        fileSize: { defaultMaxLines: 700, maxLines: {} },
+        extraChecks: [{ name: 'cli-demo', command: cliCmd }],
+      }, null, 2)}\n`);
+
+      execFileSync(process.execPath, [cliBin, 'check', cliRepo, '--readonly'], { env: cliEnv, stdio: 'pipe' });
+      assert.equal(isExtraCheckTrusted(cliRepo, cliCmd, { homeDir: cliHome }), false);
+      assert.equal(fs.existsSync(cliMarker), false);
+
+      execFileSync(process.execPath, [cliBin, 'check', cliRepo, '--skip-extra'], { env: cliEnv, stdio: 'pipe' });
+      assert.equal(isExtraCheckTrusted(cliRepo, cliCmd, { homeDir: cliHome }), false);
+      assert.equal(fs.existsSync(cliMarker), false);
+
+      execFileSync(process.execPath, [cliBin, 'check', cliRepo], { env: cliEnv, stdio: 'pipe' });
+      assert.equal(isExtraCheckTrusted(cliRepo, cliCmd, { homeDir: cliHome }), true);
+      assert.equal(fs.existsSync(cliMarker), true);
+      fs.rmSync(cliMarker, { force: true });
+
+      process.env.RATCHET_CLI_MARKER = cliMarker;
+      try {
+        const postCliHook = runCheck(cliRepo, { isHook: true, homeDir: cliHome });
+        assert.equal(postCliHook.ok, true);
+        assert.equal(postCliHook.warnings.some(w => w.includes('untrusted extraCheck')), false);
+        assert.equal(fs.existsSync(cliMarker), true, 'hook must execute extraCheck trusted by interactive CLI check');
+      } finally {
+        delete process.env.RATCHET_CLI_MARKER;
+      }
+
+      // 6. Ephemeral tmpdir must not persist trust into real ~/.code-ratchet when homeDir/CODE_RATCHET_HOME is unset
+      const prevHomeEnv = process.env.CODE_RATCHET_HOME;
+      delete process.env.CODE_RATCHET_HOME;
+      try {
+        assert.equal(trustExtraCheck(cliRepo, cliCmd), null);
+      } finally {
+        if (prevHomeEnv !== undefined) process.env.CODE_RATCHET_HOME = prevHomeEnv;
+      }
     } finally {
       delete process.env.RATCHET_TEST_MARKER;
     }
@@ -375,16 +423,16 @@ test('E-02 + S-03 + O-07 + O-09 + O-10: fleet measurement reuse, subset cache me
       execFileSync('git', ['commit', '-m', 'init'], { cwd: r, stdio: 'ignore' });
     }
 
-    // O-07: lifetime stats.hookBypassed > 0 with NO recent bypasses in last 7d must NOT trigger HOOK_BYPASS_FRICTION
+    // O-07: lifetime stats.hookBypassed > 0 with NO recent bypasses in last 2d must NOT trigger HOOK_BYPASS_FRICTION
     recordRunStats(repoA, { source: 'hook', bypassed: true, detail: 'old', homeDir: tmpHome });
     const statsPath = path.join(repoA, '.git', 'code-ratchet.stats.json');
     const statsJson = JSON.parse(fs.readFileSync(statsPath, 'utf8'));
-    statsJson.recent[0].at = new Date(Date.now() - 10 * 86400_000).toISOString();
+    statsJson.recent[0].at = new Date(Date.now() - 3 * 86400_000).toISOString();
     fs.writeFileSync(statsPath, JSON.stringify(statsJson, null, 2));
 
     const coldAll = collectFleetDiagnostics({ repos: [repoA, repoB], homeDir: tmpHome });
     assert.equal(coldAll.ok, true);
-    assert.equal(coldAll.anomalies.some(a => a.kind === 'HOOK_BYPASS_FRICTION'), false, 'old bypasses (>7d) must self-heal');
+    assert.equal(coldAll.anomalies.some(a => a.kind === 'HOOK_BYPASS_FRICTION'), false, 'old bypasses (>2d) must self-heal');
 
     // O-10: scanning subset [repoA] with fresh: true must NOT clobber repoB in fleet-cache.json
     const subset = collectFleetDiagnostics({ repos: [repoA], homeDir: tmpHome, fresh: true });

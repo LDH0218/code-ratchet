@@ -16,7 +16,7 @@ import { installHarness } from '../src/hooks/installer.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { recordSessionTouch } from '../src/hooks/sessions.mjs';
 import {
-  readGlobalInternalErrors, readRepoStats, recordInternalError, recordRunStats,
+  readGlobalInternalErrors, readRepoStats, recordInternalError, recordRunStats, registerKnownRepo,
 } from '../src/telemetry/stats.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -70,6 +70,17 @@ test('internalErrors: sanitizes paths/payloads <= 160 chars, routes repo vs glob
     if (os.homedir().length > 1) {
       assert.ok(!stats.recent[0].detail.includes(os.homedir()));
     }
+
+    // 1b. Internal-only ESM SyntaxError stacks must keep node:internal/... context instead of bare '@ utils:346'
+    const esmErr = new SyntaxError("Identifier 'warnings' has already been declared");
+    esmErr.stack = [
+      "SyntaxError: Identifier 'warnings' has already been declared",
+      '    at compileSourceTextModule (node:internal/modules/esm/utils:346:16)',
+      '    at ModuleLoader.moduleStrategy (node:internal/modules/esm/translators:107:18)',
+    ].join('\n');
+    const esmRec = recordInternalError(repo, { source: 'hook', harness: 'claude', error: esmErr, homeDir: fakeHome });
+    assert.ok(esmRec?.detail.includes('@ node:internal/modules/esm/utils:346'), `got ${esmRec?.detail}`);
+    assert.equal(esmRec?.detail.endsWith('@ utils:346'), false);
 
     // 2. Global fallback when root is null or lacks .git -> ring buffer max 20 entries, 0o700 dir / 0o600 file
     const notGit = path.join(tmp, 'no-git');
@@ -293,14 +304,20 @@ test('latency peaks, 7d internal-error auto-heal, Fleet isolation, and unconfigu
     assert.equal(stats.slowHookCount, 1);
     assert.equal(stats.slowPreEditCount, 1);
 
-    // Stale 8-day-old repo & global internal errors must auto-heal after 7 clean days
-    const eightDaysAgo = new Date(Date.now() - 8 * 86400_000).toISOString();
-    recordInternalError(repo, { source: 'hook', error: new Error('old-repo-crash'), now: eightDaysAgo, homeDir: fakeHome });
-    recordInternalError(null, { source: 'hook', harness: 'claude', error: new Error('old-global-crash'), now: eightDaysAgo, homeDir: fakeHome });
+    // Stale 3-day-old (>2d unified radar window) errors, blocks, and exemptions must auto-heal
+    const threeDaysAgo = new Date(Date.now() - 3 * 86400_000).toISOString();
+    recordInternalError(repo, { source: 'hook', error: new Error('old-repo-crash'), now: threeDaysAgo, homeDir: fakeHome });
+    recordInternalError(null, { source: 'hook', harness: 'claude', error: new Error('old-global-crash'), now: threeDaysAgo, homeDir: fakeHome });
+    recordRunStats(repo, { source: 'pre-edit', asked: true, errors: ['[pre-edit:anti-gaming] .ratchet.json'], now: threeDaysAgo, homeDir: fakeHome });
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(repo, { source: 'hook', blocked: true, errors: ['[complexity] src/a.ts::fn: score=50'], now: threeDaysAgo, homeDir: fakeHome });
+    }
     const healedFleet = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
     assert.equal(healedFleet.globalInternalErrors.length, 0);
     assert.equal(healedFleet.anomalies.some(a => a.kind === 'HOOK_INTERNAL_ERROR'), false);
-    assert.equal(healedFleet.repos[0].recent2d.internalErrors7d, 0);
+    assert.equal(healedFleet.anomalies.some(a => a.kind === 'RECENT_EXEMPTION_SIGNAL'), false);
+    assert.equal(healedFleet.anomalies.some(a => a.kind === 'REPEATED_RULE_BLOCK'), false);
+    assert.equal(healedFleet.repos[0].recent2d.internalErrors2d, 0);
     const slowAnomaly = healedFleet.anomalies.find(a => a.kind === 'SLOW_HOOK_RUNTIME');
     assert.equal(slowAnomaly?.severity, 'medium');
 
@@ -309,7 +326,7 @@ test('latency peaks, 7d internal-error auto-heal, Fleet isolation, and unconfigu
     recordInternalError(null, { source: 'hook', harness: 'codex', error: new Error('fresh-global-crash'), homeDir: fakeHome });
     const alertFleet = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
     assert.equal(alertFleet.globalInternalErrors.length, 1);
-    assert.equal(alertFleet.repos[0].recent2d.internalErrors7d, 1);
+    assert.equal(alertFleet.repos[0].recent2d.internalErrors2d, 1);
     const repoErr = alertFleet.anomalies.find(a => a.kind === 'HOOK_INTERNAL_ERROR' && a.repo === path.basename(repo));
     const globalErr = alertFleet.anomalies.find(a => a.kind === 'HOOK_INTERNAL_ERROR' && a.repo === 'global');
     assert.equal(repoErr?.severity, 'high');
@@ -822,7 +839,11 @@ test('Fleet radar LOW_RULE_PRECISION: alerts on approvals >= 3 & overrideRate >=
     makeCleanRepo(repoA);
     makeCleanRepo(repoB);
 
-    // 1. Onboarding approvals (>= 5) and < 3 real overrides (2/2 = 100% overrideRate) must NOT trigger LOW_RULE_PRECISION
+    // 1. Onboarding approvals (>= 5), < 3 real overrides, and stale >2d historical overrides must NOT trigger LOW_RULE_PRECISION
+    const threeDaysAgo = new Date(Date.now() - 3 * 86400_000).toISOString();
+    for (let i = 0; i < 12; i++) {
+      recordRunStats(repoA, { source: 'cli', approved: 1, approvedRules: ['boundariesCycle'], now: threeDaysAgo, homeDir: fakeHome });
+    }
     recordRunStats(repoA, {
       source: 'cli', onboarded: 5,
       onboardedRules: ['deadExports', 'deadExports', 'deadExports', 'deadExports', 'deadExports'],
@@ -833,6 +854,8 @@ test('Fleet radar LOW_RULE_PRECISION: alerts on approvals >= 3 & overrideRate >=
     }
     const quietFleet = collectFleetDiagnostics({ repos: [repoA, repoB], homeDir: fakeHome, fresh: true });
     assert.equal(quietFleet.anomalies.some(a => a.kind === 'LOW_RULE_PRECISION'), false);
+    assert.equal(quietFleet.scorecard.rulesById.boundaries.approvals, 12, 'lifetime ledger must retain historical approvals');
+    assert.equal(quietFleet.scorecard.rulesById.boundaries.recent2d.approvals, 0, '2d window must ignore 3-day-old approvals');
 
     // 2. Hardcoding: repo-a (approvals=3, caught=1) + repo-b (approvals=1, caught=3) -> 4/8 = 0.5 overrideRate -> medium alert
     for (let i = 0; i < 3; i++) {
@@ -901,5 +924,65 @@ test('Fleet formatter: renders Guardrail Scorecard even when anomalies.length ==
     assert.match(rendered, /All quiet across all monitored repos/);
     assert.match(rendered, /Guardrail Scorecard:/);
     assert.match(rendered, /sync-io\s+caught=2, approvals=0, 100% prec/);
+  });
+});
+
+test('Fleet 14-day daily trend archive: persists counts-only snapshots, computes day-over-day delta, prunes >14d, and formats trend', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'trend-repo');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, tierMaxLines: {}, maxLines: {} },
+      functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [{ id: 'ts-empty-catch', roots: ['src'], extensions: ['.ts'], pattern: 'catch\\s*\\{\\s*\\}', budget: {} }],
+      thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      deadExports: { enabled: false },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    registerKnownRepo(repo, '2026-12-14T08:00:00.000Z', { homeDir: fakeHome });
+
+    // Day 1 morning: first snapshot -> previousDate is null
+    const d1a = collectFleetDiagnostics({ homeDir: fakeHome, fresh: true, now: '2026-12-14T09:00:00.000Z' });
+    assert.equal(d1a.trend?.previousDate, null);
+    assert.equal(d1a.trend?.delta, null);
+    assert.equal(d1a.trend?.historyDays, 1);
+
+    // Day 1 evening: same-day overwrite must NOT compare against itself
+    const d1b = collectFleetDiagnostics({ homeDir: fakeHome, fresh: true, now: '2026-12-14T18:00:00.000Z' });
+    assert.equal(d1b.trend?.previousDate, null);
+    assert.equal(d1b.trend?.historyDays, 1);
+
+    // Day 2: introduce a clean-tree failure -> delta must reflect failCount +1, highAnomalies +1
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export function bad() { try { return 1; } catch {} }\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'break'], { cwd: repo, stdio: 'ignore' });
+    const d2 = collectFleetDiagnostics({ homeDir: fakeHome, fresh: true, now: '2026-12-15T09:00:00.000Z' });
+    assert.equal(d2.trend?.previousDate, '2026-12-14');
+    assert.equal(d2.trend?.historyDays, 2);
+    assert.equal(d2.trend?.delta?.failCount, 1);
+    assert.equal(d2.trend?.delta?.highAnomalies, 1);
+    const rendered = formatFleetDiagnosticsReport(d2).join('\n');
+    assert.match(rendered, /Trend vs 2026-12-14:.*fail \+1.*high \+1/);
+
+    // Verify counts-only privacy & 14-day retention pruning
+    const histPath = path.join(fakeHome, '.code-ratchet', 'fleet-history.json');
+    const rawHist = fs.readFileSync(histPath, 'utf8');
+    assert.equal(rawHist.includes('src/index.ts'), false, 'fleet-history.json must store counts only, never file paths or snippets');
+    const hist = JSON.parse(rawHist);
+    for (let day = 1; day <= 15; day++) {
+      const k = `2026-11-${String(day).padStart(2, '0')}`;
+      hist.days[k] = { ...hist.days['2026-12-14'], date: k };
+    }
+    fs.writeFileSync(histPath, JSON.stringify(hist, null, 2));
+    const d3 = collectFleetDiagnostics({ homeDir: fakeHome, fresh: true, now: '2026-12-16T09:00:00.000Z' });
+    const pruned = JSON.parse(fs.readFileSync(histPath, 'utf8'));
+    assert.equal(Object.keys(pruned.days).length, 14, 'fleet-history.json must retain at most 14 days');
+    assert.equal(d3.trend?.previousDate, '2026-12-15');
+    assert.equal(d3.trend?.historyDays, 14);
   });
 });

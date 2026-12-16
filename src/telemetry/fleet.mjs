@@ -7,11 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFilesDetailed, resolveContainedPath, runCheck } from '../core.mjs';
 import { analyzeDebt } from './debt.mjs';
 import {
-  buildFleetScorecard, collectHealthAnomalies, collectPrecisionAnomalies,
+  RADAR_WINDOW_DAYS, RADAR_WINDOW_MS, buildFleetScorecard, collectHealthAnomalies, collectPrecisionAnomalies,
   extractBaselineCountsFromConfig, summarizeRecentHealth,
 } from './fleet-scorecard.mjs';
 import { resolveNoUndefConfig } from '../guards/no-undef.mjs';
-import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir } from '../repo-walk.mjs';
+import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir } from '../env-paths.mjs';
 import { scanFunctions } from '../scanner.mjs';
 import {
   readGlobalInternalErrors, readKnownRepos, readRepoStats,
@@ -21,9 +21,11 @@ import { parseErrorLocation } from './stats-outcomes.mjs';
 
 const SLOW_SCAN_MS = 5000;
 const DORMANT_REPO_DAYS = 7;
-const BYPASS_WINDOW_MS = 7 * 86400_000;
 const FLEET_CACHE_FILENAME = 'fleet-cache.json';
 const FLEET_CACHE_VERSION = 2;
+const FLEET_HISTORY_FILENAME = 'fleet-history.json';
+const FLEET_HISTORY_VERSION = 1;
+const MAX_FLEET_HISTORY_DAYS = 14;
 const MAX_HASHED_FILE_BYTES = 512 * 1024;
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -79,8 +81,10 @@ function resolveSymbolLine(repoPath, relFile, symbol, fileCache) {
 function summarizeRecentDaily(stats, todayIso, health) {
   const daily = stats?.daily;
   if (!daily || typeof daily !== 'object') return null;
-  const today = todayIso.slice(0, 10);
-  const yestDate = new Date(Date.parse(`${today}T00:00:00Z`) - 86400_000).toISOString().slice(0, 10);
+  const todayMs = Date.parse(`${todayIso.slice(0, 10)}T00:00:00Z`);
+  const windowDays = Array.from({ length: RADAR_WINDOW_DAYS }, (_, i) =>
+    new Date(todayMs - i * 86400_000).toISOString().slice(0, 10)
+  );
   const out = {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
@@ -88,7 +92,7 @@ function summarizeRecentDaily(stats, todayIso, health) {
     approvals: 0, autoTightens: 0, violations: 0,
   };
   let hasAny = false;
-  for (const k of [today, yestDate]) {
+  for (const k of windowDays) {
     const b = daily[k];
     if (!b) continue;
     hasAny = true;
@@ -99,8 +103,10 @@ function summarizeRecentDaily(stats, todayIso, health) {
     ...out,
     maxHookMs: health.maxHookMs,
     maxPreEditMs: health.maxPreEditMs,
-    internalErrors7d: health.internalErrors7d,
+    internalErrors2d: health.internalErrors2d,
     skipReasons2d: health.skipReasons2d,
+    byRule: health.byRule2d,
+    approvalsByRule: health.approvalsByRule2d,
   };
 }
 
@@ -149,14 +155,15 @@ function collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairS
   }
 }
 
+function isInRadarWindow(entry, nowMs) {
+  const ts = Date.parse(entry?.at);
+  return Number.isFinite(ts) && (nowMs - ts) <= RADAR_WINDOW_MS;
+}
+
 function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, nowMs = Date.now()) {
   if (!stats) return;
-  const recent = Array.isArray(stats.recent) ? stats.recent : [];
-  const bypasses = recent.filter(e => {
-    if (e?.kind !== 'bypassed') return false;
-    const ts = Date.parse(e.at);
-    return Number.isFinite(ts) && (nowMs - ts) <= BYPASS_WINDOW_MS;
-  });
+  const recent = (Array.isArray(stats.recent) ? stats.recent : []).filter(e => isInRadarWindow(e, nowMs));
+  const bypasses = recent.filter(e => e?.kind === 'bypassed');
   if (bypasses.length > 0) {
     anomalies.push({
       kind: 'HOOK_BYPASS_FRICTION',
@@ -437,6 +444,104 @@ function writeFleetCache(entries, homeDir) {
   }
 }
 
+function readFleetHistory(homeDir) {
+  const histPath = path.join(resolveCodeRatchetHomeDir(homeDir), FLEET_HISTORY_FILENAME);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(histPath, 'utf8'));
+    if (parsed?.v === FLEET_HISTORY_VERSION && parsed.days && typeof parsed.days === 'object') {
+      return parsed.days;
+    }
+  } catch {
+    /* fail-open when history is missing or corrupt */
+  }
+  return {};
+}
+
+function writeFleetHistory(days, homeDir) {
+  const histPath = path.join(resolveCodeRatchetHomeDir(homeDir), FLEET_HISTORY_FILENAME);
+  const tmp = `${histPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(histPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmp, `${JSON.stringify({ v: FLEET_HISTORY_VERSION, days }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, histPath);
+  } catch {
+    /* fail-open on read-only home dir */
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore cleanup */
+    }
+  }
+}
+
+function buildDailyFleetSnapshot(nowIso, repos, anomalies, scorecard) {
+  const anomaliesBySeverity = { high: 0, medium: 0, warn: 0, info: 0 };
+  const anomaliesByKind = {};
+  for (const a of anomalies) {
+    const sev = a?.severity ?? 'info';
+    anomaliesBySeverity[sev] = (anomaliesBySeverity[sev] ?? 0) + 1;
+    const kind = a?.kind ?? 'UNKNOWN';
+    anomaliesByKind[kind] = (anomaliesByKind[kind] ?? 0) + 1;
+  }
+  const debt = { P0: 0, P1: 0, P2: 0, P3: 0, total: 0 };
+  for (const r of repos) {
+    const c = r?.debt?.counts ?? {};
+    debt.P0 += c.P0 ?? 0;
+    debt.P1 += c.P1 ?? 0;
+    debt.P2 += c.P2 ?? 0;
+    debt.P3 += c.P3 ?? 0;
+    debt.total += r?.debt?.totalItems ?? 0;
+  }
+  const failCount = repos.filter(r => !r.ok).length;
+  return {
+    date: nowIso.slice(0, 10),
+    updatedAt: nowIso,
+    repoCount: repos.length,
+    passCount: repos.length - failCount,
+    failCount,
+    anomalyCount: anomalies.length,
+    anomaliesBySeverity,
+    anomaliesByKind,
+    debt,
+    totals: {
+      totalBlocked: scorecard?.totals?.totalBlocked ?? 0,
+      baselinesTightened: scorecard?.totals?.baselinesTightened ?? 0,
+      seamChecks48h: scorecard?.totals?.seamChecks48h ?? 0,
+    },
+  };
+}
+
+function recordAndDiffFleetTrend(nowIso, repos, anomalies, scorecard, homeDir) {
+  const todayKey = nowIso.slice(0, 10);
+  const existing = readFleetHistory(homeDir);
+  const todaySnap = buildDailyFleetSnapshot(nowIso, repos, anomalies, scorecard);
+  const prevKey = Object.keys(existing).filter(k => k < todayKey).sort().pop() ?? null;
+  const prev = prevKey ? existing[prevKey] : null;
+  const merged = { ...existing, [todayKey]: todaySnap };
+  const keptKeys = Object.keys(merged).sort().slice(-MAX_FLEET_HISTORY_DAYS);
+  const pruned = Object.fromEntries(keptKeys.map(k => [k, merged[k]]));
+  writeFleetHistory(pruned, homeDir);
+  if (!prev) return { previousDate: null, historyDays: keptKeys.length, delta: null };
+  return {
+    previousDate: prev.date ?? prevKey,
+    historyDays: keptKeys.length,
+    delta: {
+      repoCount: todaySnap.repoCount - (prev.repoCount ?? 0),
+      passCount: todaySnap.passCount - (prev.passCount ?? 0),
+      failCount: todaySnap.failCount - (prev.failCount ?? 0),
+      anomalyCount: todaySnap.anomalyCount - (prev.anomalyCount ?? 0),
+      highAnomalies: todaySnap.anomaliesBySeverity.high - (prev.anomaliesBySeverity?.high ?? 0),
+      debtP0: todaySnap.debt.P0 - (prev.debt?.P0 ?? 0),
+      debtP1: todaySnap.debt.P1 - (prev.debt?.P1 ?? 0),
+      debtP2: todaySnap.debt.P2 - (prev.debt?.P2 ?? 0),
+      debtP3: todaySnap.debt.P3 - (prev.debt?.P3 ?? 0),
+      totalBlocked: todaySnap.totals.totalBlocked - (prev.totals?.totalBlocked ?? 0),
+      baselinesTightened: todaySnap.totals.baselinesTightened - (prev.totals?.baselinesTightened ?? 0),
+    },
+  };
+}
+
 function scanMjsMaxMtime(dir) {
   let maxMtime = 0;
   try {
@@ -561,7 +666,7 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     seamChecks: stats.seamChecks ?? 0,
     lastNoUndefSkippedReason: stats.lastNoUndefSkippedReason ?? null,
     internalErrors: stats.internalErrors ?? 0,
-    internalErrors7d: health.internalErrors7d,
+    internalErrors2d: health.internalErrors2d,
     skipReasons: stats.skipReasons ?? {},
     skipReasons2d: health.skipReasons2d,
     maxHookMs: stats.maxHookMs ?? 0,
@@ -647,7 +752,7 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
  * Scan all registered repositories in read-only mode to surface cross-repo health & evidence-backed self-audit signals.
  */
 export function collectFleetDiagnostics(options = {}) {
-  const nowIso = new Date().toISOString();
+  const nowIso = typeof options.now === 'string' ? options.now : new Date().toISOString();
   const explicitRepos = Array.isArray(options.repos)
     ? options.repos.map(p => ({ path: path.resolve(p), lastSeenAt: nowIso }))
     : null;
@@ -711,30 +816,36 @@ export function collectFleetDiagnostics(options = {}) {
   if (canUseCache && cacheDirty) writeFleetCache(nextCacheEntries, options.homeDir);
 
   const globalInternalErrors = canUseCache
-    ? readGlobalInternalErrors({ homeDir: options.homeDir, maxAgeDays: 7, now: nowIso })
+    ? readGlobalInternalErrors({ homeDir: options.homeDir, maxAgeDays: RADAR_WINDOW_DAYS, now: nowIso })
     : [];
   if (globalInternalErrors.length > 0) {
     collectHealthAnomalies('global', null, {
       isGlobal: true,
-      internalErrors7d: globalInternalErrors.length,
+      internalErrors2d: globalInternalErrors.length,
       recentInternalErrors: globalInternalErrors,
     }, anomalies);
   }
 
   const scorecard = buildFleetScorecard(repos);
   collectPrecisionAnomalies(repos, scorecard, anomalies);
+  const shouldRecordHistory = canUseCache && (!explicitRepos || options.recordHistory === true);
+  const trend = shouldRecordHistory
+    ? recordAndDiffFleetTrend(nowIso, repos, anomalies, scorecard, options.homeDir)
+    : null;
 
   const failCount = repos.filter(r => !r.ok).length;
   const hasScanError = anomalies.some(a => a.kind === 'REPO_SCAN_ERROR');
   return {
     ok: failCount === 0 && !hasScanError,
     generatedAt: nowIso,
+    windowDays: RADAR_WINDOW_DAYS,
     repoCount: repos.length,
     passCount: repos.filter(r => r.ok).length,
     failCount,
     anomalyCount: anomalies.length,
     globalInternalErrors,
     scorecard,
+    trend,
     repos,
     anomalies,
   };
