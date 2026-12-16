@@ -4,7 +4,7 @@ Zero-dependency architecture boundaries, topology audit & quality ratchet (`.rat
 
 ## Commands
 - Full verification (meta + SLA + unit tests): `npm test` (`npm run check:meta` · `npm run check:sla`)
-- Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief]` · `node bin/code-ratchet.mjs recast .`
+- Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief | --recast | --mine]`
 - Refresh local live-linked runtime & hooks: `node bin/code-ratchet.mjs install --all --link`
 
 ## Non-Obvious Gotchas

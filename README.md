@@ -68,8 +68,8 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 - **`/ratchet approve`** — Human sign-off: blesses intentional `ratchet-*` directives and re-samples baselines.
 - **`/ratchet status [--debt]`** — Inspects repo health, P0–P3 ROI debt tiers (`--debt`, incl. `[boundaries:scc-cluster]` banners), cross-repo fleet audit (`--all`, with `ARCH_STRUCTURAL_ALERT`, `CAP_CEILING_PRESSURE` & `LOW_RULE_PRECISION` radar signals plus a full-coverage Guardrail Scorecard spanning all built-in rules & dynamic `patterns` with per-pattern breakdown, 4-tier ROI health statuses `NOISY` / `ACTIVE` / `CLEANED` / `SILENT` grouped by `cheap-regex` vs `heavy-graph` cost, and onboarding-safe `layout` baseline tracking), and local harness installation.
 - **`/ratchet review`** (`code-ratchet audit --brief`) — Generates a compact (`< 4 KB`) Architecture X-Ray packet (Tarjan SCC cycle clusters `[arch:cycle-scc]`, adaptive workspace/crate submodule bucketing, mutual folder coupling, sparse cross-drawer leaks, mixed-role dirs, Top 8 hub-weighted focal files) so your AI agent audits real design flaws and locks accepted fixes into `.ratchet.json`—or escalates to `/ratchet recast` when structural rot exceeds incremental patching ROI.
-- **`/ratchet recast`** (`code-ratchet recast`) — Read-only Kernel Recast Dossier + bundled 5-stage microkernel rebuild playbook (internalized inside `skills/ratchet/` with zero extra global skill overhead): separates true pathologies from stable hard-asset candidates, locks 5 top-level nails + a 2-way Frontend Track choice (**Inherit Existing UI** vs. **Full UI Rebuild**) before coding, and enforces Day-1 guards + external read-only migration.
-- **`/ratchet mine`** (`code-ratchet mine --split dev`) — Read-only git bug-history exam generator (`< 4 KB` packet; filters `structural-fix` noise, withholds a deterministic ~25% `holdout` split with zero leakage, and emits `logic-fix` positives, `recurrenceClusters`, optional low-confidence `suspectIntro`, and `negativeControls`): triage repeat defects via `/correct` first (architecture/types, `.ratchet.json` `boundaries`/`layout`/`patterns[]`, or boundary contract tests), then distill only static-unreachable semantic/concurrency/state-machine hazards into a 1-screen `REVIEW.md` blind-validated on `dev` + `negativeControls` and verified out-of-sample via `--split holdout`.
+- **`/ratchet recast`** (`code-ratchet audit --recast`) — Read-only Kernel Recast Dossier + bundled 5-stage microkernel rebuild playbook (internalized inside `skills/ratchet/` with zero extra global skill overhead): separates true pathologies from stable hard-asset candidates, locks 5 top-level nails + a 2-way Frontend Track choice (**Inherit Existing UI** vs. **Full UI Rebuild**) before coding, and enforces Day-1 guards + external read-only migration.
+- **`/ratchet mine`** (`code-ratchet audit --mine --split dev`) — Read-only git bug-history exam generator (`< 4 KB` packet; filters `structural-fix` noise, withholds a deterministic ~25% `holdout` split with zero leakage, and emits `logic-fix` positives, `recurrenceClusters`, optional low-confidence `suspectIntro`, and `negativeControls`): triage repeat defects via `/correct` first (architecture/types, `.ratchet.json` `boundaries`/`layout`/`patterns[]`, or boundary contract tests), then distill only static-unreachable semantic/concurrency/state-machine hazards into a 1-screen `REVIEW.md` blind-validated on `dev` + `negativeControls` and verified out-of-sample via `--split holdout`.
 
 > Repositories **without** `.ratchet.json` are skipped silently in **0.01 ms** in-proc (**< 6 ms** net above bare Node spawn)—zero interference with other projects.
 
@@ -219,15 +219,14 @@ Pure Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor prefil
 
 ```bash
 code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
-code-ratchet audit [dir] [--brief] [--verbose] [--json] [--out <file>]
-code-ratchet recast [dir] [--json] [--out <file>]
-code-ratchet mine [dir] [--limit <N>] [--since <days>] [--split dev|holdout|all] [--json] [--out <file>]
-code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
-code-ratchet commit-plan [dir] [--json]
 code-ratchet approve [dir] [--dry-run] [--json]
+code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
+code-ratchet audit [dir] [--brief | --recast | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
 code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
+
+> Agent/hook plumbing (invoked by `/ratchet` or hooks): `code-ratchet commit-plan [dir] [--json]`, `commit-gate`, `hook`.
 
 When a human intentionally approves an exception, add a directive comment and run `code-ratchet approve`:
 - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`

@@ -68,8 +68,8 @@ codex plugin add ratchet@code-ratchet
 - **`/ratchet approve`** —— 人工盖章：你亲手加了 `ratchet-*` 豁免注释后，登记放行并重采基线。
 - **`/ratchet status [--debt]`** —— 查看仓库健康度、P0–P3 ROI 债务榜单（`--debt`，含 `[boundaries:scc-cluster]` 大环聚簇警告）、跨仓巡检（`--all`，含 `ARCH_STRUCTURAL_ALERT`、`CAP_CEILING_PRESSURE` 与 `LOW_RULE_PRECISION` 舰队雷达，以及全量覆盖内置护栏与动态 `patterns` 分项明细的 Guardrail Scorecard：按 `cheap-regex` / `heavy-graph` 开销归组、四档 ROI 健康态 `NOISY` / `ACTIVE` / `CLEANED` / `SILENT`，并支持不误计为噪音覆写的 `layout` 基线冷启动追踪）与本机各 Harness 挂载状态。
 - **`/ratchet review`**（`code-ratchet audit --brief`）—— 毫秒级生成 `< 4 KB` 架构 X 光包（Tarjan SCC 环团 `[arch:cycle-scc]`、工作区/大 crate 自适应子模块分桶、双向目录耦合、跨抽屉漏边、混层目录、Top 8 枢纽加权必读热点文件），引导 AI 精准审出语义级架构病并把落锁规则写进 `.ratchet.json`；若判定架构已烂到修补 ROI 为负，则停手提供「局部止血 vs `/ratchet recast` 重铸」二选一。
-- **`/ratchet recast`**（`code-ratchet recast`）—— 只读输出 Kernel Recast 病灶档案并加载内置五阶段微内核重铸剧本（沉淀在 `skills/ratchet/` 内部，零全局 Skill 污染）：拆分真病灶与稳态硬资产候选、先五钉拍板并强制给出前端二选一（**继承现有前端外观与交互** vs **完全重构**）再冻结 Layer-0 契约、立 Day-1 守卫并走外部只读单向迁移。
-- **`/ratchet mine`**（`code-ratchet mine --split dev`）—— 只读 Git 历史 Bug 考卷生成器（`< 4 KB` 摘要包：过滤架构重构/去环类 `structural-fix` 噪音、按确定性哈希隔离 ~25% 零泄露 `holdout` 留出集，输出 `logic-fix` 正例、`recurrenceClusters` 复发簇、低置信 `suspectIntro` 与 `negativeControls` 反例）：先按 `/correct` 阶梯将重复缺陷封死在架构/类型、`.ratchet.json`（`boundaries`/`layout`/`patterns[]`）或契约测试中，再把静态规则无法触达的纯语义/并发/状态机坑浓缩成一屏 `REVIEW.md`，经 `dev` + `negativeControls` 盲测剪噪后用 `--split holdout` 验证样本外泛化效果。
+- **`/ratchet recast`**（`code-ratchet audit --recast`）—— 只读输出 Kernel Recast 病灶档案并加载内置五阶段微内核重铸剧本（沉淀在 `skills/ratchet/` 内部，零全局 Skill 污染）：拆分真病灶与稳态硬资产候选、先五钉拍板并强制给出前端二选一（**继承现有前端外观与交互** vs **完全重构**）再冻结 Layer-0 契约、立 Day-1 守卫并走外部只读单向迁移。
+- **`/ratchet mine`**（`code-ratchet audit --mine --split dev`）—— 只读 Git 历史 Bug 考卷生成器（`< 4 KB` 摘要包：过滤架构重构/去环类 `structural-fix` 噪音、按确定性哈希隔离 ~25% 零泄露 `holdout` 留出集，输出 `logic-fix` 正例、`recurrenceClusters` 复发簇、低置信 `suspectIntro` 与 `negativeControls` 反例）：先按 `/correct` 阶梯将重复缺陷封死在架构/类型、`.ratchet.json`（`boundaries`/`layout`/`patterns[]`）或契约测试中，再把静态规则无法触达的纯语义/并发/状态机坑浓缩成一屏 `REVIEW.md`，经 `dev` + `negativeControls` 盲测剪噪后用 `--split holdout` 验证样本外泛化效果。
 
 > **零打扰**：没有 `.ratchet.json` 的其他仓库纯引擎跳过仅 **0.01 ms**（相对裸 Node 启动净开销 **< 6 ms**），绝不擅自写入任何文件。
 
@@ -219,15 +219,14 @@ codex plugin add ratchet@code-ratchet
 
 ```bash
 code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
-code-ratchet audit [dir] [--brief] [--verbose] [--json] [--out <file>]
-code-ratchet recast [dir] [--json] [--out <file>]
-code-ratchet mine [dir] [--limit <N>] [--since <days>] [--split dev|holdout|all] [--json] [--out <file>]
-code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
-code-ratchet commit-plan [dir] [--json]
 code-ratchet approve [dir] [--dry-run] [--json]
+code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
+code-ratchet audit [dir] [--brief | --recast | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
 code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
+
+> Agent / Hook 内部管道命令（由 `/ratchet` 或钩子自动调用）：`code-ratchet commit-plan [dir] [--json]`、`commit-gate`、`hook`。
 
 确属人工认可的合理特例，在代码里加上豁免注释并运行 `code-ratchet approve` 即可登记放行：
 - 文件头前 10 行：`// ratchet-max-lines: <N>` 或 `// ratchet-ignore-file`
