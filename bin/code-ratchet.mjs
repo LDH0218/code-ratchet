@@ -30,6 +30,7 @@ import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs'
 import { classifyApproveChanges, extractBaselineCountsFromConfig } from '../src/telemetry/fleet-scorecard.mjs';
 import { HARNESS_NAMES } from '../src/hooks/hook-proto.mjs';
 import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/telemetry/stats.mjs';
+import { toCanonicalChangeRule } from '../src/telemetry/stats-outcomes.mjs';
 
 const VALUE_FLAGS = new Set(['harness', 'out', 'event']);
 const DEFAULT_CLI_LIMIT = 15;
@@ -396,7 +397,7 @@ function handleApprove(root, flags) {
       recordRunStats(root, {
         source: 'cli', onboarded: onboardingChanges.length,
         kinds: [...new Set(onboardingChanges.map(c => c.kind).filter(Boolean))],
-        onboardedRules: onboardingChanges.map(c => c.ruleId ?? c.kind).filter(Boolean),
+        onboardedRules: onboardingChanges.map(toCanonicalChangeRule).filter(Boolean),
         samples: toSamples(onboardingChanges),
         baselineSnapshot: extractBaselineCountsFromConfig(nextCfg),
       });
@@ -405,7 +406,7 @@ function handleApprove(root, flags) {
       recordRunStats(root, {
         source: 'cli', approved: overrideChanges.length,
         kinds: [...new Set(overrideChanges.map(c => c.kind).filter(Boolean))],
-        approvedRules: overrideChanges.map(c => c.ruleId ?? c.kind).filter(Boolean),
+        approvedRules: overrideChanges.map(toCanonicalChangeRule).filter(Boolean),
         samples: toSamples(overrideChanges),
       });
     }

@@ -1,46 +1,145 @@
 export const RADAR_WINDOW_DAYS = 2;
 export const RADAR_WINDOW_MS = RADAR_WINDOW_DAYS * 86400_000;
 
-const SCORECARD_RULE_GROUPS = [
-  { id: 'sync-io', label: 'sync-io', byRuleKeys: ['sync-io', 'pre-edit:sync-io'], canonicalKeys: ['sync-io'] },
-  { id: 'no-undef', label: 'no-undef', byRuleKeys: ['no-undef'], canonicalKeys: ['no-undef'] },
-  { id: 'commit:*', label: 'commit:*', prefix: 'commit:', canonicalKeys: [] },
+const BOY_SCOUT_PARENT_KEYS = [
+  'boy-scout:hardcoding', 'pre-edit:boy-scout:hardcoding',
+  'boy-scout:complexity', 'pre-edit:boy-scout:complexity',
+  'boy-scout:function-size', 'pre-edit:boy-scout:function-size',
+];
+
+export const SCORECARD_RULE_GROUPS = [
   {
-    id: 'hardcoding',
-    label: 'hardcoding',
-    byRuleKeys: ['hardcoding', 'pre-edit:hardcoding', 'boy-scout:hardcoding', 'hardcoding-spread'],
-    canonicalKeys: ['hardcoding', 'hardcoding-spread'],
-  },
-  { id: 'dead-exports', label: 'dead-exports', byRuleKeys: ['dead-exports', 'pre-edit:dead-exports', 'test-only-export'], canonicalKeys: ['dead-exports'] },
-  { id: 'test-integrity', label: 'test-integrity', byRuleKeys: ['test-integrity', 'pre-edit:test-integrity'], canonicalKeys: ['test-integrity'] },
-  {
-    id: 'doc-sync',
-    label: 'doc-sync',
-    byRuleKeys: ['doc-sync:path', 'doc-sync:script', 'doc-sync:handoff', 'pre-edit:doc-sync'],
-    canonicalKeys: ['doc-sync'],
+    id: 'file-size', label: 'file-size', analyzer: 'cheap-regex',
+    byRuleKeys: ['file-size', 'pre-edit:file-size'], canonicalKeys: ['file-size', 'fileSize'],
   },
   {
-    id: 'boundaries',
-    label: 'boundaries',
+    id: 'function-size', label: 'function-size', analyzer: 'cheap-regex',
+    byRuleKeys: ['function-size', 'pre-edit:function-size', 'boy-scout:function-size', 'pre-edit:boy-scout:function-size'],
+    canonicalKeys: ['function-size', 'functionSize'],
+  },
+  {
+    id: 'complexity', label: 'complexity', analyzer: 'cheap-regex',
+    byRuleKeys: ['complexity', 'pre-edit:complexity', 'boy-scout:complexity', 'pre-edit:boy-scout:complexity'],
+    canonicalKeys: ['complexity'],
+  },
+  {
+    id: 'boy-scout', label: 'boy-scout', analyzer: 'cheap-regex',
+    prefixes: ['boy-scout:', 'pre-edit:boy-scout:'],
+    byRuleKeys: ['boy-scout', 'pre-edit:boy-scout'],
+    excludeKeys: BOY_SCOUT_PARENT_KEYS,
+    canonicalKeys: ['boy-scout'],
+  },
+  {
+    id: 'fragmentation', label: 'fragmentation', analyzer: 'cheap-regex',
+    byRuleKeys: ['fragmentation', 'fragmentation-warn', 'pre-edit:fragmentation'],
+    canonicalKeys: ['fragmentation'],
+  },
+  {
+    id: 'placeholder', label: 'placeholder', analyzer: 'cheap-regex',
+    byRuleKeys: ['placeholder', 'pre-edit:placeholder'], canonicalKeys: ['placeholder'],
+  },
+  {
+    id: 'anti-gaming', label: 'anti-gaming', analyzer: 'cheap-regex',
+    byRuleKeys: ['anti-gaming', 'pre-edit:anti-gaming', 'pre-edit:protected-path'],
+    canonicalKeys: ['anti-gaming'],
+  },
+  {
+    id: 'layout', label: 'layout', analyzer: 'cheap-regex',
+    prefixes: ['layout:', 'pre-edit:layout:'],
+    byRuleKeys: ['layout', 'pre-edit:layout'],
+    canonicalKeys: ['layout'],
+  },
+  {
+    id: 'nested-button', label: 'nested-button', analyzer: 'cheap-regex',
+    byRuleKeys: ['nested-button', 'pre-edit:nested-button'], canonicalKeys: ['nested-button'],
+  },
+  {
+    id: 'sync-io', label: 'sync-io', analyzer: 'cheap-regex',
+    byRuleKeys: ['sync-io', 'pre-edit:sync-io'], canonicalKeys: ['sync-io', 'syncIo'],
+  },
+  {
+    id: 'commit:*', label: 'commit:*', analyzer: 'cheap-regex',
+    prefix: 'commit:', canonicalKeys: [],
+  },
+  {
+    id: 'hardcoding', label: 'hardcoding', analyzer: 'cheap-regex',
+    byRuleKeys: ['hardcoding', 'pre-edit:hardcoding', 'boy-scout:hardcoding', 'pre-edit:boy-scout:hardcoding', 'hardcoding-spread'],
+    canonicalKeys: ['hardcoding', 'hardcoding-spread', 'hardcodingSpread'],
+  },
+  {
+    id: 'test-integrity', label: 'test-integrity', analyzer: 'cheap-regex',
+    byRuleKeys: ['test-integrity', 'pre-edit:test-integrity'], canonicalKeys: ['test-integrity', 'testIntegrity'],
+  },
+  {
+    id: 'doc-sync', label: 'doc-sync', analyzer: 'cheap-regex',
+    byRuleKeys: ['doc-sync', 'doc-sync:path', 'doc-sync:script', 'doc-sync:handoff', 'pre-edit:doc-sync'],
+    canonicalKeys: ['doc-sync', 'docSyncPaths', 'docSyncScripts', 'docSyncHandoff'],
+  },
+  {
+    id: 'duplicate-code', label: 'duplicate-code', analyzer: 'heavy-graph',
+    byRuleKeys: ['duplicate-code', 'pre-edit:duplicate-code'], canonicalKeys: ['duplicate-code', 'duplicateCode'],
+  },
+  {
+    id: 'thin-shim', label: 'thin-shim', analyzer: 'heavy-graph',
+    byRuleKeys: ['thin-shim', 'pre-edit:thin-shim'], canonicalKeys: ['thin-shim', 'thinShim'],
+  },
+  {
+    id: 'no-undef', label: 'no-undef', analyzer: 'heavy-graph',
+    byRuleKeys: ['no-undef'], canonicalKeys: ['no-undef', 'noUndef'],
+  },
+  {
+    id: 'dead-exports', label: 'dead-exports', analyzer: 'heavy-graph',
+    byRuleKeys: ['dead-exports', 'pre-edit:dead-exports', 'test-only-export'],
+    canonicalKeys: ['dead-exports', 'deadExports'],
+  },
+  {
+    id: 'boundaries', label: 'boundaries', analyzer: 'heavy-graph',
     prefixes: ['boundaries:', 'pre-edit:boundaries:'],
+    byRuleKeys: ['boundaries', 'pre-edit:boundaries'],
     canonicalKeys: ['boundaries', 'boundariesCycle', 'boundariesScc'],
+  },
+  {
+    id: 'extra:*', label: 'extra:*', analyzer: 'heavy-graph',
+    prefix: 'extra:', canonicalKeys: [],
+  },
+  {
+    id: 'patterns', label: 'patterns', analyzer: 'cheap-regex', dynamic: true,
   },
 ];
 
-const KIND_TO_SCORECARD_GROUP = {
-  syncIo: 'sync-io',
-  noUndef: 'no-undef',
+export const KIND_TO_SCORECARD_GROUP = {
+  fileSize: 'file-size',
+  functionSize: 'function-size',
+  complexity: 'complexity',
+  pattern: 'patterns',
+  deadExports: 'dead-exports',
+  thinShim: 'thin-shim',
+  placeholder: 'placeholder',
+  testIntegrity: 'test-integrity',
+  duplicateCode: 'duplicate-code',
+  fragmentation: 'fragmentation',
   hardcoding: 'hardcoding',
   hardcodingSpread: 'hardcoding',
-  deadExports: 'dead-exports',
-  testIntegrity: 'test-integrity',
+  syncIo: 'sync-io',
+  noUndef: 'no-undef',
   docSyncPaths: 'doc-sync',
   docSyncScripts: 'doc-sync',
   docSyncHandoff: 'doc-sync',
   boundaries: 'boundaries',
   boundariesCycle: 'boundaries',
   boundariesScc: 'boundaries',
+  layout: 'layout',
 };
+
+const STATIC_RULE_GROUPS = SCORECARD_RULE_GROUPS.filter(g => !g.dynamic);
+const ROI_STATUS_RANK = { NOISY: 0, ACTIVE: 1, CLEANED: 2, SILENT: 3 };
+const MAX_PATTERN_DETAIL_LINES = 8;
+
+const BUILTIN_CANONICAL_KEYS = new Set([
+  'other',
+  ...Object.keys(KIND_TO_SCORECARD_GROUP).filter(k => k !== 'pattern'),
+  ...STATIC_RULE_GROUPS.flatMap(g => [g.id, ...(g.canonicalKeys ?? []), ...(g.byRuleKeys ?? [])]),
+]);
 
 const SCC_STAMP_RE = /^(\d+)n\/(\d+)e$/;
 
@@ -62,12 +161,39 @@ function sumObjectCounts(obj) {
   return total;
 }
 
+function countMapEntries(obj) {
+  return obj && typeof obj === 'object' && !Array.isArray(obj) ? Object.keys(obj).length : 0;
+}
+
+/**
+ * Extract per-pattern frozen baseline hit totals from `.ratchet.json` `patterns[]`.
+ */
+export function extractPatternBaselineCountsFromConfig(cfg) {
+  const out = {};
+  if (!cfg || !Array.isArray(cfg.patterns)) return out;
+  for (const pat of cfg.patterns) {
+    const id = typeof pat?.id === 'string' ? pat.id.trim() : '';
+    if (!id) continue;
+    out[id] = (out[id] ?? 0) + sumObjectCounts(pat.budget);
+  }
+  return out;
+}
+
 /**
  * Summarize frozen baseline totals per canonical rule from a parsed `.ratchet.json` object.
  */
 export function extractBaselineCountsFromConfig(cfg) {
   if (!cfg || typeof cfg !== 'object') return {};
+  const patternBaselines = extractPatternBaselineCountsFromConfig(cfg);
   return {
+    'file-size': countMapEntries(cfg.fileSize?.maxLines),
+    'function-size': countMapEntries(cfg.functionSize?.maxLines),
+    complexity: countMapEntries(cfg.complexity?.maxScores),
+    fragmentation: countMapEntries(cfg.fragmentation?.baseline),
+    'duplicate-code': Array.isArray(cfg.duplicateCode?.baseline) ? cfg.duplicateCode.baseline.length : 0,
+    'thin-shim': sumObjectCounts(cfg.thinShim?.baseline),
+    placeholder: sumObjectCounts(cfg.placeholder?.baseline),
+    layout: sumObjectCounts(cfg.layout?.baseline),
     'sync-io': sumObjectCounts(cfg.syncIo?.baseline),
     'no-undef': sumObjectCounts(cfg.noUndef?.baseline),
     hardcoding: sumObjectCounts(cfg.hardcoding?.baseline?.files) + sumObjectCounts(cfg.hardcoding?.baseline?.spread),
@@ -80,22 +206,61 @@ export function extractBaselineCountsFromConfig(cfg) {
     boundaries:
       sumObjectCounts(cfg.boundaries?.baseline?.edges) +
       (Array.isArray(cfg.boundaries?.baseline?.cycles) ? cfg.boundaries.baseline.cycles.length : 0),
+    patterns: sumObjectCounts(patternBaselines),
   };
+}
+
+function matchesRuleGroupKey(key, group) {
+  if (!key || group.dynamic) return false;
+  if (group.excludeKeys?.includes(key)) return false;
+  if (group.byRuleKeys?.includes(key)) return true;
+  const prefixes = group.prefixes ?? (group.prefix ? [group.prefix] : null);
+  return Boolean(prefixes && prefixes.some(p => key.startsWith(p)));
 }
 
 function sumGroupCaught(byRule, group) {
   let total = 0;
-  const prefixes = group.prefixes ?? (group.prefix ? [group.prefix] : null);
-  if (prefixes) {
-    for (const [k, v] of Object.entries(byRule ?? {})) {
-      if (prefixes.some(p => k.startsWith(p))) total += v ?? 0;
-    }
-    return total;
-  }
-  for (const k of group.byRuleKeys ?? []) {
-    total += byRule?.[k] ?? 0;
+  for (const [k, v] of Object.entries(byRule ?? {})) {
+    if (matchesRuleGroupKey(k, group)) total += v ?? 0;
   }
   return total;
+}
+
+function isBuiltinRuleKey(rawKey) {
+  if (!rawKey || rawKey === 'other') return true;
+  if (BUILTIN_CANONICAL_KEYS.has(rawKey)) return true;
+  if (STATIC_RULE_GROUPS.some(g => matchesRuleGroupKey(rawKey, g))) return true;
+  const stripped = rawKey.startsWith('pre-edit:') ? rawKey.slice('pre-edit:'.length) : rawKey;
+  if (!stripped || stripped === 'other' || BUILTIN_CANONICAL_KEYS.has(stripped)) return true;
+  return STATIC_RULE_GROUPS.some(g => matchesRuleGroupKey(stripped, g));
+}
+
+function getRepoPatternIdSet(repo) {
+  const set = new Set();
+  for (const id of repo.patternIds ?? []) {
+    if (typeof id === 'string' && id) set.add(id);
+  }
+  for (const id of Object.keys(repo.patternBaselines ?? {})) {
+    if (id) set.add(id);
+  }
+  return set;
+}
+
+function getRepoLegacyLayoutKeys(repo, patIdSet) {
+  const out = [];
+  for (const id of repo.layoutRuleIds ?? []) {
+    if (typeof id === 'string' && id && id !== 'layout' && !patIdSet.has(id) && !isBuiltinRuleKey(id)) {
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function getRepoGroupCanonicalKeys(repo, group) {
+  const base = group.canonicalKeys ?? [group.id];
+  if (group.id !== 'layout') return base;
+  const legacy = getRepoLegacyLayoutKeys(repo, getRepoPatternIdSet(repo));
+  return legacy.length > 0 ? [...new Set([...base, ...legacy])] : base;
 }
 
 function isOnboardingApproveChange(c, prevCfg, prevCounts, prevStats) {
@@ -113,6 +278,13 @@ function isOnboardingApproveChange(c, prevCfg, prevCounts, prevStats) {
     const ruleId = String(c.key ?? '').split('::')[0];
     return (prevCfg?.boundaries?.baseline?.edges?.[ruleId]?.length ?? 0) === 0 &&
       !(byRule[`boundaries:${ruleId}`] > 0) && !(byRule[`pre-edit:boundaries:${ruleId}`] > 0);
+  }
+  if (c.kind === 'layout') {
+    const ruleId = c.ruleId ?? String(c.key ?? '').split('::')[0];
+    return (prevCfg?.layout?.baseline?.[ruleId]?.length ?? 0) === 0 &&
+      !(byRule[`layout:${ruleId}`] > 0) &&
+      !(byRule[`pre-edit:layout:${ruleId}`] > 0) &&
+      !(byRule.layout > 0);
   }
   if (c.kind === 'pattern') {
     const prevPat = (prevCfg?.patterns ?? []).find(p => p?.id === c.ruleId);
@@ -153,6 +325,41 @@ function computePrecisionMetrics(caught, approvals) {
   return { overrideRate, precisionPct };
 }
 
+/**
+ * Classify a rule's ROI health status (`NOISY`, `ACTIVE`, `CLEANED`, or `SILENT`).
+ */
+export function classifyRuleRoiStatus(rule) {
+  const lifeNoisy = (rule?.approvals ?? 0) >= 3 && typeof rule?.overrideRate === 'number' && rule.overrideRate >= 0.4;
+  const win2d = rule?.recent2d;
+  const recentNoisy = (win2d?.approvals ?? 0) >= 3 && typeof win2d?.overrideRate === 'number' && win2d.overrideRate >= 0.4;
+  if (lifeNoisy || recentNoisy) return 'NOISY';
+  if ((rule?.caught ?? 0) > 0 || (win2d?.caught ?? 0) > 0) return 'ACTIVE';
+  if ((rule?.baseline?.reduced ?? 0) > 0 || (rule?.baseline?.tightened ?? 0) > 0) return 'CLEANED';
+  if ((rule?.baseline?.current ?? 0) > 0 || (rule?.approvals ?? 0) > 0) return 'ACTIVE';
+  return 'SILENT';
+}
+
+function finalizeRuleEntry(base) {
+  const { overrideRate, precisionPct } = computePrecisionMetrics(base.caught, base.approvals);
+  const recent2dMetrics = computePrecisionMetrics(base.caught2d, base.approvals2d);
+  const reduced = Math.max(base.tightened, base.initial - base.current);
+  const burnPct = base.initial > 0 ? Math.round(((base.initial - base.current) / base.initial) * 1000) / 10 : null;
+  const entry = {
+    id: base.id,
+    label: base.label,
+    analyzer: base.analyzer,
+    caught: base.caught,
+    approvals: base.approvals,
+    onboarded: base.onboarded,
+    overrideRate,
+    precisionPct,
+    recent2d: { caught: base.caught2d, approvals: base.approvals2d, ...recent2dMetrics },
+    baseline: { initial: base.initial, current: base.current, reduced, tightened: base.tightened, burnPct },
+  };
+  entry.status = classifyRuleRoiStatus(entry);
+  return entry;
+}
+
 function aggregateRuleMetrics(repos, group) {
   let caught = 0;
   let approvals = 0;
@@ -166,7 +373,7 @@ function aggregateRuleMetrics(repos, group) {
   for (const repo of repos) {
     const s = repo.statsSummary;
     const r2d = repo.recent2d;
-    const keys = group.canonicalKeys ?? [group.id];
+    const keys = getRepoGroupCanonicalKeys(repo, group);
     let repoTightened = 0;
     if (s) {
       caught += sumGroupCaught(s.byRule, group);
@@ -188,22 +395,135 @@ function aggregateRuleMetrics(repos, group) {
     initial += initVal;
   }
 
-  const { overrideRate, precisionPct } = computePrecisionMetrics(caught, approvals);
-  const recent2dMetrics = computePrecisionMetrics(caught2d, approvals2d);
-  const reduced = Math.max(tightened, initial - current);
-  const burnPct = initial > 0 ? Math.round(((initial - current) / initial) * 1000) / 10 : null;
+  return finalizeRuleEntry({
+    id: group.id, label: group.label, analyzer: group.analyzer,
+    caught, approvals, onboarded, caught2d, approvals2d, current, initial, tightened,
+  });
+}
 
-  return {
-    id: group.id,
-    label: group.label,
-    caught,
-    approvals,
-    onboarded,
-    overrideRate,
-    precisionPct,
-    recent2d: { caught: caught2d, approvals: approvals2d, ...recent2dMetrics },
-    baseline: { initial, current, reduced, tightened, burnPct },
-  };
+function collectMapPatternKeys(map, stripPreEdit, legacyLayoutSet, target) {
+  for (const [rawKey, val] of Object.entries(map ?? {})) {
+    if (!(val > 0) || isBuiltinRuleKey(rawKey)) continue;
+    const id = stripPreEdit && rawKey.startsWith('pre-edit:') ? rawKey.slice('pre-edit:'.length) : rawKey;
+    if (!id || isBuiltinRuleKey(id) || legacyLayoutSet.has(id)) continue;
+    target.add(id);
+  }
+}
+
+function discoverPatternIds(repos) {
+  const discovered = new Set();
+  for (const repo of repos) {
+    const patIdSet = getRepoPatternIdSet(repo);
+    for (const id of patIdSet) {
+      if (!isBuiltinRuleKey(id)) discovered.add(id);
+    }
+    const legacyLayoutSet = new Set(getRepoLegacyLayoutKeys(repo, patIdSet));
+    const s = repo.statsSummary;
+    const r2d = repo.recent2d;
+    collectMapPatternKeys(s?.byRule, true, legacyLayoutSet, discovered);
+    collectMapPatternKeys(r2d?.byRule, true, legacyLayoutSet, discovered);
+    collectMapPatternKeys(s?.approvalsByRule, false, legacyLayoutSet, discovered);
+    collectMapPatternKeys(s?.onboardingByRule, false, legacyLayoutSet, discovered);
+    collectMapPatternKeys(s?.tightenedByRule, false, legacyLayoutSet, discovered);
+    collectMapPatternKeys(r2d?.approvalsByRule, false, legacyLayoutSet, discovered);
+  }
+  return [...discovered].sort();
+}
+
+function aggregateSinglePattern(repos, patId) {
+  let caught = 0;
+  let approvals = 0;
+  let onboarded = 0;
+  let caught2d = 0;
+  let approvals2d = 0;
+  let current = 0;
+  let initial = 0;
+  let tightened = 0;
+
+  for (const repo of repos) {
+    const patIdSet = getRepoPatternIdSet(repo);
+    const legacyLayoutSet = new Set(getRepoLegacyLayoutKeys(repo, patIdSet));
+    const skipLegacy = legacyLayoutSet.has(patId);
+    const s = repo.statsSummary;
+    const r2d = repo.recent2d;
+    let repoTightened = 0;
+    if (s && !skipLegacy) {
+      caught += (s.byRule?.[patId] ?? 0) + (s.byRule?.[`pre-edit:${patId}`] ?? 0);
+      approvals += s.approvalsByRule?.[patId] ?? 0;
+      onboarded += s.onboardingByRule?.[patId] ?? 0;
+      repoTightened = s.tightenedByRule?.[patId] ?? 0;
+      tightened += repoTightened;
+    }
+    if (r2d && !skipLegacy) {
+      caught2d += (r2d.byRule?.[patId] ?? 0) + (r2d.byRule?.[`pre-edit:${patId}`] ?? 0);
+      approvals2d += r2d.approvalsByRule?.[patId] ?? 0;
+    }
+    const curVal = repo.patternBaselines?.[patId] ?? 0;
+    const recordedInit = s?.baselineInitial?.[`pattern:${patId}`];
+    const initVal = recordedInit !== undefined ? Math.max(recordedInit, curVal) : curVal + repoTightened;
+    current += curVal;
+    initial += initVal;
+  }
+
+  return finalizeRuleEntry({
+    id: patId, label: patId, analyzer: 'cheap-regex',
+    caught, approvals, onboarded, caught2d, approvals2d, current, initial, tightened,
+  });
+}
+
+function aggregatePatternsGroup(repos) {
+  const patIds = discoverPatternIds(repos);
+  const details = patIds.map(id => aggregateSinglePattern(repos, id));
+  details.sort((a, b) =>
+    (ROI_STATUS_RANK[a.status] ?? 9) - (ROI_STATUS_RANK[b.status] ?? 9) ||
+    b.caught - a.caught ||
+    b.approvals - a.approvals ||
+    (b.baseline?.current ?? 0) - (a.baseline?.current ?? 0) ||
+    a.id.localeCompare(b.id)
+  );
+
+  let caught = 0;
+  let approvals = 0;
+  let onboarded = 0;
+  let caught2d = 0;
+  let approvals2d = 0;
+  let tightened = 0;
+  for (const d of details) {
+    caught += d.caught;
+    approvals += d.approvals;
+    onboarded += d.onboarded;
+    caught2d += d.recent2d.caught;
+    approvals2d += d.recent2d.approvals;
+    tightened += d.baseline.tightened;
+  }
+
+  let current = 0;
+  let initial = 0;
+  for (const repo of repos) {
+    const s = repo.statsSummary;
+    const patIdSet = getRepoPatternIdSet(repo);
+    const legacyLayoutSet = new Set(getRepoLegacyLayoutKeys(repo, patIdSet));
+    const curFromDetails = sumObjectCounts(repo.patternBaselines);
+    const curVal = repo.baselineCounts?.patterns !== undefined
+      ? Math.max(repo.baselineCounts.patterns, curFromDetails)
+      : curFromDetails;
+    let repoTightened = 0;
+    if (s) {
+      for (const id of patIds) {
+        if (!legacyLayoutSet.has(id)) repoTightened += s.tightenedByRule?.[id] ?? 0;
+      }
+    }
+    const recordedInit = s?.baselineInitial?.patterns;
+    const initVal = recordedInit !== undefined ? Math.max(recordedInit, curVal) : curVal + repoTightened;
+    current += curVal;
+    initial += initVal;
+  }
+
+  const entry = finalizeRuleEntry({
+    id: 'patterns', label: 'patterns', analyzer: 'cheap-regex',
+    caught, approvals, onboarded, caught2d, approvals2d, current, initial, tightened,
+  });
+  return { ...entry, details };
 }
 
 /**
@@ -233,7 +553,7 @@ export function buildFleetScorecard(repos = []) {
     }
   }
 
-  const rules = SCORECARD_RULE_GROUPS.map(g => aggregateRuleMetrics(repos, g));
+  const rules = SCORECARD_RULE_GROUPS.map(g => (g.dynamic ? aggregatePatternsGroup(repos) : aggregateRuleMetrics(repos, g)));
   const rulesById = Object.fromEntries(rules.map(r => [r.id, r]));
 
   return {
@@ -254,11 +574,11 @@ export function buildFleetScorecard(repos = []) {
 }
 
 function buildRuleRepoBreakdown(repos, group) {
-  const keys = group.canonicalKeys ?? [group.id];
   const rows = [];
   for (const repo of repos) {
     const r2d = repo.recent2d;
     if (!r2d) continue;
+    const keys = getRepoGroupCanonicalKeys(repo, group);
     const caught = sumGroupCaught(r2d.byRule, group);
     let approvals = 0;
     for (const k of keys) approvals += r2d.approvalsByRule?.[k] ?? 0;
@@ -269,35 +589,88 @@ function buildRuleRepoBreakdown(repos, group) {
     .slice(0, 4);
 }
 
+function buildPatternRepoBreakdown(repos, patIds) {
+  const rows = [];
+  for (const repo of repos) {
+    const r2d = repo.recent2d;
+    if (!r2d) continue;
+    const legacyLayoutSet = new Set(getRepoLegacyLayoutKeys(repo, getRepoPatternIdSet(repo)));
+    let caught = 0;
+    let approvals = 0;
+    for (const id of patIds) {
+      if (legacyLayoutSet.has(id)) continue;
+      caught += (r2d.byRule?.[id] ?? 0) + (r2d.byRule?.[`pre-edit:${id}`] ?? 0);
+      approvals += r2d.approvalsByRule?.[id] ?? 0;
+    }
+    if (approvals > 0) rows.push({ repoName: repo.name, approvals, caught });
+  }
+  return rows
+    .sort((a, b) => b.approvals - a.approvals || b.caught - a.caught || a.repoName.localeCompare(b.repoName))
+    .slice(0, 4);
+}
+
+function isLowPrecisionWindow(w) {
+  return Boolean(w && w.approvals >= 3 && typeof w.overrideRate === 'number' && w.overrideRate >= 0.4);
+}
+
+function pushPrecisionAnomaly(anomalies, ruleId, label, w, breakdown) {
+  const total = w.caught + w.approvals;
+  anomalies.push({
+    kind: 'LOW_RULE_PRECISION',
+    severity: w.approvals >= 10 && w.overrideRate >= 0.5 ? 'high' : 'medium',
+    repo: 'global',
+    path: null,
+    rule: ruleId,
+    windowDays: RADAR_WINDOW_DAYS,
+    precisionPct: w.precisionPct,
+    approvals: w.approvals,
+    caught: w.caught,
+    overrideRate: w.overrideRate,
+    detail:
+      `rule '${label}' precision dropped to ${w.precisionPct}% (${w.approvals}/${total} overrides) ` +
+      `in last ${RADAR_WINDOW_DAYS}d — investigate false positives or baseline churn`,
+    evidence: breakdown.map(b => ({ detail: `${b.repoName}: approvals=${b.approvals}, caught=${b.caught}` })),
+  });
+}
+
 /**
  * Emit global `LOW_RULE_PRECISION` anomaly signals when a rule accumulates >= 3 overrides at >= 40% override rate in the recent radar window.
  */
 export function collectPrecisionAnomalies(repos, scorecard, anomalies) {
   if (!scorecard || !Array.isArray(scorecard.rules)) return;
-  const groupsById = new Map(SCORECARD_RULE_GROUPS.map(g => [g.id, g]));
+  const groupsById = new Map(STATIC_RULE_GROUPS.map(g => [g.id, g]));
   for (const r of scorecard.rules) {
-    const w = r.recent2d;
-    if (!w || !(w.approvals >= 3 && w.overrideRate !== null && w.overrideRate >= 0.4)) continue;
+    if (r.id === 'patterns') {
+      let emittedPerPattern = false;
+      for (const p of r.details ?? []) {
+        if (!isLowPrecisionWindow(p.recent2d)) continue;
+        emittedPerPattern = true;
+        const breakdown = buildPatternRepoBreakdown(repos, [p.id]);
+        pushPrecisionAnomaly(anomalies, `pattern:${p.id}`, `pattern:${p.id}`, p.recent2d, breakdown);
+      }
+      if (!emittedPerPattern && isLowPrecisionWindow(r.recent2d)) {
+        const allPatIds = (r.details ?? []).map(p => p.id);
+        pushPrecisionAnomaly(anomalies, 'patterns', 'patterns', r.recent2d, buildPatternRepoBreakdown(repos, allPatIds));
+      }
+      continue;
+    }
+    if (!isLowPrecisionWindow(r.recent2d)) continue;
     const group = groupsById.get(r.id);
     const breakdown = group ? buildRuleRepoBreakdown(repos, group) : [];
-    const total = w.caught + w.approvals;
-    anomalies.push({
-      kind: 'LOW_RULE_PRECISION',
-      severity: w.approvals >= 10 && w.overrideRate >= 0.5 ? 'high' : 'medium',
-      repo: 'global',
-      path: null,
-      rule: r.id,
-      windowDays: RADAR_WINDOW_DAYS,
-      precisionPct: w.precisionPct,
-      approvals: w.approvals,
-      caught: w.caught,
-      overrideRate: w.overrideRate,
-      detail:
-        `rule '${r.label}' precision dropped to ${w.precisionPct}% (${w.approvals}/${total} overrides) ` +
-        `in last ${RADAR_WINDOW_DAYS}d — investigate false positives or baseline churn`,
-      evidence: breakdown.map(b => ({ detail: `${b.repoName}: approvals=${b.approvals}, caught=${b.caught}` })),
-    });
+    pushPrecisionAnomaly(anomalies, r.id, r.label, r.recent2d, breakdown);
   }
+}
+
+function formatScorecardRuleLine(r, indent, labelWidth) {
+  const status = r.status ?? classifyRuleRoiStatus(r);
+  const tag = `[${status}]`.padEnd(9);
+  const prec = r.precisionPct !== null ? `${r.precisionPct}% prec` : 'n/a prec';
+  const ovr = r.overrideRate !== null ? ` (${r.approvals}/${r.caught + r.approvals} override)` : '';
+  const debtNote = r.baseline.initial > 0 || r.baseline.current > 0
+    ? ` · debt ${r.baseline.initial}->${r.baseline.current} (-${r.baseline.reduced})`
+    : '';
+  const onboardNote = r.onboarded > 0 ? ` · onboarded=${r.onboarded}` : '';
+  return `${indent}${tag} ${r.label.padEnd(labelWidth)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${debtNote}${onboardNote}`;
 }
 
 /**
@@ -314,15 +687,45 @@ export function formatFleetScorecardLines(scorecard) {
     `    Blocks=${t.totalBlocked} (commit-gate=${t.commitGateBlocked}/${t.commitGateRuns}) · Tightened=-${t.baselinesTightened} · ` +
       `SeamChecks=${t.seamChecks} (48h=${t.seamChecks48h}) · Coverage=${oxNote}`,
   ];
-  for (const r of scorecard.rules) {
-    if (r.caught === 0 && r.approvals === 0 && !(r.onboarded > 0) && r.baseline.initial === 0 && r.baseline.current === 0) continue;
-    const prec = r.precisionPct !== null ? `${r.precisionPct}% prec` : 'n/a prec';
-    const ovr = r.overrideRate !== null ? ` (${r.approvals}/${r.caught + r.approvals} override)` : '';
-    const debtNote = r.baseline.initial > 0 || r.baseline.current > 0
-      ? ` · debt ${r.baseline.initial}->${r.baseline.current} (-${r.baseline.reduced})`
-      : '';
-    const onboardNote = r.onboarded > 0 ? ` · onboarded=${r.onboarded}` : '';
-    lines.push(`    - ${r.label.padEnd(15)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${debtNote}${onboardNote}`);
+  const nonSilent = [];
+  const silentCheap = [];
+  const silentHeavy = [];
+  for (const r of scorecard.rules ?? []) {
+    const status = r.status ?? classifyRuleRoiStatus(r);
+    if (status === 'SILENT') {
+      if (r.analyzer === 'heavy-graph') silentHeavy.push(r.label);
+      else silentCheap.push(r.label);
+    } else {
+      nonSilent.push(r);
+    }
+  }
+  nonSilent.sort((a, b) =>
+    (ROI_STATUS_RANK[a.status ?? classifyRuleRoiStatus(a)] ?? 9) - (ROI_STATUS_RANK[b.status ?? classifyRuleRoiStatus(b)] ?? 9) ||
+    b.caught - a.caught ||
+    b.approvals - a.approvals ||
+    (b.baseline?.current ?? 0) - (a.baseline?.current ?? 0)
+  );
+  for (const r of nonSilent) {
+    lines.push(formatScorecardRuleLine(r, '    - ', 15));
+    if (r.id === 'patterns' && Array.isArray(r.details) && r.details.length > 0) {
+      const activePats = r.details.filter(p => (p.status ?? classifyRuleRoiStatus(p)) !== 'SILENT');
+      const silentPats = r.details.filter(p => (p.status ?? classifyRuleRoiStatus(p)) === 'SILENT');
+      for (const p of activePats.slice(0, MAX_PATTERN_DETAIL_LINES)) {
+        lines.push(formatScorecardRuleLine(p, '        · ', 18));
+      }
+      if (activePats.length > MAX_PATTERN_DETAIL_LINES) {
+        lines.push(`        · ... +${activePats.length - MAX_PATTERN_DETAIL_LINES} more active pattern(s)`);
+      }
+      if (silentPats.length > 0) {
+        lines.push(`        · [SILENT]  patterns (${silentPats.length}): ${silentPats.map(p => p.label).join(', ')}`);
+      }
+    }
+  }
+  if (silentCheap.length > 0) {
+    lines.push(`    - [SILENT]  cheap-regex (${silentCheap.length}): ${silentCheap.join(', ')}`);
+  }
+  if (silentHeavy.length > 0) {
+    lines.push(`    - [SILENT]  heavy-graph (${silentHeavy.length}): ${silentHeavy.join(', ')}`);
   }
   return lines;
 }

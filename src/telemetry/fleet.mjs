@@ -8,7 +8,7 @@ import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFilesDetailed, resolv
 import { analyzeDebt } from './debt.mjs';
 import {
   RADAR_WINDOW_DAYS, RADAR_WINDOW_MS, buildFleetScorecard, collectHealthAnomalies, collectPrecisionAnomalies,
-  extractBaselineCountsFromConfig, summarizeRecentHealth,
+  extractBaselineCountsFromConfig, extractPatternBaselineCountsFromConfig, summarizeRecentHealth,
 } from './fleet-scorecard.mjs';
 import { resolveNoUndefConfig } from '../guards/no-undef.mjs';
 import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir } from '../env-paths.mjs';
@@ -22,7 +22,7 @@ import { parseErrorLocation } from './stats-outcomes.mjs';
 const SLOW_SCAN_MS = 5000;
 const DORMANT_REPO_DAYS = 7;
 const FLEET_CACHE_FILENAME = 'fleet-cache.json';
-const FLEET_CACHE_VERSION = 2;
+const FLEET_CACHE_VERSION = 3;
 const FLEET_HISTORY_FILENAME = 'fleet-history.json';
 const FLEET_HISTORY_VERSION = 1;
 const MAX_FLEET_HISTORY_DAYS = 14;
@@ -682,10 +682,19 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     byRule: stats.byRule ?? {},
   } : null;
   const nuCfg = resolveNoUndefConfig(cfg?.noUndef);
+  const patternIds = Array.isArray(cfg?.patterns)
+    ? [...new Set(cfg.patterns.map(p => (typeof p?.id === 'string' ? p.id.trim() : '')).filter(Boolean))]
+    : [];
+  const layoutRuleIds = Array.isArray(cfg?.layout?.rules)
+    ? [...new Set(cfg.layout.rules.map(r => (typeof r?.id === 'string' ? r.id.trim() : '')).filter(Boolean))]
+    : [];
   return {
     recent2d: summarizeRecentDaily(stats, nowIso, health),
     statsSummary,
     baselineCounts: extractBaselineCountsFromConfig(cfg),
+    patternIds,
+    patternBaselines: extractPatternBaselineCountsFromConfig(cfg),
+    layoutRuleIds,
     noUndefMode: nuCfg.mode,
     statAnomalies,
   };
@@ -695,7 +704,9 @@ function buildRepoFromCache(cached, repoPath, gitState, cacheReason, nowIso) {
   const name = path.basename(repoPath);
   const stats = readRepoStats(repoPath);
   const cfg = readRepoConfigSafe(repoPath);
-  const { recent2d, statsSummary, baselineCounts, noUndefMode, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
+  const {
+    recent2d, statsSummary, baselineCounts, patternIds, patternBaselines, layoutRuleIds, noUndefMode, statAnomalies,
+  } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
   const noUndefSkippedReason = stats && stats.lastNoUndefSkippedReason !== undefined
     ? stats.lastNoUndefSkippedReason
     : (cached.repo.noUndefSkippedReason ?? null);
@@ -703,7 +714,7 @@ function buildRepoFromCache(cached, repoPath, gitState, cacheReason, nowIso) {
     ...cached.repo,
     dirtyFiles: gitState.dirtyFiles, scanMs: 0, cached: true, cacheReason,
     lastCommitAt: gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null,
-    noUndefSkippedReason, recent2d, statsSummary, baselineCounts, noUndefMode,
+    noUndefSkippedReason, recent2d, statsSummary, baselineCounts, patternIds, patternBaselines, layoutRuleIds, noUndefMode,
     anomalies: [...(cached.scanAnomalies ?? []), ...statAnomalies],
   };
 }
@@ -726,7 +737,9 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
   collectDebtCalibrationSamples(name, repoPath, checkRes, debt, cfg, fileCache, scanAnomalies);
   collectArchAnomalies(name, repoPath, debt.arch, scanAnomalies);
   collectCapCeilingAnomalies(name, repoPath, debt, cfg, checkRes.scannedFiles, scanAnomalies);
-  const { recent2d, statsSummary, baselineCounts, noUndefMode, statAnomalies } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
+  const {
+    recent2d, statsSummary, baselineCounts, patternIds, patternBaselines, layoutRuleIds, noUndefMode, statAnomalies,
+  } = buildStatsSection(name, repoPath, stats, cfg, nowIso);
   const lastCommitAt = gitState.lastCommitTs ? new Date(gitState.lastCommitTs * 1000).toISOString() : null;
   const yellowZoneFiles = debt.tiers.P3.items.filter(i => i.kind === 'yellow-zone-file' && !i.isStylesheet).length;
   const yellowZoneFns = debt.tiers.P2.items.filter(i => i.kind === 'yellow-zone-function').length;
@@ -736,6 +749,7 @@ function inspectSingleRepo(repoPath, nowIso, options, gitState) {
     scannedFiles: checkRes.scannedFiles, ruleCount: checkRes.ruleCount, errorCount: checkRes.errors.length,
     tightenHintsCount: checkRes.tightenHints.length, noUndefMode,
     noUndefSkippedReason: checkRes.noUndefSkippedReason ?? null, baselineCounts,
+    patternIds, patternBaselines, layoutRuleIds,
     dirtyFiles: gitState.dirtyFiles, scanMs, cached: false, cacheReason: null, lastCommitAt,
     arch: summarizeRepoArch(debt.arch),
     debt: {

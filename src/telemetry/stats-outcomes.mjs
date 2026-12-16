@@ -24,6 +24,7 @@ const KIND_TO_CANONICAL_RULE = {
   complexity: 'complexity',
   boundaries: 'boundaries',
   boundariesCycle: 'boundaries',
+  boundariesScc: 'boundaries',
   layout: 'layout',
 };
 
@@ -105,7 +106,26 @@ export function appendRecent(stats, entry) {
 }
 
 function toCanonicalRule(rawKind) {
-  return KIND_TO_CANONICAL_RULE[rawKind] ?? String(rawKind ?? 'other');
+  if (rawKind === null || rawKind === undefined) return 'other';
+  const str = String(rawKind);
+  if (Object.hasOwn(KIND_TO_CANONICAL_RULE, str)) return KIND_TO_CANONICAL_RULE[str];
+  if (str.startsWith('layout:')) return 'layout';
+  if (str.startsWith('boundaries:')) return 'boundaries';
+  return str;
+}
+
+/**
+ * Map a reconcile/approve change object to its canonical telemetry rule key.
+ */
+export function toCanonicalChangeRule(c) {
+  const kind = c?.kind;
+  if (kind === 'layout') return 'layout';
+  if (kind === 'boundaries' || kind === 'boundariesCycle' || kind === 'boundariesScc') return 'boundaries';
+  if (kind === 'pattern') return String(c?.ruleId || 'pattern');
+  if (typeof kind === 'string' && Object.hasOwn(KIND_TO_CANONICAL_RULE, kind)) {
+    return KIND_TO_CANONICAL_RULE[kind];
+  }
+  return toCanonicalRule(c?.ruleId ?? kind ?? 'other');
 }
 
 function computeTightenDelta(c) {
@@ -127,7 +147,7 @@ function recordTightenDetails(stats, nowIso, source, event) {
       const delta = computeTightenDelta(c);
       if (delta <= 0) continue;
       effectiveCount++;
-      const rule = toCanonicalRule(c.ruleId ?? c.kind);
+      const rule = toCanonicalChangeRule(c);
       stats.tightenedByRule[rule] = (stats.tightenedByRule[rule] ?? 0) + delta;
     }
   }
