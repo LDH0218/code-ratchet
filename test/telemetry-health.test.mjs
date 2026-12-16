@@ -10,7 +10,18 @@ import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
 import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
-import { buildFleetScorecard, classifyApproveChanges } from '../src/telemetry/fleet-scorecard.mjs';
+import {
+  KIND_TO_SCORECARD_GROUP,
+  SCORECARD_RULE_GROUPS,
+  buildFleetScorecard,
+  classifyApproveChanges,
+  classifyRuleRoiStatus,
+  collectPrecisionAnomalies,
+  extractBaselineCountsFromConfig,
+  extractPatternBaselineCountsFromConfig,
+  formatFleetScorecardLines,
+} from '../src/telemetry/fleet-scorecard.mjs';
+import { toCanonicalChangeRule } from '../src/telemetry/stats-outcomes.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { installHarness } from '../src/hooks/installer.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
@@ -646,7 +657,7 @@ test('boundariesScc scorecard contract: classifies initial freeze as onboarding,
   });
 });
 
-test('Fleet radar ARCH_STRUCTURAL_ALERT: exposes repo.arch, emits high alert on 8-node SCC, persists in cache v2, and renders badge', async () => {
+test('Fleet radar ARCH_STRUCTURAL_ALERT: exposes repo.arch, emits high alert on 8-node SCC, persists in cache v3, and renders badge', async () => {
   await withTempDir(tmp => {
     const fakeHome = path.join(tmp, 'home');
     const sccRepo = path.join(tmp, 'scc-alert-repo');
@@ -733,10 +744,10 @@ test('Fleet radar ARCH_STRUCTURAL_ALERT: exposes repo.arch, emits high alert on 
     assert.equal(cleanRec.arch?.verdict, 'CLEAN-SKELETON');
     assert.equal(fleet.anomalies.some(a => a.kind === 'ARCH_STRUCTURAL_ALERT' && a.repo === 'clean-arch-repo'), false);
 
-    // Cache v2 schema check + warm cache preserves repo.arch and ARCH_STRUCTURAL_ALERT
+    // Cache v3 schema check + warm cache preserves repo.arch, ARCH_STRUCTURAL_ALERT, pattern/layout metadata
     const cachePath = path.join(fakeHome, '.code-ratchet', 'fleet-cache.json');
     const cacheJson = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    assert.equal(cacheJson.v, 2, 'fleet-cache.json must bump schema version to v2');
+    assert.equal(cacheJson.v, 3, 'fleet-cache.json must bump schema version to v3');
     const cachedFleet = collectFleetDiagnostics({ repos: [sccRepo, cleanRepo], homeDir: fakeHome });
     const cachedScc = cachedFleet.repos.find(r => r.name === 'scc-alert-repo');
     assert.equal(cachedScc.cached, true);
@@ -985,4 +996,290 @@ test('Fleet 14-day daily trend archive: persists counts-only snapshots, computes
     assert.equal(d3.trend?.previousDate, '2026-12-15');
     assert.equal(d3.trend?.historyDays, 14);
   });
+});
+
+test('Track 1: canonical change-rule normalization & layout onboarding/override approve end-to-end', async () => {
+  // 1. Table-driven toCanonicalChangeRule coverage across all 21 reconcile/layout change kinds
+  const cases = [
+    [{ kind: 'fileSize', key: 'src/a.ts' }, 'file-size'],
+    [{ kind: 'functionSize', key: 'src/a.ts::fn' }, 'function-size'],
+    [{ kind: 'complexity', key: 'src/a.ts::fn' }, 'complexity'],
+    [{ kind: 'pattern', ruleId: 'ts-empty-catch', key: 'src/a.ts' }, 'ts-empty-catch'],
+    [{ kind: 'pattern', key: 'src/a.ts' }, 'pattern'],
+    [{ kind: 'deadExports', key: 'src/a.ts::foo' }, 'dead-exports'],
+    [{ kind: 'thinShim', key: 'src/a.ts::bar' }, 'thin-shim'],
+    [{ kind: 'placeholder', key: 'src/a.ts' }, 'placeholder'],
+    [{ kind: 'testIntegrity', key: 'test/a.test.ts' }, 'test-integrity'],
+    [{ kind: 'duplicateCode', key: 'a<==>b' }, 'duplicate-code'],
+    [{ kind: 'fragmentation', key: 'src/a.ts::fn' }, 'fragmentation'],
+    [{ kind: 'hardcoding', key: 'src/a.ts' }, 'hardcoding'],
+    [{ kind: 'hardcodingSpread', key: 'env:FOO' }, 'hardcoding-spread'],
+    [{ kind: 'syncIo', key: 'src/a.ts' }, 'sync-io'],
+    [{ kind: 'noUndef', key: 'src/a.ts' }, 'no-undef'],
+    [{ kind: 'docSyncPaths', key: 'README.md' }, 'doc-sync'],
+    [{ kind: 'docSyncScripts', key: 'README.md' }, 'doc-sync'],
+    [{ kind: 'docSyncHandoff', key: 'HANDOFF.md' }, 'doc-sync'],
+    [{ kind: 'boundaries', ruleId: 'core-no-hooks', key: 'src/a.ts -> src/hooks/b.ts' }, 'boundaries'],
+    [{ kind: 'boundariesCycle', ruleId: 'boundaries', key: 'a -> b -> a' }, 'boundaries'],
+    [{ kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts' }, 'boundaries'],
+    [{ kind: 'layout', ruleId: 'data-root-lifecycle', key: 'data-root-lifecycle::root-file:data/x.json' }, 'layout'],
+  ];
+  for (const [change, expected] of cases) {
+    assert.equal(toCanonicalChangeRule(change), expected, `toCanonicalChangeRule(${JSON.stringify(change)})`);
+  }
+
+  // 2. recordRunStats normalizes prefixed layout:* / boundaries:* rules & layout tighten details
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'layout-approve-repo');
+    const cli = path.join(ROOT, 'bin', 'code-ratchet.mjs');
+    const env = { ...process.env, CODE_RATCHET_HOME: fakeHome };
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(repo, 'data', 'loose1.json'), '{}\n');
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} }, functionSize: { enabled: false }, complexity: { enabled: false },
+      patterns: [{ id: 'ts-empty-catch', roots: ['src'], extensions: ['.ts'], pattern: 'catch\\s*\\{\\s*\\}', budget: {} }],
+      thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false }, deadExports: { enabled: false },
+      layout: {
+        mode: 'error',
+        rules: [{ id: 'data-root-lifecycle', dir: 'data', denyRootFiles: true }],
+        baseline: {},
+      },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    // First approve: initial layout baseline freeze -> onboarding under canonical 'layout' (never raw ruleId)
+    execFileSync(process.execPath, [cli, 'approve', repo], { env, stdio: 'pipe' });
+    const afterOnboard = readRepoStats(repo);
+    assert.equal(afterOnboard.onboardingApprovals, 1);
+    assert.equal(afterOnboard.approvals, 0);
+    assert.equal(afterOnboard.onboardingByRule.layout, 1);
+    assert.equal(afterOnboard.onboardingByRule['data-root-lifecycle'], undefined);
+
+    // Second approve after adding another loose file -> override under canonical 'layout'
+    fs.writeFileSync(path.join(repo, 'data', 'loose2.json'), '{}\n');
+    execFileSync(process.execPath, [cli, 'approve', repo], { env, stdio: 'pipe' });
+    const afterOverride = readRepoStats(repo);
+    assert.equal(afterOverride.approvals, 1);
+    assert.equal(afterOverride.approvalsByRule.layout, 1);
+    assert.equal(afterOverride.approvalsByRule['data-root-lifecycle'], undefined);
+
+    // Tighten + prefixed rule normalization in recordRunStats
+    recordRunStats(repo, {
+      source: 'cli',
+      blocked: false,
+      tightenedChanges: [
+        { kind: 'layout', ruleId: 'data-root-lifecycle', key: 'data-root-lifecycle::root-file:data/loose1.json', from: 'baseline', to: null },
+      ],
+      homeDir: fakeHome,
+    });
+    recordRunStats(repo, {
+      source: 'cli',
+      approved: 2,
+      approvedRules: ['layout:data-root-lifecycle', 'boundaries:core-no-hooks'],
+      homeDir: fakeHome,
+    });
+    const afterNorm = readRepoStats(repo);
+    assert.equal(afterNorm.tightenedByRule.layout, 1);
+    assert.equal(afterNorm.tightenedByRule['data-root-lifecycle'], undefined);
+    assert.equal(afterNorm.approvalsByRule.layout, 2);
+    assert.equal(afterNorm.approvalsByRule.boundaries, 1);
+
+    // Fleet cold + warm cache v3 exposes patternIds, patternBaselines, layoutRuleIds and never leaks layout ruleId into patterns
+    const coldFleet = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
+    const coldRepo = coldFleet.repos[0];
+    assert.deepEqual(coldRepo.patternIds, ['ts-empty-catch']);
+    assert.deepEqual(coldRepo.patternBaselines, { 'ts-empty-catch': 0 });
+    assert.deepEqual(coldRepo.layoutRuleIds, ['data-root-lifecycle']);
+    assert.equal(coldFleet.scorecard.rulesById.layout.onboarded, 1);
+    assert.equal(coldFleet.scorecard.rulesById.layout.approvals, 2);
+    assert.equal(coldFleet.scorecard.rulesById.patterns.details.some(p => p.id === 'data-root-lifecycle'), false);
+
+    const warmFleet = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome });
+    assert.equal(warmFleet.repos[0].cached, true);
+    assert.deepEqual(warmFleet.repos[0].patternIds, ['ts-empty-catch']);
+    assert.deepEqual(warmFleet.repos[0].layoutRuleIds, ['data-root-lifecycle']);
+  });
+});
+
+test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI statuses, dynamic patterns & anomalies', () => {
+  // 1. SCORECARD_RULE_GROUPS + KIND_TO_SCORECARD_GROUP completeness
+  const groupIds = new Set(SCORECARD_RULE_GROUPS.map(g => g.id));
+  for (const expected of [
+    'file-size', 'function-size', 'complexity', 'boy-scout', 'fragmentation', 'placeholder',
+    'anti-gaming', 'layout', 'nested-button', 'sync-io', 'commit:*', 'hardcoding', 'test-integrity',
+    'doc-sync', 'duplicate-code', 'thin-shim', 'no-undef', 'dead-exports', 'boundaries', 'extra:*', 'patterns',
+  ]) {
+    assert.ok(groupIds.has(expected), `SCORECARD_RULE_GROUPS missing '${expected}'`);
+  }
+  for (const g of SCORECARD_RULE_GROUPS) {
+    assert.ok(g.analyzer === 'cheap-regex' || g.analyzer === 'heavy-graph', `group '${g.id}' missing valid analyzer`);
+  }
+  for (const [kind, gid] of Object.entries(KIND_TO_SCORECARD_GROUP)) {
+    assert.ok(groupIds.has(gid), `KIND_TO_SCORECARD_GROUP['${kind}'] -> unknown group '${gid}'`);
+  }
+  assert.equal(Object.keys(KIND_TO_SCORECARD_GROUP).length, 21);
+
+  // 2. extractBaselineCountsFromConfig counts watermark-cap maps by entry count, NOT line/score sums
+  const cfg = {
+    fileSize: { maxLines: { 'src/a.ts': 1200, 'src/b.ts': 1050 } },
+    functionSize: { maxLines: { 'src/a.ts::f1': 220, 'src/a.ts::f2': 180, 'src/b.ts::f3': 160 } },
+    complexity: { maxScores: { 'src/a.ts::f1': 65 } },
+    fragmentation: { baseline: { 'src/a.ts::f1': 9, 'src/b.ts::f2': 11 } },
+    duplicateCode: { baseline: ['src/a.ts::x<==>src/b.ts::y'] },
+    thinShim: { baseline: { 'src/a.ts': ['s1', 's2'] } },
+    placeholder: { baseline: { 'src/a.ts': 3 } },
+    layout: { baseline: { 'r1': ['root-file:x', 'subdir:y'] } },
+    syncIo: { baseline: { 'src/a.ts': 2 } },
+    noUndef: { baseline: { 'src/a.ts': 1 } },
+    hardcoding: { baseline: { files: { 'src/a.ts': 2 }, spread: { 'env:FOO': 3 } } },
+    deadExports: { baseline: { 'src/a.ts': ['d1'] } },
+    testIntegrity: { baseline: { 'test/a.test.ts': 2 } },
+    docSync: { baseline: { paths: { 'README.md': 1 }, scripts: { 'README.md': 1 }, handoff: { 'HANDOFF.md': 1 } } },
+    boundaries: { baseline: { edges: { r1: ['a -> b'] }, cycles: ['a -> b -> a'] } },
+    patterns: [
+      { id: 'ts-empty-catch', budget: { 'src/a.ts': 2, 'src/b.ts': 1 } },
+      { id: 'long-line', budget: {} },
+    ],
+  };
+  const counts = extractBaselineCountsFromConfig(cfg);
+  assert.equal(counts['file-size'], 2, 'fileSize must count files, not sum 2250 lines');
+  assert.equal(counts['function-size'], 3, 'functionSize must count functions, not sum 560 lines');
+  assert.equal(counts.complexity, 1, 'complexity must count functions, not sum score 65');
+  assert.equal(counts.fragmentation, 2, 'fragmentation must count entries, not sum param caps');
+  assert.equal(counts['duplicate-code'], 1);
+  assert.equal(counts['thin-shim'], 2);
+  assert.equal(counts.placeholder, 3);
+  assert.equal(counts.layout, 2);
+  assert.equal(counts.patterns, 3);
+  assert.deepEqual(extractPatternBaselineCountsFromConfig(cfg), { 'ts-empty-catch': 3, 'long-line': 0 });
+
+  // 3. classifyApproveChanges: layout + newly covered kinds onboarding vs override
+  const emptyCfg = { layout: { baseline: {} }, fileSize: { maxLines: {} }, placeholder: { baseline: {} } };
+  const layoutOnboard = classifyApproveChanges(
+    [{ kind: 'layout', ruleId: 'data-root', key: 'data-root::root-file:a', from: null, to: 'baseline' }],
+    emptyCfg,
+    { byRule: {} }
+  );
+  assert.equal(layoutOnboard.onboardingChanges.length, 1);
+  const layoutAfterCatch = classifyApproveChanges(
+    [{ kind: 'layout', ruleId: 'data-root', key: 'data-root::root-file:a', from: null, to: 'baseline' }],
+    emptyCfg,
+    { byRule: { 'layout:data-root': 1 } }
+  );
+  assert.equal(layoutAfterCatch.overrideChanges.length, 1);
+  const layoutPriorBase = classifyApproveChanges(
+    [{ kind: 'layout', ruleId: 'data-root', key: 'data-root::root-file:b', from: null, to: 'baseline' }],
+    { layout: { baseline: { 'data-root': ['root-file:a'] } } },
+    { byRule: {} }
+  );
+  assert.equal(layoutPriorBase.overrideChanges.length, 1);
+  const newlyCoveredOnboard = classifyApproveChanges(
+    [
+      { kind: 'fileSize', key: 'src/big.ts', from: null, to: 1100 },
+      { kind: 'functionSize', key: 'src/big.ts::fn', from: null, to: 180 },
+      { kind: 'complexity', key: 'src/big.ts::fn', from: null, to: 48 },
+      { kind: 'fragmentation', key: 'src/big.ts::fn', from: null, to: 9 },
+      { kind: 'duplicateCode', key: 'a<==>b', from: null, to: 'baseline' },
+      { kind: 'thinShim', key: 'src/s.ts::x', from: null, to: 'baseline' },
+      { kind: 'placeholder', key: 'src/p.ts', from: null, to: 2 },
+    ],
+    {},
+    { byRule: {} }
+  );
+  assert.equal(newlyCoveredOnboard.onboardingChanges.length, 7);
+  assert.equal(newlyCoveredOnboard.overrideChanges.length, 0);
+
+  // 4. classifyRuleRoiStatus 4-tier boundary matrix
+  const roiCases = [
+    [{ caught: 3, approvals: 3, overrideRate: 0.5, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'NOISY'],
+    [{ caught: 20, approvals: 3, overrideRate: 0.13, recent2d: { caught: 1, approvals: 3, overrideRate: 0.75 }, baseline: {} }, 'NOISY'],
+    [{ caught: 0, approvals: 2, overrideRate: 1, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'ACTIVE'],
+    [{ caught: 1, approvals: 0, overrideRate: 0, baseline: { current: 2, reduced: 3, tightened: 3 } }, 'ACTIVE'],
+    [{ caught: 0, approvals: 0, overrideRate: null, baseline: { current: 2, reduced: 3, tightened: 3 } }, 'CLEANED'],
+    [{ caught: 0, approvals: 0, overrideRate: null, baseline: { current: 4, reduced: 0, tightened: 0 } }, 'ACTIVE'],
+    [{ caught: 0, approvals: 0, overrideRate: null, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'SILENT'],
+  ];
+  for (const [rule, expected] of roiCases) {
+    assert.equal(classifyRuleRoiStatus(rule), expected);
+  }
+
+  // 5. buildFleetScorecard: boy-scout parent attribution without double-counting, dynamic patterns, anomalies, and formatter
+  const repos = [
+    {
+      name: 'alpha',
+      path: '/tmp/alpha',
+      patternIds: ['ts-empty-catch', 'noisy-pat', 'quiet-pat'],
+      patternBaselines: { 'ts-empty-catch': 2, 'noisy-pat': 0, 'quiet-pat': 0 },
+      layoutRuleIds: ['legacy-layout-rule'],
+      baselineCounts: { 'dead-exports': 1, patterns: 2 },
+      statsSummary: {
+        byRule: {
+          'boy-scout:hardcoding': 4,
+          'boy-scout:complexity': 3,
+          'boy-scout:function-size': 2,
+          'pre-edit:boy-scout': 1,
+          'boy-scout:custom': 2,
+          'pre-edit:ts-empty-catch': 5,
+          'noisy-pat': 1,
+          'extra:check-meta': 2,
+          other: 9,
+        },
+        approvalsByRule: { 'noisy-pat': 4, 'legacy-layout-rule': 2 },
+        onboardingByRule: { 'legacy-layout-rule': 3 },
+        tightenedByRule: { 'dead-exports': 3 },
+      },
+      recent2d: {
+        byRule: { 'noisy-pat': 1, 'pre-edit:ts-empty-catch': 2 },
+        approvalsByRule: { 'noisy-pat': 4, layout: 3 },
+      },
+    },
+  ];
+  const scorecard = buildFleetScorecard(repos);
+  assert.equal(scorecard.rulesById.hardcoding.caught, 4);
+  assert.equal(scorecard.rulesById.complexity.caught, 3);
+  assert.equal(scorecard.rulesById['function-size'].caught, 2);
+  assert.equal(scorecard.rulesById['boy-scout'].caught, 3, 'boy-scout must not double-count parent boy-scout:* catches');
+  assert.equal(scorecard.rulesById['extra:*'].caught, 2);
+  assert.equal(scorecard.rulesById['dead-exports'].status, 'CLEANED');
+  assert.equal(scorecard.rulesById.layout.onboarded, 3);
+  assert.equal(scorecard.rulesById.layout.approvals, 2);
+
+  const patGroup = scorecard.rulesById.patterns;
+  assert.equal(patGroup.analyzer, 'cheap-regex');
+  assert.deepEqual(patGroup.details.map(d => d.id), ['noisy-pat', 'ts-empty-catch', 'quiet-pat']);
+  assert.deepEqual(patGroup.details.map(d => d.status), ['NOISY', 'ACTIVE', 'SILENT']);
+  assert.equal(patGroup.details.some(d => d.id === 'legacy-layout-rule' || d.id === 'other' || d.id === 'extra:check-meta'), false);
+
+  const anomalies = [];
+  collectPrecisionAnomalies(repos, scorecard, anomalies);
+  assert.ok(anomalies.some(a => a.kind === 'LOW_RULE_PRECISION' && a.rule === 'pattern:noisy-pat'));
+  assert.equal(anomalies.some(a => a.kind === 'LOW_RULE_PRECISION' && a.rule === 'patterns'), false, 'must avoid duplicate aggregate patterns alert');
+  assert.ok(anomalies.some(a => a.kind === 'LOW_RULE_PRECISION' && a.rule === 'layout'));
+
+  // Spread-across-patterns fallback: 3 distinct patterns x 1 override each -> emits aggregate 'patterns' alert
+  const spreadRepos = [{
+    name: 'beta',
+    path: '/tmp/beta',
+    patternIds: ['p1', 'p2', 'p3'],
+    statsSummary: { byRule: {}, approvalsByRule: { p1: 1, p2: 1, p3: 1 } },
+    recent2d: { byRule: {}, approvalsByRule: { p1: 1, p2: 1, p3: 1 } },
+  }];
+  const spreadAnomalies = [];
+  collectPrecisionAnomalies(spreadRepos, buildFleetScorecard(spreadRepos), spreadAnomalies);
+  assert.ok(spreadAnomalies.some(a => a.kind === 'LOW_RULE_PRECISION' && a.rule === 'patterns'));
+
+  const formatted = formatFleetScorecardLines(scorecard).join('\n');
+  assert.match(formatted, /\[NOISY\]/);
+  assert.match(formatted, /\[ACTIVE\]/);
+  assert.match(formatted, /\[CLEANED\]/);
+  assert.match(formatted, /\[SILENT\]\s+cheap-regex/);
+  assert.match(formatted, /\[SILENT\]\s+heavy-graph/);
+  assert.match(formatted, /noisy-pat/);
+  assert.match(formatted, /ts-empty-catch/);
 });
