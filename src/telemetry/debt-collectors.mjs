@@ -354,7 +354,23 @@ function collectP1DocSync(config, m, items) {
       action: live > 0 ? `delete static ${docRel}` : 'already deleted (auto-tightenable)',
     });
   }
+  const seenBloat = new Set();
+  for (const [docRel, baseline] of Object.entries(docCfg.baseline.bloat ?? {})) {
+    if (baseline <= 0) continue;
+    seenBloat.add(docRel);
+    const live = m.currentDocBloat?.[docRel] ?? 0;
+    const cap = docCfg.maxAgentDocLines;
+    items.push({
+      tier: 'P1', source: 'frozen', kind: 'doc-bloat', ruleId: 'doc-bloat',
+      file: docRel, line: 1, target: `doc-bloat · ${docRel}`,
+      current: live, baseline, cap, reducible: Math.max(0, live - cap), stale: live === 0,
+      action: live > 0
+        ? `slim ${docRel} <= ${cap} lines and move procedures into skills/`
+        : 'already slimmed (auto-tightenable)',
+    });
+  }
   for (const item of m.docBloatFiles ?? []) {
+    if (seenBloat.has(item.file)) continue;
     items.push({
       tier: 'P1', source: 'yellow-zone', kind: 'doc-bloat', ruleId: 'doc-bloat',
       file: item.file, line: 1, target: `doc-bloat · ${item.file}`,

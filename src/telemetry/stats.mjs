@@ -43,7 +43,7 @@ function createEmptyStats(nowIso) {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     commitGatePass: 0, commitGateBlocked: 0, preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     approvals: 0, approvalsByRule: {}, onboardingApprovals: 0, onboardingByRule: {}, tightenedByRule: {}, baselineInitial: {},
-    seamChecks: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
+    seamChecks: 0, docSyncReminders: 0, docSyncRefReminders: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
     internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0, maxPreEditMs: 0, slowPreEditCount: 0,
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
     autoUpgrades: 0, surgicalHints: 0, lastScanMs: null, lastRegistryAt: null, daily: {}, recent: [],
@@ -256,6 +256,44 @@ function applyDurationMetrics(stats, source, nowIso, durationMs) {
   }
 }
 
+function applyRunSignalCounters(stats, nowIso, event) {
+  if (event.seamCheck) {
+    stats.seamChecks = (stats.seamChecks ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'seamChecks');
+  }
+  if (event.docSyncReminder) {
+    stats.docSyncReminders = (stats.docSyncReminders ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'docSyncReminders');
+    if (event.docSyncReminder === 'ref') {
+      stats.docSyncRefReminders = (stats.docSyncRefReminders ?? 0) + 1;
+      bumpDailyBucket(stats, nowIso, 'docSyncRefReminders');
+    }
+  }
+  if (event.noUndefSkippedReason !== undefined && event.noUndefSkippedReason !== 'no-target-files') {
+    stats.lastNoUndefSkippedReason = event.noUndefSkippedReason;
+    if (event.noUndefSkippedReason === 'oxlint-missing' || event.noUndefSkippedReason === 'oxlint-error') {
+      stats.noUndefSkippedCount = (stats.noUndefSkippedCount ?? 0) + 1;
+      bumpDailyBucket(stats, nowIso, 'noUndefSkipped');
+    }
+  }
+  if (event.baselineSnapshot && typeof event.baselineSnapshot === 'object') {
+    if (!stats.baselineInitial || typeof stats.baselineInitial !== 'object') stats.baselineInitial = {};
+    for (const [k, v] of Object.entries(event.baselineSnapshot)) {
+      if (typeof v === 'number' && v > 0 && !(k in stats.baselineInitial)) {
+        stats.baselineInitial[k] = v;
+      }
+    }
+  }
+  const skipReasons = collectWhitelistedSkipReasons(event);
+  if (skipReasons.length > 0) {
+    if (!stats.skipReasons || typeof stats.skipReasons !== 'object') stats.skipReasons = {};
+    for (const r of skipReasons) {
+      stats.skipReasons[r] = (stats.skipReasons[r] ?? 0) + 1;
+      bumpDailySkipReason(stats, nowIso, r);
+    }
+  }
+}
+
 export function recordRunStats(root, event = {}) {
   const gitDir = resolveGitDir(root);
   if (!gitDir) return null;
@@ -273,39 +311,13 @@ export function recordRunStats(root, event = {}) {
 
   stats.lastRunAt = nowIso;
   stats.runs[runKey] = (stats.runs[runKey] ?? 0) + 1;
-  if (event.seamCheck) {
-    stats.seamChecks = (stats.seamChecks ?? 0) + 1;
-    bumpDailyBucket(stats, nowIso, 'seamChecks');
-  }
-  if (event.noUndefSkippedReason !== undefined && event.noUndefSkippedReason !== 'no-target-files') {
-    stats.lastNoUndefSkippedReason = event.noUndefSkippedReason;
-    if (event.noUndefSkippedReason === 'oxlint-missing' || event.noUndefSkippedReason === 'oxlint-error') {
-      stats.noUndefSkippedCount = (stats.noUndefSkippedCount ?? 0) + 1;
-      bumpDailyBucket(stats, nowIso, 'noUndefSkipped');
-    }
-  }
-  if (event.baselineSnapshot && typeof event.baselineSnapshot === 'object') {
-    if (!stats.baselineInitial || typeof stats.baselineInitial !== 'object') stats.baselineInitial = {};
-    for (const [k, v] of Object.entries(event.baselineSnapshot)) {
-      if (typeof v === 'number' && v > 0 && !(k in stats.baselineInitial)) {
-        stats.baselineInitial[k] = v;
-      }
-    }
-  }
+  applyRunSignalCounters(stats, nowIso, event);
 
   if (event.autoUpgraded) {
     stats.autoUpgrades = (stats.autoUpgrades ?? 0) + 1;
     appendRecent(stats, { at: nowIso, source, kind: 'upgraded', detail: 'auto-upgraded .ratchet.json rules' });
   }
   if (event.scanMs !== undefined) stats.lastScanMs = Math.round(Number(event.scanMs));
-  const skipReasons = collectWhitelistedSkipReasons(event);
-  if (skipReasons.length > 0) {
-    if (!stats.skipReasons || typeof stats.skipReasons !== 'object') stats.skipReasons = {};
-    for (const r of skipReasons) {
-      stats.skipReasons[r] = (stats.skipReasons[r] ?? 0) + 1;
-      bumpDailySkipReason(stats, nowIso, r);
-    }
-  }
   applyDurationMetrics(stats, source, nowIso, event.durationMs);
   applyOutcome(stats, source, nowIso, event);
 
@@ -354,9 +366,16 @@ export function formatRepoStatsLines(stats) {
   const hintNote = stats.surgicalHints ? ` · ${stats.surgicalHints} surgical hint(s)` : '';
   const approveNote = stats.approvals ? ` · ${stats.approvals} approval(s)` : '';
   const seamNote = stats.seamChecks ? ` · ${stats.seamChecks} seam-check(s)` : '';
+  const docRemNote = stats.docSyncReminders
+    ? ` · ${stats.docSyncReminders} doc-sync reminder(s)` +
+      `${stats.docSyncRefReminders ? ` (${stats.docSyncRefReminders} ref)` : ''}`
+    : '';
   const oxSkipNote = stats.lastNoUndefSkippedReason === 'oxlint-missing' ? ' · oxlint missing' : '';
   const tightStr = `${stats.autoTightens ?? 0} auto-tighten(s) (${stats.baselinesTightened ?? 0} baselines lowered)`;
-  lines.push(`  Auto-ratcheted  : ${tightStr} · ${stats.autoUpgrades ?? 0} auto-upgrade(s)${hintNote}${approveNote}${seamNote}${oxSkipNote}`);
+  lines.push(
+    `  Auto-ratcheted  : ${tightStr} · ${stats.autoUpgrades ?? 0} auto-upgrade(s)` +
+      `${hintNote}${approveNote}${seamNote}${docRemNote}${oxSkipNote}`
+  );
   const recent = Array.isArray(stats.recent) ? stats.recent.slice(0, 4) : [];
   if (recent.length > 0) {
     lines.push('  Recent events   :');

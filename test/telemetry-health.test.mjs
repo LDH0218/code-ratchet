@@ -1019,6 +1019,7 @@ test('Track 1: canonical change-rule normalization & layout onboarding/override 
     [{ kind: 'docSyncPaths', key: 'README.md' }, 'doc-sync'],
     [{ kind: 'docSyncScripts', key: 'README.md' }, 'doc-sync'],
     [{ kind: 'docSyncHandoff', key: 'HANDOFF.md' }, 'doc-sync'],
+    [{ kind: 'docSyncBloat', key: 'AGENTS.md' }, 'doc-sync'],
     [{ kind: 'boundaries', ruleId: 'core-no-hooks', key: 'src/a.ts -> src/hooks/b.ts' }, 'boundaries'],
     [{ kind: 'boundariesCycle', ruleId: 'boundaries', key: 'a -> b -> a' }, 'boundaries'],
     [{ kind: 'boundariesScc', ruleId: 'boundaries', key: 'src/a.ts' }, 'boundaries'],
@@ -1123,7 +1124,7 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   for (const [kind, gid] of Object.entries(KIND_TO_SCORECARD_GROUP)) {
     assert.ok(groupIds.has(gid), `KIND_TO_SCORECARD_GROUP['${kind}'] -> unknown group '${gid}'`);
   }
-  assert.equal(Object.keys(KIND_TO_SCORECARD_GROUP).length, 21);
+  assert.equal(Object.keys(KIND_TO_SCORECARD_GROUP).length, 22);
 
   // 2. extractBaselineCountsFromConfig counts watermark-cap maps by entry count, NOT line/score sums
   const cfg = {
@@ -1140,7 +1141,12 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
     hardcoding: { baseline: { files: { 'src/a.ts': 2 }, spread: { 'env:FOO': 3 } } },
     deadExports: { baseline: { 'src/a.ts': ['d1'] } },
     testIntegrity: { baseline: { 'test/a.test.ts': 2 } },
-    docSync: { baseline: { paths: { 'README.md': 1 }, scripts: { 'README.md': 1 }, handoff: { 'HANDOFF.md': 1 } } },
+    docSync: {
+      baseline: {
+        paths: { 'README.md': 1 }, scripts: { 'README.md': 1 },
+        handoff: { 'HANDOFF.md': 1 }, bloat: { 'AGENTS.md': 185 },
+      },
+    },
     boundaries: { baseline: { edges: { r1: ['a -> b'] }, cycles: ['a -> b -> a'] } },
     patterns: [
       { id: 'ts-empty-catch', budget: { 'src/a.ts': 2, 'src/b.ts': 1 } },
@@ -1156,6 +1162,7 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.equal(counts['thin-shim'], 2);
   assert.equal(counts.placeholder, 3);
   assert.equal(counts.layout, 2);
+  assert.equal(counts['doc-sync'], 4, 'docSync bloat must count docs (1), not sum 185 lines');
   assert.equal(counts.patterns, 3);
   assert.deepEqual(extractPatternBaselineCountsFromConfig(cfg), { 'ts-empty-catch': 3, 'long-line': 0 });
 
@@ -1296,4 +1303,20 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.match(formatted, /\[SILENT\]\s+heavy-graph/);
   assert.match(formatted, /noisy-pat/);
   assert.match(formatted, /ts-empty-catch/);
+
+  // DocReminders telemetry aggregation & scorecard line rendering
+  const docRemRepos = [{
+    name: 'doc-rem-demo',
+    path: '/tmp/doc-rem-demo',
+    statsSummary: { seamChecks: 1, docSyncReminders: 4, docSyncRefReminders: 3, byRule: { 'doc-sync:bloat': 1 } },
+    recent2d: { seamChecks: 1, docSyncReminders: 2, docSyncRefReminders: 2, byRule: { 'doc-sync:bloat': 1 } },
+  }];
+  const docRemCard = buildFleetScorecard(docRemRepos);
+  assert.equal(docRemCard.totals.docSyncReminders, 4);
+  assert.equal(docRemCard.totals.docSyncReminders48h, 2);
+  assert.equal(docRemCard.totals.docSyncRefReminders, 3);
+  assert.equal(docRemCard.totals.docSyncRefReminders48h, 2);
+  assert.equal(docRemCard.rulesById['doc-sync'].caught, 1);
+  const docRemText = formatFleetScorecardLines(docRemCard).join('\n');
+  assert.match(docRemText, /DocReminders=4 \(48h=2, ref=3\)/);
 });

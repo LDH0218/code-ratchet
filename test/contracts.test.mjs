@@ -41,10 +41,11 @@ import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
 import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
 import { buildFleetScorecard } from '../src/telemetry/fleet-scorecard.mjs';
+import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { scanFileLex, scanLinesLex, stripCodeByLine, stripCommentsByLine } from '../src/lexer.mjs';
 import { evaluateNoUndef, measureNoUndef } from '../src/guards/no-undef.mjs';
-import { readKnownRepos, readRepoStats, recordRunStats, registerKnownRepo } from '../src/telemetry/stats.mjs';
+import { formatRepoStatsLines, readKnownRepos, readRepoStats, recordRunStats, registerKnownRepo } from '../src/telemetry/stats.mjs';
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
 const PRE_EDIT_HOOK_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'pre-edit-hook.mjs');
@@ -5197,9 +5198,128 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(up19.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up19.docSync?.mode, 'error');
 
-    // 8. Stop hook emits non-blocking [doc-sync] reminder when package.json changes without doc updates
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Short\n- Keep it slim.\n');
+    // 7b. Bloat ratchet: frozen at 166 -> growing to 169 fails hard, slimming tightens & clears,
+    //     re-bloating fails hard, and direct baseline.bloat raise is blocked by anti-relaxation
+    assert.equal(config.docSync.baseline.bloat['AGENTS.md'], 166);
+    assert.ok(debt.tiers.P1.items.some(i => i.ruleId === 'doc-bloat' && i.file === 'AGENTS.md' && i.source === 'frozen'));
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 168 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
+    const bloatGrowCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(bloatGrowCheck.ok, false);
+    assert.ok(bloatGrowCheck.errors.some(e => e.includes('[doc-sync:bloat] AGENTS.md: 169 lines > baseline 166')));
+
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 155 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
+    const bloatShrinkCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(bloatShrinkCheck.ok, true);
+    assert.ok(bloatShrinkCheck.tightenHints.some(h => h.includes('doc-sync:bloat AGENTS.md reduced (166 -> 156)')));
+    const shrunkCfg = tightenConfig(repo).config;
+    assert.equal(shrunkCfg.docSync.baseline.bloat['AGENTS.md'], 156);
+    const bloatRelax = classifyRatchetConfigEdit(
+      JSON.stringify(shrunkCfg),
+      JSON.stringify({
+        ...shrunkCfg,
+        docSync: { ...shrunkCfg.docSync, baseline: { ...shrunkCfg.docSync.baseline, bloat: { 'AGENTS.md': 200 } } },
+      })
+    );
+    assert.equal(bloatRelax.allow, false);
+    assert.ok(bloatRelax.relaxations.some(r => r.includes('docSync.baseline.bloat')));
+
+    // 7c. Agent dirs (.agents/skills, .cursor/rules, nested packages/*/AGENTS.md), command-token & shell-fence paths,
+    //     npm test shorthand, Makefile targets, and README shell-fence conservatism
+    fs.mkdirSync(path.join(repo, '.agents', 'skills', 'release'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.cursor', 'rules'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'packages', 'web'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'scripts', 'ok-tool.mjs'), 'console.log(1);\n');
+    fs.writeFileSync(path.join(repo, 'Makefile'), '.PHONY: build\nbuild:\n\techo build\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), [
+      '# Demo',
+      'Read [Guide](./docs/guide.md).',
+      '```bash',
+      'npm run build',
+      'npm test',
+      'bun test',
+      'make build',
+      'node src/example-only-in-readme-fence.ts',
+      '```',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), [
+      '# Agent Context',
+      '- Run `node scripts/ok-tool.mjs --check` and inspect `src/real.ts`.',
+      '- Tests live in `test/real.test.ts`; config lives in `.ratchet.json`.',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(repo, '.agents', 'skills', 'release', 'SKILL.md'), [
+      '# Release',
+      'Verify `src/real.ts` with:',
+      '```bash',
+      'node scripts/ok-tool.mjs',
+      '```',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'style.mdc'), 'Follow `src/real.ts` style.\n');
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'AGENTS.md'), '# Web Agent\n- Keep lean.\n');
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'test', 'real.test.ts'), 'export const t = 1;\n');
+    const clearedCfg = tightenConfig(repo).config;
+    assert.deepEqual(clearedCfg.docSync.baseline.bloat, {});
+    const cleanBCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(cleanBCheck.ok, true, `clean Option B docs must pass with 0 false positives, got: ${cleanBCheck.errors.join('\n')}`);
+
+    // Dead command token, dead agent-fence path, dead .cursor/rules path, dead Makefile target, & bloated nested AGENTS.md
+    fs.writeFileSync(path.join(repo, '.agents', 'skills', 'release', 'SKILL.md'), [
+      '# Release',
+      'Run `node scripts/missing-inline-tool.mjs --dry-run` and `make missing-target`.',
+      '```bash',
+      'node scripts/missing-fence-tool.mjs',
+      '```',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'style.mdc'), 'Follow `src/missing-cursor-ref.ts` style.\n');
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'AGENTS.md'), Array.from({ length: 160 }, (_, i) => `- W${i}`).join('\n') + '\n');
+    const optionBErrCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(optionBErrCheck.ok, false);
+    assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:path] .agents/skills/release/SKILL.md') && e.includes('scripts/missing-inline-tool.mjs') && e.includes('scripts/missing-fence-tool.mjs')));
+    assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:script] .agents/skills/release/SKILL.md') && e.includes('make missing-target')));
+    assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:path] .cursor/rules/style.mdc') && e.includes('src/missing-cursor-ref.ts')));
+    assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:bloat] packages/web/AGENTS.md: 161 lines > max 150 lines')));
+
+    // Gen 23 -> Gen 24 auto-upgrade freezes clean legacy doc drift/bloat while leaving dirty doc regressions unmasked
+    execSync('git add Makefile scripts/ok-tool.mjs README.md AGENTS.md test/real.test.ts .agents/skills/release/SKILL.md packages/web/AGENTS.md && git -c user.name="t" -c user.email="t@t" commit -qm gen23-legacy', { cwd: repo });
+    const gen23Cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    gen23Cfg.engineGen = 23;
+    delete gen23Cfg.docSync.baseline.bloat;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(gen23Cfg, null, 2)}\n`);
+    const up24 = evolveRepoConfig(repo);
+    assert.equal(up24.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(up24.docSync.baseline.paths['.agents/skills/release/SKILL.md'], 2);
+    assert.equal(up24.docSync.baseline.scripts['.agents/skills/release/SKILL.md'], 1);
+    assert.equal(up24.docSync.baseline.bloat['packages/web/AGENTS.md'], 161);
+    assert.equal(up24.docSync.baseline.paths['.cursor/rules/style.mdc'], undefined, 'dirty doc must not be frozen on Gen 24 upgrade');
+
+    // Restore clean Agent docs & tighten before testing Stop Hook reverse-ref & entry reminders
+    fs.writeFileSync(path.join(repo, '.agents', 'skills', 'release', 'SKILL.md'), '# Release\nVerify `src/real.ts`.\n');
+    fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'style.mdc'), 'Follow `src/real.ts` style.\n');
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'AGENTS.md'), '# Web Agent\n- Keep lean.\n');
+    tightenConfig(repo);
+
+    // 8. Stop hook: reverse-ref [doc-sync:ref] fires on referenced prod file, skips test/.ratchet.json,
+    //    records telemetry, and falls back to entry/manifest [doc-sync] when unreferenced
     execSync('git add . && git -c user.name="t" -c user.email="t@t" commit -qm clean', { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'test', 'real.test.ts'), 'export const t = 2;\n');
+    const stopTestOnly = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
+    assert.equal(stopTestOnly.exitCode, 0);
+    assert.doesNotMatch(stopTestOnly.stderr ?? '', /\[doc-sync:ref\]/, 'test file changes must not spam [doc-sync:ref]');
+    execSync('git checkout -- test/real.test.ts', { cwd: repo, stdio: 'ignore' });
+
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\n');
+    const stopRefRes = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
+    assert.equal(stopRefRes.exitCode, 0);
+    assert.equal(stopRefRes.stdout, '');
+    assert.match(stopRefRes.stderr ?? '', /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
+    assert.match(stopRefRes.stderr ?? '', /AGENTS\.md:L2/);
+    const statsAfterRef = readRepoStats(repo);
+    assert.ok((statsAfterRef?.docSyncReminders ?? 0) >= 1);
+    assert.ok((statsAfterRef?.docSyncRefReminders ?? 0) >= 1);
+    assert.match(formatRepoStatsLines(statsAfterRef).join('\n'), /doc-sync reminder\(s\) \(\d+ ref\)/);
+    execSync('git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
+
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
       name: 'doc-sync-demo',
       version: '1.0.1',

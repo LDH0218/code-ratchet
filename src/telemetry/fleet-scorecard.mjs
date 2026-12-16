@@ -73,8 +73,8 @@ export const SCORECARD_RULE_GROUPS = [
   },
   {
     id: 'doc-sync', label: 'doc-sync', analyzer: 'cheap-regex',
-    byRuleKeys: ['doc-sync', 'doc-sync:path', 'doc-sync:script', 'doc-sync:handoff', 'pre-edit:doc-sync'],
-    canonicalKeys: ['doc-sync', 'docSyncPaths', 'docSyncScripts', 'docSyncHandoff'],
+    byRuleKeys: ['doc-sync', 'doc-sync:path', 'doc-sync:script', 'doc-sync:handoff', 'doc-sync:bloat', 'pre-edit:doc-sync'],
+    canonicalKeys: ['doc-sync', 'docSyncPaths', 'docSyncScripts', 'docSyncHandoff', 'docSyncBloat'],
   },
   {
     id: 'duplicate-code', label: 'duplicate-code', analyzer: 'heavy-graph',
@@ -127,6 +127,7 @@ export const KIND_TO_SCORECARD_GROUP = {
   docSyncPaths: 'doc-sync',
   docSyncScripts: 'doc-sync',
   docSyncHandoff: 'doc-sync',
+  docSyncBloat: 'doc-sync',
   boundaries: 'boundaries',
   boundariesCycle: 'boundaries',
   boundariesScc: 'boundaries',
@@ -204,7 +205,8 @@ export function extractBaselineCountsFromConfig(cfg) {
     'doc-sync':
       sumObjectCounts(cfg.docSync?.baseline?.paths) +
       sumObjectCounts(cfg.docSync?.baseline?.scripts) +
-      sumObjectCounts(cfg.docSync?.baseline?.handoff),
+      sumObjectCounts(cfg.docSync?.baseline?.handoff) +
+      countMapEntries(cfg.docSync?.baseline?.bloat),
     boundaries:
       sumObjectCounts(cfg.boundaries?.baseline?.edges) +
       (Array.isArray(cfg.boundaries?.baseline?.cycles) ? cfg.boundaries.baseline.cycles.length : 0),
@@ -544,6 +546,10 @@ function aggregatePatternsGroup(repos) {
 export function buildFleetScorecard(repos = []) {
   let seamChecks = 0;
   let seamChecks48h = 0;
+  let docSyncReminders = 0;
+  let docSyncReminders48h = 0;
+  let docSyncRefReminders = 0;
+  let docSyncRefReminders48h = 0;
   let baselinesTightened = 0;
   let totalBlocked = 0;
   let commitGateRuns = 0;
@@ -554,6 +560,10 @@ export function buildFleetScorecard(repos = []) {
     const s = repo.statsSummary;
     seamChecks += s?.seamChecks ?? 0;
     seamChecks48h += repo.recent2d?.seamChecks ?? 0;
+    docSyncReminders += s?.docSyncReminders ?? 0;
+    docSyncReminders48h += repo.recent2d?.docSyncReminders ?? 0;
+    docSyncRefReminders += s?.docSyncRefReminders ?? 0;
+    docSyncRefReminders48h += repo.recent2d?.docSyncRefReminders ?? 0;
     baselinesTightened += s?.baselinesTightened ?? 0;
     totalBlocked += (s?.preEditBlocked ?? 0) + (s?.hookBlocked ?? 0) + (s?.commitGateBlocked ?? 0);
     commitGateRuns += s?.runs?.commitGate ?? 0;
@@ -577,6 +587,10 @@ export function buildFleetScorecard(repos = []) {
       baselinesTightened,
       seamChecks,
       seamChecks48h,
+      docSyncReminders,
+      docSyncReminders48h,
+      docSyncRefReminders,
+      docSyncRefReminders48h,
       oxlintMissingCount: oxlintMissingRepos.length,
     },
     oxlintMissingRepos,
@@ -698,10 +712,13 @@ export function formatFleetScorecardLines(scorecard) {
   const oxNote = t.oxlintMissingCount > 0
     ? `${t.oxlintMissingCount} oxlint-missing [${scorecard.oxlintMissingRepos.map(r => r.name).slice(0, 4).join(', ')}]`
     : '0 oxlint-missing';
+  const docRemPart = t.docSyncReminders > 0
+    ? ` · DocReminders=${t.docSyncReminders} (48h=${t.docSyncReminders48h}, ref=${t.docSyncRefReminders})`
+    : '';
   const lines = [
     '\n  Guardrail Scorecard:',
     `    Blocks=${t.totalBlocked} (commit-gate=${t.commitGateBlocked}/${t.commitGateRuns}) · Tightened=-${t.baselinesTightened} · ` +
-      `SeamChecks=${t.seamChecks} (48h=${t.seamChecks48h}) · Coverage=${oxNote}`,
+      `SeamChecks=${t.seamChecks} (48h=${t.seamChecks48h})${docRemPart} · Coverage=${oxNote}`,
   ];
   const nonSilent = [];
   const silentCheap = [];

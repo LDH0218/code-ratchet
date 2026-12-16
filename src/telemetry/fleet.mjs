@@ -89,6 +89,7 @@ function summarizeRecentDaily(stats, todayIso, health) {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     commitGatePass: 0, commitGateBlocked: 0, seamChecks: 0,
+    docSyncReminders: 0, docSyncRefReminders: 0,
     approvals: 0, autoTightens: 0, violations: 0,
   };
   let hasAny = false;
@@ -508,6 +509,8 @@ function buildDailyFleetSnapshot(nowIso, repos, anomalies, scorecard) {
       totalBlocked: scorecard?.totals?.totalBlocked ?? 0,
       baselinesTightened: scorecard?.totals?.baselinesTightened ?? 0,
       seamChecks48h: scorecard?.totals?.seamChecks48h ?? 0,
+      docSyncReminders48h: scorecard?.totals?.docSyncReminders48h ?? 0,
+      docSyncRefReminders48h: scorecard?.totals?.docSyncRefReminders48h ?? 0,
     },
   };
 }
@@ -664,6 +667,8 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     commitGatePass: stats.commitGatePass ?? 0,
     commitGateBlocked: stats.commitGateBlocked ?? 0,
     seamChecks: stats.seamChecks ?? 0,
+    docSyncReminders: stats.docSyncReminders ?? 0,
+    docSyncRefReminders: stats.docSyncRefReminders ?? 0,
     lastNoUndefSkippedReason: stats.lastNoUndefSkippedReason ?? null,
     internalErrors: stats.internalErrors ?? 0,
     internalErrors2d: health.internalErrors2d,

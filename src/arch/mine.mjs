@@ -576,7 +576,7 @@ export function formatMineReport(report) {
   const footerLines = [
     '\n## Next Steps (4-Step /ratchet mine Loop)',
     '1) Confirm sampled logic-fix positives & recurrence clusters above.',
-    '2) /correct ladder first: seal mechanical bugs in types, .ratchet.json (boundaries/layout/patterns), or tests.',
+    '2) Escalation ladder first (arch/types -> .ratchet.json -> tests; prove check catches a real bug; drop superseded doc rules).',
     '3) Distill only static-unreachable semantic/concurrency hazards into a 1-screen REVIEW.md.',
     '4) Blind-check REVIEW.md against dev + neg-controls, then run `--mine --split holdout` to verify generalization.',
   ];
