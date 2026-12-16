@@ -1,9 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
+import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import { detectCommitModules } from '../profiles.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
+import { hasSessionReminderKey, recordSessionReminderKey } from './sessions.mjs';
 import { recordRunStats } from '../telemetry/stats.mjs';
 import {
   buildCommitPlan,
@@ -587,36 +590,79 @@ function evaluateSingleTx(tx, state) {
   }
 
   for (const s of stagedEntries) committedInChain.add(s.file);
-  return reasons;
+  const isBypass = Boolean(msgText !== null && isBypassCommitMessage(msgText.trim(), root));
+  return { reasons, stagedFiles: isBypass ? [] : stagedEntries.map(s => s.file) };
+}
+
+function statFileStamp(root, rel) {
+  try {
+    const st = fs.statSync(path.join(root, rel));
+    return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return '0:0';
+  }
+}
+
+function buildCommitDocSyncKey(root, reminder) {
+  const parts = ['commit-doc-sync', reminder.kind];
+  if (reminder.kind === 'ref' && Array.isArray(reminder.matches)) {
+    for (const m of reminder.matches) {
+      const docs = (m.docs ?? []).map(d => `${d.doc}:${d.line}`).sort().join(',');
+      parts.push(`${m.file}@${statFileStamp(root, m.file)}=>${docs}`);
+    }
+  } else if (Array.isArray(reminder.files)) {
+    for (const f of reminder.files) {
+      parts.push(`${f}@${statFileStamp(root, f)}`);
+    }
+  }
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+}
+
+function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId) {
+  if (stagedRelSet.size === 0) return null;
+  const reminder = collectDocSyncReminder(stagedRelSet, config, root);
+  if (!reminder) return null;
+  const dedupScope = sessionId || 'commit-gate-default';
+  const key = buildCommitDocSyncKey(root, reminder);
+  if (hasSessionReminderKey(root, dedupScope, key)) return null;
+  recordSessionReminderKey(root, dedupScope, key);
+  return {
+    kind: reminder.kind,
+    message:
+      `${reminder.message} (Check cited doc; update & stage docs if drifted, ` +
+      'or re-run git commit as-is if docs still hold.)',
+  };
 }
 
 export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const txs = parseGitTransactions(commandLine, cwd);
-  if (!txs) return { decision: 'allow', reasons: [], root: null };
+  if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
 
   const root = findRepoRoot(txs[0].targetDir) ?? findRepoRoot(cwd);
-  if (!root) return { decision: 'allow', reasons: [], root: null };
+  if (!root) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
 
   let config;
   try {
     config = readValidatedConfig(path.join(root, CONFIG_NAME));
   } catch {
-    return { decision: 'allow', reasons: [], root: null };
+    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
   }
 
   const commitCfg = resolveCommitConfig(config.commit);
-  if (commitCfg.mode === 'off') return { decision: 'allow', reasons: [], root: null };
+  if (commitCfg.mode === 'off') return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
 
   const stagedNumstat = new Map();
   let pendingStaged = getStagedFilesInfo(root, stagedNumstat);
   const wtEntries = getWorkingTreeEntries(root, stagedNumstat);
   const committedInChain = new Set();
+  const stagedForDocSync = new Set();
   const reasons = [];
 
   for (let idx = 0; idx < txs.length; idx++) {
-    const txReasons = evaluateSingleTx(txs[idx], {
+    const { reasons: txReasons, stagedFiles } = evaluateSingleTx(txs[idx], {
       root, commitCfg, wtEntries, pendingStaged, committedInChain, deps,
     });
+    for (const f of stagedFiles) stagedForDocSync.add(f);
     if (txs.length > 1) {
       for (const r of txReasons) {
         reasons.push(r.replace(/^(\[[^\]]+\])\s*/, `$1 (Commit #${idx + 1}) `));
@@ -627,9 +673,17 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
     pendingStaged = [];
   }
 
-  if (reasons.length === 0) return { decision: 'allow', reasons: [], root };
-  if (commitCfg.mode === 'warn') return { decision: 'allow', reasons, root };
-  return { decision: 'deny', reasons, root };
+  if (reasons.length > 0) {
+    if (commitCfg.mode === 'warn') return { decision: 'allow', reasons, root, docSyncReminder: null };
+    return { decision: 'deny', reasons, root, docSyncReminder: null };
+  }
+
+  const docSyncReminder = resolveCommitDocSyncReminder(root, stagedForDocSync, config, deps.sessionId ?? null);
+  if (docSyncReminder) {
+    if (commitCfg.mode === 'warn') return { decision: 'allow', reasons: [], root, docSyncReminder };
+    return { decision: 'deny', reasons: [], root, docSyncReminder };
+  }
+  return { decision: 'allow', reasons: [], root, docSyncReminder: null };
 }
 
 export function runCommitGate(stage, root, msgFile, deps = {}) {

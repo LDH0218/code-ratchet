@@ -214,6 +214,48 @@ function extractShellCommitCall(payload, fallbackCwd = process.cwd()) {
   return { command, cwd };
 }
 
+function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) {
+  const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, {
+    runCheckFn: options.runCheckFn,
+    sessionId: extractSessionId(payload),
+  });
+  if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
+    if (commitGate.root) {
+      recordRunStats(commitGate.root, {
+        source: 'pre-edit', blocked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
+      });
+    }
+    const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
+    return formatPreEditResponse(harness, 'deny', reason);
+  }
+  if (commitGate.decision === 'deny' && commitGate.docSyncReminder) {
+    if (commitGate.root) {
+      recordRunStats(commitGate.root, {
+        source: 'pre-edit',
+        blocked: false,
+        docSyncReminder: commitGate.docSyncReminder.kind,
+        durationMs: elapsedMs(),
+      });
+    }
+    return formatPreEditResponse(harness, 'deny', commitGate.docSyncReminder.message);
+  }
+  if (commitGate.root) {
+    recordRunStats(commitGate.root, {
+      source: 'pre-edit',
+      blocked: false,
+      docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
+      durationMs: elapsedMs(),
+    });
+  }
+  const allow = formatPreEditResponse(harness, 'allow');
+  const warnParts = [];
+  if (commitGate.reasons.length > 0) {
+    warnParts.push(`[code-ratchet] Commit gate warning(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`);
+  }
+  if (commitGate.docSyncReminder) warnParts.push(commitGate.docSyncReminder.message);
+  return warnParts.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${warnParts.join('\n')}\n` } : allow;
+}
+
 export function evaluatePreEditResult(rawStdin, options = {}) {
   const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
   const elapsedMs = () => Math.max(0, Math.round(performance.now() - startMs));
@@ -228,27 +270,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   }
   const harness = detectPreEditHarness(payload, options.harness);
   const shellCall = extractShellCommitCall(payload, options.cwd ?? process.cwd());
-  if (shellCall) {
-    const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, { runCheckFn: options.runCheckFn });
-    if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
-      if (commitGate.root) {
-        recordRunStats(commitGate.root, {
-          source: 'pre-edit', blocked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
-        });
-      }
-      const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
-      return formatPreEditResponse(harness, 'deny', reason);
-    }
-    if (commitGate.root) {
-      recordRunStats(commitGate.root, { source: 'pre-edit', blocked: false, durationMs: elapsedMs() });
-    }
-    const allow = formatPreEditResponse(harness, 'allow');
-    if (commitGate.reasons.length > 0) {
-      const warnText = `[code-ratchet] Commit gate warning(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}\n`;
-      return { ...allow, stderr: `${allow.stderr ?? ''}${warnText}` };
-    }
-    return allow;
-  }
+  if (shellCall) return handleShellCommitGate(shellCall, harness, payload, options, elapsedMs);
   const ops = extractPreEditOperations(payload, options.cwd ?? process.cwd());
   if (ops.length === 0) return formatPreEditResponse(harness, 'allow');
 

@@ -5282,91 +5282,110 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(up24.docSync.baseline.bloat['packages/web/AGENTS.md'], 161);
     assert.equal(up24.docSync.baseline.paths['.cursor/rules/style.mdc'], undefined, 'dirty doc must not be frozen on Gen 24 upgrade');
 
-    // Restore clean Agent docs & tighten before testing Stop Hook reverse-ref & entry reminders
+    // Restore clean Agent docs & tighten before testing commit-gate reverse-ref & entry reminders
     fs.writeFileSync(path.join(repo, '.agents', 'skills', 'release', 'SKILL.md'), '# Release\nVerify `src/real.ts`.\n');
     fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'style.mdc'), 'Follow `src/real.ts` style.\n');
     fs.writeFileSync(path.join(repo, 'packages', 'web', 'AGENTS.md'), '# Web Agent\n- Keep lean.\n');
     tightenConfig(repo);
 
-    // 8. Stop hook: reverse-ref [doc-sync:ref] fires on referenced prod file, skips test/.ratchet.json,
-    //    records telemetry, and falls back to entry/manifest [doc-sync] when unreferenced
+    // 8. Commit-gate only doc-sync reminders: Stop hook stays silent during normal chat (both Antigravity & Claude),
+    //    while git commit fires one-shot deduplicated [doc-sync:ref] / [doc-sync] without deadlocking retries
     execSync('git add . && git -c user.name="t" -c user.email="t@t" commit -qm clean', { cwd: repo });
-    fs.writeFileSync(path.join(repo, 'test', 'real.test.ts'), 'export const t = 2;\n');
-    const stopTestOnly = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
-    assert.equal(stopTestOnly.exitCode, 0);
-    assert.doesNotMatch(stopTestOnly.stderr ?? '', /\[doc-sync:ref\]/, 'test file changes must not spam [doc-sync:ref]');
-    execSync('git checkout -- test/real.test.ts', { cwd: repo, stdio: 'ignore' });
+    const makeCommitPayload = (cmd, convId = 'conv-doc-sync-1') => JSON.stringify({
+      conversationId: convId,
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+    });
+    const validCommitCmd = 'git commit -m "fix(core): update real logic" -m "Why: fix\nChanges: real\nVerified: ok"';
 
+    // 8a. Test-only staged commit must NOT trigger [doc-sync:ref]
+    fs.writeFileSync(path.join(repo, 'test', 'real.test.ts'), 'export const t = 2;\n');
+    execSync('git add test/real.test.ts', { cwd: repo, stdio: 'ignore' });
+    const testCommitRes = evaluatePreEditResult(
+      makeCommitPayload('git commit -m "test(test): update real test" -m "Why: test\nChanges: test\nVerified: ok"'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(testCommitRes.stdout).decision, 'allow');
+    execSync('git reset && git checkout -- test/real.test.ts', { cwd: repo, stdio: 'ignore' });
+
+    // 8b. Editing referenced prod file must NOT interrupt chat on Stop hook (neither Antigravity nor Claude)
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\n');
-    const stopRefRes = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
-    assert.equal(stopRefRes.exitCode, 0);
-    assert.equal(stopRefRes.stdout, '');
-    assert.match(stopRefRes.stderr ?? '', /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
-    assert.match(stopRefRes.stderr ?? '', /AGENTS\.md:L2/);
+    const stopAgyChat = evaluateHookResult(
+      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(stopAgyChat.stdout), {}, 'Stop hook must never interrupt chat for doc-sync');
+    const stopClaudeChat = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
+    assert.equal(stopClaudeChat.stdout, '');
+    assert.doesNotMatch(stopClaudeChat.stderr ?? '', /\[doc-sync/);
+
+    // 8c. Hard commit error (bad message) blocks with [commit:msg] WITHOUT consuming one-shot doc-sync reminder
+    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
+    const badMsgCommit = evaluatePreEditResult(
+      makeCommitPayload('git commit -m "wip"'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(badMsgCommit.stdout).decision, 'deny');
+    assert.match(JSON.parse(badMsgCommit.stdout).reason, /\[commit:msg\]/);
+    const preBlockedBeforeReminder = readRepoStats(repo)?.preEditBlocked ?? 0;
+
+    // 8d. Valid git commit fires one-shot [doc-sync:ref], records telemetry, and does NOT inflate preEditBlocked
+    const firstCommitRes = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    const firstCommitBody = JSON.parse(firstCommitRes.stdout);
+    assert.equal(firstCommitBody.decision, 'deny');
+    assert.match(firstCommitBody.reason, /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
+    assert.match(firstCommitBody.reason, /AGENTS\.md:L2/);
     const statsAfterRef = readRepoStats(repo);
+    assert.equal(statsAfterRef.preEditBlocked, preBlockedBeforeReminder, 'one-shot doc-sync reminder must not inflate preEditBlocked');
     assert.ok((statsAfterRef?.docSyncReminders ?? 0) >= 1);
     assert.ok((statsAfterRef?.docSyncRefReminders ?? 0) >= 1);
     assert.match(formatRepoStatsLines(statsAfterRef).join('\n'), /doc-sync reminder\(s\) \(\d+ ref\)/);
+    const remCountAfterFirst = statsAfterRef.docSyncReminders;
 
-    // Antigravity Stop hook delivers [doc-sync:ref] via one-shot `continue` (not dropped stderr),
-    // never loops on continuationActive=true, deduplicates across turns in same session, and re-arms on re-edit
-    const agyFirst = evaluateHookResult(
-      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
-      { cwd: repo, harness: 'antigravity' }
+    // 8e. Reverse check (zero deadlock): re-running exact same git commit after confirming docs still hold ALLOWS immediately
+    const retryCommitRes = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
-    assert.equal(agyFirst.exitCode, 0);
-    const agyFirstBody = JSON.parse(agyFirst.stdout);
-    assert.equal(agyFirstBody.decision, 'continue');
-    assert.match(agyFirstBody.reason, /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
-    assert.match(agyFirstBody.reason, /AGENTS\.md:L2/);
-    const statsAfterAgyFirst = readRepoStats(repo);
-    assert.equal(statsAfterAgyFirst.hookBlocked, 0, 'doc-sync reminder continue must not inflate hookBlocked');
-    const remCountAfterFirst = statsAfterAgyFirst.docSyncReminders;
-
-    // Reverse check 1: immediate continuation turn allows stop without looping or recording hookBypassed
-    const agyCont = evaluateHookResult(
-      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 1, continuationActive: true, terminationReason: 'NO_TOOL_CALL' }),
-      { cwd: repo, harness: 'antigravity' }
-    );
-    assert.equal(agyCont.exitCode, 0);
-    assert.deepEqual(JSON.parse(agyCont.stdout), {});
-    assert.equal(readRepoStats(repo).hookBypassed, 0);
+    assert.equal(JSON.parse(retryCommitRes.stdout).decision, 'allow');
     assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
 
-    // Reverse check 2: subsequent fresh turn in SAME session with unchanged file stays deduplicated
-    const agySameSession = evaluateHookResult(
-      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
-      { cwd: repo, harness: 'antigravity' }
-    );
-    assert.equal(agySameSession.exitCode, 0);
-    assert.deepEqual(JSON.parse(agySameSession.stdout), {});
-    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
-
-    // Positive re-arm: editing src/real.ts again changes fingerprint -> reminds once more
+    // 8f. Positive re-arm: re-editing & re-staging src/real.ts changes fingerprint -> reminds once more
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1000;\n');
-    const agyRearmed = evaluateHookResult(
-      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
-      { cwd: repo, harness: 'antigravity' }
+    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
+    const rearmedCommitRes = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
-    assert.equal(JSON.parse(agyRearmed.stdout).decision, 'continue');
+    assert.equal(JSON.parse(rearmedCommitRes.stdout).decision, 'deny');
+    assert.match(JSON.parse(rearmedCommitRes.stdout).reason, /\[doc-sync:ref\]/);
     assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst + 1);
-    execSync('git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
+    execSync('git reset && git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
 
+    // 8g. Unreferenced entry/manifest (package.json) fires one-shot [doc-sync] at commit time, then allows retry
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
       name: 'doc-sync-demo',
       version: '1.0.1',
       scripts: { build: 'echo build', test: 'echo test' },
     }, null, 2));
-    const stopRes = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
-    assert.equal(stopRes.exitCode, 0);
-    assert.equal(stopRes.stdout, '');
-    assert.match(stopRes.stderr ?? '', /\[doc-sync\] Entry\/manifest files changed without doc updates/);
-    const agyEntryRes = evaluateHookResult(
-      JSON.stringify({ conversationId: 'conv-doc-sync-entry', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
-      { cwd: repo, harness: 'antigravity' }
+    execSync('git add package.json', { cwd: repo, stdio: 'ignore' });
+    const pkgCmd = 'git commit -m "chore(chore): bump version" -m "Why: bump\nChanges: pkg\nVerified: ok"';
+    const pkgFirst = evaluatePreEditResult(
+      makeCommitPayload(pkgCmd, 'conv-doc-sync-entry'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
-    assert.equal(JSON.parse(agyEntryRes.stdout).decision, 'continue');
-    assert.match(JSON.parse(agyEntryRes.stdout).reason, /\[doc-sync\] Entry\/manifest files changed without doc updates/);
+    assert.equal(JSON.parse(pkgFirst.stdout).decision, 'deny');
+    assert.match(JSON.parse(pkgFirst.stdout).reason, /\[doc-sync\] Entry\/manifest files changed without doc updates/);
+    const pkgRetry = evaluatePreEditResult(
+      makeCommitPayload(pkgCmd, 'conv-doc-sync-entry'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(pkgRetry.stdout).decision, 'allow');
+    execSync('git reset && git checkout -- package.json', { cwd: repo, stdio: 'ignore' });
 
     // Prompt templates stay synced with doc-sync rules
     for (const [label, md] of [
