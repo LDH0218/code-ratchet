@@ -20,7 +20,7 @@ Locate the zero-dependency runner in order:
 ## Smart Routing
 
 - **Bare `/ratchet`**:
-  1. Run `check` (auto-initialize if needed, fix blocking regressions, and calibrate `commit.modules` if `[commit-calibration]` appears), then run `status --debt --repo-only`.
+  1. Run **`check --debt`** in **ONE pass** (auto-initializes if needed, checks regressions, calibrates `commit.modules` if `[commit-calibration]` appears, and reuses the same measurement to emit `[arch-triage]` + the P0–P3 debt board — never run `check` and `status --debt` back-to-back). Fix blocking errors first if red.
   2. Inspect the top **`[arch-triage]`** verdict first and present **ONE unified menu**:
      - If **`ARCHITECTURE-FIRST`** or **`[recast-candidate]`**: immediately run `audit . --brief` (read **only** the Top 6–8 Must-Read Focal Files), cite concrete file/edge evidence, and offer **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
      - Otherwise (**`BALANCED`** / **`CLEAN-SKELETON`**): show the **P0–P3** ROI debt board and offer clear choices — **clean selected P0–P3 batches**, **run deep architecture review (`audit . --brief`)**, or **mine git bug history (`audit . --mine --split dev` → `/correct` locks + 1-screen `REVIEW.md`)**.
@@ -28,11 +28,10 @@ Locate the zero-dependency runner in order:
 
 ## Workflow Tracks
 
-1. **Blocking Regressions & Commit Calibration (`check`)**:
-   - Run `check` (auto-initializes new repos, blocks regressions, enforces CLI-only `layout` rules, and auto-tightens improved baselines unless `--readonly` or `CI=true`). Fix blocking errors first following each error's inline `FIX:` guidance.
+1. **Blocking Regressions, Commit Calibration & Debt Triage (`check --debt`)**:
+   - Run **`check --debt`** once (auto-initializes new repos, blocks regressions, enforces CLI-only `layout` rules, auto-tightens improved baselines unless `--readonly` or `CI=true`, and emits `[arch-triage]` + P0–P3 debt from the same scan; use `--out <file>` on large repos or `audit .` for standalone read-only topology inspection). Fix blocking errors first following each error's inline `FIX:` guidance.
    - If `[commit-calibration]` appears (`commit.calibrated !== true`), inspect repo docs/layout, refine `commit.modules` by independent domain/infra layer (keep one cohesive domain chain `config -> runner -> execution -> test` in one scope; map explicit `testPaths` if filenames differ), set `commit.calibrated = true`, and run `install --git-hook .`.
-2. **Architecture Triage & P0–P3 Debt Board (`status --debt --repo-only`)**:
-   - Run `status --debt --repo-only` (or `audit .` for standalone read-only topology inspection; use `--out <file>` on large repos).
+2. **Architecture Triage Gate & P0–P3 Debt Board (from `check --debt` output)**:
    - Check **`[arch-triage]`** before touching P0–P3 cleanup:
      - **`ARCHITECTURE-FIRST`** (e.g., mega dependency cycles `[arch:cycle-scc]`, mixed tracked/untracked or multi-lifecycle `data/` trees, cross-layer bare `data/` path coupling, heavy workspace bloat) or **`[recast-candidate]`**: **STOP before bulk P0–P3 cleanup** and run the Deep Architecture Review (`audit . --brief`) below so the user gets concrete file/edge evidence before choosing **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
      - **`BALANCED` / `CLEAN-SKELETON`**: Summarize any medium structural notes (`flat-dir`, `git-bloat`, `io-spread`, `orphan-files`), then present the **P0–P3 ROI debt board** + any dual-track `*_v1`/`legacy_*` residue and offer clear next steps (clean selected P0–P3 batches, deep architecture review via `audit . --brief`, or git bug-history mining via `audit . --mine --split dev`):
