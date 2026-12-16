@@ -40,7 +40,7 @@ Locate the zero-dependency runner in order:
    - Otherwise, present **3–5 evidence-backed architectural findings** (each citing exact files/edges + a concrete Hard Cutover move or `.ratchet.json` lock—zero generic "improve maintainability" fluff) and ask the user which ones to execute and lock.
 4. **Kernel Recast Rebuild (`/ratchet recast`, explicit user choice only)**:
    - Run `code-ratchet recast .` (100% read-only) to emit the measured Recast Dossier (pathologies, external data-domain candidates, stable hard-asset candidates, focal files) alongside the bundled single-source `recast-playbook.md`.
-   - Follow Stage 1 -> Stage 5 strictly; **never write business code before the user confirms Recast and signs off Stage 1's 5 top-level nails**.
+   - Follow Stage 1 -> Stage 5 strictly; **never write business code before the user confirms Recast, signs off Stage 1's 5 top-level nails, AND explicitly chooses the Frontend Track (`Track F1: Inherit Existing UI` vs. `Track F2: Full UI Rebuild`) when the repo has a UI**.
 5. **Execute Hard Cutover in verified batches & seal recurring drift**:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
