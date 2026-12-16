@@ -66,8 +66,8 @@ codex plugin add ratchet@code-ratchet
 
 - **`/ratchet`**（`code-ratchet check --debt`）—— 日常门禁 + 主动 Hard Cutover 分级清债：先消新增红错，再输出按 ROI 排序的 **P0–P3** 老债/`[yellow-zone]` 榜单（P2/P3 附 30 天 Git 修改热度 `HOT`/`COLD`），优先重构 `HOT` 热点、豁免高内聚 `COLD` 模块，并自动锁紧 `.ratchet.json`。
 - **`/ratchet approve`** —— 人工盖章：你亲手加了 `ratchet-*` 豁免注释后，登记放行并重采基线。
-- **`/ratchet status [--debt]`** —— 查看仓库健康度、P0–P3 ROI 债务榜单（`--debt`）、跨仓巡检（`--all`）与本机各 Harness 挂载状态。
-- **`/ratchet review`**（`code-ratchet audit --brief`）—— 毫秒级生成 `< 4 KB` 架构 X 光包（双向目录耦合、跨抽屉漏边、混层目录、Top 8 必读热点文件），引导 AI 精准审出语义级架构病并把落锁规则写进 `.ratchet.json`；若判定架构已烂到修补 ROI 为负，则停手提供「局部止血 vs `/ratchet recast` 重铸」二选一。
+- **`/ratchet status [--debt]`** —— 查看仓库健康度、P0–P3 ROI 债务榜单（`--debt`，含 `[boundaries:scc-cluster]` 大环聚簇警告）、跨仓巡检（`--all`，含 `ARCH_STRUCTURAL_ALERT`、`CAP_CEILING_PRESSURE` 与 `LOW_RULE_PRECISION` 舰队雷达）与本机各 Harness 挂载状态。
+- **`/ratchet review`**（`code-ratchet audit --brief`）—— 毫秒级生成 `< 4 KB` 架构 X 光包（Tarjan SCC 环团 `[arch:cycle-scc]`、工作区/大 crate 自适应子模块分桶、双向目录耦合、跨抽屉漏边、混层目录、Top 8 枢纽加权必读热点文件），引导 AI 精准审出语义级架构病并把落锁规则写进 `.ratchet.json`；若判定架构已烂到修补 ROI 为负，则停手提供「局部止血 vs `/ratchet recast` 重铸」二选一。
 - **`/ratchet recast`**（`code-ratchet recast`）—— 只读输出 Kernel Recast 病灶档案并加载内置五阶段微内核重铸剧本（沉淀在 `skills/ratchet/` 内部，零全局 Skill 污染）：拆分真病灶与稳态硬资产候选、先五钉拍板并强制给出前端二选一（**继承现有前端外观与交互** vs **完全重构**）再冻结 Layer-0 契约、立 Day-1 守卫并走外部只读单向迁移。
 
 > **零打扰**：没有 `.ratchet.json` 的其他仓库纯引擎跳过仅 **0.01 ms**（相对裸 Node 启动净开销 **< 6 ms**），绝不擅自写入任何文件。
@@ -81,7 +81,7 @@ codex plugin add ratchet@code-ratchet
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
 | **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex（`Edit\|Write\|MultiEdit\|apply_patch`）落盘**之前**：拦截 `protectedPaths`（如 `migrations/**`）、净增 `> 5L` 突破文件上限（附 `surgical split hint`）、单文件新增 `boundaries` / `encapsulate` / 直连 1 跳 `denyTransitive` 越界（即便目标文件尚未创建，同时放行已有基线边）、`placeholder`、`test-integrity` 永真/空测试/`.only`、单文件 `hardcoding`、非样式 `patterns`、`nested-button`、`*ForTest(s)` 后门与 `git commit` 越界；对 `.ratchet.json` 做**语义 JSON diff**（收紧上限/加 `boundaries`/收基线/校准 `commit.modules` 静默放行，仅在放宽门禁、新增 `ratchet-*` 豁免或跳过测试时弹 `ask` / Codex `deny` 并点明放宽字段） | 自动冻结 | 边界预检 `< 1 ms`；删代码缩行数（`delta <= 0`）与 `<= 5L` 小幅过渡立即放行（Delete-First）；支持多会话隔离 |
-| **`boundaries`** | 架构依赖边界与循环依赖棘轮（覆盖 JS/TS 含 `.jsx`/`.tsx`/`.mjs`/`.cjs`、Python、Go、Rust、C/C++）：支持 `from`/`fromNot` → `deny`/`allow`/`denyTransitive`（多跳传递污点追踪）、`encapsulate` 模块门面锁、`(*)`/`$1` 同级隔离、`re:`、标准库/IO 禁用及 Tarjan SCC `noCycles` 环检测（默认 `ignoreTypeImports: true`，Go 按包目录聚合） | 自动冻结（`baseline`） | `PreToolUse`（`< 1 ms`）+ v3 缓存 `Stop Hook`（热跑 `~2.4 ms`）；清理后自动收紧并在 `status --debt` **P1** 汇总；`init` 自动识别分层目录并生成预设 |
+| **`boundaries`** | 架构依赖边界与循环依赖棘轮（覆盖 JS/TS 含 `.jsx`/`.tsx`/`.mjs`/`.cjs`、Python、Go、Rust、C/C++）：支持 `from`/`fromNot` → `deny`/`allow`/`denyTransitive`（多跳传递污点追踪）、`encapsulate` 模块门面锁、`(*)`/`$1` 同级隔离、`re:`（同时匹配目标路径与原始导入）、标准库/IO 禁用及防九头蛇假回归的 Tarjan SCC `noCycles`（`>= 3` 节点大环通过 `baseline.sccs` 包络单调收紧，默认 `ignoreTypeImports: true`，Go 按包目录聚合） | 自动冻结（`baseline`） | `PreToolUse`（`< 1 ms`）+ v5 缓存 `Stop Hook`（热跑 `~2.4 ms`）；拆环收敛自动锁紧零打地鼠误报；`status --debt` **P1** 自动聚簇提示大环与 Top 枢纽；`init` 自动识别分层目录并生成预设 |
 | **`deadExports`** | **Gen-21 轻量导入图** JS/TS 死导出检测（精准捕获死桶文件再导出与同名符号碰撞，同时尊重 `package.json` 入口、`import * as ns` 与 `export *`）+ 保守模式 Python（`.py`）、Rust（`.rs`，支持 `format!("{IDENT}")` 捕获识别）与 Go（`.go`） | 自动冻结 | 区分生产调用与测试调用（`[test-only-export]`）；自动豁免 Next.js 路由、`components/ui/`、`index.*`、配置文件、`.d.ts`、`bin/*`，以及 Python 装饰器/`scripts/`/`__main__`、Rust FFI/过程宏/`#[cfg(test)]`/`lib.rs`、Go 方法接收器/`cmd/**` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳，覆盖 JS/TS 及保守模式 Python、Rust、Go | 自动冻结 | 仅追踪仓内导入 + 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）、DI 注入、装饰器处理器、FFI 导出或 Go 接收器方法 |
 | **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩 —— 同步覆盖生产代码与 `tests/` | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 辅助函数；不误报字符串字面量 |
@@ -144,7 +144,7 @@ codex plugin add ratchet@code-ratchet
 }
 ```
 
-- **两阶段拦截**：`PreToolUse` 在落盘前 **`< 1 ms`** 拦截新增单文件越界、`encapsulate` 跨模块深层导入及直连 1 跳 `denyTransitive`（即便目标文件尚未创建，同时放行已有基线边）；`Stop Hook` 与 `check` 借助 v3 `.git/` 导入边缓存（**热跑 `~2.4 ms`**）执行全图 `denyTransitive` 最短路 BFS（以稳定 `from ~~> target` 基线键冻结）与 Tarjan SCC 环检测（默认 `noCycles.ignoreTypeImports: true`，Go 按包目录聚合，并在大型 SCC 中拆出多条边不交子环）。
+- **两阶段拦截**：`PreToolUse` 在落盘前 **`< 1 ms`** 拦截新增单文件越界、`encapsulate` 跨模块深层导入及直连 1 跳 `denyTransitive`（即便目标文件尚未创建，同时放行已有基线边）；`Stop Hook` 与 `check` 借助 v5 `.git/` 导入边缓存（**热跑 `~2.4 ms`**）执行全图 `denyTransitive` 最短路 BFS（以稳定 `from ~~> target` 基线键冻结）与防九头蛇假回归的 Tarjan SCC 环检测（默认 `noCycles.ignoreTypeImports: true`，Go 按包目录聚合，`>= 3` 节点大环以 `baseline.sccs` 单调收紧，拆环释放文件不会因水下老环浮出而误判回归）。
 - **智能精简初始化、根目录裸文件名与 P1 债单**：`code-ratchet init` 按实际检测到的语言生成精简 `.ratchet.json`，并在检测到顶层 `core`/`domain`/`engine` + 外层目录、Next.js `lib` + `app`/`components` 或工作区嵌套分层（`crates/*/src`、`packages/*/src`、`scripts/*`）时自动生成分层预设并冻结存量边；对扁平仓库保持零噪音。带源码后缀的根目录裸文件名（如 `content.js`、`content-*.js`）无需 `path:` 前缀即可直接匹配仓内根文件（同时兼容 `highlight.js` 等外部包，并对易混淆的根目录非代码裸名给出 `[boundaries:config-warn]` 提示）。清理后自动收紧基线，历史越界与环依赖统一汇总在 `status --debt` **P1**。
 - **行级逃生阀**：`// ratchet-ignore:boundaries` 或 `// ratchet-ignore:boundaries:<ruleId>`（受 `anti-gaming` 保护，需人工 `code-ratchet approve` 签批）。
 
@@ -157,8 +157,8 @@ codex plugin add ratchet@code-ratchet
 | 语言 | 开箱深度支持的能力 |
 | :--- | :--- |
 | **JS / TS**（`.js`/`.jsx`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.mts`/`.cts`） | `boundaries`（`tsconfig` `paths`/`baseUrl`/3 层 `extends`、`package.json` `#imports`、`node:*` 内置模块）、**Gen-21 导入图 `deadExports`**（死桶文件再导出、同名碰撞、`package.json` 入口）、`thinShim`、`syncIo`、`noUndef`、`fragmentation`、`hardcoding`、`docSync`、`svg-inline-bloat`、`testIntegrity`、`ts-explicit-any`、`ts-empty-catch`、`nestedButton` |
-| **Python** | `boundaries`（`pyproject.toml` 源码根、相对 `.`/`..` 导入、标准库）、保守模式 `deadExports` 与 `thinShim`（豁免装饰器、`scripts/`、`__main__` 及非 `__all__` 局部辅助）、`python-bare-except`、`python-bare-type-ignore`、`placeholder`、`testIntegrity`、`duplicateCode` |
-| **Rust** | `boundaries`（`Cargo.toml` 与 Workspace 成员 crate、`mod` 含 `#[path]`、递归 `use` 树、**无 `use` 的内联全限定 `std::`/`crate::`/`super::`/workspace 路径**、`super::` → `mod.rs` 与 Rust 2018 相对 `pub use`，遇 `#[cfg(test)]` 自动停手）、保守模式 `deadExports`（支持 `format!("{IDENT}")` 捕获识别）与 `thinShim`、`rust-unwrap`、`rust-silent-discard`、`todo!()`/`unimplemented!()`、`testIntegrity` |
+| **Python** | `boundaries`（`pyproject.toml` 源码根、相对 `.`/`..` 导入、标准库；自动跳过 `site-packages`、`dist-packages`、`*-venv` 与含 `pyvenv.cfg` 的虚拟环境）、保守模式 `deadExports` 与 `thinShim`（豁免装饰器、`scripts/`、`__main__` 及非 `__all__` 局部辅助）、`python-bare-except`、`python-bare-type-ignore`、`placeholder`、`testIntegrity`、`duplicateCode` |
+| **Rust** | `boundaries`（`Cargo.toml` 与 Workspace 成员 crate 含自定义 `[lib] name`、`mod` 含 `#[path]` 父模块 `super::` 追踪、递归 `use` 树、**无 `use` 的内联全限定 `std::`/`crate::`/`super::`/workspace 路径**、`super::` → `mod.rs` 与 Rust 2018 相对 `pub use`，遇 `#[cfg(test)]` 自动停手）、保守模式 `deadExports`（支持 `format!("{IDENT}")` 捕获识别）与 `thinShim`、`rust-unwrap`、`rust-silent-discard`、`todo!()`/`unimplemented!()`、`testIntegrity` |
 | **Go** | `boundaries`（`go.mod` 模块映射、按包目录聚合 Tarjan 环检测、Go 标准库）、保守模式 `deadExports` 与 `thinShim`（豁免方法接收器、`//export`、`main.go`、`cmd/**`）、`go-panic`、`placeholder`、`testIntegrity`、`duplicateCode` |
 | **C / C++** | **900 行**文件上限（`.c/.cc/.cpp/.cxx/.h/.hpp`）、函数体积与认知复杂度、`cpp-empty-catch`（支持 `/* intentional */` 块注释豁免）、`boundaries`（`#include "..."` 本地/未创建头文件与 `#include <...>` C/C++/POSIX/Windows 标准库如 `fstream`、`stdio.h`、`sys/socket.h`）、`placeholder`、`duplicateCode` |
 | **全栈通用** | 分级文件/函数上限、认知复杂度、`boyScout` 退阶、`placeholder`、`testIntegrity`、`duplicateCode`、`hardcoding`、`docSync`、`long-line`（逻辑文件 `> 160` 字符）、`commit` 模块边界及自定义 `.ratchet.json` `patterns` / `extraChecks` |
@@ -219,6 +219,7 @@ codex plugin add ratchet@code-ratchet
 ```bash
 code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet audit [dir] [--brief] [--verbose] [--json] [--out <file>]
+code-ratchet recast [dir] [--json] [--out <file>]
 code-ratchet status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet commit-plan [dir] [--json]
 code-ratchet approve [dir] [--dry-run] [--json]
