@@ -6,7 +6,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
-import { classifyFileModule, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
+import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
+import { installGitHook } from '../src/hooks/installer.mjs';
+import { parseRatchetConfig } from '../src/contracts.mjs';
 import { detectCommitModules } from '../src/profiles.mjs';
 import { initConfig, runCheck } from '../src/core.mjs';
 import {
@@ -1165,5 +1167,319 @@ test('Cut #4: .ratchet.json PreToolUse semantic diff allows tightening/calibrati
       assert.equal(cx?.hookSpecificOutput?.permissionDecision, 'deny', `expected Codex deny for ${label}`);
       assert.match(cx.hookSpecificOutput.permissionDecisionReason, matchRe);
     }
+
+    // 3. After commit.calibrated = true, opening allowCutover/exemptTooLarge or promoting risk to shared triggers relaxation
+    const calibratedBase = structuredClone(baseCfg);
+    calibratedBase.commit.calibrated = true;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(calibratedBase, null, 2)}\n`);
+    const cloneCal = fn => { const c = structuredClone(calibratedBase); fn(c); return `${JSON.stringify(c, null, 2)}\n`; };
+
+    const calRelaxCases = [
+      ['add allowCutover on calibrated module', cloneCal(c => { c.commit.modules.src.allowCutover = true; }), /allowCutover/],
+      ['promote calibrated module risk to shared', cloneCal(c => { c.commit.modules.src.risk = 'shared'; }), /allowCutover/],
+      ['add exemptTooLarge on calibrated module', cloneCal(c => { c.commit.modules.src.exemptTooLarge = true; }), /exemptTooLarge/],
+    ];
+    for (const [label, nextText, matchRe] of calRelaxCases) {
+      const ag = evalEdit(nextText, 'antigravity');
+      assert.equal(ag.decision, 'ask', `expected ask for ${label}, got ${JSON.stringify(ag)}`);
+      assert.match(ag.reason, matchRe);
+      const cx = evalEdit(nextText, 'codex');
+      assert.equal(cx?.hookSpecificOutput?.permissionDecision, 'deny', `expected Codex deny for ${label}`);
+      assert.match(cx.hookSpecificOutput.permissionDecisionReason, matchRe);
+    }
+    // Tightening calibrated module (adding normal business module) stays silent ALLOW
+    const tightenCal = cloneCal(c => {
+      c.commit.modules.extra = { paths: ['src/extra/**'], risk: 'business' };
+    });
+    assert.equal(evalEdit(tightenCal, 'antigravity').decision, 'allow');
+    assert.equal(evalEdit(tightenCal, 'codex'), null);
+  });
+});
+
+test('commit:too-large exempts test files from prod budget while preserving prod caps, requireBody & opt-out', () => {
+  const repeatLines = (prefix, count) =>
+    Array.from({ length: count }, (_, i) => `${prefix}${i}`).join('\n') + '\n';
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'eval-engine'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'solver.ts'), 'export const solve = (x: number) => x + 1;\n');
+    fs.writeFileSync(
+      path.join(repo, 'test', 'blind-solve-vpr.test.ts'),
+      "import { solve } from '../src/eval-engine/solver.ts';\nexport const seed = solve(1);\n"
+    );
+    fs.writeFileSync(path.join(repo, 'tests', 'harness.ts'), 'export const h = 1;\n');
+    initGitRepo(repo);
+
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['src'];
+    cfg.fileSize.roots = ['src'];
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 600,
+      modules: {
+        'eval-engine': { paths: ['src/eval-engine/**'], risk: 'business' },
+        tests: { paths: ['tests/**'], risk: 'test' },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(eval-engine): initial');
+
+    // Positive 1: Modifying a 723-line companion test file bound to a business module passes without splitting
+    const bigTestBody =
+      "import { solve } from '../src/eval-engine/solver.ts';\n" +
+      repeatLines('export const sample_', 723) +
+      'export const check = solve(2);\n';
+    fs.writeFileSync(path.join(repo, 'test', 'blind-solve-vpr.test.ts'), bigTestBody);
+    execFileSync('git', ['add', 'test/blind-solve-vpr.test.ts'], { cwd: repo, stdio: 'ignore' });
+
+    const testOnlyGate = runCommitGate('pre-commit', repo);
+    assert.equal(testOnlyGate.ok, true, `723L modified test should pass, got: ${testOnlyGate.errors.join('; ')}`);
+    const plan = buildCommitPlanForRepo(repo);
+    const evalBatch = plan.batches.find(b => b.scope === 'eval-engine');
+    assert.ok(evalBatch && evalBatch.estLines >= 700 && evalBatch.cappedLines === 0, `unexpected batch: ${JSON.stringify(evalBatch)}`);
+    assert.equal(evalBatch.warnings.length, 0);
+
+    const testOnlyPre = evaluatePreCommitCommand(
+      'git commit -m "test(eval-engine): add full VPR regression matrix" -m "Why: keep poison + gold samples together\nChanges: 723L matrix\nVerified: npm test"',
+      repo
+    );
+    assert.equal(testOnlyPre.decision, 'allow', `expected allow, got: ${testOnlyPre.reasons.join('; ')}`);
+
+    // Negative 1: requireBody still applies to large test commits
+    const missingBody = evaluatePreCommitCommand('git commit -m "test(eval-engine): add full VPR regression matrix"', repo);
+    assert.equal(missingBody.decision, 'deny');
+    assert.ok(missingBody.reasons.some(r => r.includes('[commit:msg]')));
+
+    // Positive 2: Small prod edit (80L) + huge test edit (723L) passes together
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'solver.ts'), repeatLines('export const p_', 80) + 'export const solve = (x: number) => x + 1;\n');
+    execFileSync('git', ['add', 'src/eval-engine/solver.ts'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(runCommitGate('pre-commit', repo).ok, true, '80L prod + 723L test should pass');
+
+    // Negative 2: Oversized prod edit (650L) + huge test edit still blocks on prod cap
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'solver.ts'), repeatLines('export const big_', 650) + 'export const solve = (x: number) => x + 1;\n');
+    execFileSync('git', ['add', 'src/eval-engine/solver.ts'], { cwd: repo, stdio: 'ignore' });
+    const bigProdGate = runCommitGate('pre-commit', repo);
+    assert.equal(bigProdGate.ok, false);
+    assert.ok(bigProdGate.errors.some(e => e.includes('[commit:too-large]')));
+
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/eval-engine/solver.ts', 'test/blind-solve-vpr.test.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // Positive 3 & Negative 3: risk:'test' module exempt by default, explicit exemptTooLarge:false opts out
+    fs.writeFileSync(path.join(repo, 'tests', 'harness.ts'), repeatLines('export const h_', 700));
+    execFileSync('git', ['add', 'tests/harness.ts'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(runCommitGate('pre-commit', repo).ok, true, 'risk:test module should be exempt by default');
+
+    cfg.commit.modules.tests = { paths: ['tests/**'], risk: 'test', exemptTooLarge: false };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const optOutTestGate = runCommitGate('pre-commit', repo);
+    assert.equal(optOutTestGate.ok, false);
+    assert.ok(optOutTestGate.errors.some(e => e.includes('[commit:too-large]')));
+  });
+});
+
+test('breaking contract hard cutover (<type>(<anchor>)!:) allows compile-green cross-module commits while blocking abuse', () => {
+  const repeatLines = (prefix, count) =>
+    Array.from({ length: count }, (_, i) => `${prefix}${i}`).join('\n') + '\n';
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'contracts'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'eval-engine'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'platform'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fixtures'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'blind-anchor.ts'), 'export interface BlindAnchor { id: string; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'blind-anchor.test.ts'), 'export const t = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'platform', 'env.ts'), 'export const ENV = "dev";\n');
+    fs.writeFileSync(path.join(repo, 'fixtures', 'anchors.txt'), 'anchor-1\n');
+    initGitRepo(repo);
+
+    // detectCommitModules auto-classifies src/contracts as risk:'shared'
+    const detected = detectCommitModules(repo);
+    assert.equal(detected.contracts?.risk, 'shared');
+
+    // Contract validation rejects non-boolean allowCutover
+    assert.throws(
+      () => parseRatchetConfig({
+        version: 1,
+        commit: { mode: 'strict', modules: { contracts: { paths: ['src/contracts/**'], allowCutover: 'yes' } } },
+      }),
+      err => err.code === 'VALIDATION_ERROR' && /allowCutover/.test(err.message)
+    );
+
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['src'];
+    cfg.fileSize.roots = ['src'];
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 600,
+      modules: {
+        contracts: { paths: ['src/contracts/**'], risk: 'shared' },
+        fixtures: { paths: ['fixtures/**'], risk: 'business' },
+        'eval-engine': { paths: ['src/eval-engine/**'], risk: 'business' },
+        platform: { paths: ['src/platform/**'], risk: 'infra', allowCutover: true },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(contracts): initial');
+
+    const cliBin = fileURLToPath(new URL('../bin/code-ratchet.mjs', import.meta.url));
+    installGitHook(repo, { binPath: cliBin });
+
+    // Single-module Conventional Commits breaking header is supported
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 2;\n');
+    const singleBreaking = evaluatePreCommitCommand(
+      'git add src/eval-engine/runner.ts && git commit -m "feat(eval-engine)!: drop legacy runner mode" -m "Why: hard cutover\nChanges: simplify run\nVerified: npm test"',
+      repo
+    );
+    assert.equal(singleBreaking.decision, 'allow', `single-module breaking header should allow, got: ${singleBreaking.reasons.join('; ')}`);
+
+    // Negative 1: Parallel business modules without a contract anchor stay blocked even with '!'
+    fs.writeFileSync(path.join(repo, 'fixtures', 'anchors.txt'), 'anchor-2\n');
+    const parallelMixed = evaluatePreCommitCommand(
+      'git add src/eval-engine/runner.ts fixtures/anchors.txt && git commit -m "refactor(eval-engine)!: mixed parallel" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(parallelMixed.decision, 'deny');
+    assert.ok(parallelMixed.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    // Negative 2: Purely added (A) file in contracts is NOT a breaking change and stays blocked
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'new-schema.ts'), 'export interface Extra { ok: boolean; }\n');
+    const pureAddAnchor = evaluatePreCommitCommand(
+      'git add src/contracts/new-schema.ts src/eval-engine/runner.ts && git commit -m "feat(contracts)!: add new schema + caller" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(pureAddAnchor.decision, 'deny');
+    assert.ok(pureAddAnchor.reasons.some(r => r.includes('[commit:mixed-modules]')));
+    fs.rmSync(path.join(repo, 'src', 'contracts', 'new-schema.ts'), { force: true });
+
+    // Negative 3: Modifying only a test file inside contracts does NOT authorize a cross-module cutover
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'blind-anchor.test.ts'), 'export const t = 2;\n');
+    const testOnlyAnchor = evaluatePreCommitCommand(
+      'git add src/contracts/blind-anchor.test.ts src/eval-engine/runner.ts && git commit -m "refactor(contracts)!: fake anchor via test" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(testOnlyAnchor.decision, 'deny');
+    assert.ok(testOnlyAnchor.reasons.some(r => r.includes('[commit:mixed-modules]')));
+    execFileSync('git', ['checkout', '--', 'src/contracts/blind-anchor.test.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // Real breaking contract hard cutover: modify existing contracts + fixtures + eval-engine
+    fs.writeFileSync(
+      path.join(repo, 'src', 'contracts', 'blind-anchor.ts'),
+      'export interface BlindAnchor { id: string; split: "dev" | "holdout"; }\n'
+    );
+
+    const plan = buildCommitPlanForRepo(repo);
+    assert.deepEqual(plan.cutoverAnchors, ['contracts']);
+    assert.ok(formatCommitPlanText(plan).some(l => l.includes('contracts)!:')));
+
+    // Negative 4: Missing '!' marker blocks in PreToolUse (with cutover FIX hint) AND in real git commit-msg hook
+    const missingBang = evaluatePreCommitCommand(
+      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
+      'git commit -m "refactor(contracts): require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      repo
+    );
+    assert.equal(missingBang.decision, 'deny');
+    assert.ok(missingBang.reasons.some(r => r.includes('[commit:mixed-modules]') && r.includes('(contracts)!:')));
+
+    // Negative 5: Downstream scope with '!' blocks
+    const wrongScopeBang = evaluatePreCommitCommand(
+      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
+      'git commit -m "refactor(eval-engine)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      repo
+    );
+    assert.equal(wrongScopeBang.decision, 'deny');
+    assert.ok(wrongScopeBang.reasons.some(r => r.includes('[commit:mixed-modules]') || r.includes('[commit:scope-mismatch]')));
+
+    // Negative 6: Bulk git add -A still blocked for cross-module cutover
+    const bulkCutover = evaluatePreCommitCommand(
+      'git add -A && git commit -m "refactor(contracts)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      repo
+    );
+    assert.equal(bulkCutover.decision, 'deny');
+    assert.ok(bulkCutover.reasons.some(r => r.includes('[commit:bulk-add]')));
+
+    // Negative 7: Missing body still blocked even with valid '<type>(<anchor>)!:'
+    const noBodyCutover = evaluatePreCommitCommand(
+      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
+      'git commit -m "refactor(contracts)!: require split field"',
+      repo
+    );
+    assert.equal(noBodyCutover.decision, 'deny');
+    assert.ok(noBodyCutover.reasons.some(r => r.includes('[commit:msg]')));
+
+    // Negative 8: Prod maxLines cap still enforced on cutover commits
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), repeatLines('export const bloat_', 650));
+    const oversizedCutover = evaluatePreCommitCommand(
+      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
+      'git commit -m "refactor(contracts)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      repo
+    );
+    assert.equal(oversizedCutover.decision, 'deny');
+    assert.ok(oversizedCutover.reasons.some(r => r.includes('[commit:too-large]')));
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 3;\n');
+
+    // Negative 9: Explicit allowCutover: false disables cutover even on risk:'shared'
+    cfg.commit.modules.contracts.allowCutover = false;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const optOutCutover = evaluatePreCommitCommand(
+      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
+      'git commit -m "refactor(contracts)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      repo
+    );
+    assert.equal(optOutCutover.decision, 'deny');
+    assert.ok(optOutCutover.reasons.some(r => r.includes('[commit:mixed-modules]')));
+    delete cfg.commit.modules.contracts.allowCutover;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    // Positive 1: PreToolUse allows valid breaking contract hard cutover across contracts + fixtures + eval-engine
+    const validCutover = evaluatePreCommitCommand(
+      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
+      'git commit -m "refactor(contracts)!: require split field on BlindAnchor" -m "Why: atomic compile-green hard cutover\nChanges: schema + fixtures + eval-engine\nVerified: tsc && npm test"',
+      repo
+    );
+    assert.equal(validCutover.decision, 'allow', `valid breaking contract cutover should allow, got: ${validCutover.reasons.join('; ')}`);
+
+    // Positive 2 & Negative 4b: End-to-end real Git hooks (pre-commit defers to commit-msg; missing '!' rejected, valid '!' succeeds)
+    execFileSync('git', ['add', 'src/contracts/blind-anchor.ts', 'fixtures/anchors.txt', 'src/eval-engine/runner.ts'], { cwd: repo, stdio: 'ignore' });
+    assert.throws(
+      () => execFileSync(
+        'git',
+        ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'refactor(contracts): forgot bang', '-m', 'Why: x\nChanges: y\nVerified: z'],
+        { cwd: repo, stdio: 'pipe' }
+      ),
+      err => /\[commit:mixed-modules\]/.test(String(err.stderr ?? ''))
+    );
+    execFileSync(
+      'git',
+      [
+        '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit',
+        '-m', 'refactor(contracts)!: require split field on BlindAnchor',
+        '-m', 'Why: atomic compile-green hard cutover\nChanges: schema + fixtures + eval-engine\nVerified: tsc && npm test',
+      ],
+      { cwd: repo, stdio: 'pipe' }
+    );
+
+    // Positive 3: Explicit allowCutover: true on an infra module also authorizes breaking cutover
+    fs.writeFileSync(path.join(repo, 'src', 'platform', 'env.ts'), 'export const ENV = "prod";\n');
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 4;\n');
+    const explicitAnchorCutover = evaluatePreCommitCommand(
+      'git add src/platform/env.ts src/eval-engine/runner.ts && ' +
+      'git commit -m "harden(platform)!: change ENV contract" -m "Why: hard cutover\nChanges: env + runner\nVerified: npm test"',
+      repo
+    );
+    assert.equal(explicitAnchorCutover.decision, 'allow', `explicit allowCutover:true should allow, got: ${explicitAnchorCutover.reasons.join('; ')}`);
   });
 });

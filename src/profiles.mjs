@@ -29,6 +29,10 @@ const COMMIT_LAYER_RULES = [
   ['core', 'src/core', 'shared'],
   ['shared', 'src/shared', 'shared'],
   ['shared', 'src/projects/shared', 'shared'],
+  ['contracts', 'src/contracts', 'shared'],
+  ['contracts', 'contracts', 'shared'],
+  ['schemas', 'src/schemas', 'shared'],
+  ['types', 'src/types', 'shared'],
   ['admin', 'src/admin', 'infra'],
   ['admin-web', 'admin-web', 'ui'],
   ['web', 'web', 'ui'],
@@ -41,6 +45,8 @@ const COMMIT_LAYER_RULES = [
   ['ops', 'ops', 'infra'],
   ['scripts', 'scripts', 'infra'],
 ];
+const SHARED_CONTRACT_DIRS = new Set(['shared', 'contracts', 'schemas', 'types']);
+
 const COMMIT_SUBPROJECT_PARENTS = [
   ['src/projects', 'business'],
   ['packages', 'business'],
@@ -252,8 +258,8 @@ export function detectCommitModules(root) {
     const children = listChildDirs(root, parent);
     if (children.length > 0) hasMultiDomain = true;
     for (const child of children) {
-      if (child === 'shared') {
-        addModulePattern(modules, 'shared', `${parent}/shared/**`, 'shared');
+      if (SHARED_CONTRACT_DIRS.has(child)) {
+        addModulePattern(modules, child, `${parent}/${child}/**`, 'shared');
       } else {
         addModulePattern(modules, child, `${parent}/${child}/**`, risk);
       }

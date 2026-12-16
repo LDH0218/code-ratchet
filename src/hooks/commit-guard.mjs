@@ -11,7 +11,7 @@ import { hasSessionReminderKey, recordSessionReminderKey } from './sessions.mjs'
 import { recordRunStats } from '../telemetry/stats.mjs';
 import {
   buildCommitPlan,
-  classifyFileModule,
+  findContractCutoverAnchors,
   formatCommitPlanText,
   getHeadCommitFiles,
   getStagedFilesInfo,
@@ -102,33 +102,75 @@ function matchCatHeredoc(slice) {
   return null;
 }
 
-function summarizeModules(stagedEntries, commitCfg, root = null) {
-  const modules = new Map();
-  let exemptOnly = true;
-  for (const entry of stagedEntries) {
-    const info = classifyFileModule(entry.file, commitCfg, root);
-    if (info.isExempt) continue;
-    exemptOnly = false;
-    if (!modules.has(info.scope)) modules.set(info.scope, []);
-    modules.get(info.scope).push(info.file);
-  }
-  return { modules, exemptOnly };
+function parseCommitHeader(header) {
+  const m = String(header ?? '').match(/^([a-z]+)(?:\(([a-z0-9._/-]+)\))?(!)?:\s+(.+)$/);
+  if (!m) return null;
+  return { type: m[1], scope: m[2] ?? null, isBreaking: Boolean(m[3]), subject: m[4] };
 }
 
-function checkScopeParity(scope, stagedEntries, commitCfg, errors, root = null) {
-  if (!scope || !Array.isArray(stagedEntries) || stagedEntries.length === 0) return;
-  const { modules, exemptOnly } = summarizeModules(stagedEntries, commitCfg, root);
+function extractHeaderMetaFromMessage(rawMessage) {
+  if (rawMessage === null || rawMessage === undefined) return null;
+  const text = String(rawMessage).replace(/\r\n/g, '\n');
+  const firstLine = (text.split('\n').find(l => !l.trim().startsWith('#')) ?? '').trim();
+  return parseCommitHeader(firstLine);
+}
+
+function buildMixedModulesError(root, commitCfg, staged, modules, cutoverAnchors) {
+  const activeScopes = [...modules.keys()];
+  const breakdown = activeScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
+  const plan = buildCommitPlan(root, commitCfg, {
+    entries: staged.map(s => ({ file: s.file, xy: `${s.status} `, lines: s.total, isUntracked: s.status === 'A' })),
+  });
+  const planPreview = plan.batches.slice(0, 4).map((b, i) => `  Batch ${i + 1} [${b.scope}]: ${b.suggestedAddCmd}`).join('\n');
+  const cutoverHint = cutoverAnchors.length > 0
+    ? `\n  OR for an atomic breaking contract cutover from [${cutoverAnchors.join(', ')}], ` +
+      `use '<type>(${cutoverAnchors[0]})!: <subject>' with a Why/Changes/Verified body`
+    : '';
+  return (
+    `[commit:mixed-modules] Staged files span ${activeScopes.length} modules [${breakdown}]` +
+    ` — FIX: split into atomic module commits:\n${planPreview}${cutoverHint}`
+  );
+}
+
+function checkScopeParity(parsed, stagedEntries, commitCfg, errors, root = null) {
+  if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return { isContractCutover: false };
+  const { scope, isBreaking, type } = parsed;
+  const { modules, exemptOnly, cutoverAnchors } = findContractCutoverAnchors(stagedEntries, commitCfg, root);
   if (exemptOnly) {
-    if (scope !== 'ratchet' && scope !== 'chore' && scope !== 'config') {
+    if (scope && scope !== 'ratchet' && scope !== 'chore' && scope !== 'config') {
       errors.push(
         `[commit:scope-mismatch] Only ratchet/config files staged, but scope is '${scope}'` +
         " — FIX: use 'chore(ratchet): ...'"
       );
     }
-    return;
+    return { isContractCutover: false };
   }
   const stagedScopes = [...modules.keys()];
-  if (isGitInMergeOrRebase(root) && stagedScopes.includes(scope)) return;
+  if (isGitInMergeOrRebase(root) && (!scope || stagedScopes.includes(scope))) return { isContractCutover: false };
+
+  if (stagedScopes.length > 1) {
+    if (isBreaking && scope && cutoverAnchors.includes(scope)) return { isContractCutover: true };
+    if (!scope || (cutoverAnchors.includes(scope) && !isBreaking)) {
+      const breakdown = stagedScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
+      const fix = cutoverAnchors.length > 0
+        ? `split by module, OR for a breaking contract cutover use '${type}(${cutoverAnchors[0]})!: <subject>'`
+        : 'split commits by module';
+      errors.push(`[commit:mixed-modules] Staged files span ${stagedScopes.length} modules [${breakdown}] — FIX: ${fix}`);
+      return { isContractCutover: false };
+    }
+    const mismatches = stagedScopes.filter(s => s !== scope && !(scope === 'ratchet' && s === 'chore'));
+    const offending = mismatches.flatMap(s => modules.get(s).slice(0, 3).map(f => `${f} (${s})`));
+    const cutoverFix = cutoverAnchors.length > 0
+      ? `, OR for a breaking contract cutover use '${type}(${cutoverAnchors[0]})!: <subject>'`
+      : '';
+    errors.push(
+      `[commit:scope-mismatch] Commit scope '(${scope}${isBreaking ? '!' : ''})' does not match staged modules ` +
+      `[${mismatches.join(', ')}]: ${offending.join(', ')} — FIX: split commits by module or match scope${cutoverFix}`
+    );
+    return { isContractCutover: false };
+  }
+
+  if (!scope) return { isContractCutover: false };
   const mismatches = stagedScopes.filter(s => s !== scope && !(scope === 'ratchet' && s === 'chore'));
   if (mismatches.length > 0) {
     const offending = mismatches.flatMap(s => modules.get(s).slice(0, 3).map(f => `${f} (${s})`));
@@ -137,6 +179,7 @@ function checkScopeParity(scope, stagedEntries, commitCfg, errors, root = null) 
       `[${mismatches.join(', ')}]: ${offending.join(', ')} — FIX: split commits by module or match scope`
     );
   }
+  return { isContractCutover: false };
 }
 
 function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null, options = {}) {
@@ -150,8 +193,8 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
   }
   if (isBypassCommitMessage(header, root)) return [];
 
-  const m = header.match(/^([a-z]+)(?:\(([a-z0-9._/-]+)\))?:\s+(.+)$/);
-  if (!m || !VALID_COMMIT_TYPES.has(m[1])) {
+  const parsed = parseCommitHeader(header);
+  if (!parsed || !VALID_COMMIT_TYPES.has(parsed.type)) {
     const shown = options.redactHeader ? '<external message file>' : header;
     errors.push(
       `[commit:msg] Header '${shown}' must follow '<type>(<scope>): <subject>' ` +
@@ -160,7 +203,7 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
     return errors;
   }
 
-  const [, type, scope, subject] = m;
+  const { type, scope, subject } = parsed;
   if (BANNED_SUBJECT_RE.test(subject.trim()) || subject.trim().length < 6) {
     const shownSubj = options.redactHeader ? '<redacted>' : subject.trim();
     errors.push(
@@ -176,10 +219,12 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
     );
   }
 
-  checkScopeParity(scope, stagedEntries, commitCfg, errors, root);
+  const { isContractCutover } = checkScopeParity(parsed, stagedEntries, commitCfg, errors, root);
 
   const nonTrivialLines = stagedEntries.reduce((sum, e) => sum + (e.total ?? 0), 0);
-  const needsBody = commitCfg.requireBody && type !== 'docs' && (stagedEntries.length > 1 || nonTrivialLines > 15);
+  const needsBody = commitCfg.requireBody && (
+    isContractCutover || (type !== 'docs' && (stagedEntries.length > 1 || nonTrivialLines > 15))
+  );
   const bodyText = cleanLines.slice(1).join('\n').trim();
   if (needsBody && bodyText.length < 12) {
     errors.push(
@@ -198,19 +243,16 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   const errors = [];
   const inVcsOp = isGitInMergeOrRebase(root);
   if (!inVcsOp) {
-    const { modules } = summarizeModules(staged, commitCfg, root);
+    const { modules, cutoverAnchors } = findContractCutoverAnchors(staged, commitCfg, root);
     const activeScopes = [...modules.keys()];
 
     if (activeScopes.length > 1) {
-      const breakdown = activeScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
-      const plan = buildCommitPlan(root, commitCfg, {
-        entries: staged.map(s => ({ file: s.file, xy: `${s.status} `, lines: s.total, isUntracked: s.status === 'A' })),
-      });
-      const planPreview = plan.batches.slice(0, 4).map((b, i) => `  Batch ${i + 1} [${b.scope}]: ${b.suggestedAddCmd}`).join('\n');
-      errors.push(
-        `[commit:mixed-modules] Staged files span ${activeScopes.length} modules [${breakdown}]` +
-        ` — FIX: split into atomic module commits:\n${planPreview}`
-      );
+      const hdr = options.headerMeta ?? null;
+      const authorizedByHeader = Boolean(hdr?.isBreaking && hdr.scope && cutoverAnchors.includes(hdr.scope));
+      const deferredToCommitMsg = Boolean(options.deferCutoverToCommitMsg && cutoverAnchors.length > 0);
+      if (!authorizedByHeader && !deferredToCommitMsg) {
+        errors.push(buildMixedModulesError(root, commitCfg, staged, modules, cutoverAnchors));
+      }
     }
 
     const { fileCount, totalLines } = summarizeCommitSize(staged, commitCfg, root);
@@ -566,17 +608,6 @@ function evaluateSingleTx(tx, state) {
     }
   }
 
-  if (stagedEntries.length > 0) {
-    const purity = evaluateStagedCommit(root, commitCfg, {
-      stagedEntries,
-      runCheckFn: deps.runCheckFn,
-      skipExtraChecks: !commitCfg.runExtraChecks,
-      skipExternalBins: true,
-      isPreEdit: true,
-    });
-    reasons.push(...purity.errors);
-  }
-
   let msgText = tx.message;
   let redactHeader = false;
   if (!msgText && tx.msgFile) {
@@ -588,6 +619,21 @@ function evaluateSingleTx(tx, state) {
       redactHeader = msgRes.isExternal;
     }
   }
+  const headerMeta = msgText !== null ? extractHeaderMetaFromMessage(msgText) : null;
+
+  if (stagedEntries.length > 0) {
+    const purity = evaluateStagedCommit(root, commitCfg, {
+      stagedEntries,
+      headerMeta,
+      deferCutoverToCommitMsg: msgText === null && !tx.msgFile,
+      runCheckFn: deps.runCheckFn,
+      skipExtraChecks: !commitCfg.runExtraChecks,
+      skipExternalBins: true,
+      isPreEdit: true,
+    });
+    reasons.push(...purity.errors);
+  }
+
   if (msgText !== null && !isBypassCommitMessage(msgText.trim(), root)) {
     reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg, root, { redactHeader }));
   }
@@ -701,6 +747,7 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
     errors = evaluateStagedCommit(root, commitCfg, {
       runCheckFn: deps.runCheckFn,
       isCommitGate: true,
+      deferCutoverToCommitMsg: true,
       skipExtraChecks: !commitCfg.runExtraChecks,
     }).errors;
   } else if (stage === 'commit-msg') {

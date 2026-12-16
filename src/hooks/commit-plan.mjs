@@ -78,8 +78,10 @@ export function resolveCommitConfig(rawCommit) {
     const paths = Array.isArray(entry) ? entry : (entry?.paths ?? []);
     const risk = Array.isArray(entry) ? 'business' : (entry?.risk ?? 'business');
     const testPaths = Array.isArray(entry?.testPaths) ? [...entry.testPaths] : [];
-    const exemptTooLarge = Array.isArray(entry) ? false : (entry?.exemptTooLarge ?? (risk === 'data'));
-    modules[name] = { paths: [...paths], risk, testPaths, exemptTooLarge };
+    const explicitExemptTooLarge = Array.isArray(entry) ? undefined : entry?.exemptTooLarge;
+    const exemptTooLarge = explicitExemptTooLarge ?? (risk === 'data' || risk === 'test');
+    const allowCutover = Array.isArray(entry) ? false : (entry?.allowCutover ?? (risk === 'shared'));
+    modules[name] = { paths: [...paths], risk, testPaths, exemptTooLarge, explicitExemptTooLarge, allowCutover };
   }
   return {
     mode: rawCommit.mode ?? 'strict',
@@ -240,28 +242,61 @@ export function classifyFileModule(rel, commitCfg, root = null) {
   const isExempt = commitCfg.allowMixedPaths.some(pat => matchPatternScore(norm, pat) > 0);
   const explicit = matchExplicitModule(norm, commitCfg.modules);
   const moduleSpec = explicit ? commitCfg.modules[explicit.name] : null;
+  const isTest = isTestFilePath(norm);
+  const testTooLargeExempt = isTest && moduleSpec?.explicitExemptTooLarge !== false;
   const isTooLargeExempt =
     isDefaultTooLargeExemptPath(norm) ||
+    testTooLargeExempt ||
     (commitCfg.tooLargeExclude ?? []).some(pat => matchPatternScore(norm, pat) > 0) ||
     Boolean(moduleSpec?.exemptTooLarge);
-  const isTest = isTestFilePath(norm);
+  const allowCutover = Boolean(moduleSpec?.allowCutover);
 
   if (explicit) {
-    return { file: norm, scope: explicit.name, risk: explicit.risk, isTest, isExempt, isTooLargeExempt };
+    return { file: norm, scope: explicit.name, risk: explicit.risk, isTest, isExempt, isTooLargeExempt, allowCutover };
   }
   if (isTest) {
     const bound = bindCompanionTestByImports(root, norm, commitCfg.modules) ?? bindCompanionTestModule(norm, commitCfg.modules);
-    if (bound) return { file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt, isTooLargeExempt };
-    return { file: norm, scope: 'test', risk: 'test', isTest: true, isExempt, isTooLargeExempt };
+    if (bound) {
+      return { file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt, isTooLargeExempt, allowCutover: false };
+    }
+    return { file: norm, scope: 'test', risk: 'test', isTest: true, isExempt, isTooLargeExempt, allowCutover: false };
   }
   if (/^(?:docs\/|[^/]+\.md$|assets\/)/i.test(norm)) {
-    return { file: norm, scope: 'docs', risk: 'docs', isTest: false, isExempt, isTooLargeExempt };
+    return { file: norm, scope: 'docs', risk: 'docs', isTest: false, isExempt, isTooLargeExempt, allowCutover: false };
   }
   if (CHORE_FILE_RE.test(norm)) {
-    return { file: norm, scope: 'chore', risk: 'chore', isTest: false, isExempt, isTooLargeExempt };
+    return { file: norm, scope: 'chore', risk: 'chore', isTest: false, isExempt, isTooLargeExempt, allowCutover: false };
   }
   const top = norm.includes('/') ? norm.split('/')[0] : 'root';
-  return { file: norm, scope: top, risk: 'business', isTest: false, isExempt, isTooLargeExempt };
+  return { file: norm, scope: top, risk: 'business', isTest: false, isExempt, isTooLargeExempt, allowCutover: false };
+}
+
+/** Return true for modifications/deletions/renames of existing tracked files (excluding pure adds/copies). */
+function isExistingChangeStatus(status) {
+  if (!status) return false;
+  const head = String(status).trim().charAt(0).toUpperCase();
+  return head !== '' && head !== 'A' && head !== 'C' && head !== '?';
+}
+
+/**
+ * Group non-exempt staged entries by module scope and identify contract cutover anchors:
+ * modules with allowCutover (default: risk === 'shared') that modify/delete/rename at least one non-test file.
+ */
+export function findContractCutoverAnchors(stagedEntries, commitCfg, root = null) {
+  const modules = new Map();
+  const anchorSet = new Set();
+  let exemptOnly = true;
+  for (const entry of stagedEntries) {
+    const info = classifyFileModule(entry.file, commitCfg, root);
+    if (info.isExempt) continue;
+    exemptOnly = false;
+    if (!modules.has(info.scope)) modules.set(info.scope, []);
+    modules.get(info.scope).push(info.file);
+    if (info.allowCutover && !info.isTest && isExistingChangeStatus(entry.status)) {
+      anchorSet.add(info.scope);
+    }
+  }
+  return { modules, exemptOnly, cutoverAnchors: [...anchorSet] };
 }
 
 /** Infer effective commit status ('A' | 'D' | 'R' | 'C' | 'M') from a porcelain working-tree entry. */
@@ -467,7 +502,15 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
     batches[batches.length - 1].exemptNote = note;
   }
 
-  return { ok: true, root: path.resolve(root), batchCount: batches.length, batches, exemptFiles };
+  const cutoverAnchors = batches.length > 1
+    ? findContractCutoverAnchors(
+        entries.map(e => ({ file: e.file, status: inferWorkingTreeStatus(e) })),
+        commitCfg,
+        root
+      ).cutoverAnchors
+    : [];
+
+  return { ok: true, root: path.resolve(root), batchCount: batches.length, batches, exemptFiles, cutoverAnchors };
 }
 
 export function formatCommitPlanText(plan) {
@@ -481,6 +524,13 @@ export function formatCommitPlanText(plan) {
     for (const w of b.warnings) lines.push(`    Warn  : ${w}`);
     if (b.exemptNote) lines.push(`    Note  : ${b.exemptNote}`);
   });
+  if (Array.isArray(plan.cutoverAnchors) && plan.cutoverAnchors.length > 0) {
+    const anchor = plan.cutoverAnchors[0];
+    lines.push(
+      `  Tip: Breaking contract hard cutover from '${anchor}' may stage affected modules together ` +
+      `using '<type>(${anchor})!: <subject>' + Why/Changes/Verified body`
+    );
+  }
   lines.push('  Commit body template: Why: / Changes: / Verified: (run module checks per batch before committing)');
   return lines;
 }

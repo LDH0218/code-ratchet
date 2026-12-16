@@ -284,6 +284,7 @@ function validateCommitModuleEntry(entry, label) {
   if (entry.risk !== undefined) assertModeEnum(entry.risk, `${label}.risk`, VALID_COMMIT_RISKS);
   if (entry.testPaths !== undefined) assertStringArray(entry.testPaths, `${label}.testPaths`);
   assertOptionalBool(entry.exemptTooLarge, `${label}.exemptTooLarge`);
+  assertOptionalBool(entry.allowCutover, `${label}.allowCutover`);
 }
 
 function validateCommitSection(commit, prefix) {

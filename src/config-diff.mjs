@@ -458,6 +458,32 @@ function diffLayoutSection(oldRaw, newRaw, relaxations) {
   diffSymbolBaselineMap(o.baseline, n.baseline, 'layout.baseline', relaxations);
 }
 
+function resolveCommitModuleFlags(entry) {
+  if (!entry || Array.isArray(entry) || !isPlainObject(entry)) {
+    return { exemptTooLarge: false, allowCutover: false };
+  }
+  const risk = typeof entry.risk === 'string' ? entry.risk : 'business';
+  return {
+    exemptTooLarge: entry.exemptTooLarge ?? (risk === 'data' || risk === 'test'),
+    allowCutover: entry.allowCutover ?? (risk === 'shared'),
+  };
+}
+
+function diffCommitModules(oldMods, newMods, relaxations) {
+  if (!isPlainObject(newMods)) return;
+  const oldMap = isPlainObject(oldMods) ? oldMods : {};
+  for (const [name, newEntry] of Object.entries(newMods)) {
+    const oldFlags = resolveCommitModuleFlags(oldMap[name]);
+    const newFlags = resolveCommitModuleFlags(newEntry);
+    diffBoolExemption(
+      oldFlags.exemptTooLarge, newFlags.exemptTooLarge, false, `commit.modules.${name}.exemptTooLarge`, relaxations
+    );
+    diffBoolExemption(
+      oldFlags.allowCutover, newFlags.allowCutover, false, `commit.modules.${name}.allowCutover`, relaxations
+    );
+  }
+}
+
 function diffCommitSection(oldRaw, newRaw, relaxations) {
   const o = normalizeSection(oldRaw, 'strict');
   const n = normalizeSection(newRaw, 'strict');
@@ -475,6 +501,7 @@ function diffCommitSection(oldRaw, newRaw, relaxations) {
   diffBoolGuard(o.runExtraChecks, n.runExtraChecks, false, 'commit.runExtraChecks', relaxations);
   diffExemptSet(o.allowMixedPaths, n.allowMixedPaths, 'commit.allowMixedPaths', relaxations);
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
+  if (o.calibrated === true) diffCommitModules(o.modules, n.modules, relaxations);
 }
 
 function normalizeBoyScout(val) {
