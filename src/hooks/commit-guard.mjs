@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
+import { collectUnlinkedImportTargets } from './hook-proto.mjs';
 import { detectCommitModules } from '../profiles.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
 import { hasSessionReminderKey, recordSessionReminderKey } from './sessions.mjs';
@@ -227,9 +228,11 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
 
   if (typeof options.runCheckFn === 'function') {
     const relSet = new Set(staged.map(s => s.file));
+    const deadExportFilterSet = collectUnlinkedImportTargets(root, relSet);
     const chk = options.runCheckFn(root, {
       changedOnly: true,
       changedRelSet: relSet,
+      deadExportFilterSet,
       isHook: true,
       isCommitGate: Boolean(options.isCommitGate),
       isPreEdit: Boolean(options.isPreEdit),
@@ -567,7 +570,7 @@ function evaluateSingleTx(tx, state) {
     const purity = evaluateStagedCommit(root, commitCfg, {
       stagedEntries,
       runCheckFn: deps.runCheckFn,
-      skipExtraChecks: true,
+      skipExtraChecks: !commitCfg.runExtraChecks,
       skipExternalBins: true,
       isPreEdit: true,
     });

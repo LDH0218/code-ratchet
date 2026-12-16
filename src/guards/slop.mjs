@@ -526,7 +526,7 @@ export function measureSlopAndDuplicates(root, config, options) {
     }
   }
 
-  const skipDup = dupCfg.mode === 'off' || (options.skipWarnings && dupCfg.mode === 'warn');
+  const skipDup = Boolean(options.skipDuplicates) || dupCfg.mode === 'off' || (options.skipWarnings && dupCfg.mode === 'warn');
   const dupRes = skipDup
     ? { duplicatePairs: [], currentDuplicatePairs: [] }
     : collectDuplicatePairs(root, config, dupCfg, options, cache);
@@ -563,9 +563,10 @@ function pairTouchesScope(pairKey, scopeSet) {
   return Boolean((fileA && scopeSet.has(fileA)) || (fileB && scopeSet.has(fileB)));
 }
 
-export function evaluateSlopAndDuplicates(m, config, scopeSet, errors, tightenHints) {
+export function evaluateSlopAndDuplicates(m, config, scopeSet, errors, tightenHints, options = {}) {
   const pCfg = resolvePlaceholderConfig(config.placeholder);
   if (pCfg.enabled) evaluatePlaceholderBudget(m, pCfg, scopeSet, errors, tightenHints);
+  if (options.skipDuplicates) return;
 
   const dupCfg = resolveDuplicateCodeConfig(config.duplicateCode);
   if (dupCfg.mode !== 'error') return;

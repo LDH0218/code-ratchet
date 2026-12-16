@@ -74,24 +74,32 @@ test('S-01: extraChecks enforces skipExtraChecks, readOnly, and hook trust store
       assert.equal(roRes.ok, true);
       assert.equal(fs.existsSync(marker), false, 'readOnly=true must never run extraChecks');
 
-      // 3. isHook: true blocks untrusted extraChecks and emits non-blocking warning
-      const hookRes = runCheck(repo, { isHook: true, homeDir });
+      // 3. Stop Hook skips extraChecks entirely (even before trust); PreToolUse commit-gate blocks untrusted extraChecks with warning
+      const stopHookRes = runCheck(repo, { isHook: true, homeDir });
+      assert.equal(stopHookRes.ok, true);
+      assert.equal(fs.existsSync(marker), false, 'Stop hook must never execute extraChecks');
+
+      const hookRes = runCheck(repo, { isHook: true, isPreEdit: true, homeDir });
       assert.equal(hookRes.ok, true);
-      assert.equal(fs.existsSync(marker), false, 'isHook=true must block untrusted extraChecks');
+      assert.equal(fs.existsSync(marker), false, 'PreToolUse commit-gate must block untrusted extraChecks');
       assert.ok(
         hookRes.warnings.some(w => w.includes('[extra:evil]') && w.toLowerCase().includes('untrusted')),
         `expected untrusted skip warning, got: ${hookRes.warnings.join('; ')}`
       );
 
-      // 4. Trust store keyed by realpath(root) + SHA-256 allows trusted command in hook mode
+      // 4. Trust store keyed by realpath(root) + SHA-256 allows trusted command in PreToolUse commit-gate (while Stop Hook still skips)
       assert.equal(isExtraCheckTrusted(repo, cmd, { homeDir }), false);
       trustExtraCheck(repo, cmd, { homeDir });
       assert.equal(isExtraCheckTrusted(repo, cmd, { homeDir }), true);
       assert.equal(isExtraCheckTrusted(repo, `${cmd} && echo 2`, { homeDir }), false);
 
-      const trustedHookRes = runCheck(repo, { isHook: true, homeDir });
+      const trustedStopRes = runCheck(repo, { isHook: true, homeDir });
+      assert.equal(trustedStopRes.ok, true);
+      assert.equal(fs.existsSync(marker), false, 'Stop hook must skip even trusted extraChecks');
+
+      const trustedHookRes = runCheck(repo, { isHook: true, isPreEdit: true, homeDir });
       assert.equal(trustedHookRes.ok, true);
-      assert.equal(fs.existsSync(marker), true, 'trusted extraCheck should execute in hook mode');
+      assert.equal(fs.existsSync(marker), true, 'trusted extraCheck should execute in PreToolUse commit-gate');
 
       // 5. Interactive CLI `check` persists trust for hook mode; --readonly and --skip-extra do not
       const cliRepo = path.join(sandbox, 'cli-repo');
@@ -124,10 +132,10 @@ test('S-01: extraChecks enforces skipExtraChecks, readOnly, and hook trust store
 
       process.env.RATCHET_CLI_MARKER = cliMarker;
       try {
-        const postCliHook = runCheck(cliRepo, { isHook: true, homeDir: cliHome });
+        const postCliHook = runCheck(cliRepo, { isHook: true, isPreEdit: true, homeDir: cliHome });
         assert.equal(postCliHook.ok, true);
         assert.equal(postCliHook.warnings.some(w => w.includes('untrusted extraCheck')), false);
-        assert.equal(fs.existsSync(cliMarker), true, 'hook must execute extraCheck trusted by interactive CLI check');
+        assert.equal(fs.existsSync(cliMarker), true, 'commit-gate must execute extraCheck trusted by interactive CLI check');
       } finally {
         delete process.env.RATCHET_CLI_MARKER;
       }

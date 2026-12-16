@@ -204,7 +204,7 @@ test('skipReasons: enforces whitelist, wires hook skip paths, and triggers Fleet
     assert.equal(afterSessionSkip.skipReasons['session-skip'], 1);
     assert.equal(afterSessionSkip.hookSkipped, 1);
 
-    // 3. Untrusted extraCheck wiring in evaluateHookResult -> info HOOK_SKIP_ANOMALY
+    // 3. Stop Hook skips extraChecks cleanly (zero untrusted-extra noise); untrusted-extra skipReason remains whitelisted
     const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
     cfg.extraChecks = [{ name: 'untrusted-demo', command: 'node -e "process.exit(0)"' }];
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
@@ -213,8 +213,14 @@ test('skipReasons: enforces whitelist, wires hook skip paths, and triggers Fleet
       { harness: 'claude', disableAutoEvolve: true }
     );
     assert.equal(extraRes.exitCode, 0);
-    const afterExtra = readRepoStats(repo);
-    assert.equal(afterExtra.skipReasons['untrusted-extra'], 1);
+    assert.equal(readRepoStats(repo).skipReasons['untrusted-extra'], undefined);
+    const untrustedRecorded = recordRunStats(repo, {
+      source: 'hook',
+      blocked: false,
+      skipReasons: ['untrusted-extra'],
+      homeDir: fakeHome,
+    });
+    assert.equal(untrustedRecorded.skipReasons['untrusted-extra'], 1);
 
     // 4. Invalid .ratchet.json wiring in evaluateHookResult -> invalid-config
     const badCfgRepo = path.join(tmp, 'bad-cfg-repo');

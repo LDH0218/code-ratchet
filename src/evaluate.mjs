@@ -233,6 +233,7 @@ export function evaluatePatternBudgets(root, m, filterRelSet, errors, tightenHin
 function shouldRunExtraCheck(root, extra, options, changedRelSet, warnings) {
   if (!extra?.command) return false;
   if (options.skipExternalBins || options.skipExtraChecks === true || options.readOnly === true) return false;
+  if (options.isHook && !options.isCommitGate && !options.isPreEdit) return false;
   if (options.isHook && extra.onHook === false) return false;
   if (changedRelSet && extra.extensions?.length) {
     const extSet = new Set(extra.extensions);

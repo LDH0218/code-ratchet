@@ -788,17 +788,19 @@ test('Contract 7: deadExports & thinShim guardrails, exemptions, legacy baseline
         fs.writeFileSync(abs, content);
       }
 
+      // Stop Hook stays silent during intermediate edits; commit-gate & CLI check enforce deadExports/thinShim at closure
       const hookRes = evaluateHookResult(
         JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
         { harness: 'claude' }
       );
+      assert.equal(hookRes.stdout, '', `${tc.name}: expected Stop hook silent on mid-work deadExports/thinShim, got ${hookRes.stdout}`);
+
+      const commitRes = runCheck(repo, { changedOnly: true, isHook: true, isCommitGate: true, skipWarnings: true });
       if (tc.expectBlock) {
-        assert.ok(hookRes.stdout.trim().length > 0, `${tc.name}: expected Stop hook to block`);
-        const parsed = JSON.parse(hookRes.stdout);
-        assert.equal(parsed.decision, 'block', tc.name);
-        assert.match(parsed.reason, tc.expectError, tc.name);
+        assert.equal(commitRes.ok, false, `${tc.name}: expected commit-gate to block`);
+        assert.match(commitRes.errors.join('\n'), tc.expectError, tc.name);
       } else {
-        assert.equal(hookRes.stdout, '', `${tc.name}: expected Stop hook allow, got ${hookRes.stdout}`);
+        assert.equal(commitRes.ok, true, `${tc.name}: expected commit-gate pass, got ${commitRes.errors.join('; ')}`);
       }
       if (tc.expectWarning) {
         const checkRes = runCheck(repo);
@@ -1103,20 +1105,22 @@ test('Contract 8: placeholder stub blocking & Type-2 duplicateCode clone detecti
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
 
-    // Copying & renaming fnA -> fnB is hard-blocked passively in Stop hook & creates .git/code-ratchet.cache.json
+    // Copying & renaming fnA -> fnB does NOT interrupt mid-refactor Stop hook,
+    // but IS hard-blocked at commit-gate & creates .git/code-ratchet.cache.json
     fs.writeFileSync(path.join(repo, 'src', 'b.ts'), `${fnB}\n`);
     fs.writeFileSync(
       path.join(repo, 'src', 'use.ts'),
       "import { computeOrderDigest } from './a';\nimport { summarizeCartLedger } from './b';\ncomputeOrderDigest([]); summarizeCartLedger([]);\n"
     );
-    const hookBlock = evaluateHookResult(
+    const hookSilent = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude' }
     );
-    const parsedHook = JSON.parse(hookBlock.stdout);
-    assert.equal(parsedHook.decision, 'block');
-    assert.match(parsedHook.reason, /\[duplicate-code\].*computeOrderDigest.*summarizeCartLedger/);
-    assert.ok(!parsedHook.reason.includes('rust-only-gate'), 'extensions:[".rs"] extraCheck must be skipped on .ts edits');
+    assert.equal(hookSilent.stdout, '', 'Stop hook must not interrupt mid-refactor duplicate-code edits');
+    const commitDup = runCheck(repo, { changedOnly: true, isHook: true, isCommitGate: true, skipWarnings: true });
+    assert.equal(commitDup.ok, false);
+    assert.match(commitDup.errors.join('\n'), /\[duplicate-code\].*computeOrderDigest.*summarizeCartLedger/);
+    assert.ok(!commitDup.errors.join('\n').includes('rust-only-gate'), 'extensions:[".rs"] extraCheck must be skipped on .ts edits');
     assert.ok(fs.existsSync(path.join(repo, '.git', 'code-ratchet.cache.json')), 'Expected warm .git cache file');
 
     // Warn mode emits yellow-zone warning without failing check
@@ -1170,13 +1174,16 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
     execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function oldUnused() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function runLegacy() { try { return 1; } catch {} }\n');
     initConfig(repo);
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
 
-    // Trigger a Stop-hook block via newly added dead export
-    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function oldUnused() { return 1; }\nexport function newlyDead() { return 2; }\n');
+    // Trigger a Stop-hook block via real-time guardrail (newly added empty catch)
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      'export function runLegacy() { try { return 1; } catch {} }\nexport function newlyBroken() { try { return 2; } catch {} }\n'
+    );
     const blocked = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude' }
@@ -1187,11 +1194,11 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
     assert.equal(afterBlock.runs.hook, 1);
     assert.equal(afterBlock.hookBlocked, 1);
     assert.equal(afterBlock.totalViolationsCaught, 1);
-    assert.equal(afterBlock.byRule['dead-exports'], 1);
+    assert.equal(afterBlock.byRule['ts-empty-catch'], 1);
     assert.equal(afterBlock.recent[0].kind, 'blocked');
 
-    // Clean both new + legacy dead exports -> Stop hook passes and auto-tightens baseline
-    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'const cleaned = 1;\nexport default cleaned;\n');
+    // Clean both new + legacy empty catches -> Stop hook passes and auto-tightens baseline
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function runLegacy() { return 1; }\n');
     const passed = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude' }
@@ -1206,7 +1213,7 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
     assert.equal(afterTighten.recent[0].kind, 'tightened');
 
     // Retry cap / stop_hook_active bypass records hookBypassed without counting as pass or block
-    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function stillDirty() { return 3; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), 'export function stillDirty() { try { return 3; } catch {} }\n');
     const bypassed = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: true }),
       { harness: 'claude' }
@@ -2787,8 +2794,10 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude', disableAutoEvolve: true }
     );
-    assert.equal(JSON.parse(rewriteStop.stdout).decision, 'block');
-    assert.match(JSON.parse(rewriteStop.stdout).reason, /\[boy-scout:function-size\] src\/legacy\.ts::legacyMonolith/);
+    assert.equal(rewriteStop.stdout, '', 'Stop hook defers boy-scout step-down to commit-gate & CLI check');
+    const rewriteCommit = runCheck(repo, { changedOnly: true, isHook: true, isCommitGate: true, skipWarnings: true });
+    assert.equal(rewriteCommit.ok, false);
+    assert.match(rewriteCommit.errors.join('\n'), /\[boy-scout:function-size\] src\/legacy\.ts::legacyMonolith/);
 
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
@@ -2819,16 +2828,22 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     assert.equal(backdoorPre.decision, 'deny');
     assert.match(backdoorPre.reason, /\[pre-edit:dead-exports\] src\/prod\.ts:.*resetCacheForTests/);
 
-    // 6. Stop hook unlinked-import reverse lookup catches dead export in untouched src/prod.ts when src/index.ts drops its import
+    // 6. Stop hook stays silent mid-refactor, while commit-gate unlinked-import reverse lookup catches newly dead export in untouched src/prod.ts
     git('checkout', '--', 'src/legacy.ts');
     fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const activeUse = 99;\n');
     const brokenRefStop = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
       { harness: 'claude', disableAutoEvolve: true }
     );
-    const brokenRefJson = JSON.parse(brokenRefStop.stdout);
-    assert.equal(brokenRefJson.decision, 'block');
-    assert.match(brokenRefJson.reason, /\[dead-exports\] src\/prod\.ts:.*'prodUsedFn'/);
+    assert.equal(brokenRefStop.stdout, '');
+    git('add', 'src/index.ts');
+    const brokenRefCommit = evaluatePreCommitCommand(
+      'git commit -m "refactor(core): drop prod import" -m "Why: clean\nChanges: index\nVerified: ok"',
+      repo,
+      { runCheckFn: runCheck }
+    );
+    assert.equal(brokenRefCommit.decision, 'deny');
+    assert.match(brokenRefCommit.reasons.join('\n'), /\[dead-exports\] src\/prod\.ts:.*'prodUsedFn'/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -5309,16 +5324,21 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(JSON.parse(testCommitRes.stdout).decision, 'allow');
     execSync('git reset && git checkout -- test/real.test.ts', { cwd: repo, stdio: 'ignore' });
 
-    // 8b. Editing referenced prod file must NOT interrupt chat on Stop hook (neither Antigravity nor Claude)
-    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\n');
+    // 8b. Editing referenced prod file (even with >160-char long line or broken doc ref) must NOT interrupt chat on Stop hook,
+    //     while commit-gate still hard-blocks long-line & doc-sync drift before commit
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), `export const real = 99; // ${'x'.repeat(170)}\n`);
     const stopAgyChat = evaluateHookResult(
       JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
       { cwd: repo, harness: 'antigravity' }
     );
-    assert.deepEqual(JSON.parse(stopAgyChat.stdout), {}, 'Stop hook must never interrupt chat for doc-sync');
+    assert.deepEqual(JSON.parse(stopAgyChat.stdout), {}, 'Stop hook must never interrupt chat for doc-sync or long-line');
     const stopClaudeChat = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
     assert.equal(stopClaudeChat.stdout, '');
     assert.doesNotMatch(stopClaudeChat.stderr ?? '', /\[doc-sync/);
+    const commitLongLine = runCheck(repo, { changedOnly: true, isHook: true, isCommitGate: true, skipWarnings: true });
+    assert.equal(commitLongLine.ok, false);
+    assert.match(commitLongLine.errors.join('\n'), /\[long-line\]/);
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\n');
 
     // 8c. Hard commit error (bad message) blocks with [commit:msg] WITHOUT consuming one-shot doc-sync reminder
     execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });

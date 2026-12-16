@@ -196,9 +196,10 @@ function readCachedContent(file, key, lexCache, oversizeWarnings = null) {
 }
 
 function measurePatternRules(root, config, ctx) {
-  const { allFiles, allRoots, allExts, ignore, filterRelSet, lexCache, walkFn, oversizeWarnings } = ctx;
+  const { allFiles, allRoots, allExts, ignore, filterRelSet, lexCache, walkFn, oversizeWarnings, isStopHook } = ctx;
   const patternResults = [];
   for (const rule of config.patterns ?? []) {
+    if (isStopHook && rule.id === 'long-line') continue;
     const ruleFiles = !rule.roots && !rule.extensions
       ? allFiles
       : walkFn(root, rule.roots ?? allRoots, rule.extensions ?? allExts, ignore, filterRelSet);
@@ -252,6 +253,7 @@ function createWalkCache(filterRelSet, deadExportFilterSet) {
 }
 
 export function measureConfig(root, config, filterRelSet = null, deadExportFilterSet = filterRelSet, measureOpts = {}) {
+  const isStopHook = Boolean(measureOpts.isStopHook ?? (measureOpts.isHook && !measureOpts.isCommitGate && !measureOpts.isPreEdit));
   const ignore = config.ignore ?? [];
   const fileSizeRoots = config.fileSize?.roots ?? config.roots ?? ['.'];
   const fileSizeExts = config.fileSize?.extensions ?? config.extensions ?? DEFAULT_SOURCE_EXTS;
@@ -287,22 +289,26 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   }
 
   const patternResults = measurePatternRules(root, config, {
-    allFiles, allRoots, allExts, ignore, filterRelSet, lexCache, walkFn, oversizeWarnings,
+    allFiles, allRoots, allExts, ignore, filterRelSet, lexCache, walkFn, oversizeWarnings, isStopHook,
   });
 
-  const deadMetrics = measureDeadExportsAndShims(root, config, {
-    walkSourceFiles: walkFn, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache, ...measureOpts,
-  });
+  const deadMetrics = isStopHook
+    ? { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [], testOnlyExports: [], thinShims: [], currentThinShims: {} }
+    : measureDeadExportsAndShims(root, config, {
+        walkSourceFiles: walkFn, relPath, isSizeExemptPath, filterRelSet, deadExportFilterSet, lexCache, ...measureOpts,
+      });
   const slopMetrics = measureSlopAndDuplicates(root, config, {
     walkSourceFiles: walkFn, relPath, isSizeExemptPath, scanFunctions, filterRelSet,
-    changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
+    changedFilterSet: deadExportFilterSet, lexCache, skipDuplicates: isStopHook, ...measureOpts,
   });
   const testIntegrityMetrics = measureTestIntegrity(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache,
   });
-  const fragMetrics = measureFragmentation(root, config, rawSizeFiles, {
-    walkSourceFiles: walkFn, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
-  });
+  const fragMetrics = isStopHook
+    ? { signatureBloat: [], currentSignatureBloat: {}, companionSplits: [] }
+    : measureFragmentation(root, config, rawSizeFiles, {
+        walkSourceFiles: walkFn, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
+      });
   const hardcodingMetrics = measureHardcoding(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
@@ -313,7 +319,14 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   const noUndefMetrics = measureNoUndef(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, readFileSafe, ...measureOpts,
   });
-  const docSyncMetrics = measureDocSync(root, config, { readFileSafe, filterRelSet, isCommitGate: Boolean(measureOpts.isCommitGate) });
+  const docSyncMetrics = isStopHook
+    ? {
+        currentDocPaths: {}, docPathDetails: {}, currentDocScripts: {}, docScriptDetails: {},
+        currentDocHandoffs: {}, docHandoffDetails: {}, currentDocBloat: {}, docBloatFiles: [], docScannedFiles: [],
+      }
+    : measureDocSync(root, config, {
+        readFileSafe, filterRelSet, isCommitGate: Boolean(measureOpts.isCommitGate || measureOpts.isPreEdit),
+      });
   const boundariesMetrics = measureBoundaries(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, lexCache, readFileSafe, ...measureOpts,
   });
@@ -446,19 +459,26 @@ export function runCheck(root, options = {}) {
     : (gitStatus?.status === 'ok' ? gitStatus.files : null);
   const filterRelSet = options.changedOnly ? resolvedChanged : null;
   const deadExportFilterSet = options.deadExportFilterSet ?? filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : null);
+  const isStopHook = Boolean(options.isHook && !options.isCommitGate && !options.isPreEdit);
   const m = options.measurement ?? measureConfig(root, config, filterRelSet, deadExportFilterSet, {
     skipWarnings: Boolean(options.skipWarnings),
     readOnly: Boolean(options.readOnly),
     skipExternalBins: Boolean(options.skipExternalBins),
     isHook: Boolean(options.isHook), isCommitGate: Boolean(options.isCommitGate),
+    isPreEdit: Boolean(options.isPreEdit), isStopHook,
     trustLocalBins: Boolean(options.trustLocalBins),
   });
   const errors = [];
   const tightenHints = [];
 
   const changedRelSet = filterRelSet ?? resolvedChanged;
+  const resolvedBoyCfg = resolveBoyScoutConfig(config.boyScout);
   const stepCtx = {
-    root, boyCfg: resolveBoyScoutConfig(config.boyScout), changedRelSet, scanFunctions, headCache: new Map(),
+    root,
+    boyCfg: isStopHook ? { ...resolvedBoyCfg, enabled: false } : resolvedBoyCfg,
+    changedRelSet,
+    scanFunctions,
+    headCache: new Map(),
   };
 
   // 1 & 2. Tiered file & function line-count watermarks
@@ -479,11 +499,12 @@ export function runCheck(root, options = {}) {
   if (options.antiGaming !== false) {
     errors.push(...checkAntiGaming(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], config, changedRelSet, relPath));
   }
-  // 5b. Dead exports, thin forwarding shims, placeholders, duplicates & anti-fragmentation
-  evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
-  evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints);
+  // 5b. Closure-stage checks (dead exports, thin shims, duplicates, fragmentation, doc-sync) run in commit-gate & CLI check;
+  //     Stop Hook stays fast & focused on real-time guardrails (placeholders, test integrity, hardcoding, boundaries, sync-io, no-undef)
+  if (!isStopHook) evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
+  evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints, { skipDuplicates: isStopHook });
   evaluateTestIntegrity(m, config, deadExportFilterSet, errors, tightenHints);
-  evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
+  if (!isStopHook) evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints, stepCtx);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
   if (!options.skipWarnings && m.oversizedWarnings?.length) {
@@ -491,7 +512,7 @@ export function runCheck(root, options = {}) {
   }
   evaluateSyncIo(m, config, filterRelSet, errors, tightenHints, warnings);
   evaluateNoUndef(m, config, filterRelSet, errors, tightenHints, warnings, options);
-  evaluateDocSync(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
+  if (!isStopHook) evaluateDocSync(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   evaluateBoundaries(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   evaluateLayout(m, config, errors, tightenHints, options.skipWarnings ? null : warnings);
   const uncalibratedCommit =

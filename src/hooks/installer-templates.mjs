@@ -42,7 +42,6 @@ import {
   maybeAutoTightenAfterPass,
   runCheck,
 } from ${JSON.stringify(coreUrl)};
-import { collectUnlinkedImportTargets } from ${JSON.stringify(hookProtoUrl)};
 import { recordInternalError, recordRunStats } from ${JSON.stringify(statsUrl)};
 
 export const CodeRatchetPlugin = async ({ client, directory }) => {
@@ -65,8 +64,7 @@ export const CodeRatchetPlugin = async ({ client, directory }) => {
         const evolve = maybeAutoEvolveRepo(root);
         let res;
         try {
-          const deadExportFilterSet = collectUnlinkedImportTargets(root, changed);
-          res = runCheck(root, { changedOnly: true, changedRelSet: changed, deadExportFilterSet, isHook: true, skipWarnings: true });
+          res = runCheck(root, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
         } catch (err) {
           if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
             console.error('[code-ratchet] skipped: invalid .ratchet.json (' + err.message + ')');

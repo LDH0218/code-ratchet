@@ -19,7 +19,6 @@ import {
   HARNESS_NAMES,
   HARNESS_PROTOCOLS,
   collectCandidateDirs,
-  collectUnlinkedImportTargets,
   detectHarness,
   formatAllowResult,
   formatBlockResult,
@@ -75,8 +74,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
   const elapsedMs = () => (typeof startMs === 'number' ? Math.max(0, Math.round(performance.now() - startMs)) : undefined);
   let res;
   try {
-    const deadExportFilterSet = collectUnlinkedImportTargets(dir, changed);
-    res = runCheck(dir, { changedOnly: true, changedRelSet: changed, deadExportFilterSet, isHook: true, skipWarnings: true });
+    res = runCheck(dir, { changedOnly: true, changedRelSet: changed, isHook: true, skipWarnings: true });
   } catch (err) {
     if (err instanceof SyntaxError || err?.code === 'VALIDATION_ERROR') {
       recordRunStats(dir, { source: 'hook', skipped: true, skipReason: 'invalid-config', durationMs: elapsedMs() });
