@@ -1,6 +1,6 @@
 # Kernel Recast Playbook (Domain-Agnostic Microkernel Rebuild)
 
-> **Entry Gate**: Never start a full rebuild unilaterally. Only enter Stage 1 after presenting concrete structural evidence from `code-ratchet audit --brief` / `code-ratchet recast` and getting explicit user confirmation to choose **Kernel Recast** over incremental `.ratchet.json` patching.
+> **Entry Gate**: Never start a full rebuild unilaterally. Only enter Stage 1 after presenting concrete structural evidence from `code-ratchet audit --brief` / `code-ratchet audit --recast` and getting explicit user confirmation to choose **Kernel Recast** over incremental `.ratchet.json` patching.
 
 Core thesis: **Separate true structural pathologies from validated hard assets first; seal regression paths before writing line 1 of feature code via Contract Freeze + Dual-Orthogonal Dry-Run + Day-1 Mechanical Guards; finish with an external read-only migration compiler (Hard Cutover, zero legacy compatibility shims in the new kernel).**
 
@@ -16,7 +16,7 @@ Core thesis: **Separate true structural pathologies from validated hard assets f
 ## 5-Stage Execution Workflow
 
 ### Stage 1 · Pathology Triage & 5-Nail Lock-In (Anti Second-System Effect)
-1. Using the `code-ratchet recast` dossier, split the legacy repo into **True Structural Pathologies** vs. **Validated Hard Assets** worth salvaging or porting cleanly (explicitly evaluate any existing frontend/design system as a candidate Hard Asset rather than assuming it must be discarded).
+1. Using the `code-ratchet audit --recast` dossier, split the legacy repo into **True Structural Pathologies** vs. **Validated Hard Assets** worth salvaging or porting cleanly (explicitly evaluate any existing frontend/design system as a candidate Hard Asset rather than assuming it must be discarded).
 2. Brutally surface **3–5 architectural tensions** most prone to over-engineering or mutual conflict (e.g., generic AST vs. LLM generation yield, concurrency vs. KV-cache prefix reuse, plain-text Git truth vs. query speed).
 3. Lock **5 top-level nails** with the user in one pass—write **zero business code** until signed off:
    - **(1) Deployment & trust boundaries** (trusting local plugins != trusting generated artifacts);
