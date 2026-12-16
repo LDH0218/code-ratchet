@@ -1,6 +1,6 @@
 ---
 name: ratchet
-description: Single smart /ratchet entry point that checks .ratchet.json regressions, triages architecture & P0-P3 debt, and automatically routes to deep architecture review, Kernel Recast, git bug-history mining (REVIEW.md), exemption approval, or fleet status based on repo signals or plain-language user intent.
+description: Single smart /ratchet entry point that checks .ratchet.json regressions, triages architecture & P0-P3 debt, seals repeated agent mistakes at the highest mechanical level, and routes to deep architecture review, Kernel Recast, git bug-history mining (REVIEW.md), exemption approval, or fleet status based on repo signals or plain-language user intent.
 argument-hint: "[optional goal, or leave blank]"
 license: MIT
 ---
@@ -23,8 +23,8 @@ Locate the zero-dependency runner in order:
   1. Run **`check --debt`** in **ONE pass** (auto-initializes if needed, checks regressions, calibrates `commit.modules` if `[commit-calibration]` appears, and reuses the same measurement to emit `[arch-triage]` + the P0–P3 debt board — never run `check` and `status --debt` back-to-back). Fix blocking errors first if red.
   2. Inspect the top **`[arch-triage]`** verdict first and present **ONE unified menu**:
      - If **`ARCHITECTURE-FIRST`** or **`[recast-candidate]`**: immediately run `audit . --brief` (read **only** the Top 6–8 Must-Read Focal Files), cite concrete file/edge evidence, and offer **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
-     - Otherwise (**`BALANCED`** / **`CLEAN-SKELETON`**): show the **P0–P3** ROI debt board and offer clear choices — **clean selected P0–P3 batches**, **run deep architecture review (`audit . --brief`)**, or **mine git bug history (`audit . --mine --split dev` → `/correct` locks + 1-screen `REVIEW.md`)**.
-- **`/ratchet <natural-language intent>`** (e.g., architecture review, bug mining, recast, approve exemption, fleet status): jump straight to the matching workflow track below using the underlying 6 CLI commands (`check`, `status`, `audit [--brief|--recast|--mine]`, `approve`, `install`, `uninstall`).
+     - Otherwise (**`BALANCED`** / **`CLEAN-SKELETON`**): show the **P0–P3** ROI debt board and offer clear choices — **clean selected P0–P3 batches**, **run deep architecture review (`audit . --brief`)**, or **mine git bug history (`audit . --mine --split dev` → mechanical locks + 1-screen `REVIEW.md`)**.
+- **`/ratchet <natural-language intent>`** (e.g., architecture review, bug mining, seal a repeated mistake / operator correction, recast, approve exemption, fleet status): jump straight to the matching workflow track below using the underlying 6 CLI commands (`check`, `status`, `audit [--brief|--recast|--mine]`, `approve`, `install`, `uninstall`).
 
 ## Workflow Tracks
 
@@ -36,7 +36,7 @@ Locate the zero-dependency runner in order:
      - **`ARCHITECTURE-FIRST`** (e.g., mega dependency cycles `[arch:cycle-scc]`, mixed tracked/untracked or multi-lifecycle `data/` trees, cross-layer bare `data/` path coupling, heavy workspace bloat) or **`[recast-candidate]`**: **STOP before bulk P0–P3 cleanup** and run the Deep Architecture Review (`audit . --brief`) below so the user gets concrete file/edge evidence before choosing **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
      - **`BALANCED` / `CLEAN-SKELETON`**: Summarize any medium structural notes (`flat-dir`, `git-bloat`, `io-spread`, `orphan-files`), then present the **P0–P3 ROI debt board** + any dual-track `*_v1`/`legacy_*` residue and offer clear next steps (clean selected P0–P3 batches, deep architecture review via `audit . --brief`, or git bug-history mining via `audit . --mine --split dev`):
        - **P0 (Highest ROI · zero risk)**: dead/local-only exports, 1-line forwarding shims, placeholders, skipped tests, duplicate code.
-       - **P1 (High ROI · local cleanup)**: `boundaries` (edges, `denyPaths`, cycles; when `[boundaries:scc-cluster]` appears, decouple top SCC hub(s) first to shatter the cluster instead of patching isolated 2-node cycles), CLI-only `layout`, `hardcoding`, `doc-sync:path` / `doc-sync:script` / `doc-sync:handoff`, `fragmentation`, `sync-io`, `no-undef`, pattern debt (`svg-inline-bloat`, `long-line`, etc.).
+       - **P1 (High ROI · local cleanup)**: `boundaries` (edges, `denyPaths`, cycles; when `[boundaries:scc-cluster]` appears, decouple top SCC hub(s) first to shatter the cluster instead of patching isolated 2-node cycles), CLI-only `layout`, `hardcoding`, `doc-sync:path` / `doc-sync:script` / `doc-sync:handoff` / `doc-sync:bloat`, `fragmentation`, `sync-io`, `no-undef`, pattern debt (`svg-inline-bloat`, `long-line`, etc.).
        - **P2 (Medium ROI · `HOT` churn first)**: high-complexity & oversized functions (skip `COLD` stable files).
        - **P3 (Review · `HOT` only or approve)**: oversized files, stylesheets, `test-only-export` review subqueue.
 3. **Deep Architecture Review & Patch-vs-Recast Choice Gate (`audit . --brief`)**:
@@ -49,15 +49,16 @@ Locate the zero-dependency runner in order:
 4. **Kernel Recast Rebuild (`audit . --recast`, explicit user choice only)**:
    - Run `code-ratchet audit . --recast` (100% read-only) to emit the measured Recast Dossier (pathologies, external data-domain candidates, stable hard-asset candidates, focal files) alongside the bundled single-source `recast-playbook.md`.
    - Follow Stage 1 -> Stage 5 strictly; **never write business code before the user confirms Recast, signs off Stage 1's 5 top-level nails, AND explicitly chooses the Frontend Track (`Track F1: Inherit Existing UI` vs. `Track F2: Full UI Rebuild`) when the repo has a UI**.
-5. **Bug-History Exam & `REVIEW.md` Loop (`audit . --mine --split dev`, read-only)**:
+5. **Bug-History Exam, Mistake Sealing & `REVIEW.md` Loop (`audit . --mine --split dev`, read-only)**:
    - Run `code-ratchet audit . --mine --split dev` (read-only) -> review & confirm sampled `logic-fix` positives and `recurrenceClusters` (`structural-fix` noise filtered out; ~25% `holdout` withheld).
-   - Triage via `/correct` ladder FIRST: seal repeat defects in architecture/types, `.ratchet.json` (`boundaries` / `layout` / `patterns[]` — verify 0 false positives across the repo first), or boundary contract tests. Never write mechanically checkable rules into prose docs.
+   - **Seal each mistake class (`>= 2` occurrences or operator correction) at the highest mechanical level FIRST**: **Architecture / Single Source of Truth** (hide internals, delete old ways an agent would copy) → **Types** → **Lint / `.ratchet.json` (`boundaries` / `layout` / `patterns[]`)** whose error names the fix → **Behavior contract tests** → **Prose docs / `REVIEW.md` last** (only for judgment calls).
+   - **Prove each new check fails on a real past mistake** (and has 0 false positives across the repo) before keeping it; **drop any prose rule in `AGENTS.md` / `CLAUDE.md` once its mistake can no longer happen** (if an unenforced doc rule repeats, escalate it in the same change).
    - Distill only static-unreachable pure semantic / concurrency / state-machine hazards into a compact 1-screen `REVIEW.md` (max 3 lines per rule: anti-pattern + incident commit + concrete check action).
    - Blind-evaluate candidate `REVIEW.md` against `dev` positives + `negativeControls` to prune noisy rules, then finalize and run `code-ratchet audit . --mine --split holdout` to verify out-of-sample generalization.
 6. **Execute Hard Cutover in Verified Batches & Seal Recurring Drift**:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
-   - Seal recurring drift (`>= 2` occurrences) in order: Single Source of Truth / types → `.ratchet.json` `boundaries` (`deny`, `allow`, `denyTransitive`, `denyPaths`, `encapsulate`, `noCycles`), CLI-only `layout`, or `patterns[]` → contract tests.
+   - On recurring drift (`>= 2` occurrences) or repeated operator corrections, immediately apply the 4-level escalation ladder above (Architecture/SSOT → Types → `.ratchet.json` `boundaries`/`layout`/`patterns[]` → contract tests), prove the new check catches the past mistake, and prune superseded prose rules.
 
 ## Core Red Lines & Escape Hatches
 
