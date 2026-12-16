@@ -1,7 +1,7 @@
 {
   "name": "code-ratchet",
   "displayName": "Code Ratchet",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "description": "Zero-dependency architecture boundaries & quality ratchet for JS/TS, Python, Go, Rust & C/C++: freezes legacy baselines in .ratchet.json and blocks regressions via PreToolUse & Stop hooks.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
