@@ -7,6 +7,7 @@ import { analyzeGraphHealth, GOD_MODULE_FANOUT_THRESHOLD } from './graph-health.
 import { assessRecastReadiness } from './recast.mjs';
 import { analyzeTopology } from './topology.mjs';
 export { buildArchitectureBrief, formatArchitectureBrief } from './brief.mjs';
+export { formatMineReport, mineBugHistory } from './mine.mjs';
 export {
   assessRecastReadiness,
   buildRecastDossier,

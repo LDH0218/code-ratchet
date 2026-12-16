@@ -18,7 +18,9 @@ import {
   buildRecastDossier,
   formatArchitectureBrief,
   formatArchitectureReport,
+  formatMineReport,
   formatRecastReport,
+  mineBugHistory,
 } from '../src/arch/index.mjs';
 import { buildCommitPlanForRepo, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { formatCommitPlanText } from '../src/hooks/commit-plan.mjs';
@@ -32,7 +34,7 @@ import { HARNESS_NAMES } from '../src/hooks/hook-proto.mjs';
 import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/telemetry/stats.mjs';
 import { toCanonicalChangeRule } from '../src/telemetry/stats-outcomes.mjs';
 
-const VALUE_FLAGS = new Set(['harness', 'out', 'event']);
+const VALUE_FLAGS = new Set(['harness', 'out', 'event', 'limit', 'since', 'split']);
 const DEFAULT_CLI_LIMIT = 15;
 const GLOBAL_HARNESS_FLAGS = [
   'claude',
@@ -53,6 +55,7 @@ const COMMAND_FLAGS = {
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   audit: new Set(['help', 'brief', 'verbose', 'json', 'out']),
   recast: new Set(['help', 'json', 'out']),
+  mine: new Set(['help', 'limit', 'since', 'split', 'json', 'out']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   'commit-plan': new Set(['help', 'json', 'out']),
@@ -121,6 +124,26 @@ export function validateCommandArgs(cmd, flags) {
       );
     }
   }
+  if (flags.split !== undefined && !['dev', 'holdout', 'all'].includes(String(flags.split))) {
+    throw makeContractError(
+      'INVALID_ARGUMENT',
+      `Unsupported --split '${flags.split}' (expected one of: dev, holdout, all)`
+    );
+  }
+  if (flags.limit !== undefined) {
+    const raw = String(flags.limit);
+    const n = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isInteger(n) || n < 1 || n > 500) {
+      throw makeContractError('INVALID_ARGUMENT', `Invalid --limit '${flags.limit}' (expected integer in 1..500)`);
+    }
+  }
+  if (flags.since !== undefined) {
+    const raw = String(flags.since);
+    const n = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isInteger(n) || n < 1 || n > 3650) {
+      throw makeContractError('INVALID_ARGUMENT', `Invalid --since '${flags.since}' (expected integer in 1..3650)`);
+    }
+  }
 }
 
 function printHelp() {
@@ -138,6 +161,8 @@ Usage:
                              Read-only architecture & topology triage (--brief emits compact AI review X-Ray packet)
   code-ratchet recast [dir] [--json] [--out <file>]
                              Read-only Kernel Recast Dossier + bundled 5-stage microkernel rebuild playbook
+  code-ratchet mine [dir] [--limit <N>] [--since <days>] [--split dev|holdout|all] [--json] [--out <file>]
+                             Read-only git bug-history exam generator (dev/holdout split, clusters & neg-controls)
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
@@ -349,6 +374,22 @@ function handleRecast(root, flags) {
   };
   if (emitJsonOrOut(flags, dossier, extra)) return;
   for (const line of formatRecastReport(dossier)) console.log(line);
+}
+
+function handleMine(root, flags) {
+  const opts = {};
+  if (flags.limit !== undefined) opts.limit = Number(flags.limit);
+  if (flags.since !== undefined) opts.sinceDays = Number(flags.since);
+  if (flags.split !== undefined) opts.split = String(flags.split);
+  const report = mineBugHistory(root, opts);
+  const extra = {
+    split: report.split,
+    logicFixes: report.logicFixes.length,
+    recurrenceClusters: report.recurrenceClusters.length,
+    holdoutWithheld: report.holdout.withheld,
+  };
+  if (emitJsonOrOut(flags, report, extra)) return;
+  for (const line of formatMineReport(report)) console.log(line);
 }
 
 function handleCommitPlan(root, flags) {
@@ -575,6 +616,7 @@ export async function main(argv = process.argv.slice(2)) {
     const root = path.resolve(dirArg ?? process.cwd());
     if (cmd === 'audit') return handleAudit(root, flags);
     if (cmd === 'recast') return handleRecast(root, flags);
+    if (cmd === 'mine') return handleMine(root, flags);
     if (cmd === 'commit-plan') return handleCommitPlan(root, flags);
     if (cmd === 'commit-gate') return handleCommitGate(positional, flags);
     if (cmd === 'init') return handleInit(root, flags);
