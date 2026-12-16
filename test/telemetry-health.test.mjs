@@ -1209,7 +1209,7 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
     assert.equal(classifyRuleRoiStatus(rule), expected);
   }
 
-  // 5. buildFleetScorecard: boy-scout parent attribution without double-counting, dynamic patterns, anomalies, and formatter
+  // 5. buildFleetScorecard: boy-scout parent attribution without double-counting, watermark-cap units, Hard Cutover layout, dynamic patterns & anomalies
   const repos = [
     {
       name: 'alpha',
@@ -1217,7 +1217,7 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
       patternIds: ['ts-empty-catch', 'noisy-pat', 'quiet-pat'],
       patternBaselines: { 'ts-empty-catch': 2, 'noisy-pat': 0, 'quiet-pat': 0 },
       layoutRuleIds: ['legacy-layout-rule'],
-      baselineCounts: { 'dead-exports': 1, patterns: 2 },
+      baselineCounts: { 'dead-exports': 1, 'file-size': 3, 'function-size': 2, patterns: 2 },
       statsSummary: {
         byRule: {
           'boy-scout:hardcoding': 4,
@@ -1230,9 +1230,9 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
           'extra:check-meta': 2,
           other: 9,
         },
-        approvalsByRule: { 'noisy-pat': 4, 'legacy-layout-rule': 2 },
-        onboardingByRule: { 'legacy-layout-rule': 3 },
-        tightenedByRule: { 'dead-exports': 3 },
+        approvalsByRule: { 'noisy-pat': 4, 'legacy-layout-rule': 24, 'layout:explicit': 1 },
+        onboardingByRule: { 'legacy-layout-rule': 3, layout: 2 },
+        tightenedByRule: { 'dead-exports': 3, 'file-size': 1363, fragmentation: 5, 'legacy-layout-rule': 24 },
       },
       recent2d: {
         byRule: { 'noisy-pat': 1, 'pre-edit:ts-empty-catch': 2 },
@@ -1247,8 +1247,18 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.equal(scorecard.rulesById['boy-scout'].caught, 3, 'boy-scout must not double-count parent boy-scout:* catches');
   assert.equal(scorecard.rulesById['extra:*'].caught, 2);
   assert.equal(scorecard.rulesById['dead-exports'].status, 'CLEANED');
-  assert.equal(scorecard.rulesById.layout.onboarded, 3);
-  assert.equal(scorecard.rulesById.layout.approvals, 2);
+  // Hard Cutover on layout: raw legacy layoutRuleIds do NOT inflate layout or leak into patterns; canonical layout / layout:* DO aggregate
+  assert.equal(scorecard.rulesById.layout.onboarded, 2);
+  assert.equal(scorecard.rulesById.layout.approvals, 1, 'must ignore pre-fix raw legacy-layout-rule approvals');
+  assert.equal(scorecard.rulesById.layout.baseline.tightened, 0);
+  // Watermark-cap groups keep file/fn counts separate from line/score tightened deltas while preserving CLEANED status
+  const fsRule = scorecard.rulesById['file-size'];
+  assert.equal(fsRule.isWatermarkCap, true);
+  assert.equal(fsRule.baseline.initial, 3, 'must not add tightened line deltas to watermark file count');
+  assert.equal(fsRule.baseline.current, 3);
+  assert.equal(fsRule.baseline.tightened, 1363);
+  assert.equal(fsRule.baseline.reduced, 1363);
+  assert.equal(scorecard.rulesById.fragmentation.status, 'CLEANED', 'watermark-cap tighten with 0 current/caught stays CLEANED');
 
   const patGroup = scorecard.rulesById.patterns;
   assert.equal(patGroup.analyzer, 'cheap-regex');
@@ -1278,6 +1288,10 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.match(formatted, /\[NOISY\]/);
   assert.match(formatted, /\[ACTIVE\]/);
   assert.match(formatted, /\[CLEANED\]/);
+  assert.match(formatted, /file-size\s+caught=0, approvals=0, n\/a prec · caps=3 \(tightened -1363\)/);
+  assert.match(formatted, /function-size\s+caught=2, approvals=0, 100% prec \(0\/2 override\) · caps=2(?:\n|$)/);
+  assert.doesNotMatch(formatted, /debt 1366->3/);
+  assert.match(formatted, /\[SILENT\]\s+patterns \[cheap-regex\] \(1\): quiet-pat/);
   assert.match(formatted, /\[SILENT\]\s+cheap-regex/);
   assert.match(formatted, /\[SILENT\]\s+heavy-graph/);
   assert.match(formatted, /noisy-pat/);

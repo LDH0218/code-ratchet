@@ -9,16 +9,16 @@ const BOY_SCOUT_PARENT_KEYS = [
 
 export const SCORECARD_RULE_GROUPS = [
   {
-    id: 'file-size', label: 'file-size', analyzer: 'cheap-regex',
+    id: 'file-size', label: 'file-size', analyzer: 'cheap-regex', isWatermarkCap: true,
     byRuleKeys: ['file-size', 'pre-edit:file-size'], canonicalKeys: ['file-size', 'fileSize'],
   },
   {
-    id: 'function-size', label: 'function-size', analyzer: 'cheap-regex',
+    id: 'function-size', label: 'function-size', analyzer: 'cheap-regex', isWatermarkCap: true,
     byRuleKeys: ['function-size', 'pre-edit:function-size', 'boy-scout:function-size', 'pre-edit:boy-scout:function-size'],
     canonicalKeys: ['function-size', 'functionSize'],
   },
   {
-    id: 'complexity', label: 'complexity', analyzer: 'cheap-regex',
+    id: 'complexity', label: 'complexity', analyzer: 'cheap-regex', isWatermarkCap: true,
     byRuleKeys: ['complexity', 'pre-edit:complexity', 'boy-scout:complexity', 'pre-edit:boy-scout:complexity'],
     canonicalKeys: ['complexity'],
   },
@@ -30,7 +30,7 @@ export const SCORECARD_RULE_GROUPS = [
     canonicalKeys: ['boy-scout'],
   },
   {
-    id: 'fragmentation', label: 'fragmentation', analyzer: 'cheap-regex',
+    id: 'fragmentation', label: 'fragmentation', analyzer: 'cheap-regex', isWatermarkCap: true,
     byRuleKeys: ['fragmentation', 'fragmentation-warn', 'pre-edit:fragmentation'],
     canonicalKeys: ['fragmentation'],
   },
@@ -48,6 +48,7 @@ export const SCORECARD_RULE_GROUPS = [
     prefixes: ['layout:', 'pre-edit:layout:'],
     byRuleKeys: ['layout', 'pre-edit:layout'],
     canonicalKeys: ['layout'],
+    canonicalPrefixes: ['layout:'],
   },
   {
     id: 'nested-button', label: 'nested-button', analyzer: 'cheap-regex',
@@ -97,6 +98,7 @@ export const SCORECARD_RULE_GROUPS = [
     prefixes: ['boundaries:', 'pre-edit:boundaries:'],
     byRuleKeys: ['boundaries', 'pre-edit:boundaries'],
     canonicalKeys: ['boundaries', 'boundariesCycle', 'boundariesScc'],
+    canonicalPrefixes: ['boundaries:'],
   },
   {
     id: 'extra:*', label: 'extra:*', analyzer: 'heavy-graph',
@@ -256,11 +258,21 @@ function getRepoLegacyLayoutKeys(repo, patIdSet) {
   return out;
 }
 
-function getRepoGroupCanonicalKeys(repo, group) {
-  const base = group.canonicalKeys ?? [group.id];
-  if (group.id !== 'layout') return base;
-  const legacy = getRepoLegacyLayoutKeys(repo, getRepoPatternIdSet(repo));
-  return legacy.length > 0 ? [...new Set([...base, ...legacy])] : base;
+function sumGroupCanonical(map, group) {
+  if (!map || typeof map !== 'object') return 0;
+  const keys = group.canonicalKeys ?? [group.id];
+  const prefixes = group.canonicalPrefixes;
+  if (!prefixes?.length) {
+    let total = 0;
+    for (const k of keys) total += map[k] ?? 0;
+    return total;
+  }
+  const keySet = new Set(keys);
+  let total = 0;
+  for (const [k, v] of Object.entries(map)) {
+    if (keySet.has(k) || prefixes.some(p => k.startsWith(p))) total += v ?? 0;
+  }
+  return total;
 }
 
 function isOnboardingApproveChange(c, prevCfg, prevCounts, prevStats) {
@@ -348,6 +360,7 @@ function finalizeRuleEntry(base) {
     id: base.id,
     label: base.label,
     analyzer: base.analyzer,
+    ...(base.isWatermarkCap ? { isWatermarkCap: true } : {}),
     caught: base.caught,
     approvals: base.approvals,
     onboarded: base.onboarded,
@@ -373,30 +386,29 @@ function aggregateRuleMetrics(repos, group) {
   for (const repo of repos) {
     const s = repo.statsSummary;
     const r2d = repo.recent2d;
-    const keys = getRepoGroupCanonicalKeys(repo, group);
     let repoTightened = 0;
     if (s) {
       caught += sumGroupCaught(s.byRule, group);
-      for (const k of keys) {
-        approvals += s.approvalsByRule?.[k] ?? 0;
-        onboarded += s.onboardingByRule?.[k] ?? 0;
-        repoTightened += s.tightenedByRule?.[k] ?? 0;
-      }
+      approvals += sumGroupCanonical(s.approvalsByRule, group);
+      onboarded += sumGroupCanonical(s.onboardingByRule, group);
+      repoTightened = sumGroupCanonical(s.tightenedByRule, group);
       tightened += repoTightened;
     }
     if (r2d) {
       caught2d += sumGroupCaught(r2d.byRule, group);
-      for (const k of keys) approvals2d += r2d.approvalsByRule?.[k] ?? 0;
+      approvals2d += sumGroupCanonical(r2d.approvalsByRule, group);
     }
     const curVal = repo.baselineCounts?.[group.id] ?? 0;
     const recordedInit = s?.baselineInitial?.[group.id];
-    const initVal = recordedInit !== undefined ? Math.max(recordedInit, curVal) : curVal + repoTightened;
+    const initVal = recordedInit !== undefined
+      ? Math.max(recordedInit, curVal)
+      : (group.isWatermarkCap ? curVal : curVal + repoTightened);
     current += curVal;
     initial += initVal;
   }
 
   return finalizeRuleEntry({
-    id: group.id, label: group.label, analyzer: group.analyzer,
+    id: group.id, label: group.label, analyzer: group.analyzer, isWatermarkCap: Boolean(group.isWatermarkCap),
     caught, approvals, onboarded, caught2d, approvals2d, current, initial, tightened,
   });
 }
@@ -578,10 +590,8 @@ function buildRuleRepoBreakdown(repos, group) {
   for (const repo of repos) {
     const r2d = repo.recent2d;
     if (!r2d) continue;
-    const keys = getRepoGroupCanonicalKeys(repo, group);
     const caught = sumGroupCaught(r2d.byRule, group);
-    let approvals = 0;
-    for (const k of keys) approvals += r2d.approvalsByRule?.[k] ?? 0;
+    const approvals = sumGroupCanonical(r2d.approvalsByRule, group);
     if (approvals > 0) rows.push({ repoName: repo.name, approvals, caught });
   }
   return rows
@@ -666,9 +676,15 @@ function formatScorecardRuleLine(r, indent, labelWidth) {
   const tag = `[${status}]`.padEnd(9);
   const prec = r.precisionPct !== null ? `${r.precisionPct}% prec` : 'n/a prec';
   const ovr = r.overrideRate !== null ? ` (${r.approvals}/${r.caught + r.approvals} override)` : '';
-  const debtNote = r.baseline.initial > 0 || r.baseline.current > 0
-    ? ` · debt ${r.baseline.initial}->${r.baseline.current} (-${r.baseline.reduced})`
-    : '';
+  let debtNote = '';
+  if (r.isWatermarkCap) {
+    if ((r.baseline?.current ?? 0) > 0 || (r.baseline?.tightened ?? 0) > 0) {
+      const tightPart = r.baseline.tightened > 0 ? ` (tightened -${r.baseline.tightened})` : '';
+      debtNote = ` · caps=${r.baseline.current}${tightPart}`;
+    }
+  } else if (r.baseline.initial > 0 || r.baseline.current > 0) {
+    debtNote = ` · debt ${r.baseline.initial}->${r.baseline.current} (-${r.baseline.reduced})`;
+  }
   const onboardNote = r.onboarded > 0 ? ` · onboarded=${r.onboarded}` : '';
   return `${indent}${tag} ${r.label.padEnd(labelWidth)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${debtNote}${onboardNote}`;
 }
@@ -717,7 +733,7 @@ export function formatFleetScorecardLines(scorecard) {
         lines.push(`        · ... +${activePats.length - MAX_PATTERN_DETAIL_LINES} more active pattern(s)`);
       }
       if (silentPats.length > 0) {
-        lines.push(`        · [SILENT]  patterns (${silentPats.length}): ${silentPats.map(p => p.label).join(', ')}`);
+        lines.push(`        · [SILENT]  patterns [cheap-regex] (${silentPats.length}): ${silentPats.map(p => p.label).join(', ')}`);
       }
     }
   }
