@@ -4294,7 +4294,7 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
   }
 });
 
-test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef, Stop hook seam-check & P1 debt', () => {
+test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef, Stop hook hard-cutover & P1 debt', () => {
   // Config schema rejects invalid syncIo / noUndef modes & validates baselinePending / onCommit
   assert.throws(
     () => parseRatchetConfig({ fileSize: { defaultMaxLines: 700, maxLines: {} }, syncIo: { mode: 'bogus' } }),
@@ -4639,7 +4639,7 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     }
   });
 
-  // 3) Gen-15 auto-upgrade, P1 debt entry (frozen & warn), PreToolUse skipExternalBins, and Stop Hook [seam-check] prod-only filter
+  // 3) Gen-15 auto-upgrade, P1 debt entry (frozen & warn), PreToolUse skipExternalBins, and Hard Cutover removal of noisy [seam-check]
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
@@ -4694,28 +4694,17 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
     assert.equal(capturedRunOpts?.skipExternalBins, true);
     execSync('git reset', { cwd: repo, stdio: 'ignore' });
 
-    // Touch 2 prod files + config/lock/decl/test/README (>= 5 non-prod files) -> NO [seam-check]
+    // Hard Cutover: touching 3+ prod files never emits noisy [seam-check] or tracks seamChecks
     fs.writeFileSync(path.join(repo, 'src/a.mjs'), 'export const a = 10;\n');
     fs.writeFileSync(path.join(repo, 'src/b.mjs'), 'export const b = 20;\n');
-    fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"seam-test","version":"1.0.1","type":"module"}\n');
-    fs.writeFileSync(path.join(repo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
-    fs.writeFileSync(path.join(repo, 'src/types.d.ts'), 'export type X = number;\n');
-    fs.writeFileSync(path.join(repo, 'test/a.test.mjs'), 'import { a } from "../src/a.mjs"; void a;\n');
-    fs.writeFileSync(path.join(repo, 'README.md'), '# Updated\n');
-    const twoProdHook = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
-    assert.equal(twoProdHook.exitCode, 0);
-    assert.equal((twoProdHook.stderr ?? '').includes('[seam-check]'), false);
-
-    // Touch 3rd real prod file -> emits concise 1-line [seam-check] & increments stats.seamChecks
     fs.writeFileSync(path.join(repo, 'src/c.mjs'), 'export const c = 30;\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Updated\n');
     const threeProdHook = evaluateHookResult('{}', { cwd: repo, harness: 'claude' });
     assert.equal(threeProdHook.exitCode, 0);
-    const seamLines = (threeProdHook.stderr ?? '').split('\n').filter(l => l.includes('[seam-check]'));
-    assert.equal(seamLines.length, 1);
-    assert.match(seamLines[0], /3 prod files changed/);
-    assert.ok((readRepoStats(repo)?.seamChecks ?? 0) >= 1);
+    assert.equal((threeProdHook.stderr ?? '').includes('[seam-check]'), false);
+    assert.equal(readRepoStats(repo)?.seamChecks, undefined);
 
-    // Fleet Scorecard aggregates per-rule catches, override precision, baseline burn-down, seamChecks & oxlint-missing coverage
+    // Fleet Scorecard aggregates per-rule catches, override precision, baseline burn-down & oxlint-missing coverage
     const isoHome = path.join(repo, '.fake-home');
     recordRunStats(repo, {
       source: 'pre-edit',
@@ -4769,7 +4758,7 @@ test('Contract 29: Gen-16 sync-io-in-async ratchet, zero-config JS/ESM no-undef,
 
     const fleet = collectFleetDiagnostics({ repos: [repo], homeDir: isoHome, fresh: true });
     assert.ok(fleet.scorecard, 'collectFleetDiagnostics must include scorecard');
-    assert.ok(fleet.scorecard.totals.seamChecks >= 1);
+    assert.equal('seamChecks' in fleet.scorecard.totals, false);
     const syncScore = fleet.scorecard.rulesById['sync-io'];
     assert.equal(syncScore.caught, 2);
     assert.equal(syncScore.approvals, 1, 'downward approve cleanup must not count as approvals');
@@ -5318,6 +5307,49 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.ok((statsAfterRef?.docSyncReminders ?? 0) >= 1);
     assert.ok((statsAfterRef?.docSyncRefReminders ?? 0) >= 1);
     assert.match(formatRepoStatsLines(statsAfterRef).join('\n'), /doc-sync reminder\(s\) \(\d+ ref\)/);
+
+    // Antigravity Stop hook delivers [doc-sync:ref] via one-shot `continue` (not dropped stderr),
+    // never loops on continuationActive=true, deduplicates across turns in same session, and re-arms on re-edit
+    const agyFirst = evaluateHookResult(
+      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity' }
+    );
+    assert.equal(agyFirst.exitCode, 0);
+    const agyFirstBody = JSON.parse(agyFirst.stdout);
+    assert.equal(agyFirstBody.decision, 'continue');
+    assert.match(agyFirstBody.reason, /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
+    assert.match(agyFirstBody.reason, /AGENTS\.md:L2/);
+    const statsAfterAgyFirst = readRepoStats(repo);
+    assert.equal(statsAfterAgyFirst.hookBlocked, 0, 'doc-sync reminder continue must not inflate hookBlocked');
+    const remCountAfterFirst = statsAfterAgyFirst.docSyncReminders;
+
+    // Reverse check 1: immediate continuation turn allows stop without looping or recording hookBypassed
+    const agyCont = evaluateHookResult(
+      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 1, continuationActive: true, terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity' }
+    );
+    assert.equal(agyCont.exitCode, 0);
+    assert.deepEqual(JSON.parse(agyCont.stdout), {});
+    assert.equal(readRepoStats(repo).hookBypassed, 0);
+    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
+
+    // Reverse check 2: subsequent fresh turn in SAME session with unchanged file stays deduplicated
+    const agySameSession = evaluateHookResult(
+      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity' }
+    );
+    assert.equal(agySameSession.exitCode, 0);
+    assert.deepEqual(JSON.parse(agySameSession.stdout), {});
+    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
+
+    // Positive re-arm: editing src/real.ts again changes fingerprint -> reminds once more
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1000;\n');
+    const agyRearmed = evaluateHookResult(
+      JSON.stringify({ conversationId: 'conv-doc-sync-1', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(agyRearmed.stdout).decision, 'continue');
+    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst + 1);
     execSync('git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
 
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
@@ -5329,6 +5361,12 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(stopRes.exitCode, 0);
     assert.equal(stopRes.stdout, '');
     assert.match(stopRes.stderr ?? '', /\[doc-sync\] Entry\/manifest files changed without doc updates/);
+    const agyEntryRes = evaluateHookResult(
+      JSON.stringify({ conversationId: 'conv-doc-sync-entry', executionNum: 0, continuationActive: false, terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(agyEntryRes.stdout).decision, 'continue');
+    assert.match(JSON.parse(agyEntryRes.stdout).reason, /\[doc-sync\] Entry\/manifest files changed without doc updates/);
 
     // Prompt templates stay synced with doc-sync rules
     for (const [label, md] of [

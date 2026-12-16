@@ -5,8 +5,12 @@ import process from 'node:process';
 import { resolveGitDir } from '../env-paths.mjs';
 
 const SESSIONS_DIR = 'code-ratchet-sessions';
+const REMINDERS_FILENAME = 'code-ratchet-reminders.json';
 const SESSION_VERSION = 1;
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_REMINDER_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_REMINDER_SESSIONS = 32;
+const MAX_KEYS_PER_SESSION = 16;
 
 export function extractSessionId(payload) {
   if (!payload || typeof payload !== 'object') return null;
@@ -187,4 +191,58 @@ export function resolveSessionHookScope(root, sessionId, gitChangedRelSet, optio
     return { scopedChanged: new Set(), hasOtherActiveSessions: true, skipCheck: true };
   }
   return { scopedChanged: new Set(unownedDirty), hasOtherActiveSessions: true, skipCheck: false };
+}
+
+function readPrunedReminders(filePath, now, ttlMs) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out = {};
+    for (const [id, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        typeof entry.updatedAt === 'number' &&
+        now - entry.updatedAt <= ttlMs &&
+        Array.isArray(entry.keys)
+      ) {
+        out[id] = { updatedAt: entry.updatedAt, keys: entry.keys.filter(k => typeof k === 'string') };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function hasSessionReminderKey(root, sessionId, reminderKey, options = {}) {
+  if (!sessionId || !reminderKey) return false;
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return false;
+  const now = options.now ?? Date.now();
+  const ttlMs = options.ttlMs ?? DEFAULT_REMINDER_TTL_MS;
+  const map = readPrunedReminders(path.join(gitDir, REMINDERS_FILENAME), now, ttlMs);
+  const entry = map[hashSessionId(sessionId)];
+  return Boolean(entry && entry.keys.includes(reminderKey));
+}
+
+export function recordSessionReminderKey(root, sessionId, reminderKey, options = {}) {
+  if (!sessionId || !reminderKey) return;
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return;
+  const filePath = path.join(gitDir, REMINDERS_FILENAME);
+  const now = options.now ?? Date.now();
+  const ttlMs = options.ttlMs ?? DEFAULT_REMINDER_TTL_MS;
+  try {
+    const map = readPrunedReminders(filePath, now, ttlMs);
+    const id = hashSessionId(sessionId);
+    const prev = map[id]?.keys ?? [];
+    const nextKeys = [...prev.filter(k => k !== reminderKey), reminderKey].slice(-MAX_KEYS_PER_SESSION);
+    map[id] = { updatedAt: now, keys: nextKeys };
+    const prunedEntries = Object.entries(map)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, MAX_REMINDER_SESSIONS);
+    writeSessionAtomic(filePath, Object.fromEntries(prunedEntries));
+  } catch {
+    /* fail-open on read-only gitdir */
+  }
 }

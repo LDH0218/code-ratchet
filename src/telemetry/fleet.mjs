@@ -88,7 +88,7 @@ function summarizeRecentDaily(stats, todayIso, health) {
   const out = {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
-    commitGatePass: 0, commitGateBlocked: 0, seamChecks: 0,
+    commitGatePass: 0, commitGateBlocked: 0,
     docSyncReminders: 0, docSyncRefReminders: 0,
     approvals: 0, autoTightens: 0, violations: 0,
   };
@@ -508,7 +508,6 @@ function buildDailyFleetSnapshot(nowIso, repos, anomalies, scorecard) {
     totals: {
       totalBlocked: scorecard?.totals?.totalBlocked ?? 0,
       baselinesTightened: scorecard?.totals?.baselinesTightened ?? 0,
-      seamChecks48h: scorecard?.totals?.seamChecks48h ?? 0,
       docSyncReminders48h: scorecard?.totals?.docSyncReminders48h ?? 0,
       docSyncRefReminders48h: scorecard?.totals?.docSyncRefReminders48h ?? 0,
     },
@@ -666,7 +665,6 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     preEditAsked: stats.preEditAsked ?? 0,
     commitGatePass: stats.commitGatePass ?? 0,
     commitGateBlocked: stats.commitGateBlocked ?? 0,
-    seamChecks: stats.seamChecks ?? 0,
     docSyncReminders: stats.docSyncReminders ?? 0,
     docSyncRefReminders: stats.docSyncRefReminders ?? 0,
     lastNoUndefSkippedReason: stats.lastNoUndefSkippedReason ?? null,

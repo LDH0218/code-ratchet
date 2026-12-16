@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -6,7 +7,6 @@ import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import {
   CONFIG_NAME,
-  isIgnoredRelPath,
   listGitChangedRelFiles,
   maybeAutoEvolveRepo,
   maybeAutoTightenAfterPass,
@@ -30,11 +30,12 @@ import {
   shouldBypassHook,
 } from './hook-proto.mjs';
 import { extractBaselineCountsFromConfig } from '../telemetry/fleet-scorecard.mjs';
-import { getSeamProdExts } from '../languages/registry.mjs';
-import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
 import {
-  DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, isTestFilePath, TS_DECL_EXCLUDES,
-} from '../rules.mjs';
+  extractSessionId,
+  hasSessionReminderKey,
+  recordSessionReminderKey,
+  resolveSessionHookScope,
+} from './sessions.mjs';
 import { recordRunStats } from '../telemetry/stats.mjs';
 
 export {
@@ -48,29 +49,52 @@ export {
 };
 
 const MAX_HOOK_TIGHTEN_FILES = 400;
-const SEAM_PROD_EXTS = new Set(getSeamProdExts());
 
-function countModifiedProdFiles(dir, changed) {
-  if (!changed || changed.size === 0) return 0;
-  let config = null;
+function statFileStamp(dir, rel) {
   try {
-    config = readValidatedConfig(path.join(dir, CONFIG_NAME));
+    const st = fs.statSync(path.join(dir, rel));
+    return `${Math.trunc(st.mtimeMs)}:${st.size}`;
   } catch {
-    config = null;
+    return '0:0';
   }
-  const roots = config?.roots ?? ['.'];
-  const ignore = config?.ignore ?? [];
-  let count = 0;
-  for (const rel of changed) {
-    const ext = path.extname(rel).toLowerCase();
-    if (!SEAM_PROD_EXTS.has(ext)) continue;
-    if (isTestFilePath(rel) || TS_DECL_EXCLUDES.some(ex => rel.endsWith(ex))) continue;
-    if (/\.config\.[mc]?[jt]sx?$/i.test(path.posix.basename(rel))) continue;
-    if (isSizeExemptPath(rel, DEFAULT_SIZE_EXCLUDES)) continue;
-    if (!isInRoots(rel, roots) || isIgnoredRelPath(rel, ignore)) continue;
-    if (fs.existsSync(path.join(dir, rel))) count++;
+}
+
+function buildDocSyncReminderKey(dir, reminder) {
+  const parts = [reminder.kind];
+  if (reminder.kind === 'ref' && Array.isArray(reminder.matches)) {
+    for (const m of reminder.matches) {
+      const docs = (m.docs ?? []).map(d => `${d.doc}:${d.line}`).sort().join(',');
+      parts.push(`${m.file}@${statFileStamp(dir, m.file)}=>${docs}`);
+    }
+  } else if (Array.isArray(reminder.files)) {
+    for (const f of reminder.files) {
+      parts.push(`${f}@${statFileStamp(dir, f)}`);
+    }
   }
-  return count;
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+}
+
+function resolveDocSyncDelivery(dir, reminder, ctx) {
+  if (!reminder) return { continueMsg: null, stderrMsg: null, recordKind: null };
+  if (ctx.harness !== 'antigravity') {
+    return { continueMsg: null, stderrMsg: reminder.message, recordKind: reminder.kind };
+  }
+  const isFirstStopInTurn = !ctx.payload.continuationActive && Number(ctx.payload.executionNum ?? 0) === 0;
+  if (!isFirstStopInTurn) {
+    return { continueMsg: null, stderrMsg: null, recordKind: null };
+  }
+  if (ctx.sessionId) {
+    const key = buildDocSyncReminderKey(dir, reminder);
+    if (hasSessionReminderKey(dir, ctx.sessionId, key)) {
+      return { continueMsg: null, stderrMsg: null, recordKind: null };
+    }
+    recordSessionReminderKey(dir, ctx.sessionId, key);
+  }
+  return {
+    continueMsg: `${reminder.message} (Check cited doc; update if drifted, or confirm still accurate and finish.)`,
+    stderrMsg: null,
+    recordKind: reminder.kind,
+  };
 }
 
 function tightenAfterHookPass(dir, res, evolveState, outChanges, changed) {
@@ -100,7 +124,7 @@ function tightenAfterHookPass(dir, res, evolveState, outChanges, changed) {
   }
 }
 
-function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOtherActiveSessions = false, startMs = undefined) {
+function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOtherActiveSessions = false, startMs = undefined, deliveryCtx = null) {
   const evolve = disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
   const elapsedMs = () => (typeof startMs === 'number' ? Math.max(0, Math.round(performance.now() - startMs)) : undefined);
   let res;
@@ -150,9 +174,12 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
         ? maybeAutoTightenAfterPass(dir, res, evolve, tightenedChanges)
         : tightenAfterHookPass(dir, res, evolve, tightenedChanges, changed);
     }
-    const prodCount = countModifiedProdFiles(dir, changed);
-    const hasSeamReminder = prodCount >= 3;
     const docSyncReminder = collectDocSyncReminder(changed, parsedCfg, dir);
+    const delivery = resolveDocSyncDelivery(
+      dir,
+      docSyncReminder,
+      deliveryCtx ?? { harness: 'claude', payload: {}, sessionId: null }
+    );
     recordRunStats(dir, {
       source: 'hook',
       blocked: false,
@@ -160,8 +187,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
       baselinesTightened,
       tightenedChanges,
       baselineSnapshot,
-      seamCheck: hasSeamReminder,
-      docSyncReminder: docSyncReminder?.kind ?? null,
+      docSyncReminder: delivery.recordKind,
       noUndefSkippedReason: res.noUndefSkippedReason ?? null,
       skipReasons,
       durationMs: elapsedMs(),
@@ -169,20 +195,14 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
     const notes = [];
     const boyNotes = (res.warnings ?? []).filter(w => w.includes('[boy-scout]')).slice(0, 3);
     if (boyNotes.length > 0) notes.push(`[code-ratchet] ${boyNotes.join(' | ')}`);
-    if (hasSeamReminder) {
-      notes.push(
-        `[code-ratchet] [seam-check] ${prodCount} prod files changed — verify cross-file helper impls ` +
-          '(sync I/O, hidden network/side-effects, unit/metric parity & guard order).'
-      );
-    }
-    if (docSyncReminder) {
-      notes.push(docSyncReminder.message);
-    }
-    if (notes.length > 0) {
-      return { errors: [], diag: notes.join('\n') };
-    }
+    if (delivery.stderrMsg) notes.push(delivery.stderrMsg);
+    return {
+      errors: [],
+      diag: notes.length > 0 ? notes.join('\n') : null,
+      continueNote: delivery.continueMsg,
+    };
   }
-  return { errors: [], diag: null };
+  return { errors: [], diag: null, continueNote: null };
 }
 
 function recordRetryCapBypass(candidateDirs, reason, startMs) {
@@ -259,14 +279,20 @@ export function evaluateHookResult(rawStdin, options = {}) {
   if (activeTargets.length === 0 && allErrors.length === 0) return formatAllowResult(harness);
 
   const diagNotes = [];
+  const continueNotes = [];
   const multiTarget = activeTargets.length > 1;
+  const deliveryCtx = { harness, payload, sessionId };
   for (const { dir, changed, hasOtherActiveSessions } of activeTargets) {
-    const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget, hasOtherActiveSessions, startMs);
+    const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget, hasOtherActiveSessions, startMs, deliveryCtx);
     if (out.diag) diagNotes.push(out.diag);
+    if (out.continueNote) continueNotes.push(out.continueNote);
     allErrors.push(...out.errors);
   }
   if (harness === 'cline') recordClineBlockResult(payload, candidateDirs, allErrors.length > 0);
   if (allErrors.length === 0) {
+    if (continueNotes.length > 0) {
+      return formatBlockResult(harness, continueNotes.join('\n'));
+    }
     const allow = formatAllowResult(harness);
     return diagNotes.length > 0 ? { ...allow, stderr: `${allow.stderr}${diagNotes.join('\n')}\n` } : allow;
   }

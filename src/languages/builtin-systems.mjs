@@ -227,7 +227,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     id: 'rust',
     extensions: ['.rs'],
     includeInDefaultSource: true,
-    isSeamProd: true,
     isLogic: true,
     lex: {
       hashComment: false,
@@ -254,7 +253,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     id: 'go',
     extensions: ['.go'],
     includeInDefaultSource: true,
-    isSeamProd: true,
     isLogic: true,
     lex: {
       hashComment: false,
@@ -280,7 +278,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     id: 'python',
     extensions: ['.py'],
     includeInDefaultSource: true,
-    isSeamProd: true,
     isLogic: true,
     lex: {
       hashComment: true,
@@ -304,7 +301,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     id: 'c-cpp',
     extensions: ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp'],
     includeInDefaultSource: true,
-    isSeamProd: true,
     isLogic: true,
     lex: SLASH_NON_REGEX_LEX,
     caps: { maxLines: 1000 },
@@ -322,7 +318,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     id: 'shell',
     extensions: ['.sh', '.bash', '.zsh'],
     includeInDefaultSource: false,
-    isSeamProd: false,
     isLogic: false,
     lex: HASH_NON_REGEX_LEX,
     caps: {},
@@ -334,7 +329,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     id: 'yaml-toml',
     extensions: ['.yml', '.yaml', '.toml'],
     includeInDefaultSource: false,
-    isSeamProd: false,
     isLogic: false,
     lex: HASH_NON_REGEX_LEX,
     caps: {},
@@ -346,7 +340,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     id: 'sql',
     extensions: ['.sql'],
     includeInDefaultSource: false,
-    isSeamProd: false,
     isLogic: false,
     lex: {
       hashComment: false,

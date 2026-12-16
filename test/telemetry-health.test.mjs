@@ -1308,8 +1308,8 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   const docRemRepos = [{
     name: 'doc-rem-demo',
     path: '/tmp/doc-rem-demo',
-    statsSummary: { seamChecks: 1, docSyncReminders: 4, docSyncRefReminders: 3, byRule: { 'doc-sync:bloat': 1 } },
-    recent2d: { seamChecks: 1, docSyncReminders: 2, docSyncRefReminders: 2, byRule: { 'doc-sync:bloat': 1 } },
+    statsSummary: { docSyncReminders: 4, docSyncRefReminders: 3, byRule: { 'doc-sync:bloat': 1 } },
+    recent2d: { docSyncReminders: 2, docSyncRefReminders: 2, byRule: { 'doc-sync:bloat': 1 } },
   }];
   const docRemCard = buildFleetScorecard(docRemRepos);
   assert.equal(docRemCard.totals.docSyncReminders, 4);

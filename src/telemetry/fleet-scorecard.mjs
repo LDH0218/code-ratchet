@@ -541,11 +541,9 @@ function aggregatePatternsGroup(repos) {
 }
 
 /**
- * Compute aggregate Fleet guardrail effectiveness metrics (catches, precision, baseline burn-down, seam-check, oxlint gaps).
+ * Compute aggregate Fleet guardrail effectiveness metrics (catches, precision, baseline burn-down, doc-sync reminders, oxlint gaps).
  */
 export function buildFleetScorecard(repos = []) {
-  let seamChecks = 0;
-  let seamChecks48h = 0;
   let docSyncReminders = 0;
   let docSyncReminders48h = 0;
   let docSyncRefReminders = 0;
@@ -558,8 +556,6 @@ export function buildFleetScorecard(repos = []) {
 
   for (const repo of repos) {
     const s = repo.statsSummary;
-    seamChecks += s?.seamChecks ?? 0;
-    seamChecks48h += repo.recent2d?.seamChecks ?? 0;
     docSyncReminders += s?.docSyncReminders ?? 0;
     docSyncReminders48h += repo.recent2d?.docSyncReminders ?? 0;
     docSyncRefReminders += s?.docSyncRefReminders ?? 0;
@@ -585,8 +581,6 @@ export function buildFleetScorecard(repos = []) {
       commitGateRuns,
       commitGateBlocked,
       baselinesTightened,
-      seamChecks,
-      seamChecks48h,
       docSyncReminders,
       docSyncReminders48h,
       docSyncRefReminders,
@@ -717,8 +711,8 @@ export function formatFleetScorecardLines(scorecard) {
     : '';
   const lines = [
     '\n  Guardrail Scorecard:',
-    `    Blocks=${t.totalBlocked} (commit-gate=${t.commitGateBlocked}/${t.commitGateRuns}) · Tightened=-${t.baselinesTightened} · ` +
-      `SeamChecks=${t.seamChecks} (48h=${t.seamChecks48h})${docRemPart} · Coverage=${oxNote}`,
+    `    Blocks=${t.totalBlocked} (commit-gate=${t.commitGateBlocked}/${t.commitGateRuns}) · Tightened=-${t.baselinesTightened}` +
+      `${docRemPart} · Coverage=${oxNote}`,
   ];
   const nonSilent = [];
   const silentCheap = [];

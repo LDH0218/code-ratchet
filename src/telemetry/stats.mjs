@@ -43,7 +43,7 @@ function createEmptyStats(nowIso) {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     commitGatePass: 0, commitGateBlocked: 0, preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     approvals: 0, approvalsByRule: {}, onboardingApprovals: 0, onboardingByRule: {}, tightenedByRule: {}, baselineInitial: {},
-    seamChecks: 0, docSyncReminders: 0, docSyncRefReminders: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
+    docSyncReminders: 0, docSyncRefReminders: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
     internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0, maxPreEditMs: 0, slowPreEditCount: 0,
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
     autoUpgrades: 0, surgicalHints: 0, lastScanMs: null, lastRegistryAt: null, daily: {}, recent: [],
@@ -257,10 +257,6 @@ function applyDurationMetrics(stats, source, nowIso, durationMs) {
 }
 
 function applyRunSignalCounters(stats, nowIso, event) {
-  if (event.seamCheck) {
-    stats.seamChecks = (stats.seamChecks ?? 0) + 1;
-    bumpDailyBucket(stats, nowIso, 'seamChecks');
-  }
   if (event.docSyncReminder) {
     stats.docSyncReminders = (stats.docSyncReminders ?? 0) + 1;
     bumpDailyBucket(stats, nowIso, 'docSyncReminders');
@@ -365,7 +361,6 @@ export function formatRepoStatsLines(stats) {
   );
   const hintNote = stats.surgicalHints ? ` · ${stats.surgicalHints} surgical hint(s)` : '';
   const approveNote = stats.approvals ? ` · ${stats.approvals} approval(s)` : '';
-  const seamNote = stats.seamChecks ? ` · ${stats.seamChecks} seam-check(s)` : '';
   const docRemNote = stats.docSyncReminders
     ? ` · ${stats.docSyncReminders} doc-sync reminder(s)` +
       `${stats.docSyncRefReminders ? ` (${stats.docSyncRefReminders} ref)` : ''}`
@@ -374,7 +369,7 @@ export function formatRepoStatsLines(stats) {
   const tightStr = `${stats.autoTightens ?? 0} auto-tighten(s) (${stats.baselinesTightened ?? 0} baselines lowered)`;
   lines.push(
     `  Auto-ratcheted  : ${tightStr} · ${stats.autoUpgrades ?? 0} auto-upgrade(s)` +
-      `${hintNote}${approveNote}${seamNote}${docRemNote}${oxSkipNote}`
+      `${hintNote}${approveNote}${docRemNote}${oxSkipNote}`
   );
   const recent = Array.isArray(stats.recent) ? stats.recent.slice(0, 4) : [];
   if (recent.length > 0) {
