@@ -574,6 +574,7 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast 
     assert.match(cliText, /Kernel Recast Dossier: ARCHITECTURE-FIRST · recast=RECOMMENDED/);
     assert.match(cliText, /Kernel Recast Playbook/);
     assert.match(cliText, /Stage 1 · Pathology Triage & 5-Nail Lock-In/);
+    assert.match(cliText, /Frontend Track: Inherit Existing UI vs\. Full Rebuild/);
     const dossier = buildRecastDossier(arch, { includePlaybook: false });
     assert.equal(dossier.playbook, undefined);
     assert.ok(formatRecastReport(dossier).some(l => l.includes('Kernel Recast Dossier')));
@@ -599,11 +600,14 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI recast 
   const loaded = loadRecastPlaybook();
   assert.ok(loaded.path.endsWith(path.join('skills', 'ratchet', 'recast-playbook.md')));
   assert.match(loaded.content, /4 Non-Negotiable Architectural Iron Laws/);
+  assert.match(loaded.content, /Track F1 — Inherit Existing Frontend/);
+  assert.match(loaded.content, /Track F2 — Full Frontend Rebuild/);
   for (const [label, md] of [
     ['commands/ratchet.md', buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
     ['skills/ratchet/SKILL.md', buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
   ]) {
     assert.ok(md.includes('/ratchet recast') && md.includes('recast-candidate'), `${label} must wire /ratchet recast choice gate`);
+    assert.ok(md.includes('Inherit Existing UI') && md.includes('Full UI Rebuild'), `${label} must wire 2-way frontend track choice`);
   }
 
   withTempDir(fakeHome => {

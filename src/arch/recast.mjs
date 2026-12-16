@@ -250,12 +250,12 @@ export function formatRecastReport(dossier) {
   if (sig.recommended) {
     lines.push(
       '  Gate      : Multi-axis structural rot detected. Confirm with the user whether to proceed with ' +
-        'Kernel Recast (Stage 1: 5-Nail Lock-In) or patch incrementally.'
+        'Kernel Recast (Stage 1: 5-Nail Lock-In + Frontend Track: Inherit Existing UI vs. Full Rebuild) or patch incrementally.'
     );
   } else if (sig.level === 'consider') {
     lines.push(
       '  Gate      : Moderate multi-axis friction detected. Weigh incremental .ratchet.json locks ' +
-        'against a full Kernel Recast with the user before rewriting.'
+        'against Kernel Recast (with explicit Frontend Track: Inherit Existing UI vs. Full Rebuild) before rewriting.'
     );
   } else {
     lines.push(
