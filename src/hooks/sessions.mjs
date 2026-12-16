@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { resolveGitDir } from '../repo-walk.mjs';
+import { resolveGitDir } from '../env-paths.mjs';
 
 const SESSIONS_DIR = 'code-ratchet-sessions';
 const SESSION_VERSION = 1;

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
 import { findMatchingDelim, scanFileLex, scanLinesLex } from '../lexer.mjs';
 import { JS_TS_EXTS, isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from '../rules.mjs';
-import { resolveGitDir } from '../repo-walk.mjs';
+import { resolveGitDir } from '../env-paths.mjs';
 
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
 const DEFAULT_DUP_MIN_LINES = 10;

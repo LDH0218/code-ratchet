@@ -290,6 +290,7 @@ function handleCheck(root, flags) {
     changedOnly,
     skipExtraChecks: Boolean(flags['skip-extra']),
     readOnly: isReadOnly,
+    trustExtraChecks: !isReadOnly && !flags['skip-extra'] ? 'persist' : undefined,
     includeMeasurement: Boolean(flags.debt && !changedOnly),
   });
   const scanMs = Math.round(performance.now() - t0);

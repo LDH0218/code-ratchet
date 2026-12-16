@@ -10,8 +10,7 @@ import {
   formatAllowResult,
   getHookBypassReason,
 } from './hook-proto.mjs';
-import { resolveGitDir } from '../repo-walk.mjs';
-import { recordInternalError, recordRunStats } from '../telemetry/stats.mjs';
+import { resolveGitDir } from '../env-paths.mjs';
 
 const RATCHET_CFG_FILE = '.ratchet.json';
 
@@ -45,8 +44,9 @@ function listQuickChangedFiles(dir) {
   }
 }
 
-function recordFastPathRetryBypass(candidateDirs, reason, startMs) {
+async function recordFastPathRetryBypass(candidateDirs, reason, startMs) {
   const durationMs = typeof startMs === 'number' ? Math.max(0, Math.round(performance.now() - startMs)) : undefined;
+  const { recordRunStats } = await import('../telemetry/stats.mjs');
   for (const dir of candidateDirs) {
     if (!fs.existsSync(path.join(dir, RATCHET_CFG_FILE))) continue;
     const changed = listQuickChangedFiles(dir);
@@ -61,7 +61,7 @@ function recordFastPathRetryBypass(candidateDirs, reason, startMs) {
   }
 }
 
-function prepareHookFastPath(explicitHarness, startMs, ctx) {
+async function prepareHookFastPath(explicitHarness, startMs, ctx) {
   let raw = '';
   try {
     raw = fs.readFileSync(0, 'utf8');
@@ -77,7 +77,7 @@ function prepareHookFastPath(explicitHarness, startMs, ctx) {
   const bypass = getHookBypassReason(harness, payload, { dirs: candidateDirs });
   if (bypass.bypassed) {
     if (bypass.kind === 'retry-cap') {
-      recordFastPathRetryBypass(candidateDirs, bypass.reason, startMs);
+      await recordFastPathRetryBypass(candidateDirs, bypass.reason, startMs);
     }
     const allow = formatAllowResult(harness);
     if (allow.stdout) process.stdout.write(allow.stdout);
@@ -95,7 +95,7 @@ export async function runHookCliFast(explicitHarness, options = {}) {
   const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
   const ctx = { fallbackRoot: null, harness: resolveSafeFallbackHarness(explicitHarness) };
   try {
-    const prepared = prepareHookFastPath(explicitHarness, startMs, ctx);
+    const prepared = await prepareHookFastPath(explicitHarness, startMs, ctx);
     if (!prepared) return;
     const { evaluateHookResult } = await import('./hook.mjs');
     const res = evaluateHookResult(prepared.raw, { harness: explicitHarness, startMs });
@@ -108,7 +108,12 @@ export async function runHookCliFast(explicitHarness, options = {}) {
     if (err?.code === 'INVALID_ARGUMENT') {
       process.stderr.write(`[code-ratchet] skipped: ${err.message}\n`);
     } else {
-      recordInternalError(ctx.fallbackRoot, { source: 'hook', harness: ctx.harness, error: err });
+      try {
+        const { recordInternalError } = await import('../telemetry/stats.mjs');
+        recordInternalError(ctx.fallbackRoot, { source: 'hook', harness: ctx.harness, error: err });
+      } catch {
+        /* fail-open: telemetry load failure must never break host session */
+      }
     }
   }
 }
