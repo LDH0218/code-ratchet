@@ -624,7 +624,7 @@ test('Arch Contract 7: Kernel Recast readiness escalation, read-only CLI audit -
     ['commands/ratchet.md', buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
     ['skills/ratchet/SKILL.md', buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],
   ]) {
-    assert.ok(md.includes('/ratchet recast') && md.includes('recast-candidate'), `${label} must wire /ratchet recast choice gate`);
+    assert.ok(md.includes('audit . --recast') && md.includes('recast-candidate'), `${label} must wire audit . --recast choice gate`);
     assert.ok(md.includes('Inherit Existing UI') && md.includes('Full UI Rebuild'), `${label} must wire 2-way frontend track choice`);
   }
 
