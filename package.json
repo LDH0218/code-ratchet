@@ -1,6 +1,6 @@
 {
   "name": "code-ratchet",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Zero-dependency architecture boundaries & quality ratchet for JS/TS, Python, Go, Rust & C/C++ across AI coding harnesses (Claude Code, Codex CLI, OpenCode, Cursor, Cline, GitHub Copilot, Windsurf, Antigravity, Git).",
   "type": "module",
   "license": "MIT",
