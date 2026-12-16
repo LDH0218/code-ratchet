@@ -1,13 +1,13 @@
 ---
 name: ratchet
-description: Run .ratchet.json quality checks, read-only architecture topology triage (audit), AI architectural review (review), optional Kernel Recast rebuild escalation (recast), git bug-history mining (mine), Hard Cutover garbage collection, and ROI-tiered (P0-P3) debt clearing via /ratchet.
-argument-hint: "[check | status [--debt] | review | mine | approve]"
+description: Single smart /ratchet entry point that checks .ratchet.json regressions, triages architecture & P0-P3 debt, and automatically routes to deep architecture review, Kernel Recast, git bug-history mining (REVIEW.md), exemption approval, or fleet status based on repo signals or plain-language user intent.
+argument-hint: "[optional goal, or leave blank]"
 license: MIT
 ---
 
-# /ratchet — Architecture Triage, Boundaries & Hard Cutover Debt Clearer
+# /ratchet — Single Smart Entry Point for Guardrails, Architecture & Debt
 
-Enforce `.ratchet.json` shrink-only baselines and clear technical debt strictly in **subtraction/hardening mode** (no stealth feature additions; remove any scratch files before finishing).
+Enforce `.ratchet.json` shrink-only baselines and clear technical debt strictly in **subtraction/hardening mode** (no stealth feature additions; remove any scratch files before finishing). Users only ever need `/ratchet` — never ask them to memorize slash subcommands.
 
 ## Resolve CLI Runner
 
@@ -17,36 +17,45 @@ Locate the zero-dependency runner in order:
 3. `"$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs"` (Antigravity plugin)
 4. Fallback: `npx code-ratchet`
 
-## Active `/ratchet` Workflow
+## Smart Routing
 
-1. **Clear blocking regressions & calibrate commit modules**:
+- **Bare `/ratchet`**:
+  1. Run `check` (auto-initialize if needed, fix blocking regressions, and calibrate `commit.modules` if `[commit-calibration]` appears), then run `status --debt --repo-only`.
+  2. Inspect the top **`[arch-triage]`** verdict first and present **ONE unified menu**:
+     - If **`ARCHITECTURE-FIRST`** or **`[recast-candidate]`**: immediately run `audit . --brief` (read **only** the Top 6–8 Must-Read Focal Files), cite concrete file/edge evidence, and offer **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
+     - Otherwise (**`BALANCED`** / **`CLEAN-SKELETON`**): show the **P0–P3** ROI debt board and offer clear choices — **clean selected P0–P3 batches**, **run deep architecture review (`audit . --brief`)**, or **mine git bug history (`audit . --mine --split dev` → `/correct` locks + 1-screen `REVIEW.md`)**.
+- **`/ratchet <natural-language intent>`** (e.g., architecture review, bug mining, recast, approve exemption, fleet status): jump straight to the matching workflow track below using the underlying 6 CLI commands (`check`, `status`, `audit [--brief|--recast|--mine]`, `approve`, `install`, `uninstall`).
+
+## Workflow Tracks
+
+1. **Blocking Regressions & Commit Calibration (`check`)**:
    - Run `check` (auto-initializes new repos, blocks regressions, enforces CLI-only `layout` rules, and auto-tightens improved baselines unless `--readonly` or `CI=true`). Fix blocking errors first following each error's inline `FIX:` guidance.
    - If `[commit-calibration]` appears (`commit.calibrated !== true`), inspect repo docs/layout, refine `commit.modules` by independent domain/infra layer (keep one cohesive domain chain `config -> runner -> execution -> test` in one scope; map explicit `testPaths` if filenames differ), set `commit.calibrated = true`, and run `install --git-hook .`.
-2. **Architecture Triage Gate BEFORE P0–P3 code cleanup**:
+2. **Architecture Triage & P0–P3 Debt Board (`status --debt --repo-only`)**:
    - Run `status --debt --repo-only` (or `audit .` for standalone read-only topology inspection; use `--out <file>` on large repos).
-   - Check the top **`[arch-triage]`** verdict first:
-     - **`ARCHITECTURE-FIRST`** (e.g., mega dependency cycles `[arch:cycle-scc]`, mixed tracked/untracked or multi-lifecycle `data/` trees, cross-layer bare `data/` path coupling, heavy workspace bloat): **STOP before bulk P0–P3 cleanup**. Present the structural findings first—if `[recast-candidate]` also fires, offer the user the Patch-vs-Recast choice below; otherwise confirm whether to fix data/directory/cycle boundaries first (then lock with `boundaries` / `denyPaths` and CLI-only `layout`) or clean code debt only.
-     - **`BALANCED` / `CLEAN-SKELETON`**: Summarize any medium structural notes (`flat-dir`, `git-bloat`, `io-spread`, `orphan-files`), then present the **P0–P3 ROI debt board** + any dual-track `*_v1`/`legacy_*` residue and confirm scope:
+   - Check **`[arch-triage]`** before touching P0–P3 cleanup:
+     - **`ARCHITECTURE-FIRST`** (e.g., mega dependency cycles `[arch:cycle-scc]`, mixed tracked/untracked or multi-lifecycle `data/` trees, cross-layer bare `data/` path coupling, heavy workspace bloat) or **`[recast-candidate]`**: **STOP before bulk P0–P3 cleanup** and run the Deep Architecture Review (`audit . --brief`) below so the user gets concrete file/edge evidence before choosing **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
+     - **`BALANCED` / `CLEAN-SKELETON`**: Summarize any medium structural notes (`flat-dir`, `git-bloat`, `io-spread`, `orphan-files`), then present the **P0–P3 ROI debt board** + any dual-track `*_v1`/`legacy_*` residue and offer clear next steps (clean selected P0–P3 batches, deep architecture review via `audit . --brief`, or git bug-history mining via `audit . --mine --split dev`):
        - **P0 (Highest ROI · zero risk)**: dead/local-only exports, 1-line forwarding shims, placeholders, skipped tests, duplicate code.
        - **P1 (High ROI · local cleanup)**: `boundaries` (edges, `denyPaths`, cycles; when `[boundaries:scc-cluster]` appears, decouple top SCC hub(s) first to shatter the cluster instead of patching isolated 2-node cycles), CLI-only `layout`, `hardcoding`, `doc-sync:path` / `doc-sync:script` / `doc-sync:handoff`, `fragmentation`, `sync-io`, `no-undef`, pattern debt (`svg-inline-bloat`, `long-line`, etc.).
        - **P2 (Medium ROI · `HOT` churn first)**: high-complexity & oversized functions (skip `COLD` stable files).
        - **P3 (Review · `HOT` only or approve)**: oversized files, stylesheets, `test-only-export` review subqueue.
-3. **On-Demand AI Architectural Review (`/ratchet review`) & Patch-vs-Recast Choice Gate**:
+3. **Deep Architecture Review & Patch-vs-Recast Choice Gate (`audit . --brief`)**:
    - Run `audit . --brief` (compact `< 4KB` Architecture X-Ray packet: bidirectional folder coupling `A <-> B`, sparse cross-drawer leaks, mixed-role directories, runtime `data/` coupling, recast escalation signal, and Top 6–8 Must-Read Focal Files).
    - Read **only** the listed Must-Read Focal Files (never scan the whole repo blindly) and evaluate against the packet's 5 anti-fluff lenses (wrong-drawer utilities, mixed-layer concepts, data truth-source ownership, mechanical lock candidates, and patch-vs-recast ROI).
    - **Patch-vs-Recast Escalation Gate**: Whenever `[recast-candidate]` fires **OR** your focal-file review concludes the architecture is structurally too rotten for economical incremental patching (e.g., deep code/business-data entanglement, pervasive cross-layer coupling, tangled domain monolith), **STOP before bulk patching**. Show concrete file/edge evidence and explicitly offer the user a choice:
      - **Option A — Incremental Ratchet**: keep the current codebase, execute concrete Hard Cutover moves + lock `.ratchet.json` (`boundaries` / `denyPaths` / `layout`), and clear P0–P3 debt in batches.
-     - **Option B — Kernel Recast (`/ratchet recast`)**: run `code-ratchet audit . --recast` to generate the measured Recast Dossier and load the bundled 5-stage Kernel Recast playbook (`recast-playbook.md`), then enter Stage 1 (Pathology Triage & 5-Nail Lock-In).
+     - **Option B — Kernel Recast (`audit . --recast`)**: run `code-ratchet audit . --recast` to generate the measured Recast Dossier and load the bundled 5-stage Kernel Recast playbook (`recast-playbook.md`), then enter Stage 1 (Pathology Triage & 5-Nail Lock-In).
    - Otherwise, present **3–5 evidence-backed architectural findings** (each citing exact files/edges + a concrete Hard Cutover move or `.ratchet.json` lock—zero generic "improve maintainability" fluff) and ask the user which ones to execute and lock.
-4. **Kernel Recast Rebuild (`/ratchet recast`, explicit user choice only)**:
+4. **Kernel Recast Rebuild (`audit . --recast`, explicit user choice only)**:
    - Run `code-ratchet audit . --recast` (100% read-only) to emit the measured Recast Dossier (pathologies, external data-domain candidates, stable hard-asset candidates, focal files) alongside the bundled single-source `recast-playbook.md`.
    - Follow Stage 1 -> Stage 5 strictly; **never write business code before the user confirms Recast, signs off Stage 1's 5 top-level nails, AND explicitly chooses the Frontend Track (`Track F1: Inherit Existing UI` vs. `Track F2: Full UI Rebuild`) when the repo has a UI**.
-5. **Bug-History Exam & `REVIEW.md` Loop (`/ratchet mine`, read-only)**:
+5. **Bug-History Exam & `REVIEW.md` Loop (`audit . --mine --split dev`, read-only)**:
    - Run `code-ratchet audit . --mine --split dev` (read-only) -> review & confirm sampled `logic-fix` positives and `recurrenceClusters` (`structural-fix` noise filtered out; ~25% `holdout` withheld).
    - Triage via `/correct` ladder FIRST: seal repeat defects in architecture/types, `.ratchet.json` (`boundaries` / `layout` / `patterns[]` — verify 0 false positives across the repo first), or boundary contract tests. Never write mechanically checkable rules into prose docs.
    - Distill only static-unreachable pure semantic / concurrency / state-machine hazards into a compact 1-screen `REVIEW.md` (max 3 lines per rule: anti-pattern + incident commit + concrete check action).
    - Blind-evaluate candidate `REVIEW.md` against `dev` positives + `negativeControls` to prune noisy rules, then finalize and run `code-ratchet audit . --mine --split holdout` to verify out-of-sample generalization.
-6. **Execute Hard Cutover in verified batches & seal recurring drift**:
+6. **Execute Hard Cutover in Verified Batches & Seal Recurring Drift**:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
    - Seal recurring drift (`>= 2` occurrences) in order: Single Source of Truth / types → `.ratchet.json` `boundaries` (`deny`, `allow`, `denyTransitive`, `denyPaths`, `encapsulate`, `noCycles`), CLI-only `layout`, or `patterns[]` → contract tests.

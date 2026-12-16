@@ -30,9 +30,9 @@
     ],
     "websiteURL": "https://github.com/LDH0218/code-ratchet",
     "defaultPrompt": [
-      "Run /ratchet to initialize baselines and check regressions.",
-      "Run /ratchet status to inspect repo health and installed hooks.",
-      "Run /ratchet approve after adding an intentional exemption."
+      "Run /ratchet to check regressions, triage architecture, and review P0-P3 debt.",
+      "Run /ratchet to review architecture boundaries or mine git bug history into REVIEW.md.",
+      "Run /ratchet to bless an approved exemption or inspect cross-repo fleet health."
     ],
     "brandColor": "#10B981",
     "composerIcon": "./assets/logo.svg",
