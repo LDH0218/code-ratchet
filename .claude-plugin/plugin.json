@@ -1,6 +1,6 @@
 {
   "name": "ratchet",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Zero-dependency architecture boundaries & quality ratchet (.ratchet.json) for JS/TS, Python, Go, Rust & C/C++ via PreToolUse & Stop hooks.",
   "author": {
     "name": "juzi",
