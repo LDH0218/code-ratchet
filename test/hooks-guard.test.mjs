@@ -2143,3 +2143,457 @@ test('red-team P0-2/P1-3/P1-5/P1-6: commit-msg hook gating, amend/chain, -F defe
     assert.equal(legitRenameCutover.decision, 'allow', `legitimate contracts rename cutover should allow, got: ${legitRenameCutover.reasons.join('; ')}`);
   });
 });
+
+test('fragmentation split: PreToolUse + Stop enforce maxParams/maxProps while deferring companionWarn, duplicate-code & thin-shim', () => {
+  withTempDir(repo => {
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'legacy.ts'),
+      [
+        'export function baselinedBloat(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) {',
+        '  return a + i;',
+        '}',
+        'export function cleanHelper(x: number) {',
+        '  return x + 1;',
+        '}',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'Card.tsx'),
+      'export function Card({ a, b }: { a: number; b: number }) { return <div>{a + b}</div>; }\n'
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'target.ts'), 'export function realTarget(x: number) { return x * 2; }\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'dupA.ts'),
+      [
+        'export function computeOrderTotal(items: number[], taxRate: number, discount: number) {',
+        '  let subtotal = 0;',
+        '  for (const price of items) {',
+        '    if (price > 0) subtotal += price;',
+        '  }',
+        '  const discounted = Math.max(0, subtotal - discount);',
+        '  const tax = discounted * taxRate;',
+        '  const shipping = discounted > 100 ? 0 : 12;',
+        '  return Math.round((discounted + tax + shipping) * 100) / 100;',
+        '}',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      [
+        "export { baselinedBloat, cleanHelper } from './legacy';",
+        "export { Card } from './Card';",
+        "export { realTarget } from './target';",
+        "export { computeOrderTotal } from './dupA';",
+      ].join('\n') + '\n'
+    );
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.fragmentation = {
+      mode: 'error',
+      maxParams: 7,
+      maxProps: 12,
+      companionWarn: true,
+      exclude: [],
+      baseline: { 'src/legacy.ts::baselinedBloat': 9 },
+    };
+    cfg.thinShim = { mode: 'error', baseline: {} };
+    cfg.duplicateCode = { mode: 'error', baseline: [] };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(src): seed fragmentation split fixtures');
+
+    const runEdit = (rel, target, replacement) => JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'edit_file', args: { Path: path.join(repo, rel), Target: target, Replacement: replacement } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
+    );
+
+    // 1a. Positive: PreToolUse blocks newly introduced maxParams (>7) and maxProps (>12)
+    const newParams = runEdit(
+      'src/legacy.ts',
+      'export function cleanHelper(x: number) {\n  return x + 1;\n}',
+      'export function cleanHelper(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) {\n  return a + h;\n}'
+    );
+    assert.equal(newParams.decision, 'deny');
+    assert.match(newParams.reason, /\[pre-edit:fragmentation\].*'cleanHelper' takes 8 params > cap 7/);
+
+    const newProps = runEdit(
+      'src/Card.tsx',
+      'export function Card({ a, b }: { a: number; b: number }) { return <div>{a + b}</div>; }',
+      'export function Card({ p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13 }: any) { return <div>{p1}</div>; }'
+    );
+    assert.equal(newProps.decision, 'deny');
+    assert.match(newProps.reason, /\[pre-edit:fragmentation\].*'Card' destructures 13 props > cap 12/);
+
+    // 1b. Anti-FP: Editing unrelated helper or shrinking baselined bloat in same file ALLOWS
+    const untouchedBaseline = runEdit(
+      'src/legacy.ts',
+      '  return x + 1;',
+      '  return x + 2;'
+    );
+    assert.equal(untouchedBaseline.decision, 'allow');
+
+    const improvedBaseline = runEdit(
+      'src/legacy.ts',
+      'export function baselinedBloat(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) {\n  return a + i;',
+      'export function baselinedBloat(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) {\n  return a + h;'
+    );
+    assert.equal(improvedBaseline.decision, 'allow');
+
+    // 1c. Positive: Worsening baselined bloat above watermark DENIES
+    const worsenedBaseline = runEdit(
+      'src/legacy.ts',
+      'export function baselinedBloat(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) {\n  return a + i;',
+      'export function baselinedBloat(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) {\n  return a + j;'
+    );
+    assert.equal(worsenedBaseline.decision, 'deny');
+    assert.match(worsenedBaseline.reason, /\[pre-edit:fragmentation\].*'baselinedBloat' takes 10 params > cap 9/);
+
+    // 2. Stop Hook blocks new signature bloat, while deferring companionWarn, duplicate-code & thin-shim
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app-helpers.ts'),
+      'export function tinyHelper(x: number) { return x + 1; }\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'shim.ts'),
+      "import { realTarget } from './target';\nexport function compatTarget(x: number) { return realTarget(x); }\n"
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'dupB.ts'),
+      [
+        'export function computeInvoiceTotal(rows: number[], vatRate: number, coupon: number) {',
+        '  let sum = 0;',
+        '  for (const amount of rows) {',
+        '    if (amount > 0) sum += amount;',
+        '  }',
+        '  const net = Math.max(0, sum - coupon);',
+        '  const vat = net * vatRate;',
+        '  const fee = net > 100 ? 0 : 12;',
+        '  return Math.round((net + vat + fee) * 100) / 100;',
+        '}',
+      ].join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      [
+        "export { baselinedBloat, cleanHelper } from './legacy';",
+        "export { Card } from './Card';",
+        "export { realTarget } from './target';",
+        "export { computeOrderTotal } from './dupA';",
+        "export { tinyHelper } from './app-helpers';",
+        "export { compatTarget } from './shim';",
+        "export { computeInvoiceTotal } from './dupB';",
+      ].join('\n') + '\n'
+    );
+
+    const stopDeferred = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'conv-frag-1', terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity', disableAutoEvolve: true }
+    );
+    assert.deepEqual(
+      JSON.parse(stopDeferred.stdout),
+      {},
+      'Stop Hook must defer companionWarn, duplicate-code, and thin-shim to commit-gate/CLI'
+    );
+
+    // CLI/commit-gate still catches all three deferred checks
+    const cliCheck = runCheck(repo);
+    assert.equal(cliCheck.ok, false);
+    assert.ok(cliCheck.errors.some(e => e.includes('[thin-shim]')));
+    assert.ok(cliCheck.errors.some(e => e.includes('[duplicate-code]')));
+    assert.ok(cliCheck.warnings.some(w => w.includes('[fragmentation-warn]') && w.includes('app-helpers.ts')));
+
+    // Stop Hook DOES block new maxParams bloat directly
+    fs.writeFileSync(
+      path.join(repo, 'src', 'bloated.ts'),
+      'export function tooMany(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) { return a + h; }\n'
+    );
+    const stopBlocked = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'conv-frag-2', terminationReason: 'NO_TOOL_CALL' }),
+      { cwd: repo, harness: 'antigravity', disableAutoEvolve: true }
+    );
+    const stopParsed = JSON.parse(stopBlocked.stdout);
+    assert.equal(stopParsed.decision, 'continue');
+    assert.match(stopParsed.reason, /\[fragmentation\].*'tooMany' takes 8 params > cap 7/);
+    assert.doesNotMatch(stopParsed.reason, /\[thin-shim\]|\[duplicate-code\]|\[fragmentation-warn\]/);
+  });
+});
+
+test('Claude PreToolUse design-time additionalContext: session-once dedup, leaf silent, Antigravity/Codex unaffected', () => {
+  withTempDir(repo => {
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'hub.ts'), 'export function hubValue() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'hub-sibling.ts'), 'export function siblingValue() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'leaf.ts'), 'export function leafValue() { return 1; }\n');
+    fs.writeFileSync(
+      path.join(repo, 'REVIEW.md'),
+      '## Core Hazards\n- `src/hub.ts` must keep return contract deterministic across harnesses.\n'
+    );
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.parity = {
+      mode: 'warn',
+      groups: [
+        { id: 'hub-pair', files: ['src/hub.ts', 'src/hub-sibling.ts'], reason: 'keep hub and sibling mirrored' },
+      ],
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(src): seed impact brief fixture');
+
+    const makeClaudeEdit = (rel, oldStr, newStr, sessionId) => JSON.stringify({
+      cwd: repo,
+      session_id: sessionId,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(repo, rel), old_string: oldStr, new_string: newStr },
+    });
+
+    // 1. Leaf file stays completely silent on Claude
+    const leafRes = evaluatePreEditResult(
+      makeClaudeEdit('src/leaf.ts', 'return 1;', 'return 2;', 'claude-sess-1'),
+      { harness: 'claude' }
+    );
+    assert.equal(leafRes.stdout, '', 'ordinary leaf file must not inject additionalContext');
+
+    // 2. Denied edit must NOT inject additionalContext or consume the session reminder key
+    const deniedRes = evaluatePreEditResult(
+      makeClaudeEdit(
+        'src/hub.ts',
+        'export function hubValue() { return 1; }',
+        'export function hubValue(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) { return a + h; }',
+        'claude-sess-1'
+      ),
+      { harness: 'claude' }
+    );
+    const deniedBody = JSON.parse(deniedRes.stdout);
+    assert.equal(deniedBody.hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(deniedBody.hookSpecificOutput.additionalContext, undefined);
+
+    // 3. First allowed edit on high-signal file emits Claude PreToolUse allow + additionalContext (<= 800 chars)
+    const firstAllow = evaluatePreEditResult(
+      makeClaudeEdit('src/hub.ts', 'return 1;', 'return 2;', 'claude-sess-1'),
+      { harness: 'claude' }
+    );
+    const firstBody = JSON.parse(firstAllow.stdout);
+    assert.equal(firstBody.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.equal(firstBody.hookSpecificOutput.permissionDecision, 'allow');
+    const ctx = firstBody.hookSpecificOutput.additionalContext;
+    assert.equal(typeof ctx, 'string');
+    assert.ok(ctx.length > 0 && ctx.length <= 800, `expected 1..800 chars, got ${ctx.length}`);
+    assert.match(ctx, /\[design-impact\]/);
+    assert.match(ctx, /src\/hub-sibling\.ts/);
+    assert.match(ctx, /REVIEW\.md:/);
+
+    // 4. Second allowed edit in same session is deduplicated -> silent allow
+    const secondAllow = evaluatePreEditResult(
+      makeClaudeEdit('src/hub.ts', 'return 1;', 'return 3;', 'claude-sess-1'),
+      { harness: 'claude' }
+    );
+    assert.equal(secondAllow.stdout, '', 'second edit in same session must be deduplicated');
+
+    // 5. New session receives the brief once again
+    const newSessAllow = evaluatePreEditResult(
+      makeClaudeEdit('src/hub.ts', 'return 1;', 'return 4;', 'claude-sess-2'),
+      { harness: 'claude' }
+    );
+    const newSessBody = JSON.parse(newSessAllow.stdout);
+    assert.equal(newSessBody.hookSpecificOutput.permissionDecision, 'allow');
+    assert.match(newSessBody.hookSpecificOutput.additionalContext, /\[design-impact\]/);
+
+    // 6. Antigravity & Codex remain completely clean without blocking or injecting additionalContext
+    const agyAllow = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        conversationId: 'agy-sess-1',
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          name: 'edit_file',
+          args: { Path: path.join(repo, 'src', 'hub.ts'), Target: 'return 1;', Replacement: 'return 2;' },
+        },
+      }),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(agyAllow.stdout), { decision: 'allow' });
+
+    const codexAllow = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        thread_id: 'codex-sess-1',
+        tool_name: 'apply_patch',
+        tool_input: {
+          patch: [
+            '*** Begin Patch',
+            '*** Update File: src/hub.ts',
+            '@@',
+            '-export function hubValue() { return 1; }',
+            '+export function hubValue() { return 2; }',
+            '*** End Patch',
+          ].join('\n'),
+        },
+      }),
+      { cwd: repo, harness: 'codex' }
+    );
+    assert.equal(codexAllow.stdout, '');
+  });
+});
+
+test('commit-gate parity reminder: partial blocks once, retry passes, full group passes, combines with doc-sync, non-interactive downgrade & Windsurf', () => {
+  withTempDir(repo => {
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'gamma.ts'), 'export const gamma = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'delta.ts'), 'export const delta = 1;\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'index.ts'),
+      "export { alpha } from './alpha';\nexport { beta } from './beta';\nexport { gamma } from './gamma';\nexport { delta } from './delta';\n"
+    );
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Guide\n- Core entry: `src/alpha.ts`\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      modules: {
+        src: { paths: ['src/**'], risk: 'business' },
+        docs: { paths: ['AGENTS.md'], risk: 'docs' },
+      },
+    };
+    cfg.docSync = { mode: 'error', checkPaths: true, checkScripts: false, blockHandoff: true, maxAgentDocLines: 150, exclude: [], baseline: {} };
+    cfg.parity = {
+      mode: 'warn',
+      groups: [
+        { id: 'ab-pair', files: ['src/alpha.ts', 'src/beta.ts'], reason: 'keep alpha & beta in sync' },
+        { id: 'gd-pair', files: ['src/gamma.ts', 'src/delta.ts'], reason: 'keep gamma & delta in sync' },
+      ],
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(src): seed parity commit-gate fixture');
+
+    const makeCommitPayload = (cmd, convId) => JSON.stringify({
+      conversationId: convId,
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+    });
+    const validCmd = 'git commit -m "fix(src): update parity target" -m "Why: test\nChanges: update\nVerified: ok"';
+
+    // 1. Partial parity group: hard error does not consume reminder; valid commit blocks once without inflating preEditBlocked; retry allows
+    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 2;\n');
+    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
+
+    const badMsg = evaluatePreEditResult(
+      makeCommitPayload('git commit -m "wip"', 'conv-parity-1'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(badMsg.stdout).decision, 'deny');
+    assert.match(JSON.parse(badMsg.stdout).reason, /\[commit:msg\]/);
+
+    const blockedBefore = readRepoStats(repo)?.preEditBlocked ?? 0;
+    const firstPartial = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-1'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    const firstBody = JSON.parse(firstPartial.stdout);
+    assert.equal(firstBody.decision, 'deny');
+    assert.match(firstBody.reason, /\[parity:ab-pair\]/);
+    assert.match(firstBody.reason, /src\/alpha\.ts/);
+    assert.equal(readRepoStats(repo)?.preEditBlocked ?? 0, blockedBefore, 'parity reminder must not inflate preEditBlocked');
+
+    const retryPartial = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-1'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(retryPartial.stdout).decision, 'allow', 'immediate retry must pass without deadlock');
+
+    // Re-editing & re-staging changes mtime/size fingerprint -> reminds once more
+    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 2000;\n');
+    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
+    const rearmed = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-1'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(rearmed.stdout).decision, 'deny');
+    assert.match(JSON.parse(rearmed.stdout).reason, /\[parity:ab-pair\]/);
+
+    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // 2. Full parity group staged passes on the very first try
+    fs.writeFileSync(path.join(repo, 'src', 'gamma.ts'), 'export const gamma = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'delta.ts'), 'export const delta = 2;\n');
+    execFileSync('git', ['add', 'src/gamma.ts', 'src/delta.ts'], { cwd: repo, stdio: 'ignore' });
+    const fullGroup = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-full'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(fullGroup.stdout).decision, 'allow');
+    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/gamma.ts', 'src/delta.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // 3. Combined docSyncReminder + parityReminder: both surface together in one deny, and one retry allows both
+    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 2;\n');
+    execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
+    const combinedFirst = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-combined'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    const combinedBody = JSON.parse(combinedFirst.stdout);
+    assert.equal(combinedBody.decision, 'deny');
+    assert.match(combinedBody.reason, /\[doc-sync:ref\]/);
+    assert.match(combinedBody.reason, /\[parity:ab-pair\]/);
+    const combinedRetry = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-combined'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(combinedRetry.stdout).decision, 'allow');
+
+    // 4. Non-interactive env and CODE_RATCHET_PARITY_REMINDER=warn downgrade to allow + stderr warning
+    const nonIntRes = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-nonint'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_NON_INTERACTIVE: '1' } }
+    );
+    assert.equal(JSON.parse(nonIntRes.stdout).decision, 'allow');
+    assert.match(nonIntRes.stderr, /\[doc-sync:ref\]/);
+    assert.match(nonIntRes.stderr, /\[parity:ab-pair\]/);
+
+    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 3;\n');
+    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
+
+    const parityWarnEnv = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-warn-env'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_PARITY_REMINDER: 'warn' } }
+    );
+    assert.equal(JSON.parse(parityWarnEnv.stdout).decision, 'allow');
+    assert.match(parityWarnEnv.stderr, /\[parity:ab-pair\]/);
+
+    // 5. Windsurf gate surfaces parityReminder once, then allows immediate retry
+    const windsurfPayload = JSON.stringify({
+      cwd: repo,
+      session_id: 'windsurf-parity-1',
+      agent_action_name: 'pre_run_command',
+      tool_info: { command_line: validCmd },
+    });
+    const wsFirst = evaluateHookResult(windsurfPayload, { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
+    assert.equal(wsFirst.exitCode, 2);
+    assert.match(wsFirst.stderr, /\[parity:ab-pair\]/);
+    const wsRetry = evaluateHookResult(windsurfPayload, { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
+    assert.equal(wsRetry.exitCode, 0);
+  });
+});

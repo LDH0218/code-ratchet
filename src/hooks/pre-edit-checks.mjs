@@ -5,6 +5,7 @@ import { scanFunctions, scanNestedButton, scanPattern } from '../scanner.mjs';
 import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDeadExportsConfig } from '../guards/dead-exports.mjs';
 import { evaluatePreEditDocSync } from '../guards/doc-sync.mjs';
 import { fileMatchesRule } from '../evaluate.mjs';
+import { evaluatePreEditSignatureBloat, resolveFragmentationConfig } from '../guards/fragmentation.mjs';
 import { evaluateAddedTextHardcoding, evaluatePreEditHardcoding } from '../guards/hardcoding.mjs';
 import { getDefaultSourceExts, getMarkupExts } from '../languages/registry.mjs';
 import { scanFileLex } from '../lexer.mjs';
@@ -345,7 +346,11 @@ export function checkProjectedFileGuardrails(params) {
   const newStripped = newLex.codeLines;
   const sizeScope = inSizeScope ?? inConfigRoots;
   const needFns = JS_TS_EXT_SET.has(ext) ||
-    (sizeScope && (config.functionSize?.enabled !== false || (config.complexity && config.complexity.enabled !== false)));
+    (sizeScope && (
+      config.functionSize?.enabled !== false ||
+      (config.complexity && config.complexity.enabled !== false) ||
+      resolveFragmentationConfig(config.fragmentation).mode === 'error'
+    ));
   const newFns = needFns ? scanFunctions(projectedContent, ext, newDirectives, newStripped) : [];
   let oldCache = null;
   const getOldCtx = () => {
@@ -373,6 +378,7 @@ export function checkProjectedFileGuardrails(params) {
     inConfigRoots, inSizeScope: sizeScope, sizeExclude, getOldCtx, denyErrors, askReasons,
   };
   checkProjectedFnSizeAndComplexity(ctx);
+  evaluatePreEditSignatureBloat(ctx);
   checkProjectedPlaceholders(ctx);
   checkProjectedTestIntegrity(ctx);
   evaluatePreEditHardcoding(ctx);

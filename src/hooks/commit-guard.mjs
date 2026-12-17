@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
+import { collectParityReminder } from '../guards/parity.mjs';
 import { collectUnlinkedImportTargets } from './hook-proto.mjs';
 import { detectCommitModules } from '../profiles.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
@@ -737,6 +738,24 @@ function shouldDowngradeDocSyncReminder(env) {
   return String(src?.CODE_RATCHET_DOC_SYNC_REMINDER ?? '').trim().toLowerCase() === 'warn';
 }
 
+function shouldDowngradeParityReminder(env) {
+  const src = env && typeof env === 'object' ? env : process.env;
+  const nonInteractive = String(src?.CODE_RATCHET_NON_INTERACTIVE ?? '').trim().toLowerCase();
+  if (nonInteractive === '1' || nonInteractive === 'true') return true;
+  return String(src?.CODE_RATCHET_PARITY_REMINDER ?? '').trim().toLowerCase() === 'warn';
+}
+
+function buildCommitParityKey(root, reminder) {
+  const parts = ['commit-parity', reminder.mode ?? 'warn'];
+  const groups = [...(reminder.groups ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  for (const g of groups) {
+    const touched = [...(g.touched ?? [])].sort().map(f => `${f}@${statFileStamp(root, f)}`).join(',');
+    const untouched = [...(g.untouched ?? [])].sort().join(',');
+    parts.push(`${g.id}:${touched}=>${untouched}`);
+  }
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+}
+
 function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, downgraded = false) {
   if (stagedRelSet.size === 0) return null;
   const reminder = collectDocSyncReminder(stagedRelSet, config, root);
@@ -754,15 +773,36 @@ function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, dow
   };
 }
 
+function resolveCommitParityReminder(root, stagedRelSet, config, sessionId, downgraded = false) {
+  if (stagedRelSet.size === 0) return null;
+  const reminder = collectParityReminder(stagedRelSet, config, root);
+  if (!reminder) return null;
+  const dedupScope = sessionId || 'commit-gate-default';
+  const key = buildCommitParityKey(root, reminder);
+  if (hasSessionReminderKey(root, dedupScope, key)) return null;
+  recordSessionReminderKey(root, dedupScope, key);
+  const suffix = downgraded
+    ? '(Non-interactive warning: commit allowed; verify parity siblings stay in sync.)'
+    : '(Update & stage untouched sibling(s) if needed, or re-run git commit as-is if they do not need changes.)';
+  return {
+    kind: reminder.kind,
+    mode: reminder.mode,
+    groups: reminder.groups,
+    message: `${reminder.message} ${suffix}`,
+  };
+}
+
 export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const txs = parseGitTransactions(commandLine, cwd);
-  if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
+  if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
 
   const root = findRepoRoot(txs[0].targetDir) ?? findRepoRoot(cwd);
-  if (!root) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
+  if (!root) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
 
   const cfgPath = path.join(root, CONFIG_NAME);
-  if (!fs.existsSync(cfgPath)) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
+  if (!fs.existsSync(cfgPath)) {
+    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
+  }
   let config;
   try {
     config = readValidatedConfig(cfgPath);
@@ -772,18 +812,21 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
       reasons: [],
       root,
       docSyncReminder: null,
+      parityReminder: null,
       invalidConfig: err?.message ?? 'invalid config',
     };
   }
 
   const commitCfg = resolveCommitConfig(config.commit);
-  if (commitCfg.mode === 'off') return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
+  if (commitCfg.mode === 'off') {
+    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
+  }
 
   const stagedNumstat = new Map();
   let pendingStaged = getStagedFilesInfo(root, stagedNumstat);
   const wtEntries = getWorkingTreeEntries(root, stagedNumstat);
   const committedInChain = new Set();
-  const stagedForDocSync = new Set();
+  const stagedForReminders = new Set();
   const reasons = [];
   let lastCommittedEntries = null;
   let lastCommittedMessage = null;
@@ -795,7 +838,7 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
     const { reasons: txReasons, stagedFiles } = txOut;
     lastCommittedEntries = txOut.committedEntries;
     lastCommittedMessage = txOut.committedMessage;
-    for (const f of stagedFiles) stagedForDocSync.add(f);
+    for (const f of stagedFiles) stagedForReminders.add(f);
     if (txs.length > 1) {
       for (const r of txReasons) {
         reasons.push(r.replace(/^(\[[^\]]+\])\s*/, `$1 (Commit #${idx + 1}) `));
@@ -807,19 +850,31 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   }
 
   if (reasons.length > 0) {
-    if (commitCfg.mode === 'warn') return { decision: 'allow', reasons, root, docSyncReminder: null };
-    return { decision: 'deny', reasons, root, docSyncReminder: null };
+    if (commitCfg.mode === 'warn') {
+      return { decision: 'allow', reasons, root, docSyncReminder: null, parityReminder: null };
+    }
+    return { decision: 'deny', reasons, root, docSyncReminder: null, parityReminder: null };
   }
 
-  const downgradeReminder = commitCfg.mode === 'warn' || shouldDowngradeDocSyncReminder(deps.env);
+  const downgradeDocSync = commitCfg.mode === 'warn' || shouldDowngradeDocSyncReminder(deps.env);
+  const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeParityReminder(deps.env);
   const docSyncReminder = resolveCommitDocSyncReminder(
-    root, stagedForDocSync, config, deps.sessionId ?? null, downgradeReminder
+    root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync
   );
-  if (docSyncReminder) {
-    if (downgradeReminder) return { decision: 'allow', reasons: [], root, docSyncReminder };
-    return { decision: 'deny', reasons: [], root, docSyncReminder };
+  const parityReminder = resolveCommitParityReminder(
+    root, stagedForReminders, config, deps.sessionId ?? null, downgradeParity
+  );
+  if (docSyncReminder || parityReminder) {
+    const shouldDeny = (Boolean(docSyncReminder) && !downgradeDocSync) || (Boolean(parityReminder) && !downgradeParity);
+    return {
+      decision: shouldDeny ? 'deny' : 'allow',
+      reasons: [],
+      root,
+      docSyncReminder,
+      parityReminder,
+    };
   }
-  return { decision: 'allow', reasons: [], root, docSyncReminder: null };
+  return { decision: 'allow', reasons: [], root, docSyncReminder: null, parityReminder: null };
 }
 
 export function runCommitGate(stage, root, msgFile, deps = {}) {

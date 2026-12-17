@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
 import { stripCodeByLine } from '../lexer.mjs';
 import { JS_TS_EXTS, defaultCapForFile, isSizeExemptPath, matchesPathPattern } from '../rules.mjs';
+import { scanFunctions } from '../scanner.mjs';
 
 export const DEFAULT_MAX_PARAMS = 7;
 export const DEFAULT_MAX_PROPS = 12;
@@ -303,6 +304,7 @@ function scanSignatureBloat(root, config, fragCfg, sizeFiles, options) {
 
   for (const file of sizeFiles) {
     const rel = relPath(root, file);
+    if (options.filterRelSet && !options.filterRelSet.has(rel)) continue;
     if (isFragmentationExempt(rel, sizeExclude, fragCfg.exclude)) continue;
     const fns = fnsByFile?.[rel];
     if (!fns?.length) continue;
@@ -334,7 +336,7 @@ function getLineCount(root, rel, allLineCounts, lexCache) {
 }
 
 function scanCompanionSplits(root, config, fragCfg, sizeFiles, options) {
-  if (!fragCfg.companionWarn || options.skipWarnings) return [];
+  if (!fragCfg.companionWarn || options.skipWarnings || options.skipCompanion) return [];
   const { walkSourceFiles, relPath, fnsByFile, lexCache, allLineCounts } = options;
   const sizeExclude = config.fileSize?.exclude ?? [];
   const allRoots = config.roots ?? ['.'];
@@ -385,16 +387,72 @@ function scanCompanionSplits(root, config, fragCfg, sizeFiles, options) {
   return smells;
 }
 
-export function measureFragmentation(root, config, sizeFiles, options) {
+export function measureFragmentation(root, config, sizeFiles, options = {}) {
   const fragCfg = resolveFragmentationConfig(config.fragmentation);
-  if (fragCfg.mode === 'off' && !fragCfg.companionWarn) {
+  const runCompanion = fragCfg.companionWarn && !options.skipCompanion && !options.skipWarnings;
+  if (fragCfg.mode === 'off' && !runCompanion) {
     return { signatureBloat: [], currentSignatureBloat: {}, companionSplits: [] };
   }
   const sigRes = fragCfg.mode === 'off'
     ? { signatureBloat: [], currentSignatureBloat: {} }
     : scanSignatureBloat(root, config, fragCfg, sizeFiles, options);
-  const companionSplits = scanCompanionSplits(root, config, fragCfg, sizeFiles, options);
+  const companionSplits = runCompanion
+    ? scanCompanionSplits(root, config, fragCfg, sizeFiles, options)
+    : [];
   return { ...sigRes, companionSplits };
+}
+
+function formatSignatureBloatDetail(item, allowed) {
+  return item.kind === 'props'
+    ? `destructures ${item.count} props > cap ${allowed} — prop-drilling / forced-split smell; ` +
+      'merge back into cohesive parent or pass a domain model'
+    : `takes ${item.count} params > cap ${allowed} — forced-split helper smell; ` +
+      'merge back into caller or pass a cohesive context struct';
+}
+
+export function evaluatePreEditSignatureBloat(ctx) {
+  const {
+    rel, ext, oldContent, projectedContent, newDirectives, newStripped, newFns,
+    config, inSizeScope, sizeExclude, getOldCtx, denyErrors,
+  } = ctx;
+  if (!inSizeScope || newDirectives?.ignoreFile) return;
+  const fragCfg = resolveFragmentationConfig(config.fragmentation);
+  if (fragCfg.mode !== 'error') return;
+  if (isFragmentationExempt(rel, sizeExclude ?? config.fileSize?.exclude ?? [], fragCfg.exclude)) return;
+
+  const fns = Array.isArray(newFns)
+    ? newFns
+    : scanFunctions(projectedContent, ext, newDirectives, newStripped);
+  const hits = scanFileSignatureBloat(rel, ext, fns, newDirectives, newStripped, fragCfg);
+  if (hits.length === 0) return;
+
+  const baseline = fragCfg.baseline;
+  let oldCountByKey = null;
+  const getOldCountByKey = () => {
+    if (oldCountByKey !== null) return oldCountByKey;
+    oldCountByKey = new Map();
+    if (!oldContent) return oldCountByKey;
+    const old = getOldCtx();
+    const oldFns = Array.isArray(old?.fns)
+      ? old.fns
+      : scanFunctions(oldContent, ext, old?.directives, old?.stripped);
+    for (const item of scanFileSignatureBloat(rel, ext, oldFns, old?.directives, old?.stripped, fragCfg)) {
+      oldCountByKey.set(item.fnKey, Math.max(oldCountByKey.get(item.fnKey) ?? 0, item.count));
+    }
+    return oldCountByKey;
+  };
+
+  for (const item of hits) {
+    const baseCap = baseline[item.fnKey] ?? item.cap;
+    if (item.count <= baseCap) continue;
+    const oldCount = getOldCountByKey().get(item.fnKey) ?? 0;
+    const allowed = Math.max(baseCap, oldCount);
+    if (item.count > allowed) {
+      denyErrors.push(
+        `[pre-edit:fragmentation] ${item.file}:${item.line} '${item.name}' ${formatSignatureBloatDetail(item, allowed)}`
+      );
+    }
+  }
 }
 
 export function evaluateFragmentation(m, config, filterRelSet, errors, tightenHints) {
@@ -405,12 +463,7 @@ export function evaluateFragmentation(m, config, filterRelSet, errors, tightenHi
   for (const item of m.signatureBloat ?? []) {
     const allowed = baseline[item.fnKey] ?? item.cap;
     if (item.count > allowed) {
-      const detail = item.kind === 'props'
-        ? `destructures ${item.count} props > cap ${allowed} — prop-drilling / forced-split smell; ` +
-          'merge back into cohesive parent or pass a domain model'
-        : `takes ${item.count} params > cap ${allowed} — forced-split helper smell; ` +
-          'merge back into caller or pass a cohesive context struct';
-      errors.push(`[fragmentation] ${item.file}:${item.line} '${item.name}' ${detail}`);
+      errors.push(`[fragmentation] ${item.file}:${item.line} '${item.name}' ${formatSignatureBloatDetail(item, allowed)}`);
     } else if (baseline[item.fnKey] && item.count < baseline[item.fnKey]) {
       tightenHints.push(`fragmentation ${item.fnKey} reduced to ${item.count} (watermark ${baseline[item.fnKey]})`);
     }

@@ -16,7 +16,7 @@ import {
   fileMatchesRule, isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck,
 } from './evaluate.mjs';
 import { maybeAutoEvolveRepoWithDeps, maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from './evolve.mjs';
-import { evaluateFragmentation, measureFragmentation } from './guards/fragmentation.mjs';
+import { evaluateFragmentation, measureFragmentation, resolveFragmentationConfig } from './guards/fragmentation.mjs';
 import { evaluateHardcoding, measureHardcoding } from './guards/hardcoding.mjs';
 import { getDefaultSourceExts, getMarkupExts } from './languages/registry.mjs';
 import { scanFileLex } from './lexer.mjs';
@@ -158,7 +158,7 @@ function measureFileMetrics(file, root, config, state) {
   if (lineCount > (directives.maxLines ?? defaultCapForFile(key, config.fileSize))) {
     state.currentMaxLines[key] = lineCount;
   }
-  if (!state.fnEnabled && !state.complexityEnabled) return;
+  if (!state.fnEnabled && !state.complexityEnabled && !state.fragEnabled) return;
   const lex = scanFileLex(lines, ext);
   const strippedLines = lex.codeLines;
   const fns = scanFunctions(content, ext, directives, strippedLines);
@@ -176,6 +176,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeW
   const state = {
     fnEnabled: config.functionSize?.enabled !== false,
     complexityEnabled: Boolean(config.complexity && config.complexity.enabled !== false),
+    fragEnabled: resolveFragmentationConfig(config.fragmentation).mode !== 'off',
     lexCache,
     oversizeWarnings,
     fnsByFile: {}, allLineCounts: {}, customLineCaps: {}, currentMaxLines: {},
@@ -183,7 +184,7 @@ function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeW
     allComplexity: {}, complexityMeta: {}, customComplexityCaps: {}, currentMaxComplexity: {},
   };
   for (const file of rawSizeFiles) measureFileMetrics(file, root, config, state);
-  const { fnEnabled: _f, complexityEnabled: _c, lexCache: _l, oversizeWarnings: _o, ...metrics } = state;
+  const { fnEnabled: _f, complexityEnabled: _c, fragEnabled: _fr, lexCache: _l, oversizeWarnings: _o, ...metrics } = state;
   return metrics;
 }
 
@@ -305,11 +306,16 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   const testIntegrityMetrics = measureTestIntegrity(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache,
   });
-  const fragMetrics = isStopHook
-    ? { signatureBloat: [], currentSignatureBloat: {}, companionSplits: [] }
-    : measureFragmentation(root, config, rawSizeFiles, {
-        walkSourceFiles: walkFn, relPath, fnsByFile: sizeMetrics.fnsByFile, allLineCounts: sizeMetrics.allLineCounts, lexCache, ...measureOpts,
-      });
+  const fragMetrics = measureFragmentation(root, config, rawSizeFiles, {
+    walkSourceFiles: walkFn,
+    relPath,
+    fnsByFile: sizeMetrics.fnsByFile,
+    allLineCounts: sizeMetrics.allLineCounts,
+    lexCache,
+    filterRelSet,
+    ...measureOpts,
+    ...(isStopHook ? { skipCompanion: true, skipWarnings: true } : {}),
+  });
   const hardcodingMetrics = measureHardcoding(root, config, {
     walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
   });
@@ -518,12 +524,12 @@ export function runCheck(root, options = {}) {
   if (options.antiGaming !== false) {
     errors.push(...checkAntiGaming(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], config, changedRelSet, relPath));
   }
-  // 5b. Closure-stage checks (dead exports, thin shims, duplicates, fragmentation, doc-sync) run in commit-gate & CLI check;
-  //     Stop Hook stays fast & focused on real-time guardrails (placeholders, test integrity, hardcoding, boundaries, sync-io, no-undef)
+  // 5b. Closure-stage checks (dead exports, thin shims, duplicates, fragmentation:companionWarn, doc-sync) run in commit-gate & CLI check;
+  //     Stop Hook stays fast & focused on real-time guardrails (placeholders, test integrity, signature bloat, hardcoding, boundaries, sync-io, no-undef)
   if (!isStopHook) evaluateDeadExportsAndShims(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateSlopAndDuplicates(m, config, deadExportFilterSet, errors, tightenHints, { skipDuplicates: isStopHook });
   evaluateTestIntegrity(m, config, deadExportFilterSet, errors, tightenHints);
-  if (!isStopHook) evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
+  evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints, stepCtx);
   const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
   if (!options.skipWarnings && m.oversizedWarnings?.length) {

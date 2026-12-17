@@ -2502,7 +2502,7 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
         ).stdout
       );
 
-    // 1. Direction 1 enforces in-memory function-size & complexity in PreToolUse while deferring boy-scout, fragmentation, thin-shim, and long-line to Stop-hook
+    // 1. Direction 1 enforces in-memory function-size, complexity & signature bloat in PreToolUse while deferring boy-scout, companionWarn, thin-shim, and long-line
     const fnRes = runPreEdit(
       'src/app.ts',
       '  return v0 + a;',
@@ -2531,7 +2531,8 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
       'export const helper = (x: number) => x;',
       'export function helper(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) { return a + h; }'
     );
-    assert.equal(fragParams.decision, 'allow');
+    assert.equal(fragParams.decision, 'deny');
+    assert.match(fragParams.reason, /\[pre-edit:fragmentation\].*takes 8 params > cap 7/);
 
     const longLineOnly = runPreEdit(
       'src/app.ts',

@@ -159,7 +159,11 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, options, al
     candidateDirs.find(d => fs.existsSync(path.join(d, CONFIG_NAME))) ??
     options.cwd ??
     process.cwd();
-  const cg = evaluatePreCommitCommand(cmdLine, baseDir, { runCheckFn: runCheck, sessionId: extractSessionId(payload) });
+  const cg = evaluatePreCommitCommand(cmdLine, baseDir, {
+    runCheckFn: runCheck,
+    sessionId: extractSessionId(payload),
+    env: options.env,
+  });
   if (cg.invalidConfig && cg.root) {
     recordRunStats(cg.root, { source: 'commit-gate', skipped: true, skipReason: 'invalid-config' });
     return;
@@ -174,7 +178,10 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, options, al
   }
   if (cg.decision === 'deny') {
     if (cg.reasons.length > 0) allErrors.push(...cg.reasons);
-    else if (cg.docSyncReminder) allErrors.push(cg.docSyncReminder.message);
+    else {
+      if (cg.docSyncReminder) allErrors.push(cg.docSyncReminder.message);
+      if (cg.parityReminder) allErrors.push(cg.parityReminder.message);
+    }
   }
 }
 

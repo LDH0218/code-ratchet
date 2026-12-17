@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
+import { lookupPreEditImpactBrief } from '../arch/impact.mjs';
 import { classifyRatchetConfigEdit } from '../config-diff.mjs';
 import { classifyToolchainConfigEdit, isToolchainConfigFile } from '../guards/toolchain-config.mjs';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
@@ -14,13 +15,20 @@ import { extractPreEditOperations, resolveRealPathWithFallback } from './pre-edi
 import {
   defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, matchesPathPattern,
 } from '../rules.mjs';
-import { extractSessionId, recordSessionTouch } from './sessions.mjs';
+import {
+  extractSessionId,
+  hasSessionReminderKey,
+  recordSessionReminderKey,
+  recordSessionTouch,
+} from './sessions.mjs';
 import { recordInternalError, recordRunStats } from '../telemetry/stats.mjs';
 import { suggestFileSplit } from '../surgery.mjs';
 
 const DEFAULT_SOURCE_EXTS = getDefaultSourceExts();
 const IS_CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 const SHELL_TOOLS = new Set(['run_command', 'Bash', 'shell', 'exec_command']);
+const MAX_IMPACT_BRIEF_FILES = 2;
+const MAX_IMPACT_CONTEXT_CHARS = 800;
 
 const relPath = (root, full) => path.relative(root, full).split(path.sep).join('/');
 
@@ -181,13 +189,28 @@ function detectPreEditHarness(payload, explicitHarness) {
   return 'antigravity';
 }
 
-function formatPreEditResponse(harness, kind, reason = '') {
+function formatPreEditResponse(harness, kind, reason = '', additionalContext = '') {
   if (harness === 'antigravity') {
     if (kind === 'allow') return { stdout: '{"decision":"allow"}\n', stderr: '', exitCode: 0 };
     return { stdout: `${JSON.stringify({ decision: kind, reason })}\n`, stderr: '', exitCode: 0 };
   }
   if (harness === 'claude' || harness === 'codex') {
-    if (kind === 'allow') return { stdout: '', stderr: '', exitCode: 0 };
+    if (kind === 'allow') {
+      if (harness === 'claude' && additionalContext) {
+        return {
+          stdout: `${JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'allow',
+              additionalContext,
+            },
+          })}\n`,
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    }
     const decision = kind === 'ask' && harness === 'codex' ? 'allow' : kind;
     if (decision === 'allow') return { stdout: '', stderr: '', exitCode: 0 };
     return {
@@ -204,6 +227,34 @@ function formatPreEditResponse(harness, kind, reason = '') {
   }
   if (kind === 'deny') return { stdout: `${JSON.stringify({ decision: 'deny', reason })}\n`, stderr: '', exitCode: 0 };
   return { stdout: '{"decision":"allow"}\n', stderr: '', exitCode: 0 };
+}
+
+function collectClaudeImpactContext(impactCandidates, sessionId) {
+  if (!impactCandidates || impactCandidates.length === 0) return '';
+  const dedupScope = sessionId || 'pre-edit-impact-default';
+  const seen = new Set();
+  const briefs = [];
+  for (const { root, rel, config } of impactCandidates) {
+    if (briefs.length >= MAX_IMPACT_BRIEF_FILES) break;
+    const pairKey = `${root}\0${rel}`;
+    if (seen.has(pairKey)) continue;
+    seen.add(pairKey);
+    let brief = null;
+    try {
+      brief = lookupPreEditImpactBrief(root, rel, config);
+    } catch {
+      continue;
+    }
+    if (!brief?.briefText || !brief.key) continue;
+    if (hasSessionReminderKey(root, dedupScope, brief.key)) continue;
+    recordSessionReminderKey(root, dedupScope, brief.key);
+    briefs.push(brief.briefText);
+  }
+  if (briefs.length === 0) return '';
+  const combined = briefs.join('\n\n');
+  return combined.length <= MAX_IMPACT_CONTEXT_CHARS
+    ? combined
+    : `${combined.slice(0, MAX_IMPACT_CONTEXT_CHARS - 3)}...`;
 }
 
 function recordPreEditStatsByRoot(eventsByRoot, kind, durationMs) {
@@ -297,17 +348,20 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
     const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
     return formatPreEditResponse(harness, 'deny', reason);
   }
-  if (commitGate.decision === 'deny' && commitGate.docSyncReminder) {
+  if (commitGate.decision === 'deny' && (commitGate.docSyncReminder || commitGate.parityReminder)) {
     if (commitGate.root) {
       recordRunStats(commitGate.root, {
         source: 'pre-edit',
         durationKind: 'shell-commit',
         blocked: false,
-        docSyncReminder: commitGate.docSyncReminder.kind,
+        docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
         durationMs: elapsedMs(),
       });
     }
-    return formatPreEditResponse(harness, 'deny', commitGate.docSyncReminder.message);
+    const msgParts = [];
+    if (commitGate.docSyncReminder) msgParts.push(commitGate.docSyncReminder.message);
+    if (commitGate.parityReminder) msgParts.push(commitGate.parityReminder.message);
+    return formatPreEditResponse(harness, 'deny', msgParts.join('\n'));
   }
   if (commitGate.root) {
     recordRunStats(commitGate.root, {
@@ -324,6 +378,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
     warnParts.push(`[code-ratchet] Commit gate warning(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`);
   }
   if (commitGate.docSyncReminder) warnParts.push(commitGate.docSyncReminder.message);
+  if (commitGate.parityReminder) warnParts.push(commitGate.parityReminder.message);
   return warnParts.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${warnParts.join('\n')}\n` } : allow;
 }
 
@@ -353,6 +408,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const askByRoot = new Map();
   const touchedByRoot = new Map();
   const invalidConfigRoots = new Map();
+  const impactCandidates = [];
   for (const op of ops) {
     const root = findRatchetRootForFile(op.absPath);
     if (!root) continue;
@@ -376,6 +432,12 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     const askFallsThroughToAllow = harness !== 'antigravity' && harness !== 'claude';
     if (denyErrors.length === prevDeny && (askReasons.length === prevAsk || askFallsThroughToAllow)) {
       appendRootItems(touchedByRoot, root, [op.absPath]);
+      if (harness === 'claude' && !op.isDeleteOnly && !isRatchetConfigOp(op, root)) {
+        const realRel = relPath(resolveRealPathWithFallback(root), resolveRealPathWithFallback(op.absPath));
+        if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel) && !isIgnoredByConfig(realRel, config.ignore)) {
+          impactCandidates.push({ root, rel: realRel, config });
+        }
+      }
     }
   }
 
@@ -391,12 +453,14 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
       return formatPreEditResponse(harness, 'ask', reason);
     }
   }
-  recordPreEditTouches(touchedByRoot, extractSessionId(payload));
+  const sessionId = extractSessionId(payload);
+  recordPreEditTouches(touchedByRoot, sessionId);
   for (const root of touchedByRoot.keys()) {
     recordRunStats(root, { source: 'pre-edit', blocked: false, durationMs: elapsedMs() });
   }
+  const additionalContext = harness === 'claude' ? collectClaudeImpactContext(impactCandidates, sessionId) : '';
   const invalidWarnings = flushInvalidConfigWarnings(invalidConfigRoots, elapsedMs);
-  const allow = formatPreEditResponse(harness, 'allow');
+  const allow = formatPreEditResponse(harness, 'allow', '', additionalContext);
   return invalidWarnings.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${invalidWarnings.join('\n')}\n` } : allow;
 }
 
