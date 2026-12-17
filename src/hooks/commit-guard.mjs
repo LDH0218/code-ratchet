@@ -12,7 +12,10 @@ import { hasSessionReminderKey, recordSessionReminderKey } from './sessions.mjs'
 import { recordRunStats } from '../telemetry/stats.mjs';
 import {
   buildCommitPlan,
+  evaluateBulkRenameIsolation,
+  expandChainedMoves,
   findContractCutoverAnchors,
+  findOpsTriggeredPaths,
   formatCommitPlanText,
   getHeadCommitFiles,
   getHeadCommitMessage,
@@ -20,6 +23,7 @@ import {
   getWorkingTreeEntries,
   inferWorkingTreeStatus,
   resolveCommitConfig,
+  STRUCTURAL_COMMIT_TYPES,
   summarizeCommitSize,
   toPosix,
 } from './commit-plan.mjs';
@@ -46,6 +50,7 @@ const CORE_HOOKS_PATH_RE = /(?:^|[\s=:])core\.hooksPath(?:=|\s|$)/i;
 const HEREDOC_QUOTED_RE = /^\$\(\s*cat\s+<<-?\s*\\?(['"])([A-Za-z0-9_]+)\\?\1[^\n]*\n([\s\S]*?)\n[ \t]*\2\s*\)/;
 const HEREDOC_BARE_RE = /^\$\(\s*cat\s+<<-?\s*\\?([A-Za-z0-9_]+)[^\n]*\n([\s\S]*?)\n[ \t]*\1\s*\)/;
 const MAX_COMMIT_MSG_BYTES = 65536;
+const OPS_LINE_RE = /^\s*OPS:\s*\S+/mi;
 
 function realpathSafe(target) {
   if (!target) return null;
@@ -153,7 +158,7 @@ function buildMixedModulesError(root, commitCfg, staged, modules, cutoverAnchors
 function checkScopeParity(parsed, stagedEntries, commitCfg, errors, root = null) {
   if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return { isContractCutover: false };
   const { scope, isBreaking, type } = parsed;
-  const { modules, exemptOnly, cutoverAnchors } = findContractCutoverAnchors(stagedEntries, commitCfg, root);
+  const { modules, exemptOnly, cutoverAnchors, pureDirRename } = findContractCutoverAnchors(stagedEntries, commitCfg, root);
   if (exemptOnly) {
     if (scope && scope !== 'ratchet' && scope !== 'chore' && scope !== 'config') {
       errors.push(
@@ -167,6 +172,22 @@ function checkScopeParity(parsed, stagedEntries, commitCfg, errors, root = null)
   if (isGitInMergeOrRebase(root) && (!scope || stagedScopes.includes(scope))) return { isContractCutover: false };
 
   if (stagedScopes.length > 1) {
+    if (pureDirRename) {
+      if (!STRUCTURAL_COMMIT_TYPES.has(type)) {
+        errors.push(
+          `[commit:mixed-refactor] Pure directory rename (${pureDirRename.fromScope} -> ${pureDirRename.toScope}) ` +
+          `must use a structural commit type (${[...STRUCTURAL_COMMIT_TYPES].join('/')}), not '${type}'` +
+          ' — FIX: separate directory renames from feature/fix commits'
+        );
+      }
+      if (scope && scope !== pureDirRename.toScope) {
+        errors.push(
+          `[commit:scope-mismatch] Pure directory rename scope '(${scope})' must target destination module ` +
+          `'${pureDirRename.toScope}' — FIX: use 'refactor(${pureDirRename.toScope}): ...'`
+        );
+      }
+      return { isContractCutover: false };
+    }
     if (isBreaking && scope && cutoverAnchors.includes(scope)) return { isContractCutover: true };
     if (!scope || (cutoverAnchors.includes(scope) && !isBreaking)) {
       const breakdown = stagedScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
@@ -238,6 +259,10 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
   }
 
   const { isContractCutover } = checkScopeParity(parsed, stagedEntries, commitCfg, errors, root);
+  if (!isGitInMergeOrRebase(root) && stagedEntries.length > 0) {
+    const sizeSummary = summarizeCommitSize(stagedEntries, commitCfg, root);
+    errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, parsed));
+  }
 
   const nonTrivialLines = stagedEntries.reduce((sum, e) => sum + (e.total ?? 0), 0);
   const needsBody = commitCfg.requireBody && (
@@ -251,6 +276,17 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
     );
   }
 
+  const opsHits = findOpsTriggeredPaths(stagedEntries, commitCfg);
+  const needsOps = opsHits.length > 0 || (commitCfg.requireOpsOnBreaking && parsed.isBreaking);
+  if (needsOps && !OPS_LINE_RE.test(bodyText)) {
+    const reason = opsHits.length > 0
+      ? `Staged ops-sensitive path(s) [${opsHits.slice(0, 3).join(', ')}] require`
+      : `Breaking commit '(${scope ?? type}!)' requires`;
+    errors.push(
+      `[commit:ops] ${reason} an 'OPS:' line in commit body — FIX: add 'OPS: <pre-deploy action>' or 'OPS: none'`
+    );
+  }
+
   return errors;
 }
 
@@ -261,10 +297,10 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   const errors = [];
   const inVcsOp = isGitInMergeOrRebase(root);
   if (!inVcsOp) {
-    const { modules, cutoverAnchors } = findContractCutoverAnchors(staged, commitCfg, root);
+    const { modules, cutoverAnchors, pureDirRename } = findContractCutoverAnchors(staged, commitCfg, root);
     const activeScopes = [...modules.keys()];
 
-    if (activeScopes.length > 1) {
+    if (activeScopes.length > 1 && !pureDirRename) {
       const hdr = options.headerMeta ?? null;
       const authorizedByHeader = Boolean(hdr?.isBreaking && hdr.scope && cutoverAnchors.includes(hdr.scope));
       const deferredToCommitMsg = Boolean(options.deferCutoverToCommitMsg && cutoverAnchors.length > 0);
@@ -273,7 +309,8 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
       }
     }
 
-    const { fileCount, totalLines } = summarizeCommitSize(staged, commitCfg, root);
+    const sizeSummary = summarizeCommitSize(staged, commitCfg, root);
+    const { fileCount, totalLines } = sizeSummary;
     if (fileCount > commitCfg.maxFiles) {
       errors.push(
         `[commit:too-large] Staged ${fileCount} files > cap ${commitCfg.maxFiles} — FIX: split into smaller commits`
@@ -284,6 +321,7 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
         ' — FIX: separate pure refactors from behavior changes'
       );
     }
+    errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, options.headerMeta ?? null));
   }
 
   if (typeof options.runCheckFn === 'function') {
@@ -528,6 +566,19 @@ function applyGitAddArgs(rest, cmdDir, state) {
   }
 }
 
+function applyGitMvArgs(rest, cmdDir, state) {
+  let afterDash = false;
+  const targets = [];
+  for (const arg of rest) {
+    if (!afterDash && arg === '--') { afterDash = true; continue; }
+    if (!afterDash && arg.startsWith('-')) continue;
+    targets.push(arg);
+  }
+  if (targets.length >= 2) {
+    state.chainedMoves.push({ dir: cmdDir, sources: targets.slice(0, -1), dest: targets[targets.length - 1] });
+  }
+}
+
 function parseGitTransactions(commandLine, baseCwd, depth = 0, inheritedBypass = false) {
   const cmd = String(commandLine ?? '');
   const norm = cmd.replace(/["'\\]/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ' ');
@@ -535,8 +586,13 @@ function parseGitTransactions(commandLine, baseCwd, depth = 0, inheritedBypass =
 
   let cwdDir = baseCwd;
   let sessionHooksBypass = inheritedBypass;
-  const state = { bulkAdd: false, updateTrackedAdd: false, sawReset: false, chainedAdds: [] };
-  const resetState = () => { state.bulkAdd = false; state.updateTrackedAdd = false; state.chainedAdds = []; };
+  const state = { bulkAdd: false, updateTrackedAdd: false, sawReset: false, chainedAdds: [], chainedMoves: [] };
+  const resetState = () => {
+    state.bulkAdd = false;
+    state.updateTrackedAdd = false;
+    state.chainedAdds = [];
+    state.chainedMoves = [];
+  };
   const txs = [];
 
   for (const tokens of splitShellSegments(cmd)) {
@@ -557,6 +613,7 @@ function parseGitTransactions(commandLine, baseCwd, depth = 0, inheritedBypass =
     const { sub, rest, cmdDir, hookPathBypass } = parseGitSubcommand(tokens, prefix.cmdIdx, cwdDir);
     if (sub === 'reset') { state.sawReset = true; resetState(); }
     else if (sub === 'add') applyGitAddArgs(rest, cmdDir, state);
+    else if (sub === 'mv') applyGitMvArgs(rest, cmdDir, state);
     else if (sub === 'commit') {
       const flags = extractCommitFlags(rest);
       txs.push({
@@ -593,6 +650,11 @@ function resolveTxStagedEntries(root, baseStaged, remainingWt, tx, lastCommitted
   const merged = new Map(baseStaged.map(s => [s.file, s]));
   let isWholeTreeAdd = tx.bulkAdd;
   let isWholeTreeUpdate = tx.updateTrackedAdd;
+
+  for (const mvEntry of expandChainedMoves(root, tx.chainedMoves)) {
+    if (mvEntry.oldFile) merged.delete(mvEntry.oldFile);
+    merged.set(mvEntry.file, mvEntry);
+  }
 
   for (const item of tx.chainedAdds) {
     const cleanTarget = item.target === ':/' || item.target === '/' ? '.' : item.target;
@@ -694,7 +756,9 @@ function evaluateSingleTx(tx, state) {
   }
 
   if (msgText !== null && !isBypassCommitMessage(msgText.trim(), root)) {
-    reasons.push(...validateCommitMessage(msgText, stagedEntries, commitCfg, root, { redactHeader }));
+    for (const msgErr of validateCommitMessage(msgText, stagedEntries, commitCfg, root, { redactHeader })) {
+      if (!reasons.includes(msgErr)) reasons.push(msgErr);
+    }
   }
 
   for (const s of stagedEntries) committedInChain.add(s.file);
@@ -823,8 +887,9 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   }
 
   const stagedNumstat = new Map();
-  let pendingStaged = getStagedFilesInfo(root, stagedNumstat);
-  const wtEntries = getWorkingTreeEntries(root, stagedNumstat);
+  const stagedStatus = new Map();
+  let pendingStaged = getStagedFilesInfo(root, stagedNumstat, stagedStatus);
+  const wtEntries = getWorkingTreeEntries(root, stagedNumstat, stagedStatus);
   const committedInChain = new Set();
   const stagedForReminders = new Set();
   const reasons = [];

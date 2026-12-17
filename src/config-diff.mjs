@@ -537,8 +537,10 @@ function diffCommitSection(oldRaw, newRaw, relaxations) {
   diffBoolGuard(o.blockNoVerify, n.blockNoVerify, true, 'commit.blockNoVerify', relaxations);
   diffBoolGuard(o.blockBulkAddCommit, n.blockBulkAddCommit, true, 'commit.blockBulkAddCommit', relaxations);
   diffBoolGuard(o.runExtraChecks, n.runExtraChecks, false, 'commit.runExtraChecks', relaxations);
+  diffBoolGuard(o.requireOpsOnBreaking, n.requireOpsOnBreaking, false, 'commit.requireOpsOnBreaking', relaxations);
   diffExemptSet(o.allowMixedPaths, n.allowMixedPaths, 'commit.allowMixedPaths', relaxations);
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
+  diffRequiredSet(o.opsPaths, n.opsPaths, 'commit.opsPaths', relaxations);
   if (o.calibrated === true) diffCommitModules(o.modules, n.modules, relaxations);
 }
 

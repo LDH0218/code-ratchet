@@ -299,13 +299,14 @@ function validateCommitSection(commit, prefix) {
   if (typeof commit === 'string') return assertModeEnum(commit, label, VALID_COMMIT_MODES);
   assertPlainObject(commit, label);
   if (commit.mode !== undefined) assertModeEnum(commit.mode, `${label}.mode`, VALID_COMMIT_MODES);
-  for (const k of ['calibrated', 'requireBody', 'blockNoVerify', 'blockBulkAddCommit', 'runExtraChecks']) {
+  for (const k of ['calibrated', 'requireBody', 'blockNoVerify', 'blockBulkAddCommit', 'runExtraChecks', 'requireOpsOnBreaking']) {
     assertOptionalBool(commit[k], `${label}.${k}`);
   }
   if (commit.maxFiles !== undefined) assertPositiveInt(commit.maxFiles, `${label}.maxFiles`);
   if (commit.maxLines !== undefined) assertPositiveInt(commit.maxLines, `${label}.maxLines`);
   if (commit.allowMixedPaths !== undefined) assertStringArray(commit.allowMixedPaths, `${label}.allowMixedPaths`);
   if (commit.tooLargeExclude !== undefined) assertStringArray(commit.tooLargeExclude, `${label}.tooLargeExclude`);
+  if (commit.opsPaths !== undefined) assertStringArray(commit.opsPaths, `${label}.opsPaths`);
   if (commit.modules !== undefined) {
     assertPlainObject(commit.modules, `${label}.modules`);
     for (const [modName, modSpec] of Object.entries(commit.modules)) {

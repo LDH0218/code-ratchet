@@ -9,6 +9,7 @@ import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from 
 import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
+import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { detectCommitModules } from '../src/profiles.mjs';
 import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import {
@@ -2595,5 +2596,267 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     assert.match(wsFirst.stderr, /\[parity:ab-pair\]/);
     const wsRetry = evaluateHookResult(windsurfPayload, { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
     assert.equal(wsRetry.exitCode, 0);
+  });
+});
+
+test('pure R100 renames exempt maxFiles & directory moves while blocking mixed refactors and preserving single-file renames', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'dev-wallet'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'admin'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    for (let i = 0; i < 18; i++) {
+      fs.writeFileSync(path.join(repo, 'src', 'dev-wallet', `mod-${i}.ts`), `export const w${i} = ${i};\n`);
+    }
+    fs.writeFileSync(path.join(repo, 'src', 'admin', 'panel.ts'), 'export const panel = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['src'];
+    cfg.fileSize.roots = ['src'];
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 600,
+      modules: {
+        'dev-wallet': { paths: ['src/dev-wallet/**'], risk: 'business' },
+        wallet: { paths: ['src/wallet/**'], risk: 'business' },
+        admin: { paths: ['src/admin/**'], risk: 'business' },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(dev-wallet): initial seed');
+
+    // 1. Chained `git mv <dir> <newDir> && git commit` preview allows 18 pure R100 files across dev-wallet -> wallet
+    const chainedMvOk = evaluatePreCommitCommand(
+      'git mv src/dev-wallet src/wallet && git commit -m "refactor(wallet): rename dev-wallet to wallet" -m "Why: drop dev prefix\nChanges: move 18 files\nVerified: npm test"',
+      repo
+    );
+    assert.equal(chainedMvOk.decision, 'allow', `chained pure dir mv should allow, got: ${chainedMvOk.reasons.join('; ')}`);
+
+    // 2. Real git mv of 18 files (> maxFiles=15) across dev-wallet -> wallet passes pre-commit, commit-msg & bulk-add
+    execFileSync('git', ['mv', 'src/dev-wallet', 'src/wallet'], { cwd: repo, stdio: 'ignore' });
+    const dirMvPreCommit = runCommitGate('pre-commit', repo);
+    assert.equal(dirMvPreCommit.ok, true, `18 pure R100 dir moves should pass pre-commit, got: ${dirMvPreCommit.errors.join('; ')}`);
+
+    const dirMvCommitCmd = evaluatePreCommitCommand(
+      'git commit -m "refactor(wallet): rename dev-wallet to wallet" -m "Why: drop dev prefix\nChanges: pure git mv\nVerified: npm test"',
+      repo
+    );
+    assert.equal(dirMvCommitCmd.decision, 'allow', `expected pure dir mv allow, got: ${dirMvCommitCmd.reasons.join('; ')}`);
+
+    const dirMvBulkCmd = evaluatePreCommitCommand(
+      'git add -A && git commit -m "refactor(wallet): rename dev-wallet to wallet" -m "Why: drop dev prefix\nChanges: pure git mv\nVerified: npm test"',
+      repo
+    );
+    assert.equal(dirMvBulkCmd.decision, 'allow', `bulk-add of pure dir mv should allow, got: ${dirMvBulkCmd.reasons.join('; ')}`);
+
+    // 3. Negative: bulk pure rename with non-structural type (feat/fix) or wrong scope is blocked
+    const dirMvFeatDenied = evaluatePreCommitCommand(
+      'git commit -m "feat(wallet): rename dev-wallet and ship feature" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(dirMvFeatDenied.decision, 'deny');
+    assert.ok(dirMvFeatDenied.reasons.some(r => r.includes('[commit:mixed-refactor]')));
+
+    const dirMvWrongScope = evaluatePreCommitCommand(
+      'git commit -m "refactor(dev-wallet): wrong old scope" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(dirMvWrongScope.decision, 'deny');
+    assert.ok(dirMvWrongScope.reasons.some(r => r.includes('[commit:scope-mismatch]') && r.includes('wallet')));
+
+    // 4. Negative: mixing a third unrelated module (admin) into pure dir rename still triggers mixed-modules
+    fs.writeFileSync(path.join(repo, 'src', 'admin', 'panel.ts'), 'export const panel = 2;\n');
+    execFileSync('git', ['add', 'src/admin/panel.ts'], { cwd: repo, stdio: 'ignore' });
+    const thirdModMixed = runCommitGate('pre-commit', repo);
+    assert.equal(thirdModMixed.ok, false);
+    assert.ok(thirdModMixed.errors.some(e => e.includes('[commit:mixed-modules]')));
+    execFileSync('git', ['reset', '-q', 'HEAD', '--', 'src/admin/panel.ts'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/admin/panel.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // Commit the clean directory rename so subsequent tests run inside single scope `wallet`
+    execFileSync(
+      'git',
+      ['commit', '-qm', 'refactor(wallet): rename dev-wallet to wallet\n\nWhy: clean move\nChanges: 18 R100\nVerified: ok'],
+      { cwd: repo, stdio: 'ignore' }
+    );
+
+    // 5. Same-module bulk R100 (18 files > maxFiles=15) + small import tweak (2 lines) passes,
+    //    while mixing substantive logic (>80L) blocks with [commit:mixed-refactor] and splits commit-plan into 2 batches
+    fs.mkdirSync(path.join(repo, 'src', 'wallet', 'core'), { recursive: true });
+    for (let i = 0; i < 16; i++) {
+      execFileSync('git', ['mv', `src/wallet/mod-${i}.ts`, `src/wallet/core/mod-${i}.ts`], { cwd: repo, stdio: 'ignore' });
+    }
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'mod-16.ts'), 'export const w16 = 16;\nexport const moved = true;\n');
+    execFileSync('git', ['add', 'src/wallet/mod-16.ts'], { cwd: repo, stdio: 'ignore' });
+    const smallImportTweakOk = evaluatePreCommitCommand(
+      'git commit -m "refactor(wallet): group core modules" -m "Why: organize\nChanges: 16 R100 + import fix\nVerified: ok"',
+      repo
+    );
+    assert.equal(smallImportTweakOk.decision, 'allow', `16 R100 + 1-line tweak should allow, got: ${smallImportTweakOk.reasons.join('; ')}`);
+
+    const bigLogic = Array.from({ length: 95 }, (_, i) => `export const logic_${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'mod-16.ts'), bigLogic);
+    execFileSync('git', ['add', 'src/wallet/mod-16.ts'], { cwd: repo, stdio: 'ignore' });
+    const mixedBulkRename = runCommitGate('pre-commit', repo);
+    assert.equal(mixedBulkRename.ok, false);
+    assert.ok(mixedBulkRename.errors.some(e => e.includes('[commit:mixed-refactor]')));
+
+    const splitPlan = buildCommitPlanForRepo(repo);
+    assert.equal(splitPlan.batches.length, 2, `mixed bulk rename + logic must split into 2 batches, got ${splitPlan.batches.length}`);
+    assert.equal(splitPlan.batches[0].suggestedType, 'refactor');
+
+    // 6. Reverse zero-FP: everyday 1-file rename alongside a normal feat change (95L) is NOT blocked
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['mv', 'src/wallet/mod-0.ts', 'src/wallet/entry-0.ts'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'mod-16.ts'), bigLogic);
+    execFileSync('git', ['add', 'src/wallet/mod-16.ts'], { cwd: repo, stdio: 'ignore' });
+    const singleRenameFeat = evaluatePreCommitCommand(
+      'git commit -m "feat(wallet): add balance tracker" -m "Why: new feature\nChanges: add tracker + rename helper\nVerified: ok"',
+      repo
+    );
+    assert.equal(singleRenameFeat.decision, 'allow', `single rename in normal feat must not false-positive, got: ${singleRenameFeat.reasons.join('; ')}`);
+  });
+});
+
+test('commit.opsPaths and commit.requireOpsOnBreaking enforce OPS: line and config-diff anti-relaxation', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'contracts'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'wallet'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'deploy'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'schema.ts'), 'export const V = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'data-paths.ts'), 'export const DATA_DIR = "data/v1";\n');
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'calc.ts'), 'export const calc = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'deploy', 'service.env'), 'PORT=3000\n');
+    initGitRepo(repo);
+    initConfig(repo);
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['src'];
+    cfg.fileSize.roots = ['src'];
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 600,
+      opsPaths: ['**/data-paths*', 'deploy/**'],
+      requireOpsOnBreaking: true,
+      modules: {
+        contracts: { paths: ['src/contracts/**'], risk: 'shared' },
+        wallet: { paths: ['src/wallet/**'], risk: 'business' },
+        deploy: { paths: ['deploy/**'], risk: 'infra' },
+      },
+    };
+    const strictCfgRaw = `${JSON.stringify(cfg, null, 2)}\n`;
+    fs.writeFileSync(cfgPath, strictCfgRaw);
+    commitAll(repo, 'chore(wallet): initial seed');
+
+    // Schema validates opsPaths and requireOpsOnBreaking cleanly, rejects invalid types
+    assert.ok(parseRatchetConfig(cfg));
+    assert.throws(() => parseRatchetConfig({ ...cfg, commit: { ...cfg.commit, opsPaths: 'deploy/**' } }));
+    assert.throws(() => parseRatchetConfig({ ...cfg, commit: { ...cfg.commit, requireOpsOnBreaking: 'yes' } }));
+
+    // 1. Editing an opsPaths file without OPS: line (or with blank OPS:) is denied in both PreToolUse and commit-msg
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'data-paths.ts'), 'export const DATA_DIR = "data/v2";\n');
+    execFileSync('git', ['add', 'src/wallet/data-paths.ts'], { cwd: repo, stdio: 'ignore' });
+
+    const planText = formatCommitPlanText(buildCommitPlanForRepo(repo)).join('\n');
+    assert.match(planText, /Ops\s+:/);
+    assert.match(planText, /data-paths\.ts/);
+
+    const missingOps = evaluatePreCommitCommand(
+      'git commit -m "fix(wallet): switch data dir" -m "Why: migrate\nChanges: v2 path\nVerified: npm test"',
+      repo
+    );
+    assert.equal(missingOps.decision, 'deny');
+    assert.ok(missingOps.reasons.some(r => r.includes('[commit:ops]') && r.includes('data-paths.ts')));
+
+    const blankOps = evaluatePreCommitCommand(
+      'git commit -m "fix(wallet): switch data dir" -m "Why: migrate\nChanges: v2 path\nVerified: npm test\nOPS:   "',
+      repo
+    );
+    assert.equal(blankOps.decision, 'deny');
+    assert.ok(blankOps.reasons.some(r => r.includes('[commit:ops]')));
+
+    const msgFile = path.join(repo, '.git', 'COMMIT_EDITMSG');
+    fs.writeFileSync(msgFile, 'fix(wallet): switch data dir\n\nWhy: migrate\nChanges: v2 path\nVerified: npm test\n');
+    const gateNoOps = runCommitGate('commit-msg', repo, msgFile);
+    assert.equal(gateNoOps.ok, false);
+    assert.ok(gateNoOps.errors.some(e => e.includes('[commit:ops]')));
+
+    // 2. Explicit `OPS: <action>` or `OPS: none` passes both PreToolUse and commit-msg
+    const withOpsAction = evaluatePreCommitCommand(
+      'git commit -m "fix(wallet): switch data dir" -m "Why: migrate\nChanges: v2 path\nVerified: npm test\nOPS: stop dashboard and mv data/v1 data/v2"',
+      repo
+    );
+    assert.equal(withOpsAction.decision, 'allow', `expected OPS action allow, got: ${withOpsAction.reasons.join('; ')}`);
+
+    fs.writeFileSync(msgFile, 'fix(wallet): switch data dir\n\nWhy: migrate\nChanges: v2 path\nVerified: npm test\nOPS: none\n');
+    const gateOpsNone = runCommitGate('commit-msg', repo, msgFile);
+    assert.equal(gateOpsNone.ok, true, `expected OPS: none allow, got: ${gateOpsNone.errors.join('; ')}`);
+
+    // 3. Renaming an opsPaths file away from the pattern still triggers OPS via oldFile
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['mv', 'src/wallet/data-paths.ts', 'src/wallet/paths.ts'], { cwd: repo, stdio: 'ignore' });
+    const renameOpsDenied = evaluatePreCommitCommand(
+      'git commit -m "refactor(wallet): rename paths helper" -m "Why: clean\nChanges: rename\nVerified: ok"',
+      repo
+    );
+    assert.equal(renameOpsDenied.decision, 'deny');
+    assert.ok(renameOpsDenied.reasons.some(r => r.includes('[commit:ops]') && r.includes('data-paths.ts')));
+
+    // 4. Breaking commit (!) with requireOpsOnBreaking: true requires OPS even for non-opsPaths files
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'schema.ts'), 'export const V = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'calc.ts'), 'export const calc = () => 2;\n');
+    execFileSync('git', ['add', 'src/contracts/schema.ts', 'src/wallet/calc.ts'], { cwd: repo, stdio: 'ignore' });
+
+    const breakingNoOps = evaluatePreCommitCommand(
+      'git commit -m "refactor(contracts)!: bump schema V2" -m "Why: hard cutover\nChanges: V2\nVerified: ok"',
+      repo
+    );
+    assert.equal(breakingNoOps.decision, 'deny');
+    assert.ok(breakingNoOps.reasons.some(r => r.includes('[commit:ops]')));
+
+    const breakingWithOps = evaluatePreCommitCommand(
+      'git commit -m "refactor(contracts)!: bump schema V2" -m "Why: hard cutover\nChanges: V2\nVerified: ok\nOPS: none"',
+      repo
+    );
+    assert.equal(breakingWithOps.decision, 'allow', `expected breaking commit with OPS: none allow, got: ${breakingWithOps.reasons.join('; ')}`);
+
+    // 5. Reverse compatibility: normal non-ops file without ! does NOT ask for OPS,
+    //    and disabling requireOpsOnBreaking allows ! without OPS
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'calc.ts'), 'export const calc = () => 3;\n');
+    execFileSync('git', ['add', 'src/wallet/calc.ts'], { cwd: repo, stdio: 'ignore' });
+    const normalEdit = evaluatePreCommitCommand(
+      'git commit -m "fix(wallet): adjust calc" -m "Why: fix\nChanges: calc=3\nVerified: ok"',
+      repo
+    );
+    assert.equal(normalEdit.decision, 'allow');
+
+    // 6. config-diff anti-relaxation: tightening opsPaths/requireOpsOnBreaking allows; loosening is flagged
+    const baseCfg = JSON.parse(strictCfgRaw);
+    delete baseCfg.commit.opsPaths;
+    delete baseCfg.commit.requireOpsOnBreaking;
+    const tightenDiff = classifyRatchetConfigEdit(JSON.stringify(baseCfg), strictCfgRaw);
+    assert.equal(tightenDiff.allow, true, `tightening opsPaths/requireOpsOnBreaking should allow, got: ${tightenDiff.relaxations.join('; ')}`);
+
+    const loosenOpsPaths = JSON.parse(strictCfgRaw);
+    loosenOpsPaths.commit.opsPaths = ['deploy/**'];
+    const diffRemovedPath = classifyRatchetConfigEdit(strictCfgRaw, JSON.stringify(loosenOpsPaths));
+    assert.equal(diffRemovedPath.allow, false);
+    assert.ok(diffRemovedPath.relaxations.some(r => r.includes('commit.opsPaths')));
+
+    const loosenBreakingOps = JSON.parse(strictCfgRaw);
+    loosenBreakingOps.commit.requireOpsOnBreaking = false;
+    const diffDisabledBreaking = classifyRatchetConfigEdit(strictCfgRaw, JSON.stringify(loosenBreakingOps));
+    assert.equal(diffDisabledBreaking.allow, false);
+    assert.ok(diffDisabledBreaking.relaxations.some(r => r.includes('commit.requireOpsOnBreaking')));
   });
 });
