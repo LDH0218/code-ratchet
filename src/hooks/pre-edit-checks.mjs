@@ -1,6 +1,6 @@
 import { evaluatePreEditBoundaries } from '../arch/boundaries.mjs';
 import { measureFunctionComplexity } from '../guards/complexity.mjs';
-import { getFnComplexityCap, parseFileDirectives } from '../contracts.mjs';
+import { getFnComplexityCap, parseFileDirectives, parseToolSuppressions } from '../contracts.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from '../scanner.mjs';
 import { extractNamedExports, isDeadExportExemptPath, isIgnoredByList, resolveDeadExportsConfig } from '../guards/dead-exports.mjs';
 import { evaluatePreEditDocSync } from '../guards/doc-sync.mjs';
@@ -234,9 +234,42 @@ function pushAntiGamingDirectiveAsk(target, addedDirs, oldDirectives, askReasons
   else askReasons.push(detail);
 }
 
+function pushToolSuppressionAsk(target, delta, kinds, isFileWide, askReasons, highRiskAskReasons) {
+  const preview = kinds.slice(0, 3).join(', ');
+  const detail =
+    `[pre-edit:anti-gaming] ${target.rel}: adding ${delta} tool suppression(s) (${preview}) — ` +
+    "fix the underlying type/lint issue or confirm human approval (then run 'code-ratchet approve')";
+  if (isFileWide) highRiskAskReasons.push(detail);
+  else askReasons.push(detail);
+}
+
+function checkAddedToolSuppressions(target, addedLines, config, state) {
+  if (config.antiGaming?.enabled === false || config.antiGaming?.toolSuppressions === false) return;
+  const { oldContent, projectedContent, askReasons, highRiskAskReasons } = state;
+  const opts = { isTest: isTestFilePath(target.rel) };
+  if (typeof projectedContent === 'string') {
+    const newSup = parseToolSuppressions(projectedContent, target.ext, opts);
+    if (newSup.count === 0) return;
+    const oldSup = oldContent ? parseToolSuppressions(oldContent, target.ext, opts) : { count: 0, fileWide: false, hits: [] };
+    if (newSup.count > oldSup.count) {
+      const kinds = [...new Set(newSup.hits.map(h => h.kind))];
+      pushToolSuppressionAsk(target, newSup.count - oldSup.count, kinds, !oldSup.fileWide && newSup.fileWide, askReasons, highRiskAskReasons);
+    }
+    return;
+  }
+  if (addedLines.length > 0) {
+    const addedSup = parseToolSuppressions(addedLines.join('\n'), target.ext, opts);
+    if (addedSup.count > 0) {
+      const kinds = [...new Set(addedSup.hits.map(h => h.kind))];
+      pushToolSuppressionAsk(target, addedSup.count, kinds, addedSup.fileWide, askReasons, highRiskAskReasons);
+    }
+  }
+}
+
 export function checkAddedTextHygiene(target, addedLines, config, state) {
   const { denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedIgnoreFile } = state;
   const { rel, ext, sizeExclude, checkPlaceholders } = target;
+  let reportedRatchetDir = false;
   if (addedLines.length > 0) {
     const addedText = addedLines.join('\n');
     const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
@@ -279,13 +312,14 @@ export function checkAddedTextHygiene(target, addedLines, config, state) {
       const addedDirs = parseFileDirectives(addedText, ext);
       if (addedDirs.total > 0) {
         pushAntiGamingDirectiveAsk(target, addedDirs, oldDirectives, askReasons, highRiskAskReasons);
-        return;
+        reportedRatchetDir = true;
       }
     }
   }
-  if (config.antiGaming?.enabled !== false && !oldDirectives.ignoreFile && projectedIgnoreFile) {
+  if (!reportedRatchetDir && config.antiGaming?.enabled !== false && !oldDirectives.ignoreFile && projectedIgnoreFile) {
     pushAntiGamingDirectiveAsk(target, { ignoreFile: true, total: 1 }, oldDirectives, askReasons, highRiskAskReasons);
   }
+  checkAddedToolSuppressions(target, addedLines, config, state);
 }
 
 export function checkProjectedFileGuardrails(params) {

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import { classifyRatchetConfigEdit } from '../config-diff.mjs';
+import { classifyToolchainConfigEdit, isToolchainConfigFile } from '../guards/toolchain-config.mjs';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import { parseFileDirectives } from '../contracts.mjs';
@@ -66,6 +67,26 @@ function checkRatchetConfigEdit(root, op, config, highRiskAskReasons) {
   );
 }
 
+function checkToolchainConfigEdit(realTarget, realRel, op, config, highRiskAskReasons) {
+  if (config.antiGaming?.enabled === false || config.antiGaming?.toolchainConfig === false) return;
+  let oldRaw = op.oldContent ?? null;
+  if (oldRaw === null) {
+    try {
+      oldRaw = fs.readFileSync(realTarget, 'utf8');
+    } catch {
+      oldRaw = null;
+    }
+  }
+  const diff = classifyToolchainConfigEdit(realRel, oldRaw, op.isDeleteOnly ? null : op.projectedContent);
+  if (diff.allow) return;
+  const shown = diff.relaxations.slice(0, 3).join('; ');
+  const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
+  highRiskAskReasons.push(
+    `[pre-edit:anti-gaming] ${realRel}: ${shown}${extra} — ` +
+      'confirm human approval before weakening static checker strictness'
+  );
+}
+
 function checkSingleOperation(op, root, config, state) {
   const { denyErrors, highRiskAskReasons, askReasons } = state;
   const lexicalRel = relPath(root, op.absPath);
@@ -83,6 +104,10 @@ function checkSingleOperation(op, root, config, state) {
   if (isConfigPathRel(lexicalRel) || isConfigPathRel(realRel)) {
     checkRatchetConfigEdit(root, op, config, highRiskAskReasons);
     return;
+  }
+
+  if (isToolchainConfigFile(lexicalRel) || isToolchainConfigFile(realRel)) {
+    checkToolchainConfigEdit(realTarget, realRel, op, config, highRiskAskReasons);
   }
 
   if (matchesProtectedPath(lexicalRel, config.protectedPaths) || matchesProtectedPath(realRel, config.protectedPaths)) {
@@ -134,7 +159,10 @@ function checkSingleOperation(op, root, config, state) {
     { rel, ext, sizeExclude, checkPlaceholders: !hasProjected },
     op.addedLines,
     config,
-    { denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedIgnoreFile }
+    {
+      denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedIgnoreFile,
+      oldContent: op.oldContent, projectedContent: op.projectedContent,
+    }
   );
 }
 

@@ -1,6 +1,6 @@
 import { validateLayoutSection } from './arch/layout-schema.mjs';
 import { validateBoundariesSection } from './arch/boundaries-schema.mjs';
-import { scanCommentSlicesByLine } from './lexer.mjs';
+import { scanCommentSlicesByLine, scanFileLex } from './lexer.mjs';
 
 export function makeContractError(code, message) {
   const err = new Error(message);
@@ -140,7 +140,9 @@ function validateExtraChecks(extraChecks, prefix) {
   }
 }
 
-const DIRECTIVE_INT_KEYS = ['maxLines', 'maxFnCap', 'fnCount', 'maxComplexityCap', 'complexityCount', 'inlineIgnores'];
+const DIRECTIVE_INT_KEYS = [
+  'maxLines', 'maxFnCap', 'fnCount', 'maxComplexityCap', 'complexityCount', 'inlineIgnores', 'toolSuppressions',
+];
 
 function validateDirectiveBudget(directiveBudget, prefix) {
   assertPlainObject(directiveBudget, `${prefix}.directiveBudget`);
@@ -393,6 +395,8 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
   if (raw.antiGaming !== undefined) {
     assertPlainObject(raw.antiGaming, `${sourceLabel}.antiGaming`);
     assertOptionalBool(raw.antiGaming.enabled, `${sourceLabel}.antiGaming.enabled`);
+    assertOptionalBool(raw.antiGaming.toolSuppressions, `${sourceLabel}.antiGaming.toolSuppressions`);
+    assertOptionalBool(raw.antiGaming.toolchainConfig, `${sourceLabel}.antiGaming.toolchainConfig`);
   }
 
   if (raw.patterns !== undefined) {
@@ -598,4 +602,99 @@ export function getFnComplexityCap(directives, fnStartLine) {
   const prev = directives.maxComplexityByLine.get(fnStartLine - 1) ?? 0;
   const cap = Math.max(same, prev);
   return cap > 0 ? cap : null;
+}
+
+const JS_TS_SUPPRESSION_EXTS = new Set([
+  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.svelte',
+]);
+const C_CPP_SUPPRESSION_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
+const JS_SUPPRESSION_QUICK_RE = /@ts-|eslint-disable|oxlint-disable|biome-ignore/;
+const JS_SUPPRESSION_RE =
+  /(?:@ts-nocheck|@ts-ignore)\b|\b(?:eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore(?:-all)?)\b/g;
+const JS_TS_EXPECT_ERROR_RE = /@ts-expect-error\b/g;
+const PY_SUPPRESSION_QUICK_RE = /(?:type:\s*ignore|noqa|pylint:\s*disable|mypy:\s*ignore-errors|nosec|pyright:\s*ignore)/;
+const PY_SUPPRESSION_RE =
+  /(?:\btype:\s*ignore\b|\bnoqa\b|\bpylint:\s*disable\b|\bmypy:\s*ignore-errors\b|\bnosec\b|\bpyright:\s*ignore\b)/g;
+const RUST_CFG_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
+const RUST_ALLOW_ATTR_RE = /#(!?)\[\s*allow\s*\(([^)]+)\)\s*\]/g;
+const RUST_DANGEROUS_ALLOW_RE = /^(?:warnings|clippy::[A-Za-z0-9_]+|dead_code|unused(?:_[a-z]+)?|unsafe_code)$/;
+
+function isJsFileWideSuppression(kind) {
+  return kind === '@ts-nocheck' || kind === 'biome-ignore-all' || kind === 'eslint-disable' || kind === 'oxlint-disable';
+}
+
+function scanRustToolSuppressions(lines) {
+  const { codeLines } = scanFileLex(lines, '.rs');
+  const hits = [];
+  let fileWide = false;
+  for (let i = 0; i < codeLines.length; i++) {
+    const line = codeLines[i];
+    if (RUST_CFG_TEST_STOP_RE.test(line)) break;
+    if (!line.includes('allow')) continue;
+    for (const m of line.matchAll(RUST_ALLOW_ATTR_RE)) {
+      const isInner = m[1] === '!';
+      for (const rawItem of m[2].split(',')) {
+        const item = rawItem.trim();
+        if (!RUST_DANGEROUS_ALLOW_RE.test(item)) continue;
+        hits.push({ line: i + 1, kind: `#${isInner ? '!' : ''}[allow(${item})]` });
+        if (isInner && (item === 'warnings' || item === 'clippy::all' || item === 'dead_code' || item === 'unused')) {
+          fileWide = true;
+        }
+      }
+    }
+  }
+  return { count: hits.length, fileWide, hits };
+}
+
+function scanCommentToolSuppressions(lines, ext, regexList, fileWidePredicate) {
+  const commentsByLine = scanCommentSlicesByLine(lines, ext);
+  const hits = [];
+  let fileWide = false;
+  for (let i = 0; i < commentsByLine.length; i++) {
+    const comment = commentsByLine[i];
+    if (!comment) continue;
+    for (const re of regexList) {
+      for (const m of comment.matchAll(re)) {
+        const kind = m[0].replace(/\s+/g, ' ').trim();
+        hits.push({ line: i + 1, kind });
+        if (fileWidePredicate && fileWidePredicate(kind)) fileWide = true;
+      }
+    }
+  }
+  return { count: hits.length, fileWide, hits };
+}
+
+export function parseToolSuppressions(content, ext = '', options = {}) {
+  const empty = { count: 0, fileWide: false, hits: [] };
+  if (!content || typeof content !== 'string') return empty;
+  const lowerExt = String(ext || '').toLowerCase();
+  const isTest = Boolean(options.isTest);
+
+  if (JS_TS_SUPPRESSION_EXTS.has(lowerExt)) {
+    if (!JS_SUPPRESSION_QUICK_RE.test(content)) return empty;
+    const regexList = isTest ? [JS_SUPPRESSION_RE] : [JS_SUPPRESSION_RE, JS_TS_EXPECT_ERROR_RE];
+    return scanCommentToolSuppressions(content.split('\n'), lowerExt, regexList, isJsFileWideSuppression);
+  }
+  if (lowerExt === '.py') {
+    if (!PY_SUPPRESSION_QUICK_RE.test(content)) return empty;
+    return scanCommentToolSuppressions(
+      content.split('\n'),
+      '.py',
+      [PY_SUPPRESSION_RE],
+      k => /^mypy:\s*ignore-errors$/i.test(k)
+    );
+  }
+  if (lowerExt === '.go') {
+    if (!content.includes('nolint')) return empty;
+    return scanCommentToolSuppressions(content.split('\n'), '.go', [/\bnolint\b/g], null);
+  }
+  if (lowerExt === '.rs') {
+    if (isTest || !/\ballow\s*\(/.test(content)) return empty;
+    return scanRustToolSuppressions(content.split('\n'));
+  }
+  if (C_CPP_SUPPRESSION_EXTS.has(lowerExt)) {
+    if (!content.includes('NOLINT')) return empty;
+    return scanCommentToolSuppressions(content.split('\n'), lowerExt, [/\bNOLINT(?:NEXTLINE|BEGIN)?\b/g], null);
+  }
+  return empty;
 }

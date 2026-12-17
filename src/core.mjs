@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateLayout, measureLayout } from './arch/layout.mjs';
@@ -431,16 +432,34 @@ export function approveConfig(root, options = {}) {
   return applyReconcileForProject(root, { mode: 'update' }, options);
 }
 
+function canonicalizeJson(val) {
+  if (Array.isArray(val)) return val.map(canonicalizeJson);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      if (val[k] !== undefined) out[k] = canonicalizeJson(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+function computeConfigFingerprint(config) {
+  const canonical = JSON.stringify(canonicalizeJson(config));
+  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+}
+
 export function runCheck(root, options = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
     return {
-      enabled: false, skipped: true, ok: true, defaultMaxLines: DEFAULT_MAX_LINES,
+      enabled: false, skipped: true, ok: true, configFingerprint: null, defaultMaxLines: DEFAULT_MAX_LINES,
       scannedFiles: 0, ruleCount: 0, ipcCount: 0, oversizedFiles: 0,
       errors: [], tightenHints: [], activeRules: [], summary: 'no .ratchet.json',
     };
   }
   const config = readValidatedConfig(cfgPath);
+  const configFingerprint = computeConfigFingerprint(config);
   const precomputedChanged = options.changedRelSet !== undefined ? options.changedRelSet : undefined;
   let gitStatus = null;
   if ((options.changedOnly || options.measurement === undefined) && precomputedChanged === undefined) {
@@ -448,7 +467,7 @@ export function runCheck(root, options = {}) {
   }
   if (options.changedOnly && precomputedChanged === undefined && gitStatus?.status === 'error' && options.isHook) {
     return {
-      enabled: true, skipped: true, ok: true, defaultMaxLines: config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES,
+      enabled: true, skipped: true, ok: true, configFingerprint, defaultMaxLines: config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES,
       scannedFiles: 0, ruleCount: (config.patterns ?? []).length, ipcCount: 0, oversizedFiles: 0,
       errors: [], warnings: [], tightenHints: [], activeRules: (config.patterns ?? []).map(r => r.id),
       summary: 'git status failed (fail-open)', noUndefSkippedReason: null,
@@ -551,7 +570,7 @@ export function runCheck(root, options = {}) {
   const defaultMaxLines = config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES;
   const summary = `files=${m.sizeFiles.length}, rules=${(config.patterns ?? []).length}${ipcCount ? `, ipc=${ipcCount}` : ''}`;
   return {
-    enabled: true, skipped: false, ok: errors.length === 0, defaultMaxLines,
+    enabled: true, skipped: false, ok: errors.length === 0, configFingerprint, defaultMaxLines,
     scannedFiles: m.sizeFiles.length, ruleCount: (config.patterns ?? []).length, ipcCount,
     oversizedFiles: Object.keys(config.fileSize?.maxLines ?? {}).length,
     errors, warnings, tightenHints, activeRules: (config.patterns ?? []).map(r => r.id), summary,

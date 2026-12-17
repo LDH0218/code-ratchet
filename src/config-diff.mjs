@@ -9,7 +9,7 @@ const MODE_RANK = {
 
 const SYNC_SCOPE_RANK = { async: 1, runtime: 2 };
 const DIRECTIVE_INT_KEYS = [
-  'maxLines', 'maxFnCap', 'fnCount', 'maxComplexityCap', 'complexityCount', 'inlineIgnores',
+  'maxLines', 'maxFnCap', 'fnCount', 'maxComplexityCap', 'complexityCount', 'inlineIgnores', 'toolSuppressions',
 ];
 const DIRECTIVE_KNOWN_KEYS = new Set([...DIRECTIVE_INT_KEYS, 'ignoreFile']);
 
@@ -683,6 +683,8 @@ export function classifyRatchetConfigEdit(oldRaw, newRaw) {
   diffBoolGuard(oldCfg.autoTighten, newCfg.autoTighten, true, 'autoTighten', relaxations);
   diffBoolGuard(oldCfg.nestedButton, newCfg.nestedButton, false, 'nestedButton', relaxations);
   diffBoolGuard(oldCfg.antiGaming?.enabled, newCfg.antiGaming?.enabled, true, 'antiGaming.enabled', relaxations);
+  diffBoolGuard(oldCfg.antiGaming?.toolSuppressions, newCfg.antiGaming?.toolSuppressions, true, 'antiGaming.toolSuppressions', relaxations);
+  diffBoolGuard(oldCfg.antiGaming?.toolchainConfig, newCfg.antiGaming?.toolchainConfig, true, 'antiGaming.toolchainConfig', relaxations);
   if (newCfg.antiGaming === false) relaxations.push('disabling antiGaming');
 
   diffTopScopeList(oldCfg.roots, newCfg.roots, 'roots', relaxations);

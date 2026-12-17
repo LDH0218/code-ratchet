@@ -2,12 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { resolveBoyScoutConfig } from './guards/boy-scout.mjs';
-import { parseFileDirectives } from './contracts.mjs';
+import { parseFileDirectives, parseToolSuppressions } from './contracts.mjs';
 import { formatDeadExportAndShimWarnings } from './guards/dead-exports.mjs';
 import { formatFragmentationWarnings } from './guards/fragmentation.mjs';
 import { formatHardcodingWarnings } from './guards/hardcoding.mjs';
 import { stripCodeByLine } from './lexer.mjs';
-import { defaultComplexityCapForFile } from './rules.mjs';
+import { defaultComplexityCapForFile, isTestFilePath } from './rules.mjs';
 import { formatDuplicateWarnings } from './guards/slop.mjs';
 import { formatTestIntegrityWarnings } from './guards/test-integrity.mjs';
 
@@ -39,9 +39,12 @@ export function measureDirectiveBudget(root, files, relPathFn) {
   const budget = {};
   for (const file of files) {
     const content = fs.readFileSync(file, 'utf8');
-    const d = extractDirectives(content, path.extname(file));
-    if (d.total > 0) {
-      budget[relPathFn(root, file)] = {
+    const rel = relPathFn(root, file);
+    const ext = path.extname(file);
+    const d = extractDirectives(content, ext);
+    const sup = parseToolSuppressions(content, ext, { isTest: isTestFilePath(rel) });
+    if (d.total > 0 || sup.count > 0) {
+      budget[rel] = {
         ignoreFile: d.ignoreFile || undefined,
         maxLines: d.maxLines ?? undefined,
         maxFnCap: d.maxFnLines.length > 0 ? Math.max(...d.maxFnLines) : undefined,
@@ -49,6 +52,7 @@ export function measureDirectiveBudget(root, files, relPathFn) {
         maxComplexityCap: d.maxComplexity.length > 0 ? Math.max(...d.maxComplexity) : undefined,
         complexityCount: d.maxComplexity.length || undefined,
         inlineIgnores: d.inlineIgnores || undefined,
+        toolSuppressions: sup.count || undefined,
       };
     }
   }
@@ -84,30 +88,30 @@ function hasGitHead(root) {
 
 export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn) {
   if (config.antiGaming?.enabled === false) return [];
+  const checkSuppressions = config.antiGaming?.toolSuppressions !== false;
   const targets = changedRelSet
     ? allFiles.filter(f => changedRelSet.has(relPathFn(root, f)))
     : allFiles;
   if (targets.length === 0) return [];
 
+  const emptyDir = { ignoreFile: false, maxLines: null, maxFnLines: [], maxComplexity: [], inlineIgnores: 0, total: 0 };
   const candidates = [];
   for (const file of targets) {
     const content = fs.readFileSync(file, 'utf8');
-    if (!content.includes('ratchet-')) continue;
-    const cur = extractDirectives(content, path.extname(file));
-    if (cur.total > 0) candidates.push({ file, cur });
+    const rel = relPathFn(root, file);
+    const ext = path.extname(file);
+    const cur = content.includes('ratchet-') ? extractDirectives(content, ext) : emptyDir;
+    const curSup = checkSuppressions ? parseToolSuppressions(content, ext, { isTest: isTestFilePath(rel) }) : { count: 0, hits: [] };
+    if (cur.total > 0 || curSup.count > 0) candidates.push({ file, rel, ext, cur, curSup });
   }
   if (candidates.length === 0 || !hasGitHead(root)) return [];
 
   const blessedMap = config.directiveBudget ?? {};
   const errors = [];
 
-  for (const { file, cur } of candidates) {
-    const rel = relPathFn(root, file);
+  for (const { rel, ext, cur, curSup } of candidates) {
     const headRaw = readGitHeadFile(root, rel);
-    const base =
-      headRaw !== null
-        ? extractDirectives(headRaw, path.extname(file))
-        : { ignoreFile: false, maxLines: null, maxFnLines: [], maxComplexity: [], inlineIgnores: 0 };
+    const base = headRaw !== null ? extractDirectives(headRaw, ext) : emptyDir;
     const blessed = blessedMap[rel] ?? {};
 
     const allowedIgnoreFile = Boolean(base.ignoreFile || blessed.ignoreFile);
@@ -148,6 +152,18 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     if (cur.inlineIgnores > allowedInline) {
       const msg = `unauthorized 'ratchet-ignore' comment added (${cur.inlineIgnores} > baseline ${allowedInline})`;
       errors.push(`[anti-gaming] ${rel}: ${msg}; fix root cause or run 'code-ratchet approve'`);
+    }
+
+    if (curSup.count > 0) {
+      const baseSup = headRaw !== null ? parseToolSuppressions(headRaw, ext, { isTest: isTestFilePath(rel) }) : { count: 0 };
+      const allowedSup = Math.max(baseSup.count, blessed.toolSuppressions ?? 0);
+      if (curSup.count > allowedSup) {
+        const kinds = [...new Set(curSup.hits.map(h => h.kind))].slice(0, 3).join(', ');
+        errors.push(
+          `[anti-gaming:suppression] ${rel}: unauthorized tool suppression added (${kinds}; ` +
+            `${curSup.count} > baseline ${allowedSup}) — fix root cause or run 'code-ratchet approve'`
+        );
+      }
     }
   }
   return errors;

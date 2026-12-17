@@ -176,6 +176,7 @@ Usage:
                              Cleanly remove installed hooks
 
 Agent/hook plumbing (invoked by /ratchet or hooks): commit-plan, commit-gate, hook
+Exit codes: 0 = pass, 1 = guardrail violations (EVAL_FAIL), 2 = config/argument/runtime error (INFRA_ERROR)
 `);
 }
 

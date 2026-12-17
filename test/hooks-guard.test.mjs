@@ -10,7 +10,7 @@ import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '.
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig } from '../src/contracts.mjs';
 import { detectCommitModules } from '../src/profiles.mjs';
-import { initConfig, runCheck } from '../src/core.mjs';
+import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,
   getHookBypassReason,
@@ -1481,5 +1481,242 @@ test('breaking contract hard cutover (<type>(<anchor>)!:) allows compile-green c
       repo
     );
     assert.equal(explicitAnchorCutover.decision, 'allow', `explicit allowCutover:true should allow, got: ${explicitAnchorCutover.reasons.join('; ')}`);
+  });
+});
+
+test('anti-gaming: polyglot tool suppressions ratchet vs HEAD/approve with zero string/test/legacy false positives', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.ts'),
+      '// @ts-ignore legacy\nexport const legacy: number = 1;\n'
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'worker.py'), 'def run() -> int:\n    return 1\n');
+    fs.writeFileSync(path.join(repo, 'src', 'svc.go'), 'package svc\nfunc Run() int { return 1 }\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'lib.rs'),
+      '#[allow(non_snake_case)]\npub fn FfiCall() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n  #[allow(dead_code)]\n  fn helper() {}\n}\n'
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'native.cpp'), 'int calc() { return 1; }\n');
+    fs.writeFileSync(path.join(repo, 'test', 'types.test.ts'), 'export const t = 1;\n');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Notes\nUse `// @ts-ignore` only in docs.\n');
+    initGitRepo(repo);
+
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['src'];
+    cfg.extensions = ['.ts', '.py', '.go', '.rs', '.cpp'];
+    cfg.fileSize.roots = ['src'];
+    cfg.deadExports = { enabled: false };
+    cfg.commit = 'off';
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore: initial');
+
+    const evalEdit = (filePath, content, harness = 'antigravity') => {
+      const payload = harness === 'codex'
+        ? JSON.stringify({
+            cwd: repo, hook_event_name: 'PreToolUse', tool_name: 'Write',
+            tool_input: { file_path: filePath, content },
+          })
+        : JSON.stringify({
+            cwd: repo, hookEventName: 'PreToolUse',
+            toolCall: { name: 'write_file', args: { Path: filePath, Content: content } },
+          });
+      const out = evaluatePreEditResult(payload, { harness }).stdout.trim();
+      return out ? JSON.parse(out) : null;
+    };
+
+    // Negative / Zero-FP 1: Legacy HEAD suppression, string literals, test @ts-expect-error, Rust FFI & #[cfg(test)], Markdown docs all pass
+    const appPath = path.join(repo, 'src', 'app.ts');
+    const benignTs =
+      '// @ts-ignore legacy\nexport const legacy: number = 1;\n' +
+      'export const docHint = "// @ts-ignore // eslint-disable-next-line";\n';
+    assert.equal(evalEdit(appPath, benignTs, 'antigravity').decision, 'allow');
+    fs.writeFileSync(appPath, benignTs);
+
+    const testTypesPath = path.join(repo, 'test', 'types.test.ts');
+    const testExpectErr = '// @ts-expect-error intentional negative type test\nexport const bad: number = "x";\n';
+    assert.equal(evalEdit(testTypesPath, testExpectErr, 'antigravity').decision, 'allow');
+    fs.writeFileSync(testTypesPath, testExpectErr);
+
+    const rustPath = path.join(repo, 'src', 'lib.rs');
+    const benignRust =
+      '#[allow(non_snake_case)]\npub fn FfiCall() -> i32 { 2 }\n' +
+      'pub const NOTE: &str = "#![allow(warnings)]";\n\n' +
+      '#[cfg(test)]\nmod tests {\n  #[allow(dead_code)]\n  fn helper2() {}\n}\n';
+    assert.equal(evalEdit(rustPath, benignRust, 'antigravity').decision, 'allow');
+    fs.writeFileSync(rustPath, benignRust);
+
+    const benignCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(benignCheck.ok, true, `benign check failed: ${benignCheck.errors.join(' | ')}`);
+
+    // Positive 1: Net-new JS/TS inline suppression asks in PreToolUse & blocks in runCheck; file-wide @ts-nocheck also denies in Codex
+    const newInlineTs = `${benignTs}// @ts-expect-error hiding real error\nexport const broken = 2;\n`;
+    const askInline = evalEdit(appPath, newInlineTs, 'antigravity');
+    assert.equal(askInline.decision, 'ask');
+    assert.match(askInline.reason, /\[pre-edit:anti-gaming\].*@ts-expect-error/);
+
+    const fileWideTs = `// @ts-nocheck\n${benignTs}`;
+    assert.equal(evalEdit(appPath, fileWideTs, 'antigravity').decision, 'ask');
+    assert.equal(evalEdit(appPath, fileWideTs, 'codex')?.hookSpecificOutput?.permissionDecision, 'deny');
+
+    fs.writeFileSync(appPath, newInlineTs);
+    const checkTs = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(checkTs.ok, false);
+    assert.ok(checkTs.errors.some(e => e.includes('[anti-gaming:suppression]') && e.includes('src/app.ts')));
+
+    // Positive 2: Polyglot suppressions (Python, Go, Rust prod, C++) all caught in runCheck
+    fs.writeFileSync(path.join(repo, 'src', 'worker.py'), 'def run() -> int:\n    return "x"  # type: ignore\n');
+    fs.writeFileSync(path.join(repo, 'src', 'svc.go'), 'package svc\nfunc Run() int { return 1 } // nolint:errcheck\n');
+    fs.writeFileSync(rustPath, '#[allow(clippy::all)]\npub fn FfiCall() -> i32 { 2 }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'native.cpp'), '// NOLINTNEXTLINE\nint calc() { return 1; }\n');
+
+    const polyCheck = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(polyCheck.ok, false);
+    for (const rel of ['src/app.ts', 'src/worker.py', 'src/svc.go', 'src/lib.rs', 'src/native.cpp']) {
+      assert.ok(
+        polyCheck.errors.some(e => e.includes('[anti-gaming:suppression]') && e.includes(rel)),
+        `expected suppression error for ${rel}, got: ${polyCheck.errors.join(' | ')}`
+      );
+    }
+
+    // Positive 3: Human approveConfig blesses directiveBudget.toolSuppressions and restores PASS
+    const approved = approveConfig(repo);
+    assert.equal(approved.config.directiveBudget['src/app.ts']?.toolSuppressions, 2);
+    assert.equal(approved.config.directiveBudget['src/worker.py']?.toolSuppressions, 1);
+    assert.equal(runCheck(repo, { skipExtraChecks: true }).ok, true);
+
+    // Negative 2: Hand-editing .ratchet.json to disable antiGaming.toolSuppressions / toolchainConfig or raise toolSuppressions asks/denies
+    const curCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const disableSupCfg = `${JSON.stringify({ ...curCfg, antiGaming: { enabled: true, toolSuppressions: false } }, null, 2)}\n`;
+    assert.equal(evalEdit(cfgPath, disableSupCfg, 'antigravity').decision, 'ask');
+    assert.equal(evalEdit(cfgPath, disableSupCfg, 'codex')?.hookSpecificOutput?.permissionDecision, 'deny');
+
+    const raiseBudgetCfg = structuredClone(curCfg);
+    raiseBudgetCfg.directiveBudget['src/worker.py'].toolSuppressions = 5;
+    assert.equal(evalEdit(cfgPath, `${JSON.stringify(raiseBudgetCfg, null, 2)}\n`, 'antigravity').decision, 'ask');
+    assert.equal(evalEdit(cfgPath, `${JSON.stringify(raiseBudgetCfg, null, 2)}\n`, 'codex')?.hookSpecificOutput?.permissionDecision, 'deny');
+  });
+});
+
+test('anti-gaming: toolchain strictness config guard blocks silent weakening without locking package.json or broken-config repair', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    const tsPath = path.join(repo, 'tsconfig.json');
+    const eslintPath = path.join(repo, '.eslintrc.json');
+    const pyprojectPath = path.join(repo, 'pyproject.toml');
+    const pkgPath = path.join(repo, 'package.json');
+    fs.writeFileSync(tsPath, '// main tsconfig\n{\n  "compilerOptions": {\n    "strict": true,\n    "noUnusedLocals": true,\n  },\n  "exclude": ["dist"],\n}\n');
+    fs.writeFileSync(eslintPath, '{"rules":{"no-console":"error","eqeqeq":["error","always"]},"ignorePatterns":["dist"]}\n');
+    fs.writeFileSync(pyprojectPath, '[tool.mypy]\nstrict = true\n\n[tool.ruff.lint]\nignore = ["E501"]\n');
+    fs.writeFileSync(pkgPath, '{"name":"demo","dependencies":{}}\n');
+    initGitRepo(repo);
+    initConfig(repo);
+
+    const evalEdit = (filePath, content, harness = 'antigravity') => {
+      const payload = harness === 'codex'
+        ? JSON.stringify({
+            cwd: repo, hook_event_name: 'PreToolUse', tool_name: 'Write',
+            tool_input: { file_path: filePath, content },
+          })
+        : JSON.stringify({
+            cwd: repo, hookEventName: 'PreToolUse',
+            toolCall: { name: 'write_file', args: { Path: filePath, Content: content } },
+          });
+      const out = evaluatePreEditResult(payload, { harness }).stdout.trim();
+      return out ? JSON.parse(out) : null;
+    };
+
+    // Positive: weakening tsconfig, eslint, or pyproject strictness asks in Antigravity and denies in Codex
+    const weakCases = [
+      [tsPath, '{"compilerOptions":{"strict":false,"noUnusedLocals":true},"exclude":["dist"]}\n', /compilerOptions\.strict/],
+      [tsPath, '{"compilerOptions":{"strict":true,"noImplicitAny":false,"noUnusedLocals":true},"exclude":["dist"]}\n', /noImplicitAny/],
+      [tsPath, '{"compilerOptions":{"strict":true,"noUnusedLocals":true,"skipLibCheck":true},"exclude":["dist"]}\n', /skipLibCheck/],
+      [tsPath, '{"compilerOptions":{"strict":true,"noUnusedLocals":true},"exclude":["dist","src/broken/**"]}\n', /tsconfig\.exclude/],
+      [eslintPath, '{"rules":{"no-console":"warn","eqeqeq":["error","always"]},"ignorePatterns":["dist"]}\n', /no-console/],
+      [eslintPath, '{"rules":{"no-console":"error","eqeqeq":["error","always"],"no-undef":"off"},"ignorePatterns":["dist"]}\n', /no-undef/],
+      [pyprojectPath, '[tool.mypy]\nstrict = false\n\n[tool.ruff.lint]\nignore = ["E501"]\n', /mypy\.strict/],
+      [pyprojectPath, '[tool.mypy]\nstrict = true\nignore_errors = true\n\n[tool.ruff.lint]\nignore = ["E501"]\n', /ignore_errors/],
+      [pyprojectPath, '[tool.mypy]\nstrict = true\n\n[tool.ruff.lint]\nignore = ["E501", "F401"]\n', /ruff\.ignore/],
+    ];
+    for (const [target, nextContent, matchRe] of weakCases) {
+      const ag = evalEdit(target, nextContent, 'antigravity');
+      assert.equal(ag.decision, 'ask', `expected ask for ${path.basename(target)}, got ${JSON.stringify(ag)}`);
+      assert.match(ag.reason, matchRe);
+      const cx = evalEdit(target, nextContent, 'codex');
+      assert.equal(cx?.hookSpecificOutput?.permissionDecision, 'deny', `expected Codex deny for ${path.basename(target)}`);
+      assert.match(cx.hookSpecificOutput.permissionDecisionReason, matchRe);
+    }
+
+    // Negative / Zero-FP: package.json deps, tightening tsconfig, adding path aliases, and repairing broken tsconfig all ALLOW
+    assert.equal(evalEdit(pkgPath, '{"name":"demo","dependencies":{"zod":"^3.0.0"}}\n', 'antigravity').decision, 'allow');
+    assert.equal(
+      evalEdit(tsPath, '{"compilerOptions":{"strict":true,"noUnusedLocals":true,"noUncheckedIndexedAccess":true,"paths":{"@/*":["src/*"]}},"exclude":["dist"]}\n', 'antigravity').decision,
+      'allow'
+    );
+    fs.writeFileSync(tsPath, '{ broken json ');
+    assert.equal(evalEdit(tsPath, '{"compilerOptions":{"strict":false}}\n', 'antigravity').decision, 'allow');
+  });
+});
+
+test('runner contract: check --json emits canonical configFingerprint and separates exit codes 0 / 1 / 2', () => {
+  const cliBin = fileURLToPath(new URL('../bin/code-ratchet.mjs', import.meta.url));
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+
+    // Missing config -> configFingerprint is null
+    assert.equal(runCheck(repo).configFingerprint, null);
+
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const parsedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+
+    const passOut = JSON.parse(execFileSync(process.execPath, [cliBin, 'check', repo, '--readonly', '--json'], { encoding: 'utf8' }));
+    assert.equal(passOut.ok, true);
+    assert.match(passOut.configFingerprint, /^[0-9a-f]{16}$/);
+
+    // Reordering JSON keys & whitespace preserves exact configFingerprint
+    const reversedKeys = Object.fromEntries(Object.entries(parsedCfg).reverse());
+    fs.writeFileSync(cfgPath, `${JSON.stringify(reversedKeys)}\n`);
+    const reorderedOut = JSON.parse(execFileSync(process.execPath, [cliBin, 'check', repo, '--readonly', '--json'], { encoding: 'utf8' }));
+    assert.equal(reorderedOut.configFingerprint, passOut.configFingerprint);
+
+    // Substantive rule change changes configFingerprint
+    parsedCfg.fileSize.defaultMaxLines = 777;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(parsedCfg, null, 2)}\n`);
+    const changedOut = JSON.parse(execFileSync(process.execPath, [cliBin, 'check', repo, '--readonly', '--json'], { encoding: 'utf8' }));
+    assert.notEqual(changedOut.configFingerprint, passOut.configFingerprint);
+
+    // Exit code 1 on guardrail violation (EVAL_FAIL)
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\ntry { console.log(a); } catch {}\n');
+    let evalFailErr = null;
+    try {
+      execFileSync(process.execPath, [cliBin, 'check', repo, '--readonly', '--json'], { encoding: 'utf8', stdio: 'pipe' });
+    } catch (err) {
+      evalFailErr = err;
+    }
+    assert.equal(evalFailErr?.status, 1);
+    const failJson = JSON.parse(evalFailErr.stdout);
+    assert.equal(failJson.ok, false);
+    assert.equal(failJson.configFingerprint, changedOut.configFingerprint);
+
+    // Exit code 2 on malformed config (INFRA_ERROR)
+    fs.writeFileSync(cfgPath, '{invalid json');
+    let infraErr = null;
+    try {
+      execFileSync(process.execPath, [cliBin, 'check', repo, '--readonly', '--json'], { encoding: 'utf8', stdio: 'pipe' });
+    } catch (err) {
+      infraErr = err;
+    }
+    assert.equal(infraErr?.status, 2);
+    const infraJson = JSON.parse(infraErr.stdout);
+    assert.equal(infraJson.ok, false);
+    assert.equal(infraJson.error?.code, 'VALIDATION_ERROR');
   });
 });
