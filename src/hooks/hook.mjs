@@ -160,6 +160,10 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, options, al
     options.cwd ??
     process.cwd();
   const cg = evaluatePreCommitCommand(cmdLine, baseDir, { runCheckFn: runCheck, sessionId: extractSessionId(payload) });
+  if (cg.invalidConfig && cg.root) {
+    recordRunStats(cg.root, { source: 'commit-gate', skipped: true, skipReason: 'invalid-config' });
+    return;
+  }
   if (cg.root) {
     recordRunStats(cg.root, {
       source: 'commit-gate',

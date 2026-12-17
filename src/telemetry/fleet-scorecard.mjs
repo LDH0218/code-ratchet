@@ -40,6 +40,7 @@ export const SCORECARD_RULE_GROUPS = [
   },
   {
     id: 'anti-gaming', label: 'anti-gaming', analyzer: 'cheap-regex',
+    prefixes: ['anti-gaming:', 'pre-edit:anti-gaming:'],
     byRuleKeys: ['anti-gaming', 'pre-edit:anti-gaming', 'pre-edit:protected-path'],
     canonicalKeys: ['anti-gaming'],
   },

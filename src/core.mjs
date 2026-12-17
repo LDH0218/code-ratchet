@@ -444,7 +444,7 @@ function canonicalizeJson(val) {
   return val;
 }
 
-function computeConfigFingerprint(config) {
+export function computeConfigFingerprint(config) {
   const canonical = JSON.stringify(canonicalizeJson(config));
   return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
 }

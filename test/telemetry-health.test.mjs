@@ -1419,4 +1419,73 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.equal(docRemCard.rulesById['doc-sync'].caught, 1);
   const docRemText = formatFleetScorecardLines(docRemCard).join('\n');
   assert.match(docRemText, /DocReminders=4 \(48h=2, ref=3\)/);
+
+  // P1-1: anti-gaming:* sub-rules (e.g. anti-gaming:suppression) aggregate into anti-gaming and never leak into patterns
+  const agRepos = [{
+    name: 'ag-demo',
+    path: '/tmp/ag-demo',
+    patternIds: [],
+    statsSummary: {
+      byRule: { 'anti-gaming:suppression': 3, 'pre-edit:anti-gaming': 2, 'anti-gaming': 1 },
+      approvalsByRule: {},
+    },
+    recent2d: { byRule: { 'anti-gaming:suppression': 3 }, approvalsByRule: {} },
+  }];
+  const agCard = buildFleetScorecard(agRepos);
+  assert.equal(agCard.rulesById['anti-gaming'].caught, 6);
+  assert.equal(agCard.rulesById['anti-gaming'].recent2d.caught, 3);
+  assert.equal(agCard.rulesById.patterns.details.length, 0, 'anti-gaming:suppression must not leak into patterns');
+});
+
+test('P2-1: Windsurf commit-gate records invalid-config skip instead of commitGatePass, while valid config records normally', async () => {
+  await withTempDir(tmp => {
+    const badRepo = path.join(tmp, 'ws-bad');
+    initGitRepo(badRepo);
+    fs.mkdirSync(path.join(badRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(badRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(badRepo, '.ratchet.json'), '{corrupt-json');
+    execFileSync('git', ['add', '.'], { cwd: badRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: badRepo, stdio: 'ignore' });
+
+    const badOut = evaluateHookResult(
+      JSON.stringify({
+        agent_action_name: 'pre_run_command',
+        cwd: badRepo,
+        tool_info: { command_line: 'git commit -m "feat(src): test"' },
+      }),
+      { harness: 'windsurf', disableAutoEvolve: true }
+    );
+    assert.equal(badOut.exitCode, 0);
+    const badStats = readRepoStats(badRepo);
+    assert.equal(badStats.runs.commitGate, 1);
+    assert.equal(badStats.skipReasons['invalid-config'], 1);
+    assert.equal(badStats.commitGatePass, 0, 'invalid-config Windsurf commit-gate must not increment commitGatePass');
+
+    // Negative / Normal case: valid config Windsurf commit-gate records commitGatePass / commitGateBlocked
+    const okRepo = path.join(tmp, 'ws-ok');
+    initGitRepo(okRepo);
+    fs.mkdirSync(path.join(okRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(okRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(okRepo);
+    const okCfgPath = path.join(okRepo, '.ratchet.json');
+    const okCfg = JSON.parse(fs.readFileSync(okCfgPath, 'utf8'));
+    okCfg.commit = { mode: 'strict', calibrated: true, modules: { src: { paths: ['src/**'], risk: 'business' } } };
+    fs.writeFileSync(okCfgPath, `${JSON.stringify(okCfg, null, 2)}\n`);
+    execFileSync('git', ['add', '.'], { cwd: okRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore(src): init'], { cwd: okRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(okRepo, 'src', 'a.ts'), 'export const a = 2;\n');
+    execFileSync('git', ['add', 'src/a.ts'], { cwd: okRepo, stdio: 'ignore' });
+    const okOut = evaluateHookResult(
+      JSON.stringify({
+        agent_action_name: 'pre_run_command',
+        cwd: okRepo,
+        tool_info: { command_line: 'git commit -m "fix(src): update counter value"' },
+      }),
+      { harness: 'windsurf', disableAutoEvolve: true }
+    );
+    assert.equal(okOut.exitCode, 0, `unexpected windsurf block: ${okOut.stderr}`);
+    const okStats = readRepoStats(okRepo);
+    assert.equal(okStats.commitGatePass, 1);
+    assert.equal(okStats.skipReasons?.['invalid-config'], undefined);
+  });
 });

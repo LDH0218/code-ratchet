@@ -6,6 +6,7 @@ import process from 'node:process';
 import {
   CONFIG_NAME,
   approveConfig,
+  computeConfigFingerprint,
   initConfig,
   maybeAutoEvolveRepo,
   relPath,
@@ -346,6 +347,9 @@ function handleCheck(root, flags) {
   const debt = flags.debt ? analyzeDebt(root, !tightenOut && res.measurement ? { measurement: res.measurement } : {}) : null;
   const { measurement: _omittedMeasurement, ...publicRes } = res;
   const payload = { ...publicRes, autoUpgraded: Boolean(evolve?.autoUpgraded), autoTightened };
+  if (tightenOut?.config && (autoTightened > 0 || hasPendingNoUndef)) {
+    payload.configFingerprint = computeConfigFingerprint(tightenOut.config);
+  }
   const extra = { errorCount: res.errors.length, summary: res.summary, autoTightened };
   if (debt) {
     payload.debt = debt;
