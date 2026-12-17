@@ -19,7 +19,7 @@ AI coding agents rarely fail loudly—they rot codebases quietly. They violate l
 
 Piling prose warnings into `AGENTS.md` / `CLAUDE.md` causes **Context Rot**—rules bloat the prompt and fade under long sessions—while turning on strict linters explodes legacy repos with hundreds of existing errors.
 
-**`code-ratchet` replaces prose warnings with deterministic physical boundaries and shrink-only `.ratchet.json` baselines.** It enforces two-stage native hooks (**`PreToolUse` in `< 1 ms`** before bad edits hit disk, plus **`Stop` hooks in ~2–22 ms**) and feeds actionable `FIX:` instructions straight back into the agent loop:
+**`code-ratchet` replaces prose warnings with deterministic physical boundaries and shrink-only `.ratchet.json` baselines.** It enforces a clean three-stage workflow — **Design-time** impact briefs (`audit --impact` + non-blocking Claude Code `PreToolUse` `additionalContext`), **Real-time** hooks (**`PreToolUse` in `< 1 ms`** before bad edits hit disk + **`Stop` in ~2–22 ms**), and **Commit-time** `commit-gate` cross-file closure & anti-forgetting reminders — feeding actionable `FIX:` instructions straight back into the agent loop:
 
 ```text
 [code-ratchet] Blocked 5 new regression(s). Fix them before finishing:
@@ -65,6 +65,7 @@ codex plugin add ratchet@code-ratchet
 Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your terminal) to snapshot `.ratchet.json` and commit it. There is only **one** slash entry point to remember — bare **`/ratchet`** checks regressions, triages architecture & debt, and offers the right next step, while **`/ratchet <plain-language goal>`** routes straight to the matching CLI workflow:
 
 - **Blocking checks & P0–P3 debt clearing** (`code-ratchet check` · `status --debt --repo-only`) — Auto-initializes new repos, blocks new regressions first, and presents an ROI-ordered **P0–P3** legacy + `[yellow-zone]` debt board (P2/P3 ranked by 30-day git churn `HOT`/`COLD`, with `[boundaries:scc-cluster]` hub warnings) so you clear `HOT` debt in verified Hard Cutover batches, keep cohesive `COLD` files exempt, and auto-tighten `.ratchet.json`.
+- **Pre-edit design impact** (`code-ratchet audit --impact [files...]`) — Read-only `< 4 KB` pre-edit brief before touching high-fan-in hubs or shared contracts: shows reverse dependents (1-hop blast radius + 2-hop cross-module spread), explicit `.ratchet.json` `parity` siblings + auto git co-change siblings, scoped `REVIEW.md` hazards, shared contract anchors, and companion tests. On Claude Code, `PreToolUse` also auto-injects a session-once, non-blocking `additionalContext` impact brief (`< 1 ms`, cache-only) when editing high-signal files.
 - **Architecture X-Ray review & optional Kernel Recast** (`code-ratchet audit --brief` · `audit --recast`) — Generates a compact (`< 4 KB`) Architecture X-Ray packet (Tarjan SCC cycle clusters `[arch:cycle-scc]`, adaptive workspace/crate submodule bucketing, mutual folder coupling, sparse cross-drawer leaks, mixed-role dirs, Top 8 hub-weighted focal files) to audit real design flaws and lock accepted fixes into `.ratchet.json`; when `[recast-candidate]` fires or structural rot exceeds patching ROI, escalates to the read-only Kernel Recast Dossier + bundled 5-stage microkernel playbook inside `skills/ratchet/` (5 top-level nails + **Inherit Existing UI** vs. **Full UI Rebuild** track choice before coding).
 - **Git bug-history mining & `REVIEW.md` loop** (`code-ratchet audit --mine --split dev` / `holdout`) — Read-only `< 4 KB` bug-history exam (filters `structural-fix` noise, withholds a deterministic ~25% zero-leakage `holdout` split, and emits `logic-fix` positives, `recurrenceClusters`, optional low-confidence `suspectIntro`, and `negativeControls`): seals repeat defects via the mechanical escalation ladder first (architecture/types, `.ratchet.json` `boundaries`/`layout`/`patterns[]`, or boundary contract tests — proving each check fails on a real past bug and dropping superseded prose rules), then distills only static-unreachable semantic/concurrency/state-machine hazards into a 1-screen `REVIEW.md` blind-validated on `dev` + `negativeControls` and verified out-of-sample on `holdout`.
 - **Human sign-off** (`code-ratchet approve`) — Blesses intentional `ratchet-*` directives and re-samples baselines.
@@ -76,23 +77,28 @@ Run **`/ratchet`** inside your AI coding tool (or `npx code-ratchet` in your ter
 
 ## What It Catches
 
-### Two-Stage Guardrails (`PreToolUse` Write-Gate + `Stop` Hook Ratchets)
+### Three-Stage Guardrails (Design-Time Impact + Real-Time `PreToolUse`/`Stop` + Commit-Time `commit-gate`)
+
+- **Design-time (`audit --impact` & Claude `PreToolUse` `additionalContext`)**: inspect reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests before editing high-fan-in modules — non-blocking, zero churn.
+- **Real-time (`PreToolUse` `< 1 ms` + `Stop` `~2–22 ms`)**: zero mid-work false positives — enforces hard single-file & immediate cross-file guardrails (`boundaries`, `fragmentation` `maxParams`/`maxProps`, `placeholder`, `testIntegrity`, `hardcoding`, `syncIo`, `noUndef`, `anti-gaming`, file/function size & complexity).
+- **Commit-time (`commit-gate` & CLI `check`)**: enforces atomic module commits, cross-file closure (`deadExports`, `thinShim`, `duplicateCode`, `fragmentation:companionWarn`, `long-line`, `boyScout`, `extraChecks`), and session-once anti-forgetting reminders (`docSync` + `parity`).
 
 | Guardrail | What It Blocks | Legacy Baseline | Notes |
 | :--- | :--- | :---: | :--- |
-| **`pre-edit` (`PreToolUse`)** | Before writing to disk on Antigravity, Claude Code & Codex (`Edit\|Write\|MultiEdit\|apply_patch`): blocks `protectedPaths` (`migrations/**`), net additions `> 5L` over file cap (with `surgical split hint`), newly introduced single-file `boundaries` / `encapsulate` / 1-hop `denyTransitive` violations (even to uncreated target paths, while allowing legacy baseline edges), `placeholder`, `test-integrity` tautologies/empty/`.only`, single-file `hardcoding`, non-cosmetic `patterns`, `nested-button`, `*ForTest(s)` backdoors, and `git commit` policy violations; **semantic JSON diff on `.ratchet.json`** silently allows tightening/calibration (e.g. adding `boundaries`, shrinking baselines, calibrating `commit.modules`) while prompting `ask` (Codex `deny`) with exact relaxation reasons on loosened rules, new `ratchet-*` directives, or skipped tests | Auto-frozen | `< 1 ms` boundary check; shrinks (`delta <= 0`) and small transitions (`<= 5L`) pass immediately (Delete-First); session-isolated |
+| **`pre-edit` (`PreToolUse`)** | Before writing to disk on Antigravity, Claude Code & Codex (`Edit\|Write\|MultiEdit\|apply_patch`): blocks `protectedPaths` (`migrations/**`), net additions `> 5L` over file cap (with `surgical split hint`), newly introduced single-file `boundaries` / `encapsulate` / 1-hop `denyTransitive` violations (even to uncreated target paths, while allowing legacy baseline edges), newly introduced `fragmentation` signature bloat (`maxParams`/`maxProps`), `placeholder`, `test-integrity` tautologies/empty/`.only`, single-file `hardcoding`, non-cosmetic `patterns`, `nested-button`, `*ForTest(s)` backdoors, and `git commit` policy violations; **semantic JSON diff on `.ratchet.json`** silently allows tightening/calibration (e.g. adding `boundaries`/`parity`, shrinking baselines, calibrating `commit.modules`) while prompting `ask` (Codex `deny`) with exact relaxation reasons on loosened rules, new `ratchet-*` directives, or skipped tests | Auto-frozen | `< 1 ms` boundary check; shrinks (`delta <= 0`) and small transitions (`<= 5L`) pass immediately (Delete-First); on Claude Code `allow`, injects session-once non-blocking `additionalContext` design-impact brief for high-signal files; session-isolated |
 | **`boundaries`** | Architecture dependency & cycle ratchet across JS/TS (`.js`/`.jsx`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.mts`/`.cts`), Python, Go, Rust, and C/C++: layered `from`/`fromNot` -> `deny`/`allow`/`denyTransitive` (multi-hop taint tracking), `encapsulate` module facade locks, `(*)`/`$1` sibling isolation, `re:` (target & raw matching), cross-language stdlib/IO fences, and Hydra-proof Tarjan SCC `noCycles` (`baseline.sccs` envelope for `>= 3`-node SCCs, `ignoreTypeImports: true` default; Go grouped by package dir) | Auto-frozen (`baseline`) | `PreToolUse` (`< 1 ms`) + v5-cached `Stop Hook` (`~2.4 ms` warm); shrinking an SCC auto-tightens monotonically with zero whack-a-mole regressions; surfaces P1 `[boundaries:scc-cluster]` hub warnings under `status --debt`; auto-presets on `init` for layered repos |
 | **`deadExports`** | **Gen-21 lightweight import-graph** JS/TS dead-export detection (catches unused barrel re-exports & same-name symbol collisions while honoring `package.json` entrypoints, `import * as ns`, and `export *`) plus conservative Python (`.py`), Rust (`.rs`, incl. `format!("{IDENT}")` capture awareness), and Go (`.go`) | Auto-frozen | Separates prod vs test callers (`[test-only-export]`); auto-exempts Next.js routes, `components/ui/`, `index.*`, configs, `.d.ts`, `bin/*`, Python decorators/`scripts/`/`__main__`, Rust FFI/proc-macro/`#[cfg(test)]`/`lib.rs`, and Go receivers/`cmd/**` |
 | **`thinShim`** | Newly added 1-line exported pass-through wrappers across JS/TS plus conservative Python, Rust, and Go | Auto-frozen | Tracks internal imports with pure argument pass-through only—0 FPs on npm wrappers (`cn -> twMerge`), DI facades, decorated handlers, FFI exports, or Go receivers |
 | **`placeholder`** | Lazy AI comments (`// ... existing code ...`), `throw new Error("TODO")`, Rust `todo!()`/`unimplemented!()`, Go `panic("TODO")`, Python `raise NotImplementedError("TODO")`, empty exported stubs — across prod AND `tests/` | Auto-frozen | Respects `#[cfg(test)]` & `noop` helpers; ignores string literals |
 | **`testIntegrity`** | Anti-test-tampering across JS/TS, Python, Rust (`#[cfg(test)]`), and Go: blocks new `.skip` / `#[ignore]` / `t.Skip` / `@pytest.mark.skip`, `.only`, tautological assertions, and empty test bodies | Auto-frozen | `PreToolUse` prompts `ask` on new skips and `deny` on `.only`/tautologies/empty tests |
 | **`duplicateCode`** | Variable-renamed copy-paste functions across files (Baker Type-2 alpha-renaming hash, `>= 10` lines, `>= 40` tokens) | Auto-frozen | All 5 core languages; `.git/code-ratchet.cache.json` + anchor prefilter keeps Stop hooks fast |
-| **`fragmentation`** | Forced-split smells: signature bloat (`> 7` params / `> 12` destructured props) and single-caller `*_helpers` / `*-parts` / `*-sections` companion files | Auto-frozen | Exempts `self`/`this`, constructors, and `next/dynamic` / `React.lazy` splits |
+| **`fragmentation`** | Forced-split smells: signature bloat (`> 7` params / `> 12` destructured props) and single-caller `*_helpers` / `*-parts` / `*-sections` companion files | Auto-frozen | `maxParams`/`maxProps` enforced in real-time (`PreToolUse` + `Stop`); `companionWarn` deferred to `commit-gate`/CLI; exempts `self`/`this`, constructors, and `next/dynamic` / `React.lazy` splits |
 | **`hardcoding`** | Personal paths (`/Users/...`), hardcoded `localhost:PORT`, tiered silent env fallbacks (flags secrets/endpoints/URLs/model literals while allowing benign tuning knobs like `PORT`/`TIMEOUT_MS`/`LOG_LEVEL`), and multi-file env/URL/model/config-path drift | Auto-frozen | Pushes static constants to one module and env config to a single Crash-Early entrypoint; auto-skips test runners (`node:test`, `vitest`, `pytest`) |
 | **`docSync`** | Stale repo path refs, dead `package.json` script refs, static `HANDOFF.md` files, and bloated root `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` (`> 150L`) | Auto-frozen | Deterministically ignores `config.ignore`, `.gitignore` (incl. `!` negations), and build dirs (`dist/`, `build/`, etc.) |
 | **`anti-gaming`** | Unauthorized `ratchet-ignore`/`ratchet-max-*` directives AND net-new native tool suppressions (`@ts-ignore`, `@ts-nocheck`, prod `@ts-expect-error`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, `# type: ignore`, `# noqa`, `# nosec`, `//nolint`, Rust `#[allow(warnings\|clippy::*\|dead_code\|unused*)]`, `NOLINT`) vs Git `HEAD`, plus fail-closed semantic relaxation checks on `.ratchet.json` and static checker configs (`tsconfig*.json`, `.eslintrc.json`, `oxlintrc.json`, `biome.json(c)`, `ruff.toml`, `pyproject.toml`) | Git `HEAD` + `approve` | Prevents agents from silently weakening guardrails or silencing static checkers without nagging on legacy suppressions, `package.json`, broken-config repairs, or test `@ts-expect-error` |
 | **Size, Complexity & `boyScout`** | Deep-module caps (`.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts/.vue/.svelte/.css/.scss/.c/.cpp/.h`: **1000L**, `.rs/.go/.py`: **1100L**), function cap (**150L** logic / **250L** JSX), cognitive complexity (**40** logic / **65** JSX) | Auto-frozen + step-down | Net regressions, material rewrites (`> 5L` / `>= 10%` of fn), and legacy hardcoding line touches hard-block; tiny zero-delta or unrelated-line edits emit `[yellow-zone]` warnings (`boyScout: false` to disable) |
 | **`syncIo` & `noUndef`** | Blocking `*Sync` FS/process calls inside JS/TS `async` functions (`syncIo`); zero-config `oxlint` `no-undef` on unchecked JS/ESM repos (`noUndef`) | Auto-frozen | Both respect baselines and inline exemptions; `noUndef` skips cleanly if `oxlint` is absent |
+| **`parity`** | Sibling file groups in `.ratchet.json` that must be reviewed together (e.g., mirrored templates, i18n READMEs, multi-harness manifests) | Config (`mode`) | Surfaced at design-time (`audit --impact` & Claude `additionalContext`) and enforced at `commit-gate` as a session-once anti-forgetting reminder when only part of a group is staged (`CODE_RATCHET_NON_INTERACTIVE=1` downgrades to warning; weakening/removing groups requires approval) |
 | **`commit` & `extraChecks`** | Calibrated atomic module commit guardrails (`commit-plan`, `pre-commit`, `commit-msg`) + custom fast project commands (`extraChecks` with `extensions` / `onHook` scoping) | Config / pass-fail | Blocks `--no-verify`, bulk `git add -A`/`.`, and cross-module tangled commits; exempts test files from `maxLines` prod budgets and allows compile-green breaking contract Hard Cutovers via `<type>(<anchor>)!:` when a `risk: 'shared'` / `allowCutover: true` anchor modifies existing files |
 
 ---
@@ -148,6 +154,25 @@ Define declarative layer fences, exclusions (`fromNot`), sibling module isolatio
 - **Smart auto-init, flat-root targets & P1 debt**: `code-ratchet init` scopes `.ratchet.json` to detected repo languages and automatically presets `boundaries` (freezing legacy edges so existing repos pass immediately) when it detects top-level `core`/`domain`/`engine` + outer dirs, Next.js `lib` + `app`/`components`, or workspace sub-roots (`crates/*/src`, `packages/*/src`, `scripts/*`), while staying quiet on flat repos. Bare root-file patterns with code extensions (e.g. `content.js`, `content-*.js`) match flat-root internal files directly without a `path:` prefix (while keeping external packages like `highlight.js` working and warning on ambiguous bare root non-code files). Cleaned edges/cycles auto-tighten; legacy violations appear under `status --debt` **P1**.
 - **Inline escape hatches**: `// ratchet-ignore:boundaries` or `// ratchet-ignore:boundaries:<ruleId>` (guarded by `anti-gaming` until blessed via `code-ratchet approve`).
 
+### Sibling Parity Groups (`parity`) & Design-Time Impact (`audit --impact`)
+
+Declare multi-file sibling groups in `.ratchet.json` (`mode: "off" | "warn" | "error"`) to surface untouched counterparts before editing (`code-ratchet audit . --impact <files...>`, plus Claude Code's cache-only `< 1 ms` `PreToolUse` `additionalContext`) and remind once per session at `commit-gate` if only part of a group is staged:
+
+```json
+{
+  "parity": {
+    "mode": "warn",
+    "groups": [
+      {
+        "id": "readme-i18n",
+        "files": ["README.md", "README.zh-CN.md"],
+        "reason": "Keep English and Chinese documentation in sync."
+      }
+    ]
+  }
+}
+```
+
 ---
 
 ## Supported Languages (5 Core Languages)
@@ -199,7 +224,7 @@ Pure Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor prefil
 
 | Harness | Hook / Event | Config Path | Block Protocol |
 | :--- | :--- | :--- | :--- |
-| **Claude Code** | `PreToolUse` + `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
+| **Claude Code** | `PreToolUse` (incl. `additionalContext`) + `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
 | **Codex CLI** | `PreToolUse` (`apply_patch`) + `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
 | **Antigravity** | `PreToolUse` + `Stop` native plugin | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` hook | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
@@ -220,7 +245,7 @@ Pure Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor prefil
 code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet approve [dir] [--dry-run] [--json]
 code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
-code-ratchet audit [dir] [--brief | --recast | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
+code-ratchet audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
 code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```

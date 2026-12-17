@@ -4,7 +4,7 @@ Zero-dependency architecture boundaries, topology audit & quality ratchet (`.rat
 
 ## Commands
 - Full verification (meta + SLA + unit tests): `npm test` (`npm run check:meta` · `npm run check:sla`)
-- Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief | --recast | --mine]`
+- Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief | --recast | --mine | --impact <files...>]`
 - Refresh local live-linked runtime & hooks: `node bin/code-ratchet.mjs install --all --link`
 
 ## Non-Obvious Gotchas
@@ -15,5 +15,5 @@ Zero-dependency architecture boundaries, topology audit & quality ratchet (`.rat
 
 ## Safety & Architectural Boundaries
 - **Zero npm dependencies**: Never add `dependencies`; runtime copies raw into `~/.code-ratchet/runtime/` (Node `>=18` built-ins only).
-- **Stop Hook stays sub-10ms & fail-open**: Keep `Stop Hook` focused on fast real-time guardrails (deferring `dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation`, `doc-sync`, `boy-scout`, `long-line`, `extraChecks`, `layout` & `audit` to `commit-gate`/CLI); `src/hooks/hook.mjs` must fail-open with retry loop guards.
+- **Stop Hook stays sub-10ms & fail-open**: Keep `Stop Hook` focused on fast real-time guardrails (including single-file `fragmentation` `maxParams`/`maxProps`; deferring `dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `doc-sync`, `parity`, `boy-scout`, `long-line`, `extraChecks`, `layout` & `audit` to `commit-gate`/CLI); `src/hooks/hook.mjs` must fail-open with retry loop guards.
 - **Test home isolation**: Every `installHarness` / `uninstallHarness` test must pass a temp `homeDir`—never touch real `~/.claude`, `~/.codex`, or `~/.gemini`.
