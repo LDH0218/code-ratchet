@@ -111,6 +111,11 @@ test('Contract 1: parseRatchetConfig (Crash Early), Tauri IPC non-silent check, 
     { name: 'directiveBudget non-int maxLines', raw: { directiveBudget: { 'src/a.ts': { maxLines: '999' } } }, match: /directiveBudget.*maxLines/i },
     { name: 'directiveBudget negative inlineIgnores', raw: { directiveBudget: { 'src/a.ts': { inlineIgnores: -1 } } }, match: /directiveBudget.*inlineIgnores/i },
     { name: 'directiveBudget non-bool ignoreFile', raw: { directiveBudget: { 'src/a.ts': { ignoreFile: 'yes' } } }, match: /directiveBudget.*ignoreFile/i },
+    {
+      name: 'directiveBudget non-bool toolSuppressionsFileWide',
+      raw: { directiveBudget: { 'src/a.ts': { toolSuppressionsFileWide: 'yes' } } },
+      match: /directiveBudget.*toolSuppressionsFileWide/i,
+    },
   ];
 
   for (const tc of invalidCases) {

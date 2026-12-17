@@ -53,6 +53,7 @@ export function measureDirectiveBudget(root, files, relPathFn) {
         complexityCount: d.maxComplexity.length || undefined,
         inlineIgnores: d.inlineIgnores || undefined,
         toolSuppressions: sup.count || undefined,
+        toolSuppressionsFileWide: sup.fileWide || undefined,
       };
     }
   }
@@ -101,7 +102,9 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     const rel = relPathFn(root, file);
     const ext = path.extname(file);
     const cur = content.includes('ratchet-') ? extractDirectives(content, ext) : emptyDir;
-    const curSup = checkSuppressions ? parseToolSuppressions(content, ext, { isTest: isTestFilePath(rel) }) : { count: 0, hits: [] };
+    const curSup = checkSuppressions
+      ? parseToolSuppressions(content, ext, { isTest: isTestFilePath(rel) })
+      : { count: 0, fileWide: false, hits: [] };
     if (cur.total > 0 || curSup.count > 0) candidates.push({ file, rel, ext, cur, curSup });
   }
   if (candidates.length === 0 || !hasGitHead(root)) return [];
@@ -155,13 +158,19 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     }
 
     if (curSup.count > 0) {
-      const baseSup = headRaw !== null ? parseToolSuppressions(headRaw, ext, { isTest: isTestFilePath(rel) }) : { count: 0 };
+      const baseSup = headRaw !== null
+        ? parseToolSuppressions(headRaw, ext, { isTest: isTestFilePath(rel) })
+        : { count: 0, fileWide: false, hits: [] };
       const allowedSup = Math.max(baseSup.count, blessed.toolSuppressions ?? 0);
-      if (curSup.count > allowedSup) {
+      const escalatedFileWide = Boolean(curSup.fileWide && !baseSup.fileWide && !blessed.toolSuppressionsFileWide);
+      if (curSup.count > allowedSup || escalatedFileWide) {
         const kinds = [...new Set(curSup.hits.map(h => h.kind))].slice(0, 3).join(', ');
+        const detail = escalatedFileWide && curSup.count <= allowedSup
+          ? `file-wide suppression escalated (${kinds})`
+          : `${kinds}; ${curSup.count} > baseline ${allowedSup}`;
         errors.push(
-          `[anti-gaming:suppression] ${rel}: unauthorized tool suppression added (${kinds}; ` +
-            `${curSup.count} > baseline ${allowedSup}) — fix root cause or run 'code-ratchet approve'`
+          `[anti-gaming:suppression] ${rel}: unauthorized tool suppression added (${detail}) ` +
+            "— fix root cause or run 'code-ratchet approve'"
         );
       }
     }

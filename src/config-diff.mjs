@@ -11,7 +11,7 @@ const SYNC_SCOPE_RANK = { async: 1, runtime: 2 };
 const DIRECTIVE_INT_KEYS = [
   'maxLines', 'maxFnCap', 'fnCount', 'maxComplexityCap', 'complexityCount', 'inlineIgnores', 'toolSuppressions',
 ];
-const DIRECTIVE_KNOWN_KEYS = new Set([...DIRECTIVE_INT_KEYS, 'ignoreFile']);
+const DIRECTIVE_KNOWN_KEYS = new Set([...DIRECTIVE_INT_KEYS, 'ignoreFile', 'toolSuppressionsFileWide']);
 
 const KNOWN_TOP_KEYS = new Set([
   'version', 'engineGen', 'autoUpgrade', 'autoTighten', 'nestedButton',
@@ -647,6 +647,13 @@ function diffDirectiveBudget(oldMap, newMap, relaxations) {
       }
     }
     diffBoolExemption(ov.ignoreFile, nv.ignoreFile, false, `directiveBudget["${file}"].ignoreFile`, relaxations);
+    diffBoolExemption(
+      ov.toolSuppressionsFileWide,
+      nv.toolSuppressionsFileWide,
+      false,
+      `directiveBudget["${file}"].toolSuppressionsFileWide`,
+      relaxations
+    );
     for (const k of Object.keys(nv)) {
       if (!DIRECTIVE_KNOWN_KEYS.has(k) && !deepEqual(ov[k], nv[k])) {
         relaxations.push(`modifying directiveBudget["${file}"].${k}`);

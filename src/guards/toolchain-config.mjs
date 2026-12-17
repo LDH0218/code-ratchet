@@ -15,6 +15,7 @@ const TS_STRICT_FLAGS = [
 const TS_SKIP_FLAGS = ['skipLibCheck', 'skipDefaultLibCheck'];
 const PY_BOOL_STRICT_KEYS = new Set(['strict', 'disallow_untyped_defs', 'check_untyped_defs', 'warn_return_any']);
 const PY_LIST_EXEMPT_KEYS = new Set(['ignore', 'extend-ignore', 'exclude', 'extend-exclude']);
+const PYRIGHT_MODE_RANK = { off: 0, basic: 1, standard: 2, strict: 3 };
 
 function getToolchainConfigKind(rel) {
   const base = String(rel ?? '').replace(/\\/g, '/').split('/').pop() ?? '';
@@ -33,6 +34,12 @@ function diffAddedExempts(oldArr, newArr, label, relaxations) {
   const oSet = new Set(Array.isArray(oldArr) ? oldArr : []);
   const added = newArr.filter(item => !oSet.has(item));
   if (added.length > 0) relaxations.push(`adding to ${label} (${added.slice(0, 2).join(', ')})`);
+}
+
+function normalizeExtendsList(val) {
+  if (typeof val === 'string') return [val];
+  if (Array.isArray(val)) return val.every(item => typeof item === 'string') ? val : null;
+  return null;
 }
 
 function stripJsoncComments(raw) {
@@ -95,21 +102,37 @@ function stripJsonTrailingCommas(raw) {
 
 function parseJsoncSafe(raw) {
   if (typeof raw !== 'string') return { ok: false, value: null };
+  const clean = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   try {
-    return { ok: true, value: JSON.parse(stripJsonTrailingCommas(stripJsoncComments(raw))) };
+    return { ok: true, value: JSON.parse(stripJsonTrailingCommas(stripJsoncComments(clean))) };
   } catch {
     return { ok: false, value: null };
   }
 }
 
+function sameTsExtends(oldVal, newVal) {
+  const o = normalizeExtendsList(oldVal);
+  const n = normalizeExtendsList(newVal);
+  if (!o || !n || o.length !== n.length) return false;
+  return o.every((item, idx) => item === n[idx]);
+}
+
 function diffTsconfigStrictness(oldCfg, newCfg, relaxations) {
+  const hasExtends = oldCfg.extends !== undefined;
+  if (hasExtends) {
+    if (newCfg.extends === undefined) relaxations.push('removing tsconfig.extends');
+    else if (!sameTsExtends(oldCfg.extends, newCfg.extends)) relaxations.push('modifying tsconfig.extends');
+  }
   const oldCo = isPlainObject(oldCfg.compilerOptions) ? oldCfg.compilerOptions : {};
   const newCo = isPlainObject(newCfg.compilerOptions) ? newCfg.compilerOptions : {};
   for (const k of TS_STRICT_FLAGS) {
     const wasOn = oldCo[k] === true || (oldCo.strict === true && TS_STRICT_FAMILY.has(k) && oldCo[k] !== false);
-    if (wasOn && newCo[k] === false) relaxations.push(`disabling compilerOptions.${k}`);
-    else if (k === 'strict' && oldCo.strict === true && newCo.strict === undefined) {
-      relaxations.push('removing compilerOptions.strict');
+    if (wasOn && newCo[k] === false) {
+      relaxations.push(`disabling compilerOptions.${k}`);
+    } else if (oldCo[k] === true && newCo[k] === undefined) {
+      relaxations.push(`removing compilerOptions.${k}`);
+    } else if (hasExtends && newCo[k] === false && oldCo[k] !== false) {
+      relaxations.push(`disabling inherited compilerOptions.${k}`);
     }
   }
   for (const k of TS_SKIP_FLAGS) {
@@ -126,14 +149,18 @@ function normalizeLinterRuleSeverity(val) {
   return undefined;
 }
 
-function collectLinterRulesMap(cfg) {
+function collectSeverityObjectMap(obj) {
   const map = new Map();
-  if (isPlainObject(cfg.rules)) {
-    for (const [id, val] of Object.entries(cfg.rules)) {
-      const sev = normalizeLinterRuleSeverity(val);
-      if (sev !== undefined) map.set(id, sev);
-    }
+  if (!isPlainObject(obj)) return map;
+  for (const [id, val] of Object.entries(obj)) {
+    const sev = normalizeLinterRuleSeverity(val);
+    if (sev !== undefined) map.set(id, sev);
   }
+  return map;
+}
+
+function collectLinterRulesMap(cfg) {
+  const map = collectSeverityObjectMap(cfg.rules);
   if (isPlainObject(cfg.linter?.rules)) {
     for (const [group, entry] of Object.entries(cfg.linter.rules)) {
       if (!isPlainObject(entry)) continue;
@@ -146,20 +173,93 @@ function collectLinterRulesMap(cfg) {
   return map;
 }
 
+function diffSeverityMap(oldMap, newMap, kindLabel, relaxations) {
+  for (const [id, newSev] of newMap) {
+    const oldSev = oldMap.get(id);
+    if (oldSev !== undefined && newSev < oldSev) relaxations.push(`weakening ${kindLabel} "${id}"`);
+    else if (oldSev === undefined && newSev === 0) relaxations.push(`disabling ${kindLabel} "${id}"`);
+  }
+  for (const [id, oldSev] of oldMap) {
+    if (oldSev > 0 && !newMap.has(id)) relaxations.push(`removing ${kindLabel} "${id}"`);
+  }
+}
+
+function diffLinterExtends(oldVal, newVal, relaxations) {
+  const oldList = normalizeExtendsList(oldVal);
+  if (!oldList || oldList.length === 0) return;
+  if (newVal === undefined) {
+    relaxations.push('removing linter extends');
+    return;
+  }
+  const newList = normalizeExtendsList(newVal);
+  if (!newList) {
+    relaxations.push('invalidating linter extends');
+    return;
+  }
+  const nSet = new Set(newList);
+  const removed = oldList.filter(item => !nSet.has(item));
+  if (removed.length > 0) relaxations.push(`removing from linter extends (${removed.slice(0, 2).join(', ')})`);
+}
+
+function overrideSignature(entry) {
+  const norm = v => (typeof v === 'string' ? [v] : Array.isArray(v) ? [...v].sort() : []);
+  return JSON.stringify({
+    files: norm(entry.files),
+    excludedFiles: norm(entry.excludedFiles),
+    include: norm(entry.include),
+    includes: norm(entry.includes),
+  });
+}
+
+function indexOverrides(list) {
+  const map = new Map();
+  const seen = new Map();
+  if (!Array.isArray(list)) return map;
+  for (const entry of list) {
+    if (!isPlainObject(entry)) continue;
+    const sig = overrideSignature(entry);
+    const idx = seen.get(sig) ?? 0;
+    seen.set(sig, idx + 1);
+    map.set(`${sig}#${idx}`, entry);
+  }
+  return map;
+}
+
+function diffLinterOverrides(oldList, newList, relaxations) {
+  const oldMap = indexOverrides(oldList);
+  const newMap = indexOverrides(newList);
+  for (const [key, newEntry] of newMap) {
+    const oldEntry = oldMap.get(key);
+    const newRules = collectLinterRulesMap(newEntry);
+    if (!oldEntry) {
+      if (newEntry.linter?.enabled === false) relaxations.push('disabling override linter.enabled');
+      if (newEntry.linter?.rules?.recommended === false) relaxations.push('disabling override linter.rules.recommended');
+      for (const [id, sev] of newRules) {
+        if (sev === 0) relaxations.push(`disabling override rule "${id}"`);
+      }
+      continue;
+    }
+    if (oldEntry.linter?.enabled !== false && newEntry.linter?.enabled === false) {
+      relaxations.push('disabling override linter.enabled');
+    }
+    if (oldEntry.linter?.rules?.recommended !== false && newEntry.linter?.rules?.recommended === false) {
+      relaxations.push('disabling override linter.rules.recommended');
+    }
+    diffSeverityMap(collectLinterRulesMap(oldEntry), newRules, 'override rule', relaxations);
+  }
+}
+
 function diffJsonLinterStrictness(oldCfg, newCfg, relaxations) {
   if (oldCfg.linter?.enabled !== false && newCfg.linter?.enabled === false) {
     relaxations.push('disabling linter.enabled');
   }
-  if (oldCfg.linter?.rules?.recommended === true && newCfg.linter?.rules?.recommended === false) {
+  if (oldCfg.linter?.rules?.recommended !== false && newCfg.linter?.rules?.recommended === false) {
     relaxations.push('disabling linter.rules.recommended');
   }
-  const oldRules = collectLinterRulesMap(oldCfg);
-  const newRules = collectLinterRulesMap(newCfg);
-  for (const [id, newSev] of newRules) {
-    const oldSev = oldRules.get(id);
-    if (oldSev !== undefined && newSev < oldSev) relaxations.push(`weakening rule "${id}"`);
-    else if (oldSev === undefined && newSev === 0) relaxations.push(`disabling rule "${id}"`);
-  }
+  diffLinterExtends(oldCfg.extends, newCfg.extends, relaxations);
+  diffSeverityMap(collectLinterRulesMap(oldCfg), collectLinterRulesMap(newCfg), 'rule', relaxations);
+  diffSeverityMap(collectSeverityObjectMap(oldCfg.categories), collectSeverityObjectMap(newCfg.categories), 'category', relaxations);
+  diffLinterOverrides(oldCfg.overrides, newCfg.overrides, relaxations);
   diffAddedExempts(oldCfg.ignorePatterns, newCfg.ignorePatterns, 'ignorePatterns', relaxations);
   diffAddedExempts(oldCfg.files?.ignore, newCfg.files?.ignore, 'files.ignore', relaxations);
 }
@@ -180,47 +280,239 @@ function stripTomlComment(line) {
   return line;
 }
 
+function splitTomlKeyValue(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '=') {
+      const rawKey = line.slice(0, i).trim();
+      const rawVal = line.slice(i + 1).trim();
+      return rawKey && rawVal ? [rawKey, rawVal] : null;
+    }
+  }
+  return null;
+}
+
+function unquoteTomlPart(part) {
+  const s = part.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\(["\\])/g, '$1');
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function splitTomlPathParts(rawPath) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < rawPath.length; i++) {
+    const ch = rawPath[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && quote === '"') { cur += rawPath[++i] ?? ''; }
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === '.') {
+      if (cur.trim()) parts.push(unquoteTomlPart(cur));
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(unquoteTomlPart(cur));
+  return parts;
+}
+
+function isTomlDelimClosed(str, openCh, closeCh) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === openCh) {
+      depth++;
+    } else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return true;
+    }
+  }
+  return false;
+}
+
+function extractTomlStringItems(str) {
+  const items = [];
+  for (const m of str.matchAll(/"((?:\\.|[^"\\])*)"|'([^']*)'/g)) {
+    items.push(m[1] !== undefined ? m[1].replace(/\\(["\\])/g, '$1') : m[2]);
+  }
+  return items;
+}
+
+function parseTomlInlinePerFileIgnores(str, bucket) {
+  const inner = str.trim().replace(/^\{/, '').replace(/\}$/, '');
+  let pos = 0;
+  while (pos < inner.length) {
+    while (pos < inner.length && /[\s,]/.test(inner[pos])) pos++;
+    if (pos >= inner.length) break;
+    const eqIdx = inner.indexOf('=', pos);
+    if (eqIdx === -1) break;
+    const filePat = unquoteTomlPart(inner.slice(pos, eqIdx));
+    let vStart = eqIdx + 1;
+    while (vStart < inner.length && /\s/.test(inner[vStart])) vStart++;
+    let vEnd = vStart;
+    let depth = 0;
+    let quote = null;
+    for (; vEnd < inner.length; vEnd++) {
+      const ch = inner[vEnd];
+      if (quote) {
+        if (ch === '\\' && quote === '"') vEnd++;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '[') {
+        depth++;
+      } else if (ch === ']') {
+        depth--;
+      } else if (ch === ',' && depth === 0) {
+        break;
+      }
+    }
+    const items = extractTomlStringItems(inner.slice(vStart, vEnd));
+    if (filePat && items.length > 0) {
+      const tagged = items.map(code => `${filePat}:${code}`);
+      bucket.lists['per-file-ignores'] = [...(bucket.lists['per-file-ignores'] ?? []), ...tagged];
+    }
+    pos = vEnd + 1;
+  }
+}
+
+function resolvePyTomlTarget(curTableParts, isArrayTable, rawKey, isRuffFile) {
+  if (!isRuffFile && isArrayTable) {
+    if (curTableParts.length === 3 && curTableParts[0] === 'tool' && curTableParts[1] === 'mypy' && curTableParts[2] === 'overrides') {
+      return { kind: 'mypy-override', key: unquoteTomlPart(rawKey) };
+    }
+    return null;
+  }
+  if (isArrayTable) return null;
+  const keyParts = splitTomlPathParts(rawKey);
+  if (keyParts.length === 0) return null;
+  const full = isRuffFile ? ['tool', 'ruff', ...curTableParts, ...keyParts] : [...curTableParts, ...keyParts];
+  if (full[0] !== 'tool') return null;
+  if ((full[1] === 'mypy' || full[1] === 'pyright') && full.length === 3) {
+    return { kind: 'kv', sec: full[1], key: full[2] };
+  }
+  if (full[1] === 'ruff') {
+    if (full.length === 3) return { kind: 'kv', sec: 'ruff', key: full[2] };
+    if (full.length === 4 && full[2] === 'lint') return { kind: 'kv', sec: 'ruff', key: full[3] };
+    if (full.length === 4 && full[2] === 'per-file-ignores') return { kind: 'per-file-ignores', sec: 'ruff', filePat: full[3] };
+    if (full.length === 5 && full[2] === 'lint' && full[3] === 'per-file-ignores') {
+      return { kind: 'per-file-ignores', sec: 'ruff', filePat: full[4] };
+    }
+  }
+  return null;
+}
+
+function recordPyTomlValue(target, val, getSec) {
+  if (target.kind === 'mypy-override') {
+    if (target.key === 'ignore_errors' && val === 'true') getSec('mypy').overrideIgnoreCount++;
+    return;
+  }
+  const bucket = getSec(target.sec);
+  if (target.kind === 'per-file-ignores') {
+    const items = extractTomlStringItems(val);
+    if (items.length > 0) {
+      const tagged = items.map(code => `${target.filePat}:${code}`);
+      bucket.lists['per-file-ignores'] = [...(bucket.lists['per-file-ignores'] ?? []), ...tagged];
+    }
+    return;
+  }
+  const { key } = target;
+  if (val === 'true' || val === 'false') {
+    bucket.bools[key] = val === 'true';
+  } else if (/^(?:"(?:\\.|[^"\\])*"|'[^']*')$/.test(val)) {
+    bucket.strings[key] = unquoteTomlPart(val);
+  } else if (key === 'per-file-ignores' && val.startsWith('{')) {
+    parseTomlInlinePerFileIgnores(val, bucket);
+  } else if (val.startsWith('[') && PY_LIST_EXEMPT_KEYS.has(key)) {
+    const items = extractTomlStringItems(val);
+    bucket.lists[key] = [...(bucket.lists[key] ?? []), ...items];
+  }
+}
+
 function parsePyStrictSections(raw, isRuffFile) {
   const sections = new Map();
-  let curSec = isRuffFile ? 'ruff' : '';
-  const lines = String(raw ?? '').split('\n');
+  let curTableParts = [];
+  let isArrayTable = false;
+  const clean = String(raw ?? '').replace(/^\uFEFF/, '');
+  const lines = clean.split('\n');
   const getSec = name => {
-    if (!sections.has(name)) sections.set(name, { bools: {}, strings: {}, lists: {} });
+    if (!sections.has(name)) sections.set(name, { bools: {}, strings: {}, lists: {}, overrideIgnoreCount: 0 });
     return sections.get(name);
   };
   for (let i = 0; i < lines.length; i++) {
     const line = stripTomlComment(lines[i]).trim();
     if (!line) continue;
-    const secMatch = line.match(/^\[([^\]]+)\]$/);
-    if (secMatch) {
-      const name = secMatch[1].trim();
-      if (isRuffFile) curSec = (name === 'lint' || name.startsWith('lint.')) ? 'ruff' : '';
-      else if (name === 'tool.mypy') curSec = 'mypy';
-      else if (name === 'tool.pyright') curSec = 'pyright';
-      else if (name === 'tool.ruff' || name === 'tool.ruff.lint') curSec = 'ruff';
-      else curSec = '';
+    const arrSecMatch = line.match(/^\[\[(.+)\]\]$/);
+    if (arrSecMatch) {
+      curTableParts = splitTomlPathParts(arrSecMatch[1]);
+      isArrayTable = true;
       continue;
     }
-    if (!curSec) continue;
-    const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+    const secMatch = line.match(/^\[(.+)\]$/);
+    if (secMatch) {
+      curTableParts = splitTomlPathParts(secMatch[1]);
+      isArrayTable = false;
+      continue;
+    }
+    const kv = splitTomlKeyValue(line);
     if (!kv) continue;
-    const key = kv[1].trim();
-    let val = kv[2].trim();
-    const bucket = getSec(curSec);
-    if (val === 'true' || val === 'false') {
-      bucket.bools[key] = val === 'true';
-    } else if (/^["'][^"']*["']$/.test(val)) {
-      bucket.strings[key] = val.slice(1, -1);
-    } else if (val.startsWith('[') && PY_LIST_EXEMPT_KEYS.has(key)) {
-      while (!val.includes(']') && i + 1 < lines.length) {
+    const [rawKey, initVal] = kv;
+    let val = initVal;
+    if (val.startsWith('[')) {
+      while (!isTomlDelimClosed(val, '[', ']') && i + 1 < lines.length) {
         i++;
         val += ` ${stripTomlComment(lines[i]).trim()}`;
       }
-      const items = [...val.matchAll(/["']([^"']+)["']/g)].map(m => m[1]);
-      bucket.lists[key] = [...(bucket.lists[key] ?? []), ...items];
+    } else if (val.startsWith('{')) {
+      while (!isTomlDelimClosed(val, '{', '}') && i + 1 < lines.length) {
+        i++;
+        val += ` ${stripTomlComment(lines[i]).trim()}`;
+      }
     }
+    const target = resolvePyTomlTarget(curTableParts, isArrayTable, rawKey, isRuffFile);
+    if (target) recordPyTomlValue(target, val, getSec);
   }
   return sections;
+}
+
+function diffPyrightTypeCheckingMode(sec, oldMode, newMode, relaxations) {
+  if (oldMode === newMode) return;
+  if (oldMode !== undefined) {
+    const oldRank = PYRIGHT_MODE_RANK[oldMode];
+    if (newMode === undefined) {
+      if (oldRank === undefined || oldRank > 0) relaxations.push(`removing ${sec}.typeCheckingMode`);
+      return;
+    }
+    const newRank = PYRIGHT_MODE_RANK[newMode];
+    if (newRank === undefined || (oldRank !== undefined && newRank < oldRank)) {
+      relaxations.push(`weakening ${sec}.typeCheckingMode (${oldMode} -> ${newMode})`);
+    }
+    return;
+  }
+  if (newMode === 'off') relaxations.push(`disabling ${sec}.typeCheckingMode`);
 }
 
 function diffPyTomlStrictness(rel, oldRaw, newRaw, relaxations) {
@@ -228,18 +520,21 @@ function diffPyTomlStrictness(rel, oldRaw, newRaw, relaxations) {
   const oldSecs = parsePyStrictSections(oldRaw, isRuffFile);
   const newSecs = parsePyStrictSections(newRaw, isRuffFile);
   for (const sec of new Set([...oldSecs.keys(), ...newSecs.keys()])) {
-    const o = oldSecs.get(sec) ?? { bools: {}, strings: {}, lists: {} };
-    const n = newSecs.get(sec) ?? { bools: {}, strings: {}, lists: {} };
+    const o = oldSecs.get(sec) ?? { bools: {}, strings: {}, lists: {}, overrideIgnoreCount: 0 };
+    const n = newSecs.get(sec) ?? { bools: {}, strings: {}, lists: {}, overrideIgnoreCount: 0 };
     for (const k of PY_BOOL_STRICT_KEYS) {
-      if (o.bools[k] === true && n.bools[k] === false) relaxations.push(`disabling ${sec}.${k}`);
+      if (o.bools[k] === true && n.bools[k] !== true) {
+        relaxations.push(n.bools[k] === false ? `disabling ${sec}.${k}` : `removing ${sec}.${k}`);
+      }
     }
     if (o.bools.ignore_errors !== true && n.bools.ignore_errors === true) {
       relaxations.push(`enabling ${sec}.ignore_errors`);
     }
-    if (o.strings.typeCheckingMode !== 'off' && n.strings.typeCheckingMode === 'off') {
-      relaxations.push(`disabling ${sec}.typeCheckingMode`);
+    if (n.overrideIgnoreCount > o.overrideIgnoreCount) {
+      relaxations.push(`enabling ${sec}.overrides.ignore_errors`);
     }
-    for (const k of PY_LIST_EXEMPT_KEYS) {
+    diffPyrightTypeCheckingMode(sec, o.strings.typeCheckingMode, n.strings.typeCheckingMode, relaxations);
+    for (const k of [...PY_LIST_EXEMPT_KEYS, 'per-file-ignores']) {
       diffAddedExempts(o.lists[k], n.lists[k], `${sec}.${k}`, relaxations);
     }
   }
@@ -254,9 +549,12 @@ export function classifyToolchainConfigEdit(rel, oldRaw, newRaw) {
   const relaxations = [];
   if (kind === 'tsconfig' || kind === 'json-linter') {
     const o = parseJsoncSafe(oldRaw);
-    const n = parseJsoncSafe(newRaw);
-    if (!o.ok || !n.ok || !isPlainObject(o.value) || !isPlainObject(n.value)) {
+    if (!o.ok || !isPlainObject(o.value)) {
       return { allow: true, relaxations: [] };
+    }
+    const n = parseJsoncSafe(newRaw);
+    if (!n.ok || !isPlainObject(n.value)) {
+      return { allow: false, relaxations: ['invalidating or emptying valid toolchain config'] };
     }
     if (kind === 'tsconfig') diffTsconfigStrictness(o.value, n.value, relaxations);
     else diffJsonLinterStrictness(o.value, n.value, relaxations);

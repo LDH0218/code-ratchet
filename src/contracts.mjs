@@ -150,6 +150,7 @@ function validateDirectiveBudget(directiveBudget, prefix) {
     const label = `${prefix}.directiveBudget["${file}"]`;
     assertPlainObject(entry, label);
     assertOptionalBool(entry.ignoreFile, `${label}.ignoreFile`);
+    assertOptionalBool(entry.toolSuppressionsFileWide, `${label}.toolSuppressionsFileWide`);
     for (const k of DIRECTIVE_INT_KEYS) {
       if (entry[k] !== undefined) assertPositiveInt(entry[k], `${label}.${k}`);
     }
@@ -612,35 +613,128 @@ const JS_SUPPRESSION_QUICK_RE = /@ts-|eslint-disable|oxlint-disable|biome-ignore
 const JS_SUPPRESSION_RE =
   /(?:@ts-nocheck|@ts-ignore)\b|\b(?:eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore(?:-all)?)\b/g;
 const JS_TS_EXPECT_ERROR_RE = /@ts-expect-error\b/g;
-const PY_SUPPRESSION_QUICK_RE = /(?:type:\s*ignore|noqa|pylint:\s*disable|mypy:\s*ignore-errors|nosec|pyright:\s*ignore)/;
+const PY_SUPPRESSION_QUICK_RE =
+  /(?:type:\s*ignore|noqa|pylint:\s*(?:disable|skip-file)|mypy:\s*ignore-errors|nosec|pyright:\s*ignore)/i;
 const PY_SUPPRESSION_RE =
-  /(?:\btype:\s*ignore\b|\bnoqa\b|\bpylint:\s*disable\b|\bmypy:\s*ignore-errors\b|\bnosec\b|\bpyright:\s*ignore\b)/g;
-const RUST_CFG_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
-const RUST_ALLOW_ATTR_RE = /#(!?)\[\s*allow\s*\(([^)]+)\)\s*\]/g;
+  /(?:\btype:\s*ignore\b|\b(?:ruff|flake8):\s*noqa\b|\bnoqa\b|\bpylint:\s*(?:disable|skip-file)\b|\bmypy:\s*ignore-errors\b|\bnosec\b|\bpyright:\s*ignore\b)/gi;
+const PY_FILE_WIDE_RE = /^(?:(?:ruff|flake8):\s*noqa|pylint:\s*skip-file|mypy:\s*ignore-errors)$/i;
+const RUST_ALLOW_BODY_RE = /^\s*allow\s*\(([\s\S]+)\)\s*$/;
 const RUST_DANGEROUS_ALLOW_RE = /^(?:warnings|clippy::[A-Za-z0-9_]+|dead_code|unused(?:_[a-z]+)?|unsafe_code)$/;
+const RUST_FILE_WIDE_ALLOW_SET = new Set(['warnings', 'clippy::all', 'dead_code', 'unused']);
 
 function isJsFileWideSuppression(kind) {
   return kind === '@ts-nocheck' || kind === 'biome-ignore-all' || kind === 'eslint-disable' || kind === 'oxlint-disable';
 }
 
+function countNewlines(text, start, end) {
+  let count = 0;
+  for (let i = start; i < end; i++) {
+    if (text[i] === '\n') count++;
+  }
+  return count;
+}
+
+function findRustAttrEnd(text, openBracketIdx) {
+  let depth = 0;
+  for (let i = openBracketIdx; i < text.length; i++) {
+    if (text[i] === '[') depth++;
+    else if (text[i] === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isRustCfgTestAttr(attrBody) {
+  const m = attrBody.match(/^\s*cfg\s*\(([\s\S]+)\)\s*$/);
+  if (!m) return false;
+  const inner = m[1].trim();
+  if (inner === 'test') return true;
+  const allM = inner.match(/^all\s*\(([\s\S]+)\)$/);
+  if (!allM) return false;
+  return allM[1].split(',').some(part => part.trim() === 'test');
+}
+
+function skipRustAttachedItem(text, startIdx, startLine) {
+  let i = startIdx;
+  let lineNum = startLine;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) {
+      if (text[i] === '\n') lineNum++;
+      i++;
+    }
+    if (text[i] === '#' && text[i + 1] === '[') {
+      const end = findRustAttrEnd(text, i + 1);
+      if (end === -1) return { nextIdx: text.length, lineNum };
+      lineNum += countNewlines(text, i, end + 1);
+      i = end + 1;
+      continue;
+    }
+    break;
+  }
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let seenBrace = false;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\n') lineNum++;
+    else if (ch === '{') { braceDepth++; seenBrace = true; }
+    else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      if (seenBrace && braceDepth === 0) return { nextIdx: i + 1, lineNum };
+    } else if (!seenBrace) {
+      if (ch === '(') parenDepth++;
+      else if (ch === ')' && parenDepth > 0) parenDepth--;
+      else if (ch === '[') bracketDepth++;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+      else if (ch === ';' && parenDepth === 0 && bracketDepth === 0) return { nextIdx: i + 1, lineNum };
+    }
+  }
+  return { nextIdx: text.length, lineNum };
+}
+
 function scanRustToolSuppressions(lines) {
   const { codeLines } = scanFileLex(lines, '.rs');
+  const text = codeLines.join('\n');
   const hits = [];
   let fileWide = false;
-  for (let i = 0; i < codeLines.length; i++) {
-    const line = codeLines[i];
-    if (RUST_CFG_TEST_STOP_RE.test(line)) break;
-    if (!line.includes('allow')) continue;
-    for (const m of line.matchAll(RUST_ALLOW_ATTR_RE)) {
-      const isInner = m[1] === '!';
-      for (const rawItem of m[2].split(',')) {
-        const item = rawItem.trim();
-        if (!RUST_DANGEROUS_ALLOW_RE.test(item)) continue;
-        hits.push({ line: i + 1, kind: `#${isInner ? '!' : ''}[allow(${item})]` });
-        if (isInner && (item === 'warnings' || item === 'clippy::all' || item === 'dead_code' || item === 'unused')) {
-          fileWide = true;
-        }
+  let lineNum = 1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\n') { lineNum++; continue; }
+    if (ch !== '#') continue;
+    const isInner = text[i + 1] === '!' && text[i + 2] === '[';
+    const openIdx = isInner ? i + 2 : (text[i + 1] === '[' ? i + 1 : -1);
+    if (openIdx === -1) continue;
+    const closeIdx = findRustAttrEnd(text, openIdx);
+    if (closeIdx === -1) break;
+    const attrStartLine = lineNum;
+    const attrBody = text.slice(openIdx + 1, closeIdx);
+    lineNum += countNewlines(text, i, closeIdx + 1);
+    i = closeIdx;
+
+    if (isRustCfgTestAttr(attrBody)) {
+      if (isInner) break;
+      const skipped = skipRustAttachedItem(text, closeIdx + 1, lineNum);
+      i = skipped.nextIdx - 1;
+      lineNum = skipped.lineNum;
+      continue;
+    }
+
+    const allowMatch = attrBody.match(RUST_ALLOW_BODY_RE);
+    if (!allowMatch) continue;
+    let relOffset = attrBody.indexOf('(') + 1;
+    for (const rawPart of allowMatch[1].split(',')) {
+      const item = rawPart.trim();
+      if (item && RUST_DANGEROUS_ALLOW_RE.test(item)) {
+        const leadWs = rawPart.indexOf(item);
+        const itemLine = attrStartLine + countNewlines(attrBody, 0, relOffset + leadWs);
+        hits.push({ line: itemLine, kind: `#${isInner ? '!' : ''}[allow(${item})]` });
+        if (isInner && RUST_FILE_WIDE_ALLOW_SET.has(item)) fileWide = true;
       }
+      relOffset += rawPart.length + 1;
     }
   }
   return { count: hits.length, fileWide, hits };
@@ -681,7 +775,7 @@ export function parseToolSuppressions(content, ext = '', options = {}) {
       content.split('\n'),
       '.py',
       [PY_SUPPRESSION_RE],
-      k => /^mypy:\s*ignore-errors$/i.test(k)
+      k => PY_FILE_WIDE_RE.test(k)
     );
   }
   if (lowerExt === '.go') {

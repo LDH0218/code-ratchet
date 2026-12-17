@@ -245,15 +245,20 @@ function pushToolSuppressionAsk(target, delta, kinds, isFileWide, askReasons, hi
 
 function checkAddedToolSuppressions(target, addedLines, config, state) {
   if (config.antiGaming?.enabled === false || config.antiGaming?.toolSuppressions === false) return;
+  const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
+  const inConfigRoots = target.inConfigRoots ?? isInRoots(target.rel, config.roots ?? ['.']);
+  if (!inConfigRoots || (configExts.length > 0 && !configExts.includes(target.ext))) return;
   const { oldContent, projectedContent, askReasons, highRiskAskReasons } = state;
   const opts = { isTest: isTestFilePath(target.rel) };
   if (typeof projectedContent === 'string') {
     const newSup = parseToolSuppressions(projectedContent, target.ext, opts);
     if (newSup.count === 0) return;
     const oldSup = oldContent ? parseToolSuppressions(oldContent, target.ext, opts) : { count: 0, fileWide: false, hits: [] };
-    if (newSup.count > oldSup.count) {
+    const isFileWide = !oldSup.fileWide && newSup.fileWide;
+    if (newSup.count > oldSup.count || isFileWide) {
       const kinds = [...new Set(newSup.hits.map(h => h.kind))];
-      pushToolSuppressionAsk(target, newSup.count - oldSup.count, kinds, !oldSup.fileWide && newSup.fileWide, askReasons, highRiskAskReasons);
+      const delta = Math.max(1, newSup.count - oldSup.count);
+      pushToolSuppressionAsk(target, delta, kinds, isFileWide, askReasons, highRiskAskReasons);
     }
     return;
   }

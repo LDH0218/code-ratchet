@@ -67,8 +67,9 @@ function checkRatchetConfigEdit(root, op, config, highRiskAskReasons) {
   );
 }
 
-function checkToolchainConfigEdit(realTarget, realRel, op, config, highRiskAskReasons) {
+function checkToolchainConfigEdit(realTarget, toolchainRel, op, config, highRiskAskReasons) {
   if (config.antiGaming?.enabled === false || config.antiGaming?.toolchainConfig === false) return;
+  if (!op.isDeleteOnly && op.projectedContent === null) return;
   let oldRaw = op.oldContent ?? null;
   if (oldRaw === null) {
     try {
@@ -77,12 +78,12 @@ function checkToolchainConfigEdit(realTarget, realRel, op, config, highRiskAskRe
       oldRaw = null;
     }
   }
-  const diff = classifyToolchainConfigEdit(realRel, oldRaw, op.isDeleteOnly ? null : op.projectedContent);
+  const diff = classifyToolchainConfigEdit(toolchainRel, oldRaw, op.isDeleteOnly ? null : op.projectedContent);
   if (diff.allow) return;
   const shown = diff.relaxations.slice(0, 3).join('; ');
   const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
   highRiskAskReasons.push(
-    `[pre-edit:anti-gaming] ${realRel}: ${shown}${extra} — ` +
+    `[pre-edit:anti-gaming] ${toolchainRel}: ${shown}${extra} — ` +
       'confirm human approval before weakening static checker strictness'
   );
 }
@@ -107,7 +108,12 @@ function checkSingleOperation(op, root, config, state) {
   }
 
   if (isToolchainConfigFile(lexicalRel) || isToolchainConfigFile(realRel)) {
-    checkToolchainConfigEdit(realTarget, realRel, op, config, highRiskAskReasons);
+    const isRootToolchain = !lexicalRel.includes('/') || !realRel.includes('/');
+    const ignoredFixture = !isRootToolchain && (isIgnoredByConfig(lexicalRel, config.ignore) || isIgnoredByConfig(realRel, config.ignore));
+    if (!ignoredFixture) {
+      const toolchainRel = isToolchainConfigFile(realRel) ? realRel : lexicalRel;
+      checkToolchainConfigEdit(realTarget, toolchainRel, op, config, highRiskAskReasons);
+    }
   }
 
   if (matchesProtectedPath(lexicalRel, config.protectedPaths) || matchesProtectedPath(realRel, config.protectedPaths)) {
@@ -147,16 +153,17 @@ function checkSingleOperation(op, root, config, state) {
     }
   }
 
+  const inConfigRoots = isInRoots(rel, config.roots ?? ['.']);
   const hasProjected = typeof op.projectedContent === 'string';
   const projectedIgnoreFile = hasProjected ? parseFileDirectives(op.projectedContent, ext).ignoreFile : false;
   if (hasProjected) {
     checkProjectedFileGuardrails({
       root, rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
-      config, inConfigRoots: isInRoots(rel, config.roots ?? ['.']), inSizeScope, sizeExclude, denyErrors, askReasons,
+      config, inConfigRoots, inSizeScope, sizeExclude, denyErrors, askReasons,
     });
   }
   checkAddedTextHygiene(
-    { rel, ext, sizeExclude, checkPlaceholders: !hasProjected },
+    { rel, ext, sizeExclude, checkPlaceholders: !hasProjected, inConfigRoots },
     op.addedLines,
     config,
     {
