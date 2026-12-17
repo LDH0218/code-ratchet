@@ -180,14 +180,37 @@ function recordPreEditStatsByRoot(eventsByRoot, kind, durationMs) {
 
 function loadCachedConfig(root, cfgCache) {
   if (cfgCache.has(root)) return cfgCache.get(root);
-  let config = null;
+  let entry;
   try {
-    config = readValidatedConfig(path.join(root, CONFIG_NAME));
-  } catch {
-    config = null;
+    entry = { config: readValidatedConfig(path.join(root, CONFIG_NAME)), error: null };
+  } catch (err) {
+    entry = { config: null, error: err?.message ?? 'invalid config' };
   }
-  cfgCache.set(root, config);
-  return config;
+  cfgCache.set(root, entry);
+  return entry;
+}
+
+function isRatchetConfigOp(op, root) {
+  if (isConfigPathRel(relPath(root, op.absPath))) return true;
+  const realRel = relPath(resolveRealPathWithFallback(root), resolveRealPathWithFallback(op.absPath));
+  return isConfigPathRel(realRel);
+}
+
+function noteInvalidConfigForOp(op, root, error, invalidConfigRoots) {
+  if (isRatchetConfigOp(op, root) || invalidConfigRoots.has(root)) return;
+  invalidConfigRoots.set(root, error);
+}
+
+function flushInvalidConfigWarnings(invalidConfigRoots, elapsedMs) {
+  const warnings = [];
+  for (const [root, errMsg] of invalidConfigRoots) {
+    recordRunStats(root, { source: 'pre-edit', skipped: true, skipReason: 'invalid-config', durationMs: elapsedMs() });
+    warnings.push(
+      `[code-ratchet] warning: invalid ${CONFIG_NAME} in ${path.basename(root)} (${errMsg}) — ` +
+        'pre-edit guardrails skipped until config is fixed'
+    );
+  }
+  return warnings;
 }
 
 function appendRootItems(map, root, slice) {
@@ -218,7 +241,18 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, {
     runCheckFn: options.runCheckFn,
     sessionId: extractSessionId(payload),
+    env: options.env,
   });
+  if (commitGate.invalidConfig && commitGate.root) {
+    recordRunStats(commitGate.root, {
+      source: 'pre-edit', durationKind: 'shell-commit', skipped: true, skipReason: 'invalid-config', durationMs: elapsedMs(),
+    });
+    const allow = formatPreEditResponse(harness, 'allow');
+    const msg =
+      `[code-ratchet] warning: invalid ${CONFIG_NAME} in ${path.basename(commitGate.root)} ` +
+      `(${commitGate.invalidConfig}) — commit gate skipped until config is fixed`;
+    return { ...allow, stderr: `${allow.stderr ?? ''}${msg}\n` };
+  }
   if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
     if (commitGate.root) {
       recordRunStats(commitGate.root, {
@@ -283,11 +317,15 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const denyByRoot = new Map();
   const askByRoot = new Map();
   const touchedByRoot = new Map();
+  const invalidConfigRoots = new Map();
   for (const op of ops) {
     const root = findRatchetRootForFile(op.absPath);
     if (!root) continue;
-    const config = loadCachedConfig(root, cfgCache);
-    if (!config) continue;
+    const { config, error: cfgErr } = loadCachedConfig(root, cfgCache);
+    if (!config) {
+      noteInvalidConfigForOp(op, root, cfgErr, invalidConfigRoots);
+      continue;
+    }
     const prevDeny = denyErrors.length;
     const prevAsk = askReasons.length;
     const prevHigh = highRiskAskReasons.length;
@@ -322,7 +360,9 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   for (const root of touchedByRoot.keys()) {
     recordRunStats(root, { source: 'pre-edit', blocked: false, durationMs: elapsedMs() });
   }
-  return formatPreEditResponse(harness, 'allow');
+  const invalidWarnings = flushInvalidConfigWarnings(invalidConfigRoots, elapsedMs);
+  const allow = formatPreEditResponse(harness, 'allow');
+  return invalidWarnings.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${invalidWarnings.join('\n')}\n` } : allow;
 }
 
 function readStdinSafe() {

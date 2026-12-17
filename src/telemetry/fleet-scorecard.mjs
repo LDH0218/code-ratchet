@@ -339,14 +339,20 @@ function computePrecisionMetrics(caught, approvals) {
   return { overrideRate, precisionPct };
 }
 
+function isLowPrecisionWindow(w) {
+  return Boolean(w && (w.approvals ?? 0) >= 3 && typeof w.overrideRate === 'number' && w.overrideRate >= 0.4);
+}
+
 /**
  * Classify a rule's ROI health status (`NOISY`, `ACTIVE`, `CLEANED`, or `SILENT`).
+ * Uses the recent rolling window when present so iterated/fixed rules auto-heal out of `NOISY`.
  */
 export function classifyRuleRoiStatus(rule) {
-  const lifeNoisy = (rule?.approvals ?? 0) >= 3 && typeof rule?.overrideRate === 'number' && rule.overrideRate >= 0.4;
   const win2d = rule?.recent2d;
-  const recentNoisy = (win2d?.approvals ?? 0) >= 3 && typeof win2d?.overrideRate === 'number' && win2d.overrideRate >= 0.4;
-  if (lifeNoisy || recentNoisy) return 'NOISY';
+  const hasRecentWindow = Boolean(win2d && typeof win2d === 'object');
+  const recentNoisy = isLowPrecisionWindow(win2d);
+  const lifeNoisy = !hasRecentWindow && isLowPrecisionWindow(rule);
+  if (recentNoisy || lifeNoisy) return 'NOISY';
   if ((rule?.caught ?? 0) > 0 || (win2d?.caught ?? 0) > 0) return 'ACTIVE';
   if ((rule?.baseline?.reduced ?? 0) > 0 || (rule?.baseline?.tightened ?? 0) > 0) return 'CLEANED';
   if ((rule?.baseline?.current ?? 0) > 0 || (rule?.approvals ?? 0) > 0) return 'ACTIVE';
@@ -627,10 +633,6 @@ function buildPatternRepoBreakdown(repos, patIds) {
     .slice(0, 4);
 }
 
-function isLowPrecisionWindow(w) {
-  return Boolean(w && w.approvals >= 3 && typeof w.overrideRate === 'number' && w.overrideRate >= 0.4);
-}
-
 function pushPrecisionAnomaly(anomalies, ruleId, label, w, breakdown) {
   const total = w.caught + w.approvals;
   anomalies.push({
@@ -684,6 +686,10 @@ function formatScorecardRuleLine(r, indent, labelWidth) {
   const tag = `[${status}]`.padEnd(9);
   const prec = r.precisionPct !== null ? `${r.precisionPct}% prec` : 'n/a prec';
   const ovr = r.overrideRate !== null ? ` (${r.approvals}/${r.caught + r.approvals} override)` : '';
+  const recentPrec = r.recent2d?.precisionPct;
+  const recentNote = typeof recentPrec === 'number' && recentPrec !== r.precisionPct
+    ? ` · 48h=${recentPrec}% (${r.recent2d.approvals}/${r.recent2d.caught + r.recent2d.approvals})`
+    : '';
   let debtNote = '';
   if (r.isWatermarkCap) {
     if ((r.baseline?.current ?? 0) > 0 || (r.baseline?.tightened ?? 0) > 0) {
@@ -694,7 +700,7 @@ function formatScorecardRuleLine(r, indent, labelWidth) {
     debtNote = ` · debt ${r.baseline.initial}->${r.baseline.current} (-${r.baseline.reduced})`;
   }
   const onboardNote = r.onboarded > 0 ? ` · onboarded=${r.onboarded}` : '';
-  return `${indent}${tag} ${r.label.padEnd(labelWidth)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${debtNote}${onboardNote}`;
+  return `${indent}${tag} ${r.label.padEnd(labelWidth)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${recentNote}${debtNote}${onboardNote}`;
 }
 
 /**

@@ -667,7 +667,14 @@ function buildCommitDocSyncKey(root, reminder) {
   return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
 }
 
-function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId) {
+function shouldDowngradeDocSyncReminder(env) {
+  const src = env && typeof env === 'object' ? env : process.env;
+  const nonInteractive = String(src?.CODE_RATCHET_NON_INTERACTIVE ?? '').trim().toLowerCase();
+  if (nonInteractive === '1' || nonInteractive === 'true') return true;
+  return String(src?.CODE_RATCHET_DOC_SYNC_REMINDER ?? '').trim().toLowerCase() === 'warn';
+}
+
+function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, downgraded = false) {
   if (stagedRelSet.size === 0) return null;
   const reminder = collectDocSyncReminder(stagedRelSet, config, root);
   if (!reminder) return null;
@@ -675,11 +682,12 @@ function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId) {
   const key = buildCommitDocSyncKey(root, reminder);
   if (hasSessionReminderKey(root, dedupScope, key)) return null;
   recordSessionReminderKey(root, dedupScope, key);
+  const suffix = downgraded
+    ? '(Non-interactive warning: commit allowed; verify cited doc stays current.)'
+    : '(Check cited doc; update & stage docs if drifted, or re-run git commit as-is if docs still hold.)';
   return {
     kind: reminder.kind,
-    message:
-      `${reminder.message} (Check cited doc; update & stage docs if drifted, ` +
-      'or re-run git commit as-is if docs still hold.)',
+    message: `${reminder.message} ${suffix}`,
   };
 }
 
@@ -690,11 +698,19 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const root = findRepoRoot(txs[0].targetDir) ?? findRepoRoot(cwd);
   if (!root) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
 
+  const cfgPath = path.join(root, CONFIG_NAME);
+  if (!fs.existsSync(cfgPath)) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
   let config;
   try {
-    config = readValidatedConfig(path.join(root, CONFIG_NAME));
-  } catch {
-    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null };
+    config = readValidatedConfig(cfgPath);
+  } catch (err) {
+    return {
+      decision: 'allow',
+      reasons: [],
+      root,
+      docSyncReminder: null,
+      invalidConfig: err?.message ?? 'invalid config',
+    };
   }
 
   const commitCfg = resolveCommitConfig(config.commit);
@@ -727,9 +743,12 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
     return { decision: 'deny', reasons, root, docSyncReminder: null };
   }
 
-  const docSyncReminder = resolveCommitDocSyncReminder(root, stagedForDocSync, config, deps.sessionId ?? null);
+  const downgradeReminder = commitCfg.mode === 'warn' || shouldDowngradeDocSyncReminder(deps.env);
+  const docSyncReminder = resolveCommitDocSyncReminder(
+    root, stagedForDocSync, config, deps.sessionId ?? null, downgradeReminder
+  );
   if (docSyncReminder) {
-    if (commitCfg.mode === 'warn') return { decision: 'allow', reasons: [], root, docSyncReminder };
+    if (downgradeReminder) return { decision: 'allow', reasons: [], root, docSyncReminder };
     return { decision: 'deny', reasons: [], root, docSyncReminder };
   }
   return { decision: 'allow', reasons: [], root, docSyncReminder: null };

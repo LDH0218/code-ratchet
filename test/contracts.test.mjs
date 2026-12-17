@@ -5407,6 +5407,41 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(JSON.parse(pkgRetry.stdout).decision, 'allow');
     execSync('git reset && git checkout -- package.json', { cwd: repo, stdio: 'ignore' });
 
+    // 8h. Non-interactive env downgrades soft doc-sync reminder to allow+stderr warning without weakening hard commit guardrails or allowing inline env bypass
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 2000;\n');
+    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
+    const inlineBypassRes = evaluatePreEditResult(
+      makeCommitPayload(`CODE_RATCHET_NON_INTERACTIVE=1 ${validCommitCmd}`, 'conv-doc-sync-inline-bypass'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: {} }
+    );
+    assert.equal(JSON.parse(inlineBypassRes.stdout).decision, 'deny', 'inline shell env must NOT bypass interactive doc-sync reminder');
+
+    const remBeforeNonInteractive = readRepoStats(repo).docSyncReminders;
+    const preBlockedBeforeNonInteractive = readRepoStats(repo).preEditBlocked;
+    const nonInteractiveRes = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd, 'conv-doc-sync-runner'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_NON_INTERACTIVE: '1' } }
+    );
+    assert.equal(JSON.parse(nonInteractiveRes.stdout).decision, 'allow');
+    assert.match(nonInteractiveRes.stderr, /\[doc-sync:ref\]/);
+    assert.match(nonInteractiveRes.stderr, /Non-interactive warning/);
+    assert.equal(readRepoStats(repo).docSyncReminders, remBeforeNonInteractive + 1);
+    assert.equal(readRepoStats(repo).preEditBlocked, preBlockedBeforeNonInteractive);
+
+    const warnEnvRes = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd, 'conv-doc-sync-warn-env'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'warn' } }
+    );
+    assert.equal(JSON.parse(warnEnvRes.stdout).decision, 'allow');
+    assert.match(warnEnvRes.stderr, /\[doc-sync:ref\]/);
+
+    const hardErrUnderNonInteractive = evaluatePreEditResult(
+      makeCommitPayload('git commit --no-verify -m "wip"', 'conv-doc-sync-hard'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_NON_INTERACTIVE: '1' } }
+    );
+    assert.equal(JSON.parse(hardErrUnderNonInteractive.stdout).decision, 'deny', 'non-interactive env must NEVER weaken hard commit guardrails');
+    execSync('git reset && git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
+
     // Prompt templates stay synced with doc-sync rules
     for (const [label, md] of [
       ['commands/ratchet.md', buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs')],

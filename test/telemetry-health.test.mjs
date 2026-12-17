@@ -235,6 +235,58 @@ test('skipReasons: enforces whitelist, wires hook skip paths, and triggers Fleet
     assert.equal(badCfgOut.stdout, '');
     assert.equal(readRepoStats(badCfgRepo).skipReasons['invalid-config'], 1);
 
+    // 4b. Pre-edit on corrupt .ratchet.json: warn + record invalid-config on non-config files, ALWAYS allow .ratchet.json itself with zero self-lock
+    const badPreEditSrc = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: badCfgRepo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'edit_file', args: { Path: path.join(badCfgRepo, 'src', 'a.ts'), Target: 'a = 1', Replacement: 'a = 2' } },
+      }),
+      { harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(badPreEditSrc.stdout).decision, 'allow');
+    assert.match(badPreEditSrc.stderr, /invalid \.ratchet\.json/i);
+    assert.equal(readRepoStats(badCfgRepo).skipReasons['invalid-config'], 2);
+    assert.equal(readRepoStats(badCfgRepo).preEditAllow, 0, 'invalid-config skip must not inflate preEditAllow');
+
+    const badPreEditSelf = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: badCfgRepo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: path.join(badCfgRepo, '.ratchet.json'), Content: '{}\n' } },
+      }),
+      { harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(badPreEditSelf.stdout).decision, 'allow');
+    assert.equal(badPreEditSelf.stderr, '', 'editing corrupt .ratchet.json itself must stay unobstructed and quiet');
+    assert.equal(readRepoStats(badCfgRepo).skipReasons['invalid-config'], 2);
+
+    const badPreEditCommit = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: badCfgRepo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "chore: repair config"' } },
+      }),
+      { harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(badPreEditCommit.stdout).decision, 'allow');
+    assert.match(badPreEditCommit.stderr, /invalid \.ratchet\.json/i);
+    assert.equal(readRepoStats(badCfgRepo).skipReasons['invalid-config'], 3);
+
+    const uncfgCommitRepo = path.join(tmp, 'uncfg-commit-repo');
+    initGitRepo(uncfgCommitRepo);
+    const uncfgCommit = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: uncfgCommitRepo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "init"' } },
+      }),
+      { harness: 'antigravity' }
+    );
+    assert.equal(JSON.parse(uncfgCommit.stdout).decision, 'allow');
+    assert.equal(uncfgCommit.stderr, '');
+    assert.equal(readRepoStats(uncfgCommitRepo), null, 'unconfigured repo commit must not emit invalid-config stats');
+
     // 5. Git-timeout / broken git wiring in evaluateHookResult -> git-timeout
     const brokenGitRepo = path.join(tmp, 'broken-git-repo');
     initGitRepo(brokenGitRepo);
@@ -1237,10 +1289,12 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.equal(newlyCoveredOnboard.onboardingChanges.length, 7);
   assert.equal(newlyCoveredOnboard.overrideChanges.length, 0);
 
-  // 4. classifyRuleRoiStatus 4-tier boundary matrix
+  // 4. classifyRuleRoiStatus 4-tier boundary matrix (including recent2d auto-heal for stale lifetime noise)
   const roiCases = [
     [{ caught: 3, approvals: 3, overrideRate: 0.5, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'NOISY'],
     [{ caught: 20, approvals: 3, overrideRate: 0.13, recent2d: { caught: 1, approvals: 3, overrideRate: 0.75 }, baseline: {} }, 'NOISY'],
+    [{ caught: 11, approvals: 19, overrideRate: 0.6333, recent2d: { caught: 2, approvals: 0, overrideRate: 0 }, baseline: {} }, 'ACTIVE'],
+    [{ caught: 11, approvals: 19, overrideRate: 0.6333, recent2d: { caught: 0, approvals: 0, overrideRate: null }, baseline: {} }, 'ACTIVE'],
     [{ caught: 0, approvals: 2, overrideRate: 1, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'ACTIVE'],
     [{ caught: 1, approvals: 0, overrideRate: 0, baseline: { current: 2, reduced: 3, tightened: 3 } }, 'ACTIVE'],
     [{ caught: 0, approvals: 0, overrideRate: null, baseline: { current: 2, reduced: 3, tightened: 3 } }, 'CLEANED'],
@@ -1338,6 +1392,17 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.match(formatted, /\[SILENT\]\s+heavy-graph/);
   assert.match(formatted, /noisy-pat/);
   assert.match(formatted, /ts-empty-catch/);
+
+  // Healed historical-noisy rule: lifetime 36.7% override rate, but recent2d 100% -> ACTIVE + 48h precision note
+  const healedRepos = [{
+    name: 'healed',
+    path: '/tmp/healed',
+    statsSummary: { byRule: { boundaries: 11 }, approvalsByRule: { boundaries: 19 } },
+    recent2d: { byRule: { boundaries: 2 }, approvalsByRule: {} },
+  }];
+  const healedCard = buildFleetScorecard(healedRepos);
+  assert.equal(healedCard.rulesById.boundaries.status, 'ACTIVE');
+  assert.match(formatFleetScorecardLines(healedCard).join('\n'), /\[ACTIVE\]\s+boundaries.*36\.7% prec.*48h=100% \(0\/2\)/);
 
   // DocReminders telemetry aggregation & scorecard line rendering
   const docRemRepos = [{
