@@ -99,7 +99,7 @@ codex plugin add ratchet@code-ratchet
 | **体积、复杂度 & `boyScout`** | 深模块上限（`.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts/.vue/.svelte/.css/.scss/.c/.cpp/.h` **1000 行**、`.rs/.go/.py` **1100 行**）、函数 **150 行**（JSX **250 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 净增回退、大幅改写（`> 5L` 或 `>= 10%` 函数体）或触及历史硬编码行硬拦截；零增量小改与无关行清理降级为 `[yellow-zone]` 温和提醒（`"boyScout": false` 可关闭） |
 | **`syncIo` & `noUndef`** | 拦截 JS/TS `async` 函数体内同步阻塞调用（`syncIo`）；无 TS `checkJs` 的 JS/ESM 仓库零配置调用 `oxlint` 查 `no-undef`（`noUndef`） | 自动冻结 | 均支持存量基线冻结与逐行豁免；未安装 `oxlint` 时优雅跳过 |
 | **`parity`** | `.ratchet.json` 中声明的同源联动文件组（如双语 README、镜像模板、多端清单） | 配置（`mode`） | 设计期由 `audit --impact` 与 Claude `additionalContext` 提前提示；提交期 `commit-gate` 在仅暂存部分成员时触发每会话一次防遗忘提醒（`CODE_RATCHET_NON_INTERACTIVE=1` 降级为警告；删减或放宽联动组受 `config-diff` 保护） |
-| **`commit` & `extraChecks`** | 校准后的模块化原子提交门禁（`commit-plan`、`pre-commit`、`commit-msg`）+ 挂载自定义极速项目命令（`extraChecks`，支持 `extensions`/`onHook` 过滤） | 配置 / 退出码 | 拦截 `--no-verify`、全量 `git add -A`/`.` 与跨模块混杂提交；测试文件默认不挤占 `maxLines` 生产预算，且支持通过 `<type>(<anchor>)!:` 对已修改既有文件的 `risk: 'shared'` / `allowCutover: true` 契约锚点执行跨模块原子硬切换 |
+| **`commit` & `extraChecks`** | 校准后的模块化原子提交门禁（`commit-plan`、`pre-commit`、`commit-msg`）+ 挂载自定义极速项目命令（`extraChecks`，支持 `extensions`/`onHook` 过滤） | 配置 / 退出码 | 拦截 `--no-verify`、全量 `git add -A`/`.` 与跨模块混杂提交；测试文件默认不挤占 `maxLines` 生产预算，纯 `R100` `git mv` 搬家（含单向目录改名）豁免 `maxFiles` 并拦截搬家混杂业务逻辑（`[commit:mixed-refactor]`）；支持可选 `opsPaths` / `requireOpsOnBreaking`（强制 `OPS: <前置动作\|none>`）与 `<type>(<anchor>)!:` 契约锚点跨模块原子硬切换 |
 
 ---
 
