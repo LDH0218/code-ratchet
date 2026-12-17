@@ -24,7 +24,13 @@ Locate the zero-dependency runner in order:
   2. Inspect the top **`[arch-triage]`** verdict first and present **ONE unified menu**:
      - If **`ARCHITECTURE-FIRST`** or **`[recast-candidate]`**: immediately run `audit . --brief` (read **only** the Top 6–8 Must-Read Focal Files), cite concrete file/edge evidence, and offer **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
      - Otherwise (**`BALANCED`** / **`CLEAN-SKELETON`**): show the **P0–P3** ROI debt board and offer clear choices — **clean selected P0–P3 batches**, **run deep architecture review (`audit . --brief`)**, or **mine git bug history (`audit . --mine --split dev` → mechanical locks + 1-screen `REVIEW.md`)**.
-- **`/ratchet <natural-language intent>`** (e.g., architecture review, bug mining, seal a repeated mistake / operator correction, recast, approve exemption, fleet status): jump straight to the matching workflow track below using the underlying 6 CLI commands (`check`, `status`, `audit [--brief|--recast|--mine]`, `approve`, `install`, `uninstall`).
+- **`/ratchet <natural-language intent>`** (e.g., pre-edit impact check, architecture review, bug mining, seal a repeated mistake / operator correction, recast, approve exemption, fleet status): jump straight to the matching workflow track below using the underlying 6 CLI commands (`check`, `status`, `audit [--brief|--recast|--impact|--mine]`, `approve`, `install`, `uninstall`).
+
+## 3-Stage Guardrail Split
+
+- **Design-time (before editing hubs/shared contracts)**: `code-ratchet audit [dir] --impact [files...]` surfaces reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests (Claude Code also auto-injects a session-once non-blocking `additionalContext` brief on high-signal edits).
+- **Real-time (`PreToolUse` + `Stop`)**: enforces single-file & immediate cross-file hard guardrails (including `fragmentation` `maxParams`/`maxProps` signature bloat) with zero mid-work false positives.
+- **Commit-time (`commit-gate`)**: enforces atomic commits, cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once anti-forgetting reminders (`doc-sync` + `parity`).
 
 ## Workflow Tracks
 
@@ -55,7 +61,9 @@ Locate the zero-dependency runner in order:
    - **Prove each new check fails on a real past mistake** (and has 0 false positives across the repo) before keeping it; **drop any prose rule in `AGENTS.md` / `CLAUDE.md` once its mistake can no longer happen** (if an unenforced doc rule repeats, escalate it in the same change).
    - Distill only static-unreachable pure semantic / concurrency / state-machine hazards into a compact 1-screen `REVIEW.md` (max 3 lines per rule: anti-pattern + incident commit + concrete check action).
    - Blind-evaluate candidate `REVIEW.md` against `dev` positives + `negativeControls` to prune noisy rules, then finalize and run `code-ratchet audit . --mine --split holdout` to verify out-of-sample generalization.
-6. **Execute Hard Cutover in Verified Batches & Seal Recurring Drift**:
+6. **Pre-Edit Design Impact (`audit . --impact <files...>`, read-only)**:
+   - Before editing high-fan-in hubs, shared contract modules, or multi-file parity groups, run `code-ratchet audit . --impact <files...>` (or omit `<files...>` to inspect current git-changed files) to get a `< 4KB` brief covering reverse dependents, explicit `parity` + git co-change siblings, scoped `REVIEW.md` hazards, shared contract anchors, and companion tests.
+7. **Execute Hard Cutover in Verified Batches & Seal Recurring Drift**:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
    - On recurring drift (`>= 2` occurrences) or repeated operator corrections, immediately apply the 4-level escalation ladder above (Architecture/SSOT → Types → `.ratchet.json` `boundaries`/`layout`/`patterns[]` → contract tests), prove the new check catches the past mistake, and prune superseded prose rules.
@@ -74,7 +82,7 @@ Locate the zero-dependency runner in order:
 
 - `check [dir] [--changed] [--readonly] [--debt] [--json]` — Daily gate, CLI-only `layout` enforcement, baseline auto-tightening.
 - `status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json]` — Health dashboard, `[arch-triage]` + P0–P3 debt, fleet audit (`--all`).
-- `audit [dir] [--brief | --recast | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]` — Read-only architecture triage (`--brief` X-Ray packet, `--recast` Kernel Recast Dossier + playbook, `--mine` `< 4KB` bug-history exam; CLI-only, zero Stop Hook overhead).
+- `audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]` — Read-only architecture triage (`--brief` X-Ray packet, `--recast` Kernel Recast Dossier + playbook, `--impact` `< 4KB` pre-edit blast-radius/parity/co-change/REVIEW brief, `--mine` `< 4KB` bug-history exam; CLI-only, zero Stop Hook overhead).
 - `approve [dir] [--dry-run]` — Bless explicitly added `ratchet-*` directives & re-sample baselines.
 - `install [--link] [options]` / `uninstall [options]` — Manage local AI harness & Git hooks.
 - *Internal agent plumbing*: `commit-plan [dir] [--json]` clusters uncommitted changes into atomic module commit batches.
