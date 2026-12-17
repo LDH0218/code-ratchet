@@ -335,6 +335,46 @@
       "bloat": {}
     }
   },
+  "parity": {
+    "mode": "warn",
+    "groups": [
+      {
+        "id": "commit-gate-entrypoints",
+        "files": [
+          "src/hooks/pre-edit.mjs",
+          "src/hooks/hook.mjs",
+          "src/hooks/commit-guard.mjs"
+        ],
+        "reason": "Keep PreToolUse, Windsurf/Stop hook, and commit-guard entrypoints aligned."
+      },
+      {
+        "id": "ratchet-templates",
+        "files": [
+          "skills/ratchet/SKILL.md",
+          "commands/ratchet.md"
+        ],
+        "reason": "Keep single-source /ratchet skill and slash-command templates synchronized."
+      },
+      {
+        "id": "readme-i18n",
+        "files": [
+          "README.md",
+          "README.zh-CN.md"
+        ],
+        "reason": "Keep English and Chinese README documentation synchronized."
+      },
+      {
+        "id": "harness-manifests",
+        "files": [
+          "package.json",
+          "plugin.json",
+          ".claude-plugin/plugin.json",
+          ".codex-plugin/plugin.json"
+        ],
+        "reason": "Keep version and metadata synchronized across all 4 release manifests."
+      }
+    ]
+  },
   "layout": {
     "mode": "error",
     "rules": [

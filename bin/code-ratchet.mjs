@@ -15,14 +15,17 @@ import {
 } from '../src/core.mjs';
 import {
   analyzeArchitecture,
+  analyzeImpact,
   buildArchitectureBrief,
   buildRecastDossier,
   formatArchitectureBrief,
   formatArchitectureReport,
+  formatImpactReport,
   formatMineReport,
   formatRecastReport,
   mineBugHistory,
 } from '../src/arch/index.mjs';
+import { listGitChangedRelFiles } from '../src/repo-walk.mjs';
 import { buildCommitPlanForRepo, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { formatCommitPlanText } from '../src/hooks/commit-plan.mjs';
 import { makeContractError } from '../src/contracts.mjs';
@@ -54,7 +57,7 @@ const COMMAND_FLAGS = {
   init: new Set(['help', 'json', 'out']),
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
-  audit: new Set(['help', 'brief', 'recast', 'mine', 'limit', 'since', 'split', 'verbose', 'json', 'out']),
+  audit: new Set(['help', 'brief', 'recast', 'mine', 'impact', 'limit', 'since', 'split', 'verbose', 'json', 'out']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   'commit-plan': new Set(['help', 'json', 'out']),
@@ -124,9 +127,9 @@ export function validateCommandArgs(cmd, flags) {
     }
   }
   if (cmd === 'audit') {
-    const activeModes = [flags.brief, flags.recast, flags.mine].filter(Boolean).length;
+    const activeModes = [flags.brief, flags.recast, flags.mine, flags.impact].filter(Boolean).length;
     if (activeModes > 1) {
-      throw makeContractError('INVALID_ARGUMENT', 'Cannot combine --brief, --recast, and --mine');
+      throw makeContractError('INVALID_ARGUMENT', 'Cannot combine --brief, --recast, --mine, and --impact');
     }
     if ((flags.limit !== undefined || flags.since !== undefined || flags.split !== undefined) && !flags.mine) {
       throw makeContractError('INVALID_ARGUMENT', 'Flags --limit, --since, and --split require --mine');
@@ -165,10 +168,11 @@ Usage:
                              Human sign-off: bless added ratchet-* directives & re-sample baselines
   code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
                              Show repo ratchet status, cross-repo fleet audit (--all), ROI debt tiers (--debt), & harnesses
-  code-ratchet audit [dir] [--brief | --recast | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]]
+  code-ratchet audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]]
                              [--verbose] [--json] [--out <file>]
-                             Read-only architecture & history triage: full report (default), --brief X-Ray packet,
-                             --recast Kernel Recast dossier + playbook, or --mine git bug-history exam
+                             Read-only architecture & impact triage: full report (default), --brief X-Ray packet,
+                             --impact design-time blast radius & parity brief, --recast Kernel Recast dossier,
+                             or --mine git bug-history exam
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
                              --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
@@ -390,9 +394,52 @@ function handleAuditMine(root, flags) {
   for (const line of formatMineReport(report)) console.log(line);
 }
 
-function handleAudit(root, flags) {
+function isExistingDirectory(candidate) {
+  if (!candidate) return false;
+  if (candidate === '.') return true;
+  try {
+    return fs.statSync(path.resolve(candidate)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function handleAuditImpact(positional, flags) {
+  const args = positional.slice(1);
+  let root;
+  let targetFiles;
+  if (args.length > 0 && isExistingDirectory(args[0])) {
+    root = path.resolve(args[0]);
+    targetFiles = args.slice(1);
+  } else {
+    root = path.resolve(process.cwd());
+    targetFiles = args;
+  }
+  if (targetFiles.length === 0) {
+    const changed = listGitChangedRelFiles(root);
+    targetFiles = changed ? [...changed].sort() : [];
+    if (targetFiles.length === 0) {
+      throw makeContractError(
+        'INVALID_ARGUMENT',
+        'No target files provided and working tree is clean; specify target file(s) for audit --impact'
+      );
+    }
+  }
+  const report = analyzeImpact(root, targetFiles);
+  const extra = {
+    riskLevel: report.riskLevel,
+    targets: report.targets.length,
+    directDependents: report.blastRadius.totalDirectDependents,
+    parityGroups: report.parity.length,
+  };
+  if (emitJsonOrOut(flags, report, extra)) return;
+  for (const line of formatImpactReport(report)) console.log(line);
+}
+
+function handleAudit(root, flags, positional = []) {
   if (flags.recast) return handleAuditRecast(root, flags);
   if (flags.mine) return handleAuditMine(root, flags);
+  if (flags.impact) return handleAuditImpact(positional, flags);
   const arch = analyzeArchitecture(root);
   if (flags.brief) {
     const brief = buildArchitectureBrief(arch);
@@ -626,7 +673,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (cmd === 'install' || cmd === 'uninstall') return await handleInstallUninstall(cmd, positional, flags);
 
     const root = path.resolve(dirArg ?? process.cwd());
-    if (cmd === 'audit') return handleAudit(root, flags);
+    if (cmd === 'audit') return handleAudit(root, flags, positional);
     if (cmd === 'commit-plan') return handleCommitPlan(root, flags);
     if (cmd === 'commit-gate') return handleCommitGate(positional, flags);
     if (cmd === 'init') return handleInit(root, flags);

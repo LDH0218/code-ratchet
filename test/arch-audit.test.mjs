@@ -11,18 +11,26 @@ import {
 } from '../src/core.mjs';
 import {
   analyzeArchitecture,
+  analyzeImpact,
   assessRecastReadiness,
   buildArchitectureBrief,
   buildRecastDossier,
   formatArchitectureBrief,
   formatArchitectureReport,
   formatArchTriageLines,
+  formatImpactReport,
   formatMineReport,
   formatRecastReport,
   loadRecastPlaybook,
+  lookupPreEditImpactBrief,
   mineBugHistory,
 } from '../src/arch/index.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
+import {
+  collectParityReminder,
+  findMatchingParityGroups,
+  resolveParityConfig,
+} from '../src/guards/parity.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
@@ -1236,10 +1244,14 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
     { argv: ['audit', ROOT, '--mine', '--since', '0'], match: /Invalid --since/ },
     { argv: ['audit', ROOT, '--mine', '--since', '4000'], match: /Invalid --since/ },
     { argv: ['audit', ROOT, '--mine', '--unknown-flag'], match: /Unknown or unsupported flag/ },
-    { argv: ['audit', ROOT, '--brief', '--mine'], match: /Cannot combine --brief, --recast, and --mine/ },
-    { argv: ['audit', ROOT, '--recast', '--mine'], match: /Cannot combine --brief, --recast, and --mine/ },
-    { argv: ['audit', ROOT, '--brief', '--recast'], match: /Cannot combine --brief, --recast, and --mine/ },
-    { argv: ['audit', ROOT, '--brief', '--recast', '--mine'], match: /Cannot combine --brief, --recast, and --mine/ },
+    { argv: ['audit', ROOT, '--brief', '--mine'], match: /Cannot combine --brief, --recast, --mine, and --impact/ },
+    { argv: ['audit', ROOT, '--recast', '--mine'], match: /Cannot combine --brief, --recast, --mine, and --impact/ },
+    { argv: ['audit', ROOT, '--brief', '--recast'], match: /Cannot combine --brief, --recast, --mine, and --impact/ },
+    { argv: ['audit', ROOT, '--brief', '--recast', '--mine'], match: /Cannot combine --brief, --recast, --mine, and --impact/ },
+    { argv: ['audit', ROOT, '--brief', '--impact', 'src/contracts.mjs'], match: /Cannot combine --brief, --recast, --mine, and --impact/ },
+    { argv: ['audit', ROOT, '--recast', '--impact', 'src/contracts.mjs'], match: /Cannot combine --brief, --recast, --mine, and --impact/ },
+    { argv: ['audit', ROOT, '--mine', '--impact', 'src/contracts.mjs'], match: /Cannot combine --brief, --recast, --mine, and --impact/ },
+    { argv: ['audit', ROOT, '--impact', 'src/contracts.mjs', '--limit', '10'], match: /Flags --limit, --since, and --split require --mine/ },
     { argv: ['audit', ROOT, '--split', 'dev'], match: /Flags --limit, --since, and --split require --mine/ },
     { argv: ['audit', ROOT, '--limit', '10'], match: /Flags --limit, --since, and --split require --mine/ },
     { argv: ['audit', ROOT, '--since', '30'], match: /Flags --limit, --since, and --split require --mine/ },
@@ -1261,4 +1273,401 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
     }
     assert.ok(failed, `CLI should reject invalid args: ${argv.join(' ')}`);
   }
+});
+
+test('Arch Contract 12: Parity guard, Crash-Early schema validation & config-diff anti-gaming (paired positive + anti-false-positive)', () => {
+  // 10A. resolveParityConfig defaults & explicit modes
+  assert.deepEqual(resolveParityConfig(undefined), { mode: 'off', groups: [] });
+  assert.deepEqual(resolveParityConfig({}), { mode: 'off', groups: [] });
+  const inferredWarn = resolveParityConfig({
+    groups: [{ id: 'readme-i18n', files: ['README.md', 'README.zh-CN.md'], reason: 'Keep docs synced' }],
+  });
+  assert.equal(inferredWarn.mode, 'warn');
+  assert.equal(inferredWarn.groups.length, 1);
+
+  // 10B. findMatchingParityGroups exact vs glob & anti-false-positive suffix collision
+  const parityCfg = {
+    mode: 'warn',
+    groups: [
+      { id: 'manifests', files: ['package.json', 'plugin.json', '.claude-plugin/plugin.json'], reason: 'Keep versions synced' },
+      { id: 'hooks-glob', files: ['src/hooks/*.mjs', 'docs/hooks.md'], reason: 'Sync hook docs' },
+    ],
+  };
+  const partialManifest = findMatchingParityGroups(['.claude-plugin\\plugin.json'], parityCfg);
+  assert.equal(partialManifest.length, 1);
+  assert.equal(partialManifest[0].id, 'manifests');
+  assert.deepEqual(partialManifest[0].touched, ['.claude-plugin/plugin.json']);
+  assert.deepEqual(
+    partialManifest[0].untouched,
+    ['package.json', 'plugin.json'],
+    'nested .claude-plugin/plugin.json must NOT falsely match root plugin.json'
+  );
+
+  const globMatch = findMatchingParityGroups(['./src/hooks/pre-edit.mjs'], parityCfg);
+  assert.equal(globMatch.length, 1);
+  assert.deepEqual(globMatch[0].touched, ['src/hooks/pre-edit.mjs']);
+  assert.deepEqual(globMatch[0].untouched, ['docs/hooks.md']);
+
+  assert.deepEqual(findMatchingParityGroups(['src/unrelated.mjs'], parityCfg), []);
+  assert.deepEqual(findMatchingParityGroups(['plugin.json'], { ...parityCfg, mode: 'off' }), []);
+
+  // 10C. collectParityReminder: partial fires concise reminder; full group / unrelated / off return null
+  const rem = collectParityReminder(new Set(['plugin.json']), { parity: parityCfg });
+  assert.ok(rem);
+  assert.equal(rem.kind, 'parity');
+  assert.equal(rem.groups.length, 1);
+  assert.match(rem.message, /\[code-ratchet\] \[parity:manifests\] Staged plugin\.json; verify untouched sibling\(s\): package\.json, \.claude-plugin\/plugin\.json \(Keep versions synced\)/);
+
+  assert.equal(
+    collectParityReminder(new Set(['package.json', 'plugin.json', '.claude-plugin/plugin.json']), { parity: parityCfg }),
+    null,
+    'full parity group staged must not fire reminder'
+  );
+  assert.equal(collectParityReminder(new Set(['src/unrelated.mjs']), { parity: parityCfg }), null);
+  assert.equal(collectParityReminder(new Set(['plugin.json']), { parity: { ...parityCfg, mode: 'off' } }), null);
+
+  // 10D. parseRatchetConfig parity schema validation (table-driven)
+  const validParityConfigs = [
+    { version: 1, parity: { mode: 'off', groups: [] } },
+    { version: 1, parity: { groups: [{ id: 'g1', files: ['a.js', 'b.js'] }] } },
+    { version: 1, parity: { mode: 'error', groups: [{ id: 'g1', files: ['a.js', 'b.js'], reason: 'keep parity' }] } },
+  ];
+  for (const cfg of validParityConfigs) {
+    assert.doesNotThrow(() => parseRatchetConfig(cfg), `should accept valid parity config ${JSON.stringify(cfg)}`);
+  }
+
+  const invalidParityConfigs = [
+    { version: 1, parity: 'warn' },
+    { version: 1, parity: { mode: 'warn', unknownKey: true } },
+    { version: 1, parity: { mode: 'strict', groups: [] } },
+    { version: 1, parity: { mode: 'warn', groups: {} } },
+    { version: 1, parity: { mode: 'warn', groups: ['not-an-object'] } },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: 'g', files: ['a', 'b'], extra: 1 }] } },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: '   ', files: ['a', 'b'] }] } },
+    {
+      version: 1,
+      parity: {
+        mode: 'warn',
+        groups: [
+          { id: 'dup', files: ['a', 'b'] },
+          { id: 'dup', files: ['c', 'd'] },
+        ],
+      },
+    },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: 'too-short', files: ['only-one'] }] } },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: 'dup-norm', files: ['README.md', './README.md'], reason: 'dup' }] } },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: 'win-dup', files: ['src/a.mjs', 'src\\a.mjs'] }] } },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: 'slash-only', files: ['./', '/'] }] } },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: 'empty-file', files: ['a', '  '] }] } },
+    { version: 1, parity: { mode: 'warn', groups: [{ id: 'bad-reason', files: ['a', 'b'], reason: 42 }] } },
+  ];
+  for (const bad of invalidParityConfigs) {
+    assert.throws(
+      () => parseRatchetConfig(bad),
+      err => err?.code === 'VALIDATION_ERROR',
+      `should reject invalid parity config ${JSON.stringify(bad)}`
+    );
+  }
+
+  // 10E. config-diff anti-gaming: relaxations blocked, tightening / additions allowed
+  const baseWithParity = {
+    version: 1,
+    parity: {
+      mode: 'error',
+      groups: [{ id: 'sync-a', files: ['a.mjs', 'b.mjs'], reason: 'keep in sync' }],
+    },
+  };
+  const diffEdit = (oldObj, newObj) => classifyRatchetConfigEdit(JSON.stringify(oldObj), JSON.stringify(newObj));
+
+  // Allowed edits
+  assert.equal(diffEdit({ version: 1 }, baseWithParity).allow, true, 'adding parity section must be allowed');
+  assert.equal(
+    diffEdit(
+      { version: 1, parity: { mode: 'warn', groups: [{ id: 'sync-a', files: ['a.mjs', 'b.mjs'] }] } },
+      {
+        version: 1,
+        parity: {
+          mode: 'error',
+          groups: [
+            { id: 'sync-a', files: ['a.mjs', 'b.mjs', 'c.mjs'], reason: 'expanded' },
+            { id: 'sync-b', files: ['x.mjs', 'y.mjs'], reason: 'new group' },
+          ],
+        },
+      }
+    ).allow,
+    true,
+    'tightening mode and adding parity groups/files must be allowed'
+  );
+
+  // Relaxations (must require approval)
+  const relaxationCases = [
+    ['removing parity section', { version: 1 }],
+    ['weakening error -> warn', { ...baseWithParity, parity: { ...baseWithParity.parity, mode: 'warn' } }],
+    ['weakening error -> off', { ...baseWithParity, parity: { ...baseWithParity.parity, mode: 'off' } }],
+    ['omitting error mode (drops to warn)', { ...baseWithParity, parity: { groups: baseWithParity.parity.groups } }],
+    ['removing parity group', { ...baseWithParity, parity: { mode: 'error', groups: [] } }],
+    [
+      'removing file from parity group',
+      { ...baseWithParity, parity: { mode: 'error', groups: [{ id: 'sync-a', files: ['a.mjs', 'c.mjs'] }] } },
+    ],
+  ];
+  for (const [label, mutated] of relaxationCases) {
+    const res = diffEdit(baseWithParity, mutated);
+    assert.equal(res.allow, false, `${label} must be flagged as relaxation`);
+    assert.ok(res.relaxations.length > 0, `${label} must report relaxation details`);
+  }
+});
+
+test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief & audit --impact CLI', () => {
+  withTempDir(repo => {
+    const files = {
+      'src/shared/core.mjs': 'export function calc(x) { return x + 1; }\n',
+      'src/shared/mirror.mjs': 'export function calcMirror(x) { return x + 1; }\n',
+      'src/shared/cochanged.mjs': 'export const VERSION = 1;\n',
+      'src/shared/bulk-noise.mjs': 'export const NOISE = 0;\n',
+      'src/leaf/helper.mjs': 'export const leafOnly = () => 1;\n',
+      'src/other/unrelated.mjs': 'export const unrelated = true;\n',
+      'src/entry/cli.mjs': 'import { runApp0 } from "../app/app0.mjs";\nexport const main = () => runApp0();\n',
+      'test/core-api.test.mjs': 'import { calc } from "../src/shared/core.mjs";\nconsole.log(calc(1));\n',
+      'test/core.test.mjs': 'console.log("stem test");\n',
+      'REVIEW.md': [
+        '# Review Hazards',
+        '',
+        '## Shared Core',
+        '- `src/shared/core.mjs` has 9+ callers: never change return shape without checking callers.',
+        '- Parity group `core-mirror` requires updating mirror.mjs alongside core.mjs.',
+        '- All exports under `src/shared/` must remain synchronous.',
+        '',
+        '## Unrelated Area',
+        '- `src/other/unrelated.mjs` needs special timeout handling only.',
+        '',
+      ].join('\n'),
+    };
+    for (let i = 0; i < 5; i++) {
+      files[`src/app/app${i}.mjs`] = `import { calc } from '../shared/core.mjs';\nexport const runApp${i} = () => calc(${i});\n`;
+    }
+    for (let i = 0; i < 4; i++) {
+      files[`src/worker/work${i}.mjs`] = `import { calc } from '../shared/core.mjs';\nexport const runWork${i} = () => calc(${i});\n`;
+    }
+    for (let i = 0; i < 14; i++) {
+      files[`src/bulk/b${i}.mjs`] = `export const B${i} = ${i};\n`;
+    }
+    const cfg = makeBaseConfig({
+      roots: ['src'],
+      commit: {
+        mode: 'strict',
+        calibrated: true,
+        modules: {
+          shared: { paths: ['src/shared/**'], risk: 'shared' },
+          app: { paths: ['src/app/**'], risk: 'business' },
+          worker: { paths: ['src/worker/**'], risk: 'infra' },
+          leaf: { paths: ['src/leaf/**'], risk: 'business' },
+        },
+      },
+      parity: {
+        mode: 'warn',
+        groups: [
+          { id: 'core-mirror', files: ['src/shared/core.mjs', 'src/shared/mirror.mjs'], reason: 'Mirror contract' },
+        ],
+      },
+    });
+    writeFiles(repo, files);
+    writeConfig(repo, cfg);
+    gitInitAndCommit(repo, ['.']);
+
+    // 3 focused co-change commits between core.mjs and cochanged.mjs
+    for (let k = 1; k <= 3; k++) {
+      fs.appendFileSync(path.join(repo, 'src/shared/core.mjs'), `// rev ${k}\n`);
+      fs.appendFileSync(path.join(repo, 'src/shared/cochanged.mjs'), `// rev ${k}\n`);
+      execFileSync('git', ['add', 'src/shared/core.mjs', 'src/shared/cochanged.mjs'], { cwd: repo });
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', `feat(shared): rev ${k}`], { cwd: repo });
+    }
+    // Bulk commit touching 16 files (>12) must be skipped by co-change detector
+    fs.appendFileSync(path.join(repo, 'src/shared/core.mjs'), '// bulk\n');
+    fs.appendFileSync(path.join(repo, 'src/shared/bulk-noise.mjs'), '// bulk\n');
+    for (let i = 0; i < 14; i++) {
+      fs.appendFileSync(path.join(repo, `src/bulk/b${i}.mjs`), '// bulk\n');
+    }
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'chore: bulk touch'], { cwd: repo });
+
+    const beforeCfgRaw = fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8');
+    const report = analyzeImpact(repo, ['src/shared/core.mjs']);
+    assert.equal(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'), beforeCfgRaw, 'analyzeImpact must be 100% read-only');
+
+    assert.equal(report.riskLevel, 'high');
+    assert.equal(report.blastRadius.maxFanIn, 9);
+    assert.equal(report.blastRadius.totalDirectDependents, 9);
+    assert.ok(report.blastRadius.twoHopDependents.includes('src/entry/cli.mjs'));
+    const spreadMods = report.blastRadius.crossModuleSpread.map(s => s.module);
+    assert.ok(spreadMods.includes('app') && spreadMods.includes('worker'), `expected app & worker spread, got ${spreadMods}`);
+
+    assert.equal(report.parity.length, 1);
+    assert.deepEqual(report.parity[0].untouched, ['src/shared/mirror.mjs']);
+
+    assert.ok(
+      report.coChange.some(c => c.file === 'src/shared/cochanged.mjs' && c.coCount >= 3 && c.ratio >= 0.45),
+      `expected cochanged.mjs in ${JSON.stringify(report.coChange)}`
+    );
+    assert.ok(
+      !report.coChange.some(c => c.file === 'src/shared/bulk-noise.mjs'),
+      'bulk commit (>12 files) must be skipped by co-change detector'
+    );
+    assert.ok(fs.existsSync(path.join(repo, '.git', 'code-ratchet.impact.cache.json')), 'co-change cache should be written under .git');
+    // Cached second run returns identical co-change results
+    const cachedReport = analyzeImpact(repo, ['src/shared/core.mjs']);
+    assert.deepEqual(cachedReport.coChange, report.coChange);
+
+    assert.ok(report.reviewHazards.length >= 2 && report.reviewHazards.length <= 5);
+    assert.ok(
+      report.reviewHazards.every(h => !h.text.includes('unrelated.mjs')),
+      'unrelated REVIEW.md bullet must not leak into scoped hazards'
+    );
+
+    assert.equal(report.contractAnchors.length, 1);
+    assert.equal(report.contractAnchors[0].module, 'shared');
+    assert.equal(report.contractAnchors[0].allowCutover, true);
+
+    assert.ok(report.companionTests.includes('test/core-api.test.mjs'), 'importing test must be listed');
+    assert.ok(report.companionTests.includes('test/core.test.mjs'), 'stem-matched test must be listed');
+
+    const text = formatImpactReport(report).join('\n');
+    assert.ok(Buffer.byteLength(text, 'utf8') <= 4096, 'formatted impact report must fit < 4KB');
+    assert.match(text, /Design-Time Impact Brief/);
+    assert.match(text, /core-mirror/);
+    assert.match(text, /cochanged\.mjs/);
+    assert.match(text, /REVIEW\.md/);
+
+    // 11B. lookupPreEditImpactBrief: cache-only O(1), triggers for hub/shared/parity/review, returns null for leaf
+    const cacheFiles = {};
+    for (let i = 0; i < 5; i++) {
+      cacheFiles[`src/app/app${i}.mjs`] = { mtimeMs: 1, size: 1, ignoreFile: false, int: [['src/shared/core.mjs', 0, 1]], ext: [] };
+    }
+    for (let i = 0; i < 4; i++) {
+      cacheFiles[`src/worker/work${i}.mjs`] = { mtimeMs: 1, size: 1, ignoreFile: false, int: [['src/shared/core.mjs', 0, 1]], ext: [] };
+    }
+    fs.writeFileSync(
+      path.join(repo, '.git', 'code-ratchet.imports.cache.json'),
+      JSON.stringify({ v: 5, fp: 'test', files: cacheFiles })
+    );
+
+    const hubBrief = lookupPreEditImpactBrief(repo, 'src/shared/core.mjs', cfg);
+    assert.ok(hubBrief);
+    assert.equal(hubBrief.fanIn, 9);
+    assert.deepEqual(hubBrief.parityUntouched, ['src/shared/mirror.mjs']);
+    assert.ok(hubBrief.reviewHits.length > 0);
+    assert.ok(hubBrief.briefText.split('\n').length <= 8, 'briefText must stay <= 8 lines');
+    assert.ok(hubBrief.briefText.length <= 600, 'briefText must stay <= 600 chars');
+
+    const leafBrief = lookupPreEditImpactBrief(repo, 'src/leaf/helper.mjs', cfg);
+    assert.equal(leafBrief, null, 'ordinary leaf file must return null immediately');
+
+    // 11C. CLI audit --impact modes: explicit dir, cwd without dir, auto git changed files, clean tree error
+    const cliJson = JSON.parse(
+      execFileSync(process.execPath, [CLI, 'audit', repo, '--impact', 'src/shared/core.mjs', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(cliJson.riskLevel, 'high');
+    assert.equal(cliJson.blastRadius.maxFanIn, 9);
+
+    const cliCwdJson = JSON.parse(
+      execFileSync(process.execPath, [CLI, 'audit', '--impact', 'src/shared/core.mjs', '--json'], { cwd: repo, encoding: 'utf8' })
+    );
+    assert.deepEqual(cliCwdJson.targets, ['src/shared/core.mjs']);
+
+    // Clean tree with no files -> exit 2 INVALID_ARGUMENT
+    let cleanFailed = false;
+    try {
+      execFileSync(process.execPath, [CLI, 'audit', repo, '--impact', '--json'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      cleanFailed = true;
+      assert.equal(err.status, 2);
+      assert.equal(JSON.parse(err.stdout).error?.code, 'INVALID_ARGUMENT');
+    }
+    assert.ok(cleanFailed, 'audit --impact with clean tree and no files must fail with INVALID_ARGUMENT');
+
+    // Dirty tree with no files -> auto-picks changed files
+    fs.appendFileSync(path.join(repo, 'src/shared/core.mjs'), '// dirty\n');
+    const autoChangedJson = JSON.parse(
+      execFileSync(process.execPath, [CLI, 'audit', repo, '--impact', '--json'], { encoding: 'utf8' })
+    );
+    assert.deepEqual(autoChangedJson.targets, ['src/shared/core.mjs']);
+
+    // 11D. Security: reject .. escape, outside symlink, and dangling outside symlinks (while allowing internal symlinks)
+    assert.throws(
+      () => analyzeImpact(repo, ['../escape.mjs']),
+      err => err?.code === 'INVALID_ARGUMENT'
+    );
+    withTempDir(outsideDir => {
+      const outsideFile = path.join(outsideDir, 'secret.mjs');
+      fs.writeFileSync(outsideFile, 'export const s = 1;\n');
+      fs.symlinkSync(outsideFile, path.join(repo, 'src', 'escape-link.mjs'));
+      fs.symlinkSync(path.join(outsideDir, 'nonexistent-secret.mjs'), path.join(repo, 'src', 'dangling-outside.mjs'));
+      fs.symlinkSync('../../../nonexistent-outside.mjs', path.join(repo, 'src', 'dangling-rel.mjs'));
+      fs.symlinkSync(path.join(outsideDir, 'missing-dir'), path.join(repo, 'src', 'dangling-dir'));
+      fs.symlinkSync('./shared/core.mjs', path.join(repo, 'src', 'internal-link.mjs'));
+      for (const badTarget of [
+        'src/escape-link.mjs',
+        'src/dangling-outside.mjs',
+        'src/dangling-rel.mjs',
+        'src/dangling-dir/sub.mjs',
+      ]) {
+        assert.throws(
+          () => analyzeImpact(repo, [badTarget]),
+          err => err?.code === 'INVALID_ARGUMENT',
+          `expected INVALID_ARGUMENT for escaping symlink ${badTarget}`
+        );
+      }
+      assert.doesNotThrow(
+        () => analyzeImpact(repo, ['src/internal-link.mjs']),
+        'internal symlink inside repo must remain allowed'
+      );
+    });
+
+    // 11D2. Strict <= 4096-byte UTF-8 budget in formatImpactReport (boundary zone + giant single line)
+    const denseReport = {
+      ...report,
+      parity: Array.from({ length: 5 }, (_, i) => ({
+        id: `parity-group-${i}`,
+        untouched: Array.from({ length: 6 }, (_, j) => `packages/service-${i}/src/very-long-sibling-module-${j}.mjs`),
+        reason: 'Keep synchronized across all deployment targets and generated contract schemas',
+      })),
+      coChange: Array.from({ length: 6 }, (_, i) => ({
+        file: `packages/service-${i}/src/frequently-cochanged-companion-file-name-${i}.mjs`,
+        coCount: 5,
+        targetCommits: 6,
+        ratio: 0.83,
+      })),
+      reviewHazards: Array.from({ length: 5 }, (_, i) => ({
+        heading: `Critical Hazard Section ${i}`,
+        text: 'X'.repeat(420) + ` #${i}`,
+      })),
+    };
+    const denseBytes = Buffer.byteLength(formatImpactReport(denseReport).join('\n'), 'utf8');
+    assert.ok(denseBytes <= 4096, `dense formatted report overflowed 4KB budget: ${denseBytes} bytes`);
+
+    const giantLineReport = {
+      ...report,
+      targets: [`src/${'long-segment/'.repeat(350)}target.mjs`],
+    };
+    const giantBytes = Buffer.byteLength(formatImpactReport(giantLineReport).join('\n'), 'utf8');
+    assert.ok(giantBytes <= 4096, `giant-line formatted report overflowed 4KB budget: ${giantBytes} bytes`);
+  });
+
+  // 11E. Non-git repo without .ratchet.json or REVIEW.md fails open cleanly
+  withTempDir(nonGitRepo => {
+    writeFiles(nonGitRepo, {
+      'src/a.mjs': 'export const a = 1;\n',
+      'src/b.mjs': 'import { a } from "./a.mjs";\nexport const b = a + 1;\n',
+      'test/a.test.mjs': 'import { a } from "../src/a.mjs";\nconsole.log(a);\n',
+    });
+    const res = analyzeImpact(nonGitRepo, ['src/a.mjs']);
+    assert.deepEqual(res.blastRadius.directDependents, ['src/b.mjs']);
+    assert.deepEqual(res.coChange, []);
+    assert.deepEqual(res.parity, []);
+    assert.deepEqual(res.reviewHazards, []);
+    assert.deepEqual(res.companionTests, ['test/a.test.mjs']);
+    assert.equal(lookupPreEditImpactBrief(nonGitRepo, 'src/a.mjs', null), null);
+  });
 });
