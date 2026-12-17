@@ -786,6 +786,7 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
   let dailyErrors2d = 0;
   let maxHookMs = 0;
   let maxPreEditMs = 0;
+  let maxShellCommitMs = 0;
   for (const d of days2d) {
     const b = daily[d];
     if (!b) continue;
@@ -796,6 +797,7 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
     dailyErrors2d += b.internalErrors ?? 0;
     maxHookMs = Math.max(maxHookMs, b.maxHookMs ?? 0);
     maxPreEditMs = Math.max(maxPreEditMs, b.maxPreEditMs ?? 0);
+    maxShellCommitMs = Math.max(maxShellCommitMs, b.maxShellCommitMs ?? 0);
   }
   const skipReasons2d = mergeDailyMap(daily, days2d, 'skipReasons');
   const byRule2d = mergeDailyMap(daily, days2d, 'byRule');
@@ -818,6 +820,7 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
     hookRuns2d,
     maxHookMs,
     maxPreEditMs,
+    maxShellCommitMs,
     skipReasons2d,
     byRule2d,
     approvalsByRule2d,
@@ -872,10 +875,12 @@ export function collectHealthAnomalies(repoName, repoPath, health, anomalies) {
 
   const maxHookMs = health.maxHookMs ?? 0;
   const maxPreEditMs = health.maxPreEditMs ?? 0;
-  if (maxHookMs > 3000 || maxPreEditMs > 500) {
+  const maxShellCommitMs = health.maxShellCommitMs ?? 0;
+  if (maxHookMs > 3000 || maxPreEditMs > 500 || maxShellCommitMs > 3000) {
     const parts = [];
     if (maxHookMs > 3000) parts.push(`maxHookMs=${maxHookMs}ms (>3000ms)`);
     if (maxPreEditMs > 500) parts.push(`maxPreEditMs=${maxPreEditMs}ms (>500ms)`);
+    if (maxShellCommitMs > 3000) parts.push(`maxShellCommitMs=${maxShellCommitMs}ms (>3000ms)`);
     anomalies.push({
       kind: 'SLOW_HOOK_RUNTIME',
       severity: 'medium',
@@ -883,6 +888,7 @@ export function collectHealthAnomalies(repoName, repoPath, health, anomalies) {
       path: repoPath,
       maxHookMs,
       maxPreEditMs,
+      maxShellCommitMs,
       detail: `slow hook runtime in last 2d: ${parts.join(', ')}`,
     });
   }

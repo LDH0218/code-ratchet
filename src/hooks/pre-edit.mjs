@@ -222,7 +222,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
     if (commitGate.root) {
       recordRunStats(commitGate.root, {
-        source: 'pre-edit', blocked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
+        source: 'pre-edit', durationKind: 'shell-commit', blocked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
       });
     }
     const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
@@ -232,6 +232,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
     if (commitGate.root) {
       recordRunStats(commitGate.root, {
         source: 'pre-edit',
+        durationKind: 'shell-commit',
         blocked: false,
         docSyncReminder: commitGate.docSyncReminder.kind,
         durationMs: elapsedMs(),
@@ -242,6 +243,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   if (commitGate.root) {
     recordRunStats(commitGate.root, {
       source: 'pre-edit',
+      durationKind: 'shell-commit',
       blocked: false,
       docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
       durationMs: elapsedMs(),

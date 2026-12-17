@@ -44,7 +44,8 @@ function createEmptyStats(nowIso) {
     commitGatePass: 0, commitGateBlocked: 0, preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     approvals: 0, approvalsByRule: {}, onboardingApprovals: 0, onboardingByRule: {}, tightenedByRule: {}, baselineInitial: {},
     docSyncReminders: 0, docSyncRefReminders: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
-    internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0, maxPreEditMs: 0, slowPreEditCount: 0,
+    internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0,
+    maxPreEditMs: 0, slowPreEditCount: 0, maxShellCommitMs: 0, slowShellCommitCount: 0,
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
     autoUpgrades: 0, surgicalHints: 0, lastScanMs: null, lastRegistryAt: null, daily: {}, recent: [],
   };
@@ -240,12 +241,15 @@ function collectWhitelistedSkipReasons(event) {
   return [...out];
 }
 
-function applyDurationMetrics(stats, source, nowIso, durationMs) {
+function applyDurationMetrics(stats, source, nowIso, durationMs, durationKind) {
   if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return;
   const ms = Math.round(durationMs);
-  const cfg = source === 'hook'
+  const bucket = durationKind ?? source;
+  const cfg = bucket === 'hook'
     ? ['maxHookMs', 'slowHookCount', 3000]
-    : source === 'pre-edit' ? ['maxPreEditMs', 'slowPreEditCount', 500] : null;
+    : bucket === 'shell-commit'
+      ? ['maxShellCommitMs', 'slowShellCommitCount', 3000]
+      : bucket === 'pre-edit' ? ['maxPreEditMs', 'slowPreEditCount', 500] : null;
   if (!cfg) return;
   const [maxField, slowField, limit] = cfg;
   stats[maxField] = Math.max(stats[maxField] ?? 0, ms);
@@ -314,7 +318,7 @@ export function recordRunStats(root, event = {}) {
     appendRecent(stats, { at: nowIso, source, kind: 'upgraded', detail: 'auto-upgraded .ratchet.json rules' });
   }
   if (event.scanMs !== undefined) stats.lastScanMs = Math.round(Number(event.scanMs));
-  applyDurationMetrics(stats, source, nowIso, event.durationMs);
+  applyDurationMetrics(stats, source, nowIso, event.durationMs, event.durationKind);
   applyOutcome(stats, source, nowIso, event);
 
   const lastRegMs = stats.lastRegistryAt ? Date.parse(stats.lastRegistryAt) : 0;

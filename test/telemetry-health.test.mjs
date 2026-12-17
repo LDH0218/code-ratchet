@@ -306,20 +306,47 @@ test('latency peaks, 7d internal-error auto-heal, Fleet isolation, and unconfigu
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
 
-    // Boundary check: 3000ms hook and 500ms pre-edit must NOT trigger SLOW_HOOK_RUNTIME
+    // Boundary check: 3000ms hook, 500ms pre-edit, and 3000ms shell-commit must NOT trigger SLOW_HOOK_RUNTIME
     recordRunStats(repo, { source: 'hook', blocked: false, durationMs: 3000, homeDir: fakeHome });
     recordRunStats(repo, { source: 'pre-edit', blocked: false, durationMs: 500, homeDir: fakeHome });
+    recordRunStats(repo, { source: 'pre-edit', durationKind: 'shell-commit', blocked: false, durationMs: 3000, homeDir: fakeHome });
     const atBoundary = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
     assert.equal(atBoundary.anomalies.some(a => a.kind === 'SLOW_HOOK_RUNTIME'), false);
     assert.equal(atBoundary.repos[0].recent2d.maxHookMs, 3000);
     assert.equal(atBoundary.repos[0].recent2d.maxPreEditMs, 500);
+    assert.equal(atBoundary.repos[0].recent2d.maxShellCommitMs, 3000);
 
-    // Exceeding thresholds (3001ms / 501ms) triggers SLOW_HOOK_RUNTIME (medium)
+    // Real PreToolUse git commit gate must record maxShellCommitMs without polluting maxPreEditMs (500ms SLA)
+    const shellCommitRepo = path.join(tmp, 'shell-commit-latency');
+    initGitRepo(shellCommitRepo);
+    fs.mkdirSync(path.join(shellCommitRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(shellCommitRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(shellCommitRepo);
+    execFileSync('git', ['add', '.'], { cwd: shellCommitRepo, stdio: 'ignore' });
+    const shellCommitRes = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: shellCommitRepo,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'run_command', args: { CommandLine: 'git commit --no-verify -m "wip"' } },
+      }),
+      { harness: 'antigravity', startMs: performance.now() - 1200 }
+    );
+    assert.equal(JSON.parse(shellCommitRes.stdout).decision, 'deny');
+    const shellCommitStats = readRepoStats(shellCommitRepo);
+    assert.equal(shellCommitStats.preEditBlocked, 1, 'shell-commit deny must preserve preEditBlocked contract');
+    assert.equal(shellCommitStats.maxPreEditMs, 0, 'shell-commit latency must not pollute maxPreEditMs');
+    assert.ok(shellCommitStats.maxShellCommitMs >= 1000, 'shell-commit latency must record maxShellCommitMs');
+    const shellCommitFleet = collectFleetDiagnostics({ repos: [shellCommitRepo], homeDir: fakeHome, fresh: true });
+    assert.equal(shellCommitFleet.anomalies.some(a => a.kind === 'SLOW_HOOK_RUNTIME'), false);
+
+    // Exceeding thresholds (3001ms hook / 501ms pre-edit / 3001ms shell-commit) triggers SLOW_HOOK_RUNTIME (medium)
     recordRunStats(repo, { source: 'hook', blocked: false, durationMs: 3001, homeDir: fakeHome });
     recordRunStats(repo, { source: 'pre-edit', blocked: false, durationMs: 501, homeDir: fakeHome });
+    recordRunStats(repo, { source: 'pre-edit', durationKind: 'shell-commit', blocked: false, durationMs: 3001, homeDir: fakeHome });
     const stats = readRepoStats(repo);
     assert.equal(stats.slowHookCount, 1);
     assert.equal(stats.slowPreEditCount, 1);
+    assert.equal(stats.slowShellCommitCount, 1);
 
     // Stale 3-day-old (>2d unified radar window) errors, blocks, and exemptions must auto-heal
     const threeDaysAgo = new Date(Date.now() - 3 * 86400_000).toISOString();
@@ -337,6 +364,8 @@ test('latency peaks, 7d internal-error auto-heal, Fleet isolation, and unconfigu
     assert.equal(healedFleet.repos[0].recent2d.internalErrors2d, 0);
     const slowAnomaly = healedFleet.anomalies.find(a => a.kind === 'SLOW_HOOK_RUNTIME');
     assert.equal(slowAnomaly?.severity, 'medium');
+    assert.equal(slowAnomaly?.maxShellCommitMs, 3001);
+    assert.match(slowAnomaly?.detail ?? '', /maxShellCommitMs=3001ms/);
 
     // Fresh global + repo internal errors surface high-severity HOOK_INTERNAL_ERROR and top-level globalInternalErrors
     recordInternalError(repo, { source: 'pre-edit', error: new Error('fresh-repo-crash'), homeDir: fakeHome });
