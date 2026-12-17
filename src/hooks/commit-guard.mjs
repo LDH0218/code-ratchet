@@ -14,6 +14,7 @@ import {
   findContractCutoverAnchors,
   formatCommitPlanText,
   getHeadCommitFiles,
+  getHeadCommitMessage,
   getStagedFilesInfo,
   getWorkingTreeEntries,
   inferWorkingTreeStatus,
@@ -59,6 +60,16 @@ function isWithinRealDir(realTarget, realBase) {
 function hasGitStateMarker(root, name) {
   const gitDir = root ? resolveGitDir(root) : null;
   return Boolean(gitDir && fs.existsSync(path.join(gitDir, name)));
+}
+
+function hasManagedCommitMsgHook(root) {
+  const gitDir = root ? resolveGitDir(root) : null;
+  if (!gitDir) return false;
+  try {
+    return fs.readFileSync(path.join(gitDir, 'hooks', 'commit-msg'), 'utf8').includes('commit-gate commit-msg');
+  } catch {
+    return false;
+  }
 }
 
 function isGitInMergeOrRebase(root) {
@@ -119,7 +130,13 @@ function buildMixedModulesError(root, commitCfg, staged, modules, cutoverAnchors
   const activeScopes = [...modules.keys()];
   const breakdown = activeScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
   const plan = buildCommitPlan(root, commitCfg, {
-    entries: staged.map(s => ({ file: s.file, xy: `${s.status} `, lines: s.total, isUntracked: s.status === 'A' })),
+    entries: staged.map(s => ({
+      file: s.file,
+      ...(s.oldFile ? { oldFile: s.oldFile } : {}),
+      xy: `${s.status} `,
+      lines: s.total,
+      isUntracked: s.status === 'A',
+    })),
   });
   const planPreview = plan.batches.slice(0, 4).map((b, i) => `  Batch ${i + 1} [${b.scope}]: ${b.suggestedAddCmd}`).join('\n');
   const cutoverHint = cutoverAnchors.length > 0
@@ -480,12 +497,33 @@ function parseGitSubcommand(tokens, gitIdx, initialDir) {
 
 function applyGitAddArgs(rest, cmdDir, state) {
   let afterDash = false;
-  for (const arg of rest) {
+  let hasAllFlag = false;
+  let hasUpdateFlag = false;
+  const targets = [];
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
     if (!afterDash && arg === '--') { afterDash = true; continue; }
-    if (!afterDash && (arg === '-A' || arg === '--all')) { state.bulkAdd = true; continue; }
-    if (!afterDash && (arg === '-u' || arg === '--update')) { state.updateTrackedAdd = true; continue; }
+    if (!afterDash && (arg === '--pathspec-from-file' || arg === '--chmod') && rest[i + 1] !== undefined) {
+      i++;
+      continue;
+    }
+    if (!afterDash && (arg === '-A' || arg === '--all')) { hasAllFlag = true; continue; }
+    if (!afterDash && (arg === '-u' || arg === '--update')) { hasUpdateFlag = true; continue; }
+    if (!afterDash && /^-[A-Za-z]+$/.test(arg)) {
+      if (arg.includes('A')) hasAllFlag = true;
+      if (arg.includes('u')) hasUpdateFlag = true;
+      continue;
+    }
     if (!afterDash && arg.startsWith('-')) continue;
-    state.chainedAdds.push({ dir: cmdDir, target: arg });
+    targets.push(arg);
+  }
+  if (targets.length === 0) {
+    if (hasAllFlag) state.bulkAdd = true;
+    if (hasUpdateFlag) state.updateTrackedAdd = true;
+  } else {
+    for (const target of targets) {
+      state.chainedAdds.push({ dir: cmdDir, target, trackedOnly: hasUpdateFlag && !hasAllFlag });
+    }
   }
 }
 
@@ -542,29 +580,36 @@ function findRepoRoot(startDir) {
 }
 
 function toStagedFromWt(wtEntry) {
-  return { file: wtEntry.file, status: inferWorkingTreeStatus(wtEntry), total: wtEntry.lines };
+  return {
+    file: wtEntry.file,
+    ...(wtEntry.oldFile ? { oldFile: wtEntry.oldFile } : {}),
+    status: inferWorkingTreeStatus(wtEntry),
+    total: wtEntry.lines,
+  };
 }
 
-function resolveTxStagedEntries(root, baseStaged, remainingWt, tx) {
+function resolveTxStagedEntries(root, baseStaged, remainingWt, tx, lastCommittedEntries = null) {
   const merged = new Map(baseStaged.map(s => [s.file, s]));
   let isWholeTreeAdd = tx.bulkAdd;
-  const includeTracked = tx.updateTrackedAdd || tx.commitAll;
+  let isWholeTreeUpdate = tx.updateTrackedAdd;
 
   for (const item of tx.chainedAdds) {
     const cleanTarget = item.target === ':/' || item.target === '/' ? '.' : item.target;
     const rel = toPosix(path.relative(root, path.resolve(item.dir, cleanTarget))).replace(/\/+$/, '');
     if (rel === '' || rel === '.') {
-      isWholeTreeAdd = true;
+      if (item.trackedOnly) isWholeTreeUpdate = true;
+      else isWholeTreeAdd = true;
       continue;
     }
     for (const wtEntry of remainingWt) {
+      if (item.trackedOnly && wtEntry.isUntracked) continue;
       if (wtEntry.file === rel || wtEntry.file.startsWith(`${rel}/`)) {
         merged.set(wtEntry.file, toStagedFromWt(wtEntry));
       }
     }
   }
 
-  if (isWholeTreeAdd || includeTracked) {
+  if (isWholeTreeAdd || isWholeTreeUpdate || tx.commitAll) {
     for (const wtEntry of remainingWt) {
       if ((isWholeTreeAdd || !wtEntry.isUntracked) && !merged.has(wtEntry.file)) {
         merged.set(wtEntry.file, toStagedFromWt(wtEntry));
@@ -573,15 +618,18 @@ function resolveTxStagedEntries(root, baseStaged, remainingWt, tx) {
   }
 
   if (tx.isAmend) {
-    for (const h of getHeadCommitFiles(root)) {
+    const priorEntries = lastCommittedEntries ?? getHeadCommitFiles(root);
+    for (const h of priorEntries) {
       if (!merged.has(h.file)) merged.set(h.file, h);
     }
   }
-  return { entries: [...merged.values()], isWholeTreeAdd };
+  return { entries: [...merged.values()], isWholeTreeAdd, isWholeTreeUpdate };
 }
 
 function evaluateSingleTx(tx, state) {
-  const { root, commitCfg, wtEntries, pendingStaged, committedInChain, deps } = state;
+  const {
+    root, commitCfg, wtEntries, pendingStaged, committedInChain, lastCommittedEntries, lastCommittedMessage, deps,
+  } = state;
   const reasons = [];
 
   if (tx.noVerify && commitCfg.blockNoVerify) {
@@ -593,9 +641,11 @@ function evaluateSingleTx(tx, state) {
 
   const remainingWt = wtEntries.filter(e => !committedInChain.has(e.file));
   const baseStaged = tx.sawReset ? [] : pendingStaged;
-  const { entries: stagedEntries, isWholeTreeAdd } = resolveTxStagedEntries(root, baseStaged, remainingWt, tx);
+  const { entries: stagedEntries, isWholeTreeAdd, isWholeTreeUpdate } = resolveTxStagedEntries(
+    root, baseStaged, remainingWt, tx, lastCommittedEntries
+  );
 
-  if ((isWholeTreeAdd || tx.commitAll || tx.updateTrackedAdd) && commitCfg.blockBulkAddCommit) {
+  if ((isWholeTreeAdd || tx.commitAll || isWholeTreeUpdate) && commitCfg.blockBulkAddCommit) {
     const scopeWt = isWholeTreeAdd ? remainingWt : remainingWt.filter(e => !e.isUntracked);
     const plan = buildCommitPlan(root, commitCfg, { entries: scopeWt });
     const cappedCount = plan.batches.reduce((sum, b) => sum + (b.cappedFiles ?? 0), 0);
@@ -610,6 +660,7 @@ function evaluateSingleTx(tx, state) {
 
   let msgText = tx.message;
   let redactHeader = false;
+  let msgFileDeferred = false;
   if (!msgText && tx.msgFile) {
     const msgRes = readSafeCommitMsgFile(root, tx.targetDir, tx.msgFile);
     if (msgRes.status === 'blocked') {
@@ -617,15 +668,22 @@ function evaluateSingleTx(tx, state) {
     } else if (msgRes.status === 'ok') {
       msgText = msgRes.text;
       redactHeader = msgRes.isExternal;
+    } else if (msgRes.status === 'missing' || msgRes.status === 'skip') {
+      msgFileDeferred = true;
     }
   }
+  if (tx.isAmend && msgText === null && !tx.msgFile) {
+    msgText = lastCommittedMessage ?? getHeadCommitMessage(root);
+  }
   const headerMeta = msgText !== null ? extractHeaderMetaFromMessage(msgText) : null;
+  const deferCutoverToCommitMsg =
+    msgText === null && (!tx.msgFile || msgFileDeferred) && hasManagedCommitMsgHook(root);
 
   if (stagedEntries.length > 0) {
     const purity = evaluateStagedCommit(root, commitCfg, {
       stagedEntries,
       headerMeta,
-      deferCutoverToCommitMsg: msgText === null && !tx.msgFile,
+      deferCutoverToCommitMsg,
       runCheckFn: deps.runCheckFn,
       skipExtraChecks: !commitCfg.runExtraChecks,
       skipExternalBins: true,
@@ -640,7 +698,12 @@ function evaluateSingleTx(tx, state) {
 
   for (const s of stagedEntries) committedInChain.add(s.file);
   const isBypass = Boolean(msgText !== null && isBypassCommitMessage(msgText.trim(), root));
-  return { reasons, stagedFiles: isBypass ? [] : stagedEntries.map(s => s.file) };
+  return {
+    reasons,
+    stagedFiles: isBypass ? [] : stagedEntries.map(s => s.file),
+    committedEntries: stagedEntries,
+    committedMessage: msgText,
+  };
 }
 
 function statFileStamp(root, rel) {
@@ -722,11 +785,16 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const committedInChain = new Set();
   const stagedForDocSync = new Set();
   const reasons = [];
+  let lastCommittedEntries = null;
+  let lastCommittedMessage = null;
 
   for (let idx = 0; idx < txs.length; idx++) {
-    const { reasons: txReasons, stagedFiles } = evaluateSingleTx(txs[idx], {
-      root, commitCfg, wtEntries, pendingStaged, committedInChain, deps,
+    const txOut = evaluateSingleTx(txs[idx], {
+      root, commitCfg, wtEntries, pendingStaged, committedInChain, lastCommittedEntries, lastCommittedMessage, deps,
     });
+    const { reasons: txReasons, stagedFiles } = txOut;
+    lastCommittedEntries = txOut.committedEntries;
+    lastCommittedMessage = txOut.committedMessage;
     for (const f of stagedFiles) stagedForDocSync.add(f);
     if (txs.length > 1) {
       for (const r of txReasons) {
@@ -766,7 +834,7 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
     errors = evaluateStagedCommit(root, commitCfg, {
       runCheckFn: deps.runCheckFn,
       isCommitGate: true,
-      deferCutoverToCommitMsg: true,
+      deferCutoverToCommitMsg: hasManagedCommitMsgHook(root),
       skipExtraChecks: !commitCfg.runExtraChecks,
     }).errors;
   } else if (stage === 'commit-msg') {

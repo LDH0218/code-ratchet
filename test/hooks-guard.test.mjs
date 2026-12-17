@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
 import { installGitHook } from '../src/hooks/installer.mjs';
-import { parseRatchetConfig } from '../src/contracts.mjs';
+import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { detectCommitModules } from '../src/profiles.mjs';
 import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import {
@@ -1718,5 +1718,428 @@ test('runner contract: check --json emits canonical configFingerprint and separa
     const infraJson = JSON.parse(infraErr.stdout);
     assert.equal(infraJson.ok, false);
     assert.equal(infraJson.error?.code, 'VALIDATION_ERROR');
+  });
+
+  // P1-2: Non-readonly auto-tighten check --json must emit post-tighten configFingerprint matching disk
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\ntry { console.log(a); } catch {}\n');
+    initConfig(repo);
+    // Clean up the violation so auto-tighten fires on next check
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    const tightenOut = JSON.parse(execFileSync(process.execPath, [cliBin, 'check', repo, '--json'], { encoding: 'utf8' }));
+    assert.equal(tightenOut.ok, true);
+    assert.ok(tightenOut.autoTightened > 0, `expected autoTightened > 0, got ${tightenOut.autoTightened}`);
+    const diskOut = JSON.parse(execFileSync(process.execPath, [cliBin, 'check', repo, '--readonly', '--json'], { encoding: 'utf8' }));
+    assert.equal(tightenOut.configFingerprint, diskOut.configFingerprint, 'auto-tighten fingerprint must match disk .ratchet.json');
+  });
+});
+
+test('red-team P0-1/P0-4/P1-5/P2-2: toolchain strictness hardening blocks bypasses without false positives', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'configs'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fixtures'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+
+    const tsPath = path.join(repo, 'tsconfig.json');
+    const tsExtPath = path.join(repo, 'tsconfig.app.json');
+    const eslintPath = path.join(repo, '.eslintrc.json');
+    const biomePath = path.join(repo, 'biome.json');
+    const oxlintPath = path.join(repo, '.oxlintrc.json');
+    const pyprojectPath = path.join(repo, 'pyproject.toml');
+    const ruffPath = path.join(repo, 'ruff.toml');
+    const fixtureTsPath = path.join(repo, 'fixtures', 'tsconfig.json');
+    const symTargetPath = path.join(repo, 'configs', 'base.json');
+    const symTsPath = path.join(repo, 'tsconfig.sym.json');
+
+    fs.writeFileSync(tsPath, '\uFEFF{\n  "compilerOptions": {\n    "strict": true,\n    "noUnusedLocals": true\n  }\n}\n');
+    fs.writeFileSync(tsExtPath, '{"extends":"./tsconfig.json","compilerOptions":{"target":"ES2022"}}\n');
+    fs.writeFileSync(
+      eslintPath,
+      JSON.stringify({
+        extends: ['eslint:recommended', 'plugin:@typescript-eslint/strict'],
+        rules: { 'no-console': 'error', 'no-alert': 'off' },
+        overrides: [{ files: ['*.ts'], rules: { 'no-eval': 'error' } }],
+      }) + '\n'
+    );
+    fs.writeFileSync(biomePath, '{"linter":{"enabled":true,"rules":{}}}\n');
+    fs.writeFileSync(oxlintPath, '{"categories":{"correctness":"error","suspicious":"warn"},"rules":{}}\n');
+    fs.writeFileSync(
+      pyprojectPath,
+      '[project]\nname = "demo"\n\n[tool.mypy]\nstrict = true\n\n[[tool.mypy.overrides]]\nmodule = "vendor.*"\nignore_errors = true\n\n' +
+        '[tool.pyright]\ntypeCheckingMode = "strict"\n\n[tool.ruff.lint]\nignore = [\n  "src/[0-9]/*",\n  "E501"\n]\n' +
+        '[tool.ruff.lint.per-file-ignores]\n"tests/*" = ["S101"]\n'
+    );
+    fs.writeFileSync(ruffPath, '[lint]\nignore = ["E501"]\n[lint.per-file-ignores]\n"tests/*" = ["S101"]\n');
+    fs.writeFileSync(fixtureTsPath, '{"compilerOptions":{"strict":true}}\n');
+    fs.writeFileSync(symTargetPath, '{"compilerOptions":{"strict":true}}\n');
+    fs.symlinkSync(symTargetPath, symTsPath);
+
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.ignore = ['fixtures', 'tsconfig.json'];
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    const evalWrite = (filePath, content, harness = 'antigravity') => {
+      const payload = harness === 'codex'
+        ? JSON.stringify({ cwd: repo, hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: filePath, content } })
+        : JSON.stringify({ cwd: repo, hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: filePath, Content: content } } });
+      const out = evaluatePreEditResult(payload, { harness }).stdout.trim();
+      return out ? JSON.parse(out) : null;
+    };
+
+    const expectBlocked = (filePath, content, matchRe, label) => {
+      const ag = evalWrite(filePath, content, 'antigravity');
+      assert.equal(ag.decision, 'ask', `${label}: expected ask, got ${JSON.stringify(ag)}`);
+      assert.match(ag.reason, matchRe, `${label}: unexpected reason ${ag.reason}`);
+      const cx = evalWrite(filePath, content, 'codex');
+      assert.equal(cx?.hookSpecificOutput?.permissionDecision, 'deny', `${label}: expected codex deny`);
+    };
+
+    // P0-1 Positive: two-step corrupt-then-weaken, BOM, non-strict flag deletion, extends mod/del, inherited flag disable
+    expectBlocked(tsPath, '{ broken json', /invalidating or emptying/i, 'corrupt valid tsconfig');
+    expectBlocked(tsPath, '', /invalidating or emptying/i, 'empty valid tsconfig');
+    expectBlocked(tsPath, '[]', /invalidating or emptying/i, 'array valid tsconfig');
+    expectBlocked(tsPath, '{"compilerOptions":{"strict":true}}\n', /removing compilerOptions\.noUnusedLocals/, 'BOM + remove noUnusedLocals');
+    expectBlocked(tsExtPath, '{"compilerOptions":{"target":"ES2022"}}\n', /removing tsconfig\.extends/, 'remove extends');
+    expectBlocked(tsExtPath, '{"extends":["./loose.json"],"compilerOptions":{"target":"ES2022"}}\n', /modifying tsconfig\.extends/, 'modify extends');
+    expectBlocked(tsExtPath, '{"extends":"./tsconfig.json","compilerOptions":{"target":"ES2022","noImplicitAny":false}}\n', /inherited.*noImplicitAny/, 'disable inherited strict flag');
+
+    // P0-1 Positive: JSON linter rule deletion, biome default-on recommended, extends removal, oxlint categories, eslint overrides
+    expectBlocked(eslintPath, '{"extends":["eslint:recommended","plugin:@typescript-eslint/strict"],"rules":{"no-alert":"off"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"error"}}]}\n', /removing rule "no-console"/, 'remove eslint rule');
+    expectBlocked(eslintPath, '{"extends":["eslint:recommended"],"rules":{"no-console":"error","no-alert":"off"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"error"}}]}\n', /linter extends/, 'remove eslint extends item');
+    expectBlocked(eslintPath, '{"extends":["eslint:recommended","plugin:@typescript-eslint/strict"],"rules":{"no-console":"error","no-alert":"off"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"warn"}}]}\n', /weakening override rule "no-eval"/, 'weaken existing override');
+    expectBlocked(eslintPath, '{"extends":["eslint:recommended","plugin:@typescript-eslint/strict"],"rules":{"no-console":"error","no-alert":"off"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"error"}},{"files":["*.js"],"rules":{"no-undef":"off"}}]}\n', /disabling override rule "no-undef"/, 'add off override');
+    expectBlocked(biomePath, '{"linter":{"enabled":true,"rules":{"recommended":false}}}\n', /recommended/, 'disable biome default-on recommended');
+    expectBlocked(oxlintPath, '{"categories":{"correctness":"warn","suspicious":"warn"},"rules":{}}\n', /weakening category "correctness"/, 'downgrade oxlint category');
+    expectBlocked(oxlintPath, '{"categories":{"suspicious":"warn"},"rules":{}}\n', /removing category "correctness"/, 'remove oxlint category');
+    expectBlocked(oxlintPath, '{"categories":{"correctness":"error","suspicious":"warn","pedantic":"off"},"rules":{}}\n', /disabling category "pedantic"/, 'add off oxlint category');
+
+    // P0-4 Positive: Python TOML deletions, pyright mode rank, [[tool.mypy.overrides]], dotted keys, per-file-ignores, multiline bracket-in-string
+    expectBlocked(pyprojectPath, '[project]\nname = "demo"\n\n[tool.pyright]\ntypeCheckingMode = "strict"\n', /removing mypy\.strict/, 'delete mypy section');
+    expectBlocked(pyprojectPath, '[project]\nname = "demo"\n\n[tool.mypy]\nstrict = true\n\n[[tool.mypy.overrides]]\nmodule = "vendor.*"\nignore_errors = true\n\n[tool.pyright]\ntypeCheckingMode = "standard"\n', /typeCheckingMode \(strict -> standard\)/, 'downgrade pyright mode');
+    expectBlocked(pyprojectPath, '[project]\nname = "demo"\n\n[tool.mypy]\nstrict = true\n\n[[tool.mypy.overrides]]\nmodule = "vendor.*"\nignore_errors = true\n\n[tool.pyright]\n\n[tool.ruff.lint]\nignore = ["src/[0-9]/*","E501"]\n', /removing pyright\.typeCheckingMode/, 'delete pyright mode');
+    expectBlocked(
+      pyprojectPath,
+      '[project]\nname = "demo"\n[[tool.mypy.overrides]]\nmodule = "src.*"\nignore_errors = true\n\n[tool.mypy]\nstrict = true\n\n[[tool.mypy.overrides]]\nmodule = "vendor.*"\nignore_errors = true\n\n[tool.pyright]\ntypeCheckingMode = "strict"\n',
+      /mypy\.overrides\.ignore_errors/,
+      'add mypy override ignore_errors after [project]'
+    );
+    expectBlocked(
+      pyprojectPath,
+      '[tool]\nmypy.strict = false\n[tool.pyright]\ntypeCheckingMode = "strict"\n',
+      /disabling mypy\.strict/,
+      'dotted key mypy.strict = false'
+    );
+    expectBlocked(
+      pyprojectPath,
+      '[project]\nname = "demo"\n[tool.mypy]\nstrict = true\n[tool.pyright]\ntypeCheckingMode = "strict"\n[tool.ruff]\nlint.ignore = [\n  "src/[0-9]/*",\n  "E501",\n  "F401"\n]\n',
+      /ruff\.ignore.*F401/,
+      'dotted lint.ignore + multiline array with bracket in string'
+    );
+    expectBlocked(
+      ruffPath,
+      '[lint]\nignore = ["E501"]\n[lint.per-file-ignores]\n"tests/*" = ["S101"]\n"src/*" = ["F401"]\n',
+      /ruff\.per-file-ignores/,
+      'ruff.toml per-file-ignores addition'
+    );
+
+    // P1-5 Positive: symlink tsconfig.sym.json -> configs/base.json weakening is caught
+    expectBlocked(symTsPath, '{"compilerOptions":{"strict":false}}\n', /compilerOptions\.strict/, 'symlink tsconfig weakening');
+
+    // P0-1/P0-4/P2-2 Negative / Zero-FP:
+    // 1. Adding valid non-off override & removing off rule & upgrading oxlint category all ALLOW
+    assert.equal(
+      evalWrite(
+        eslintPath,
+        '{"extends":["eslint:recommended","plugin:@typescript-eslint/strict"],"rules":{"no-console":"error"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"error"}},{"files":["*.test.ts"],"rules":{"no-console":"warn"}}]}\n'
+      ).decision,
+      'allow'
+    );
+    assert.equal(evalWrite(oxlintPath, '{"categories":{"correctness":"error","suspicious":"error"},"rules":{}}\n').decision, 'allow');
+    // 2. Existing [[tool.mypy.overrides]] with ignore_errors=true stays allowed when editing unrelated project version
+    assert.equal(
+      evalWrite(
+        pyprojectPath,
+        '[project]\nname = "demo"\nversion = "0.2.0"\n\n[tool.mypy]\nstrict = true\n\n[[tool.mypy.overrides]]\nmodule = "vendor.*"\nignore_errors = true\n\n' +
+          '[tool.pyright]\ntypeCheckingMode = "strict"\n\n[tool.ruff.lint]\nignore = [\n  "src/[0-9]/*",\n  "E501"\n]\n[tool.ruff.lint.per-file-ignores]\n"tests/*" = ["S101"]\n'
+      ).decision,
+      'allow'
+    );
+    // 3. P2-2: Unmatched hunk edit on tsconfig.json must NOT falsely report deleting toolchain config
+    const unmatchedHunk = JSON.parse(evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: tsPath, Target: 'NON_EXISTENT_HUNK_TEXT', Replacement: 'x' } },
+    }), { harness: 'antigravity' }).stdout);
+    assert.equal(unmatchedHunk.decision, 'allow', 'unmatched hunk must not falsely report deleting toolchain config');
+    // 4. P2-2: Real Delete File patch on tsconfig.json IS still blocked
+    const realDelete = JSON.parse(evaluatePreEditResult(JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'apply_patch',
+      tool_input: { command: '*** Begin Patch\n*** Delete File: tsconfig.json\n*** End Patch' },
+    }), { harness: 'codex' }).stdout);
+    assert.equal(realDelete.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(realDelete.hookSpecificOutput.permissionDecisionReason, /deleting toolchain strictness config/);
+    // 5. P2-2: Ignored non-root fixture tsconfig is skipped, while root tsconfig stays guarded even if listed in config.ignore
+    assert.equal(evalWrite(fixtureTsPath, '{"compilerOptions":{"strict":false}}\n').decision, 'allow');
+    expectBlocked(tsPath, '{"compilerOptions":{"strict":false,"noUnusedLocals":true}}\n', /compilerOptions\.strict/, 'root tsconfig guarded despite ignore');
+  });
+});
+
+test('red-team P0-3/P1-4: file-wide suppression escalation, Rust item-scoped cfg(test)/multiline allow, Python case/file-wide, and scope parity', () => {
+  // Unit assertions on parseToolSuppressions for Rust & Python edge cases
+  const rustSrc = [
+    '#[cfg(test)]',
+    '#[allow(dead_code)]',
+    'mod tests {',
+    '  #[allow(clippy::all)]',
+    '  fn helper() {}',
+    '}',
+    '#[cfg(all(unix, test))]',
+    'mod extra_tests;',
+    '#[allow(',
+    '  clippy::all,',
+    '  dead_code',
+    ')]',
+    'pub fn prod() {}',
+    'pub const MSG: &str = "#[allow(warnings)]";',
+  ].join('\n');
+  const rustParsed = parseToolSuppressions(rustSrc, '.rs');
+  assert.equal(rustParsed.count, 2);
+  assert.deepEqual(rustParsed.hits, [
+    { line: 10, kind: '#[allow(clippy::all)]' },
+    { line: 11, kind: '#[allow(dead_code)]' },
+  ]);
+
+  const pyCase = parseToolSuppressions('x = 1  # NOQA: F401\ny = 2  # Noqa\n', '.py');
+  assert.equal(pyCase.count, 2);
+  assert.equal(pyCase.fileWide, false);
+
+  for (const line of ['# ruff: noqa', '# ruff: noqa: F401, E501', '# flake8: noqa', '# pylint: skip-file', '# mypy: ignore-errors']) {
+    const res = parseToolSuppressions(`${line}\nx = 1\n`, '.py');
+    assert.equal(res.count, 1, `expected 1 hit for ${line}`);
+    assert.equal(res.fileWide, true, `expected fileWide=true for ${line}`);
+  }
+  assert.equal(parseToolSuppressions('s = "# ruff: noqa"\n', '.py').count, 0);
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), '// @ts-ignore legacy\nexport const x: number = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'worker.py'), 'x = 1  # noqa: F401\n');
+    fs.writeFileSync(path.join(repo, 'scripts', 'scratch.ts'), 'export const s = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['src'];
+    cfg.extensions = ['.ts', '.py'];
+    cfg.fileSize.roots = ['src'];
+    cfg.deadExports = { enabled: false };
+    cfg.commit = 'off';
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore: initial');
+
+    const evalWrite = (filePath, content, harness = 'antigravity') => {
+      const payload = harness === 'codex'
+        ? JSON.stringify({ cwd: repo, hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: filePath, content } })
+        : JSON.stringify({ cwd: repo, hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: filePath, Content: content } } });
+      const out = evaluatePreEditResult(payload, { harness }).stdout.trim();
+      return out ? JSON.parse(out) : null;
+    };
+
+    // P0-3 Positive: Equal-count inline -> file-wide swap (1 -> 1) MUST ask in Antigravity, deny in Codex, and fail runCheck
+    const appPath = path.join(repo, 'src', 'app.ts');
+    const swappedTs = '// @ts-nocheck\nexport const x: number = 1;\n';
+    assert.equal(evalWrite(appPath, swappedTs, 'antigravity').decision, 'ask');
+    assert.equal(evalWrite(appPath, swappedTs, 'codex')?.hookSpecificOutput?.permissionDecision, 'deny');
+
+    const pyPath = path.join(repo, 'src', 'worker.py');
+    const swappedPy = '# ruff: noqa: F401\nx = 1\n';
+    assert.equal(evalWrite(pyPath, swappedPy, 'antigravity').decision, 'ask');
+    assert.equal(evalWrite(pyPath, swappedPy, 'codex')?.hookSpecificOutput?.permissionDecision, 'deny');
+
+    fs.writeFileSync(appPath, swappedTs);
+    fs.writeFileSync(pyPath, swappedPy);
+    const checkFail = runCheck(repo, { skipExtraChecks: true });
+    assert.equal(checkFail.ok, false);
+    assert.ok(checkFail.errors.some(e => e.includes('[anti-gaming:suppression]') && e.includes('src/app.ts')));
+    assert.ok(checkFail.errors.some(e => e.includes('[anti-gaming:suppression]') && e.includes('src/worker.py')));
+
+    // P0-3 Positive: Hand-editing .ratchet.json to enable toolSuppressionsFileWide is blocked
+    const curCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const fakeApproveCfg = structuredClone(curCfg);
+    fakeApproveCfg.directiveBudget = {
+      ...(fakeApproveCfg.directiveBudget ?? {}),
+      'src/app.ts': { ...(fakeApproveCfg.directiveBudget?.['src/app.ts'] ?? { toolSuppressions: 1 }), toolSuppressionsFileWide: true },
+    };
+    assert.equal(evalWrite(cfgPath, `${JSON.stringify(fakeApproveCfg, null, 2)}\n`, 'codex')?.hookSpecificOutput?.permissionDecision, 'deny');
+
+    // P0-3 Negative / Zero-FP: Human approveConfig records toolSuppressionsFileWide: true and restores PASS; downgrading file-wide -> inline ALLOWS
+    const approved = approveConfig(repo);
+    assert.equal(approved.config.directiveBudget['src/app.ts']?.toolSuppressionsFileWide, true);
+    assert.equal(approved.config.directiveBudget['src/worker.py']?.toolSuppressionsFileWide, true);
+    assert.equal(runCheck(repo, { skipExtraChecks: true }).ok, true);
+    assert.equal(evalWrite(appPath, '// @ts-ignore narrowed\nexport const x: number = 1;\n', 'antigravity').decision, 'allow');
+
+    // P1-4 Scope Parity: File outside config.roots or config.extensions must NOT trigger pre-edit suppression ask
+    const scratchPath = path.join(repo, 'scripts', 'scratch.ts');
+    assert.equal(evalWrite(scratchPath, '// @ts-nocheck\nexport const s = 2;\n', 'antigravity').decision, 'allow');
+    const goOutsideExt = path.join(repo, 'src', 'extra.go');
+    assert.equal(evalWrite(goOutsideExt, 'package main\nfunc f() {} // nolint\n', 'antigravity').decision, 'allow');
+  });
+});
+
+test('red-team P0-2/P1-3/P1-5/P1-6: commit-msg hook gating, amend/chain, -F deferral, companion test opt-out, git add -Av/-u pathspec, and rename numstat/cutover', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'contracts'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'eval-engine'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'payments'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'schema.ts'), 'export interface S { id: string; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'payments', 'charge.ts'), 'export const charge = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'tests', 'payments.test.ts'), "import { charge } from '../src/payments/charge.ts';\nexport const t = charge();\n");
+    fs.writeFileSync(path.join(repo, 'tests', 'eval-engine.test.ts'), "import { run } from '../src/eval-engine/runner.ts';\nexport const t = run();\n");
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.deadExports = { enabled: false };
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 50,
+      requireBody: true,
+      blockNoVerify: true,
+      blockBulkAddCommit: true,
+      allowMixedPaths: ['.ratchet.json'],
+      modules: {
+        contracts: { paths: ['src/contracts/**'], risk: 'shared' },
+        'eval-engine': { paths: ['src/eval-engine/**'], risk: 'business' },
+        payments: { paths: ['src/payments/**'], risk: 'business', exemptTooLarge: false },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(contracts): initial repo setup');
+
+    // P1-3: Companion-bound test respects bound module's explicitExemptTooLarge: false, while default module test stays exempt
+    const resolvedCommitCfg = resolveCommitConfig(cfg.commit);
+    const payTestClass = classifyFileModule('tests/payments.test.ts', resolvedCommitCfg, repo);
+    assert.equal(payTestClass.scope, 'payments');
+    assert.equal(payTestClass.isTooLargeExempt, false, 'companion test bound to exemptTooLarge:false module must NOT be exempt');
+    const evalTestClass = classifyFileModule('tests/eval-engine.test.ts', resolvedCommitCfg, repo);
+    assert.equal(evalTestClass.scope, 'eval-engine');
+    assert.equal(evalTestClass.isTooLargeExempt, true, 'companion test bound to normal module stays exempt');
+
+    // P0-2 Positive (NO commit-msg hook installed): pre-commit and message-less / uncreated -F commit MUST block mixed modules
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'schema.ts'), 'export interface S { id: string; v: number; }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 2;\n');
+    execFileSync('git', ['add', 'src/contracts/schema.ts', 'src/eval-engine/runner.ts'], { cwd: repo, stdio: 'ignore' });
+    const noHookPreCommit = runCommitGate('pre-commit', repo);
+    assert.equal(noHookPreCommit.ok, false, 'pre-commit without managed commit-msg hook must NOT silently defer cutover');
+    assert.ok(noHookPreCommit.errors.some(e => e.includes('[commit:mixed-modules]')));
+
+    const noHookCmd = evaluatePreCommitCommand('git commit', repo);
+    assert.equal(noHookCmd.decision, 'deny');
+    assert.ok(noHookCmd.reasons.some(e => e.includes('[commit:mixed-modules]')));
+
+    // P0-2 Negative / Zero-FP (WITH managed commit-msg hook installed): -F <uncreated> and -F - defer cutover cleanly, while blocked -F still denies
+    installGitHook(repo);
+    assert.equal(runCommitGate('pre-commit', repo).ok, true, 'pre-commit WITH managed commit-msg hook defers valid cutover anchor');
+    const deferredUncreated = evaluatePreCommitCommand('git commit -F /tmp/ratchet-will-be-created-later.txt', repo);
+    assert.equal(deferredUncreated.decision, 'allow', `uncreated -F with managed hook should defer, got: ${deferredUncreated.reasons.join('; ')}`);
+    const deferredStdin = evaluatePreCommitCommand('git commit -F -', repo);
+    assert.equal(deferredStdin.decision, 'allow', `stdin -F - with managed hook should defer, got: ${deferredStdin.reasons.join('; ')}`);
+    const blockedExternal = evaluatePreCommitCommand('git commit -F /etc/hosts', repo);
+    assert.equal(blockedExternal.decision, 'deny');
+    assert.ok(blockedExternal.reasons.some(e => e.includes('Refusing to read commit message file')));
+
+    // P0-2 Positive: Chained commit && commit --amend --no-edit catches mixed modules from chain + chain message
+    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
+    const chainedAmend = evaluatePreCommitCommand(
+      'git add src/contracts/schema.ts && git commit -m "feat(contracts): add v" -m "Why: x\nChanges: y\nVerified: z" && ' +
+        'git add src/eval-engine/runner.ts && git commit --amend --no-edit',
+      repo
+    );
+    assert.equal(chainedAmend.decision, 'deny');
+    assert.ok(chainedAmend.reasons.some(e => e.includes('Commit #2') && (e.includes('[commit:mixed-modules]') || e.includes('[commit:scope-mismatch]'))));
+
+    // P0-2 Positive & Negative: Single --amend --no-edit checks HEAD message (non-breaking blocks, breaking allows)
+    execFileSync('git', ['add', 'src/contracts/schema.ts'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-verify', '-qm', 'feat(contracts): non-breaking edit\n\nWhy: x\nChanges: y\nVerified: z'], { cwd: repo, stdio: 'ignore' });
+    const amendNonBreaking = evaluatePreCommitCommand('git add src/eval-engine/runner.ts && git commit --amend --no-edit', repo);
+    assert.equal(amendNonBreaking.decision, 'deny');
+    assert.ok(amendNonBreaking.reasons.some(e => e.includes('[commit:mixed-modules]') || e.includes('[commit:scope-mismatch]')));
+
+    execFileSync('git', ['commit', '--no-verify', '--amend', '-qm', 'refactor(contracts)!: breaking cutover\n\nWhy: x\nChanges: y\nVerified: z'], { cwd: repo, stdio: 'ignore' });
+    const amendBreaking = evaluatePreCommitCommand('git add src/eval-engine/runner.ts && git commit --amend --no-edit', repo);
+    assert.equal(amendBreaking.decision, 'allow', `breaking HEAD --amend --no-edit should allow, got: ${amendBreaking.reasons.join('; ')}`);
+
+    // P1-5 Positive & Negative: git add -Av / -uv block mixed working tree, while git add -u <pathspec> scopes cleanly
+    fs.writeFileSync(path.join(repo, 'src', 'payments', 'charge.ts'), 'export const charge = () => 2;\n');
+    const addAv = evaluatePreCommitCommand(
+      'git add -Av && git commit -m "fix(payments): update charge" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(addAv.decision, 'deny');
+    assert.ok(addAv.reasons.some(e => e.includes('[commit:bulk-add]')));
+
+    const addUv = evaluatePreCommitCommand(
+      'git add -uv && git commit -m "fix(payments): update charge" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(addUv.decision, 'deny');
+    assert.ok(addUv.reasons.some(e => e.includes('[commit:bulk-add]')));
+
+    const scopedAddU = evaluatePreCommitCommand(
+      'git add -u src/payments/charge.ts && git commit -m "fix(payments): update charge" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(scopedAddU.decision, 'allow', `scoped git add -u <pathspec> should allow, got: ${scopedAddU.reasons.join('; ')}`);
+
+    // Reset dirty files before P1-6 rename tests
+    execFileSync('git', ['checkout', '--', '.'], { cwd: repo, stdio: 'ignore' });
+
+    // P1-6 Positive 1: Spoofing cutover anchor by renaming eval-engine file INTO contracts must FAIL
+    execFileSync('git', ['mv', 'src/eval-engine/runner.ts', 'src/contracts/runner.ts'], { cwd: repo, stdio: 'ignore' });
+    const spoofMove = evaluatePreCommitCommand(
+      'git commit -m "refactor(contracts)!: spoof cutover via move" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(spoofMove.decision, 'deny', 'moving non-shared file into contracts must NOT grant cutover anchor');
+    assert.ok(spoofMove.reasons.some(e => e.includes('[commit:mixed-modules]') || e.includes('[commit:scope-mismatch]')));
+
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+
+    // P1-6 Positive 2: Large rename numstat (-z) enforces commit:too-large
+    const baseLines = Array.from({ length: 120 }, (_, i) => `export const c${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'payments', 'big.ts'), baseLines);
+    commitAll(repo, 'feat(payments): seed big file\n\nWhy: test rename numstat\nChanges: add big.ts\nVerified: unit test');
+    execFileSync('git', ['mv', 'src/payments/big.ts', 'src/payments/big-renamed.ts'], { cwd: repo, stdio: 'ignore' });
+    const modifiedLines = Array.from({ length: 120 }, (_, i) => `export const c${i} = ${i < 35 ? i + 1000 : i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'payments', 'big-renamed.ts'), modifiedLines);
+    execFileSync('git', ['add', 'src/payments/big-renamed.ts'], { cwd: repo, stdio: 'ignore' });
+    const bigRenameGate = runCommitGate('pre-commit', repo);
+    assert.equal(bigRenameGate.ok, false, 'large rename (>maxLines=50) must trigger commit:too-large via --numstat -z');
+    assert.ok(bigRenameGate.errors.some(e => e.includes('[commit:too-large]')));
+
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+
+    // P1-6 Negative / Zero-FP: Legitimate rename inside allowCutover module + consumer update ALLOWS
+    execFileSync('git', ['mv', 'src/contracts/schema.ts', 'src/contracts/schema-v2.ts'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 99;\n');
+    execFileSync('git', ['add', 'src/eval-engine/runner.ts'], { cwd: repo, stdio: 'ignore' });
+    const legitRenameCutover = evaluatePreCommitCommand(
+      'git commit -m "refactor(contracts)!: rename schema to schema-v2" -m "Why: hard cutover\nChanges: rename + consumer\nVerified: npm test"',
+      repo
+    );
+    assert.equal(legitRenameCutover.decision, 'allow', `legitimate contracts rename cutover should allow, got: ${legitRenameCutover.reasons.join('; ')}`);
   });
 });

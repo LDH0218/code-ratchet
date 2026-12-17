@@ -243,11 +243,12 @@ export function classifyFileModule(rel, commitCfg, root = null) {
   const explicit = matchExplicitModule(norm, commitCfg.modules);
   const moduleSpec = explicit ? commitCfg.modules[explicit.name] : null;
   const isTest = isTestFilePath(norm);
-  const testTooLargeExempt = isTest && moduleSpec?.explicitExemptTooLarge !== false;
-  const isTooLargeExempt =
+  const baseTooLargeExempt =
     isDefaultTooLargeExemptPath(norm) ||
-    testTooLargeExempt ||
-    (commitCfg.tooLargeExclude ?? []).some(pat => matchPatternScore(norm, pat) > 0) ||
+    (commitCfg.tooLargeExclude ?? []).some(pat => matchPatternScore(norm, pat) > 0);
+  const isTooLargeExempt =
+    baseTooLargeExempt ||
+    (isTest && moduleSpec?.explicitExemptTooLarge !== false) ||
     Boolean(moduleSpec?.exemptTooLarge);
   const allowCutover = Boolean(moduleSpec?.allowCutover);
 
@@ -257,7 +258,15 @@ export function classifyFileModule(rel, commitCfg, root = null) {
   if (isTest) {
     const bound = bindCompanionTestByImports(root, norm, commitCfg.modules) ?? bindCompanionTestModule(norm, commitCfg.modules);
     if (bound) {
-      return { file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt, isTooLargeExempt, allowCutover: false };
+      const boundSpec = commitCfg.modules[bound.name];
+      const boundTooLargeExempt =
+        baseTooLargeExempt ||
+        boundSpec?.explicitExemptTooLarge !== false ||
+        Boolean(boundSpec?.exemptTooLarge);
+      return {
+        file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt,
+        isTooLargeExempt: boundTooLargeExempt, allowCutover: false,
+      };
     }
     return { file: norm, scope: 'test', risk: 'test', isTest: true, isExempt, isTooLargeExempt, allowCutover: false };
   }
@@ -286,13 +295,27 @@ export function findContractCutoverAnchors(stagedEntries, commitCfg, root = null
   const modules = new Map();
   const anchorSet = new Set();
   let exemptOnly = true;
+  const addModFile = (scope, file) => {
+    if (!modules.has(scope)) modules.set(scope, []);
+    if (!modules.get(scope).includes(file)) modules.get(scope).push(file);
+  };
   for (const entry of stagedEntries) {
     const info = classifyFileModule(entry.file, commitCfg, root);
-    if (info.isExempt) continue;
-    exemptOnly = false;
-    if (!modules.has(info.scope)) modules.set(info.scope, []);
-    modules.get(info.scope).push(info.file);
-    if (info.allowCutover && !info.isTest && isExistingChangeStatus(entry.status)) {
+    const isRename = String(entry.status ?? '').trim().toUpperCase().startsWith('R');
+    const oldInfo = isRename && entry.oldFile ? classifyFileModule(entry.oldFile, commitCfg, root) : null;
+    if (!info.isExempt) {
+      exemptOnly = false;
+      addModFile(info.scope, info.file);
+    }
+    if (oldInfo && !oldInfo.isExempt && oldInfo.scope !== info.scope) {
+      exemptOnly = false;
+      addModFile(oldInfo.scope, oldInfo.file);
+    }
+    if (isRename) {
+      if (oldInfo && !oldInfo.isExempt && oldInfo.allowCutover && !oldInfo.isTest) {
+        anchorSet.add(oldInfo.scope);
+      }
+    } else if (!info.isExempt && info.allowCutover && !info.isTest && isExistingChangeStatus(entry.status)) {
       anchorSet.add(info.scope);
     }
   }
@@ -325,83 +348,105 @@ export function summarizeCommitSize(staged, commitCfg, root = null) {
   return { fileCount, totalLines };
 }
 
-function runGitLines(root, args) {
+function runGitRaw(root, args) {
   try {
-    const out = execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+    return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
       cwd: root,
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 4000,
+      maxBuffer: 16 * 1024 * 1024,
     }).toString('utf8');
-    return out.split('\n').filter(Boolean);
   } catch {
-    return [];
+    return '';
   }
 }
 
 function parseNumstatMap(root, args) {
   const map = new Map();
-  for (const line of runGitLines(root, args)) {
-    const parts = line.split('\t');
+  const raw = runGitRaw(root, [...args, '-z']);
+  if (!raw) return map;
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const parts = tok.split('\t');
     if (parts.length < 3) continue;
     const add = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
     const del = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
-    const file = toPosix(parts[2].trim());
-    map.set(file, { add, del, total: add + del });
+    let file = parts[2];
+    if (file === '') {
+      const oldPath = tokens[++i];
+      const newPath = tokens[++i];
+      if (!newPath && !oldPath) continue;
+      file = newPath ?? oldPath;
+    }
+    map.set(toPosix(file), { add, del, total: add + del });
   }
   return map;
 }
 
+function parseNameStatusZ(raw) {
+  const out = [];
+  if (!raw) return out;
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const status = tokens[i];
+    if (!status) continue;
+    const head = status.charAt(0).toUpperCase();
+    if (head === 'R' || head === 'C') {
+      const oldFile = tokens[++i];
+      const newFile = tokens[++i];
+      if (newFile) out.push({ status, file: toPosix(newFile), oldFile: oldFile ? toPosix(oldFile) : undefined });
+    } else {
+      const file = tokens[++i];
+      if (file) out.push({ status, file: toPosix(file) });
+    }
+  }
+  return out;
+}
+
 export function getStagedFilesInfo(root, outNumstat = null) {
-  const lines = runGitLines(root, ['diff', '--cached', '--name-status']);
-  const numstat = lines.length > 0 ? parseNumstatMap(root, ['diff', '--cached', '--numstat']) : new Map();
+  const parsed = parseNameStatusZ(runGitRaw(root, ['diff', '--cached', '--name-status', '-z']));
+  const numstat = parsed.length > 0 ? parseNumstatMap(root, ['diff', '--cached', '--numstat']) : new Map();
   if (outNumstat) {
     for (const [k, v] of numstat) outNumstat.set(k, v);
   }
-  const entries = [];
-  for (const line of lines) {
-    const parts = line.split('\t');
-    if (parts.length < 2) continue;
-    const status = parts[0].trim();
-    const file = toPosix((parts[2] ?? parts[1]).trim());
+  return parsed.map(({ status, file, oldFile }) => {
     const stat = numstat.get(file) ?? { add: 0, del: 0, total: 0 };
-    entries.push({ file, status, ...stat });
-  }
-  return entries;
+    return oldFile ? { file, oldFile, status, ...stat } : { file, status, ...stat };
+  });
 }
 
 export function getHeadCommitFiles(root) {
-  const lines = runGitLines(root, ['diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD']);
-  const entries = [];
-  for (const line of lines) {
-    const parts = line.split('\t');
-    if (parts.length < 2) continue;
-    entries.push({ file: toPosix((parts[2] ?? parts[1]).trim()), status: parts[0].trim(), add: 0, del: 0, total: 0 });
-  }
-  return entries;
+  const parsed = parseNameStatusZ(runGitRaw(root, ['diff-tree', '--root', '--no-commit-id', '--name-status', '-r', '-z', 'HEAD']));
+  return parsed.map(({ status, file, oldFile }) => (
+    oldFile ? { file, oldFile, status, add: 0, del: 0, total: 0 } : { file, status, add: 0, del: 0, total: 0 }
+  ));
+}
+
+export function getHeadCommitMessage(root) {
+  const out = runGitRaw(root, ['log', '-1', '--format=%B']);
+  return out.trim().length > 0 ? out : null;
 }
 
 export function getWorkingTreeEntries(root, cachedStagedNumstat = null) {
   const staged = cachedStagedNumstat ?? parseNumstatMap(root, ['diff', '--cached', '--numstat']);
   const unstaged = parseNumstatMap(root, ['diff', '--numstat']);
   const entries = [];
-  let rawOut = '';
-  try {
-    rawOut = execFileSync('git', ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], {
-      cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, maxBuffer: 16 * 1024 * 1024,
-    }).toString('utf8');
-  } catch {
-    return [];
-  }
+  const rawOut = runGitRaw(root, ['status', '--porcelain=v1', '-z', '-uall']);
+  if (!rawOut) return [];
   const parts = rawOut.split('\0');
   for (let i = 0; i < parts.length; i++) {
     const raw = parts[i];
     if (!raw || raw.length < 4) continue;
     const xy = raw.slice(0, 2);
     const file = toPosix(raw.slice(3));
-    if (xy[0] === 'R' || xy[0] === 'C') i++;
+    const oldFile = (xy[0] === 'R' || xy[0] === 'C') ? toPosix(parts[++i] ?? '') : undefined;
     const s1 = staged.get(file);
     const s2 = unstaged.get(file);
-    entries.push({ file, xy, lines: (s1?.total ?? 0) + (s2?.total ?? 0), isUntracked: xy === '??' });
+    entries.push({
+      file, ...(oldFile ? { oldFile } : {}), xy, lines: (s1?.total ?? 0) + (s2?.total ?? 0), isUntracked: xy === '??',
+    });
   }
   return entries;
 }
@@ -504,7 +549,7 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
 
   const cutoverAnchors = batches.length > 1
     ? findContractCutoverAnchors(
-        entries.map(e => ({ file: e.file, status: inferWorkingTreeStatus(e) })),
+        entries.map(e => ({ file: e.file, ...(e.oldFile ? { oldFile: e.oldFile } : {}), status: inferWorkingTreeStatus(e) })),
         commitCfg,
         root
       ).cutoverAnchors
