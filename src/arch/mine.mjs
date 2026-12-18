@@ -577,7 +577,8 @@ export function formatMineReport(report) {
     '\n## Next Steps (4-Step /ratchet mine Loop)',
     '1) Confirm sampled logic-fix positives & recurrence clusters above.',
     '2) Escalation ladder first (arch/types -> .ratchet.json -> tests; prove check catches a real bug; drop superseded doc rules).',
-    '3) Distill only static-unreachable semantic/concurrency hazards into a 1-screen REVIEW.md.',
+    '3) Distill only static-unreachable semantic/concurrency hazards into a 1-screen REVIEW.md ' +
+      '(define repo failure mode, require file:line evidence, skip CI/ratchet checks, cap nits <= 5).',
     '4) Blind-check REVIEW.md against dev + neg-controls, then run `--mine --split holdout` to verify generalization.',
   ];
   const truncHint = '... truncated to fit <4KB budget; pass --json or --out <file> for full report';
