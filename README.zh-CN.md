@@ -185,7 +185,7 @@ codex plugin add ratchet@code-ratchet
 | **Python** | `boundaries`（`pyproject.toml` 源码根、相对 `.`/`..` 导入、标准库；自动跳过 `site-packages`、`dist-packages`、`*-venv` 与含 `pyvenv.cfg` 的虚拟环境）、保守模式 `deadExports` 与 `thinShim`（豁免装饰器、`scripts/`、`__main__` 及非 `__all__` 局部辅助）、`python-bare-except`、`python-bare-type-ignore`、`placeholder`、`testIntegrity`、`duplicateCode` |
 | **Rust** | `boundaries`（`Cargo.toml` 与 Workspace 成员 crate 含自定义 `[lib] name`、`mod` 含 `#[path]` 父模块 `super::` 追踪、递归 `use` 树、**无 `use` 的内联全限定 `std::`/`crate::`/`super::`/workspace 路径**、`super::` → `mod.rs` 与 Rust 2018 相对 `pub use`，遇 `#[cfg(test)]` 自动停手）、保守模式 `deadExports`（支持 `format!("{IDENT}")` 捕获识别）与 `thinShim`、`rust-unwrap`、`rust-silent-discard`、`todo!()`/`unimplemented!()`、`testIntegrity` |
 | **Go** | `boundaries`（`go.mod` 模块映射、按包目录聚合 Tarjan 环检测、Go 标准库）、保守模式 `deadExports` 与 `thinShim`（豁免方法接收器、`//export`、`main.go`、`cmd/**`）、`go-panic`、`placeholder`、`testIntegrity`、`duplicateCode` |
-| **C / C++** | **900 行**文件上限（`.c/.cc/.cpp/.cxx/.h/.hpp`）、函数体积与认知复杂度、`cpp-empty-catch`（支持 `/* intentional */` 块注释豁免）、`boundaries`（`#include "..."` 本地/未创建头文件与 `#include <...>` C/C++/POSIX/Windows 标准库如 `fstream`、`stdio.h`、`sys/socket.h`）、`placeholder`、`duplicateCode` |
+| **C / C++** | **1000 行**文件上限（`.c/.cc/.cpp/.cxx/.h/.hpp`）、函数体积与认知复杂度、`cpp-empty-catch`（支持 `/* intentional */` 块注释豁免）、`boundaries`（`#include "..."` 本地/未创建头文件与 `#include <...>` C/C++/POSIX/Windows 标准库如 `fstream`、`stdio.h`、`sys/socket.h`）、`placeholder`、`duplicateCode` |
 | **全栈通用** | 分级文件/函数上限、认知复杂度、`boyScout` 退阶、`placeholder`、`testIntegrity`、`duplicateCode`、`hardcoding`、`docSync`、`long-line`（逻辑文件 `> 160` 字符）、`commit` 模块边界及自定义 `.ratchet.json` `patterns` / `extraChecks` |
 
 ---
@@ -246,7 +246,7 @@ code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json
 code-ratchet approve [dir] [--dry-run] [--json]
 code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
-code-ratchet install [--link] [--all | --claude | --codex | --opencode | --cursor | --cline | --windsurf | --antigravity | --copilot | --git-hook]
+code-ratchet install [--link] [--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
 
