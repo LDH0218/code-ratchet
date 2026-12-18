@@ -254,11 +254,12 @@ function formatPreEditResponse(harness, kind, reason = '', additionalContext = '
 }
 
 function collectImpactContext(impactCandidates, sessionId) {
-  if (!impactCandidates || impactCandidates.length === 0) return { text: '', roots: [] };
+  if (!impactCandidates || impactCandidates.length === 0) return { text: '', roots: [], entries: [] };
   const dedupScope = sessionId || 'pre-edit-impact-default';
   const seen = new Set();
   const briefs = [];
   const roots = [];
+  const entries = [];
   for (const { root, rel, config } of impactCandidates) {
     if (briefs.length >= MAX_IMPACT_BRIEF_FILES) break;
     const pairKey = `${root}\0${rel}`;
@@ -272,16 +273,16 @@ function collectImpactContext(impactCandidates, sessionId) {
     }
     if (!brief?.briefText || !brief.key) continue;
     if (hasSessionReminderKey(root, dedupScope, brief.key)) continue;
-    recordSessionReminderKey(root, dedupScope, brief.key);
     briefs.push(brief.briefText);
+    entries.push({ root, key: brief.key });
     if (!roots.includes(root)) roots.push(root);
   }
-  if (briefs.length === 0) return { text: '', roots: [] };
+  if (briefs.length === 0) return { text: '', roots: [], entries: [] };
   const combined = briefs.join('\n\n');
   const text = combined.length <= MAX_IMPACT_CONTEXT_CHARS
     ? combined
     : `${combined.slice(0, MAX_IMPACT_CONTEXT_CHARS - 3)}...`;
-  return { text, roots };
+  return { text, roots, entries };
 }
 
 function recordPreEditStatsByRoot(eventsByRoot, kind, durationMs) {
@@ -507,9 +508,17 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   }
   const impact = (harness === 'claude' || harness === 'antigravity')
     ? collectImpactContext(impactCandidates, sessionId)
-    : { text: '', roots: [] };
-  if (harness === 'antigravity' && impact.text) {
-    enqueuePreInvocationBrief(payload, impact.roots[0] ?? null, impact.text);
+    : { text: '', roots: [], entries: [] };
+  if (impact.text) {
+    const delivered = harness === 'claude'
+      ? true
+      : enqueuePreInvocationBrief(payload, impact.roots, impact.text);
+    if (delivered) {
+      const dedupScope = sessionId || 'pre-edit-impact-default';
+      for (const { root, key } of impact.entries) {
+        recordSessionReminderKey(root, dedupScope, key);
+      }
+    }
   }
   const additionalContext = harness === 'claude' ? impact.text : '';
   const invalidWarnings = flushInvalidConfigWarnings(invalidConfigRoots, elapsedMs);

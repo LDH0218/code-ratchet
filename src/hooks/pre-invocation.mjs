@@ -34,29 +34,45 @@ function resolveArtifactQueuePath(payload) {
   return path.join(scratchDir, QUEUE_FILENAME);
 }
 
-function resolveGitFallbackQueuePath(payload, fallbackRoot) {
+function normalizeFallbackRoots(fallbackRoots) {
+  const list = Array.isArray(fallbackRoots) ? fallbackRoots : [fallbackRoots];
+  return [...new Set(list.filter(r => typeof r === 'string' && r.trim().length > 0).map(r => path.resolve(r)))];
+}
+
+function collectGitFallbackRoots(payload, fallbackRoots) {
+  const explicit = normalizeFallbackRoots(fallbackRoots);
+  const fromPayload = collectCandidateDirs(payload).map(findRatchetConfigDir).filter(Boolean);
+  return [...new Set([...explicit, ...fromPayload])];
+}
+
+function resolveGitFallbackQueuePaths(payload, fallbackRoots) {
   const sessionId = extractSessionId(payload);
-  if (!sessionId) return null;
-  const roots = fallbackRoot ? [fallbackRoot] : collectCandidateDirs(payload).map(findRatchetConfigDir).filter(Boolean);
-  for (const root of roots) {
+  if (!sessionId) return [];
+  const fileName = `pre-invocation-${hashSessionKey(sessionId)}.ndjson`;
+  const paths = [];
+  const seenGitDirs = new Set();
+  for (const root of collectGitFallbackRoots(payload, fallbackRoots)) {
     const gitDir = resolveGitDir(root);
-    if (!gitDir) continue;
+    if (!gitDir || seenGitDirs.has(gitDir)) continue;
+    seenGitDirs.add(gitDir);
     const sessionsDir = path.join(gitDir, SESSIONS_DIR);
     if (!isNonSymlinkIfPresent(sessionsDir)) continue;
-    return path.join(sessionsDir, `pre-invocation-${hashSessionKey(sessionId)}.ndjson`);
+    const queuePath = path.join(sessionsDir, fileName);
+    if (!isNonSymlinkIfPresent(queuePath)) continue;
+    paths.push(queuePath);
   }
-  return null;
+  return paths;
 }
 
-function resolvePreInvocationQueuePath(payload, fallbackRoot = null) {
+function resolvePreInvocationQueuePaths(payload, fallbackRoots = null) {
   const artifactPath = resolveArtifactQueuePath(payload);
-  if (artifactPath) return artifactPath;
-  return resolveGitFallbackQueuePath(payload, fallbackRoot);
+  if (artifactPath) return [artifactPath];
+  return resolveGitFallbackQueuePaths(payload, fallbackRoots);
 }
 
-export function enqueuePreInvocationBrief(payload, fallbackRoot, text, options = {}) {
+export function enqueuePreInvocationBrief(payload, fallbackRoots, text, options = {}) {
   if (typeof text !== 'string' || !text.trim()) return false;
-  const queuePath = resolvePreInvocationQueuePath(payload, fallbackRoot);
+  const queuePath = resolvePreInvocationQueuePaths(payload, fallbackRoots)[0] ?? null;
   if (!queuePath) return false;
   if (!isNonSymlinkIfPresent(queuePath)) return false;
 
@@ -64,10 +80,11 @@ export function enqueuePreInvocationBrief(payload, fallbackRoot, text, options =
   const bounded = trimmed.length <= MAX_IMPACT_CONTEXT_CHARS
     ? trimmed
     : `${trimmed.slice(0, MAX_IMPACT_CONTEXT_CHARS - 3)}...`;
+  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now();
   const record = {
     v: QUEUE_VERSION,
     conversationId: extractSessionId(payload) ?? '',
-    updatedAt: options.now ?? Date.now(),
+    updatedAt: now,
     text: bounded,
   };
 
@@ -91,9 +108,7 @@ function claimQueueFile(queuePath) {
   }
 }
 
-function parseClaimedBriefs(raw, sessionId, now) {
-  const seen = new Set();
-  const texts = [];
+function appendClaimedBriefs(raw, sessionId, now, seen, texts) {
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -104,37 +119,46 @@ function parseClaimedBriefs(raw, sessionId, now) {
       continue;
     }
     if (!parsed || parsed.v !== QUEUE_VERSION || typeof parsed.text !== 'string' || !parsed.text.trim()) continue;
-    if (typeof parsed.updatedAt === 'number' && now - parsed.updatedAt > QUEUE_TTL_MS) continue;
+    if (typeof parsed.updatedAt !== 'number' || !Number.isFinite(parsed.updatedAt) || now - parsed.updatedAt > QUEUE_TTL_MS) {
+      continue;
+    }
     if (sessionId && parsed.conversationId && parsed.conversationId !== sessionId) continue;
     if (seen.has(parsed.text)) continue;
     seen.add(parsed.text);
     texts.push(parsed.text);
+  }
+}
+
+function consumePreInvocationBriefs(payload, options = {}) {
+  const queuePaths = resolvePreInvocationQueuePaths(payload, options.fallbackRoot ?? null);
+  if (queuePaths.length === 0) return '';
+  const sessionId = extractSessionId(payload);
+  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now();
+  const seen = new Set();
+  const texts = [];
+  for (const queuePath of queuePaths) {
+    if (!isNonSymlinkIfPresent(queuePath)) continue;
+    const claimPath = claimQueueFile(queuePath);
+    if (!claimPath) continue;
+    let raw = '';
+    try {
+      raw = fs.readFileSync(claimPath, 'utf8');
+    } catch {
+      continue;
+    } finally {
+      try {
+        fs.rmSync(claimPath, { force: true });
+      } catch {
+        /* fail-open cleanup */
+      }
+    }
+    appendClaimedBriefs(raw, sessionId, now, seen, texts);
   }
   if (texts.length === 0) return '';
   const combined = texts.join('\n\n');
   return combined.length <= MAX_IMPACT_CONTEXT_CHARS
     ? combined
     : `${combined.slice(0, MAX_IMPACT_CONTEXT_CHARS - 3)}...`;
-}
-
-function consumePreInvocationBriefs(payload, options = {}) {
-  const queuePath = resolvePreInvocationQueuePath(payload, options.fallbackRoot ?? null);
-  if (!queuePath || !isNonSymlinkIfPresent(queuePath)) return '';
-  const claimPath = claimQueueFile(queuePath);
-  if (!claimPath) return '';
-  let raw = '';
-  try {
-    raw = fs.readFileSync(claimPath, 'utf8');
-  } catch {
-    return '';
-  } finally {
-    try {
-      fs.rmSync(claimPath, { force: true });
-    } catch {
-      /* fail-open cleanup */
-    }
-  }
-  return parseClaimedBriefs(raw, extractSessionId(payload), options.now ?? Date.now());
 }
 
 export function evaluatePreInvocationResult(rawStdin, options = {}) {

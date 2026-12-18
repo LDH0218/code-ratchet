@@ -20,7 +20,7 @@ import {
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { enqueuePreInvocationBrief, evaluatePreInvocationResult } from '../src/hooks/pre-invocation.mjs';
-import { readRepoStats } from '../src/telemetry/stats.mjs';
+import { readGlobalInternalErrors, readRepoStats } from '../src/telemetry/stats.mjs';
 import { parseErrorLocation } from '../src/telemetry/stats-outcomes.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2501,9 +2501,11 @@ test('Claude PreToolUse design-time additionalContext: session-once dedup, leaf 
     assert.ok(mergedText.length <= 800);
     assert.equal((mergedText.match(/\[design-impact\] first brief/g) ?? []).length, 1);
 
+    const fakeHome = path.join(repo, '.fake-home');
     const badCliOut = execFileSync(process.execPath, [PRE_INVOCATION_HOOK_PATH, '--harness', 'antigravity'], {
       input: '{not valid json',
       encoding: 'utf8',
+      env: { ...process.env, CODE_RATCHET_HOME: fakeHome },
     });
     assert.deepEqual(JSON.parse(badCliOut), {});
 
@@ -2536,6 +2538,157 @@ test('Claude PreToolUse design-time additionalContext: session-once dedup, leaf 
       { cwd: repo, harness: 'codex' }
     );
     assert.equal(codexAllow.stdout, '');
+  });
+});
+
+test('PreInvocation P1 regressions: retry dedup on enqueue failure, multi-root fallback, finite TTL, and CLI telemetry', () => {
+  const seedHubRepo = (dir, marker) => {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    initGitRepo(dir);
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(dir, 'src', 'hub.ts'), 'export function hubValue() { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'src', 'hub-sibling.ts'), 'export function siblingValue() { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'REVIEW.md'), `## Core Hazards\n- \`src/hub.ts\` must keep return contract deterministic (${marker}).\n`);
+    initConfig(dir);
+    const cfgPath = path.join(dir, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.parity = {
+      mode: 'warn',
+      groups: [{ id: 'hub-pair', files: ['src/hub.ts', 'src/hub-sibling.ts'], reason: 'keep mirrored' }],
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(dir, 'chore(src): seed hub fixture');
+  };
+
+  withTempDir(tmp => {
+    // 1. P1 #1: failed enqueue must NOT consume session dedup key; retry after recovery delivers once then deduplicates
+    const repoA = path.join(tmp, 'repo-a');
+    const repoB = path.join(tmp, 'repo-b');
+    const noGit = path.join(tmp, 'no-git');
+    seedHubRepo(repoA, 'marker-a');
+    seedHubRepo(repoB, 'marker-b');
+    fs.mkdirSync(noGit, { recursive: true });
+
+    const realArtTarget = path.join(tmp, 'real-art');
+    const symArt = path.join(tmp, 'sym-art');
+    fs.mkdirSync(realArtTarget, { recursive: true });
+    fs.symlinkSync(realArtTarget, symArt);
+
+    const sessionsDirA = path.join(repoA, '.git', 'code-ratchet-sessions');
+    const sessionsTarget = path.join(tmp, 'sym-sessions');
+    fs.mkdirSync(sessionsTarget, { recursive: true });
+    fs.symlinkSync(sessionsTarget, sessionsDirA);
+
+    const makeEdit = (cwd, workspacePaths, filePath, replacement, convId, artDir) => JSON.stringify({
+      cwd,
+      ...(workspacePaths ? { workspacePaths } : {}),
+      ...(convId ? { conversationId: convId } : {}),
+      ...(artDir ? { artifactDirectoryPath: artDir } : {}),
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'edit_file', args: { Path: filePath, Target: 'return 1;', Replacement: replacement } },
+    });
+    const makePreInv = (cwd, workspacePaths, convId, artDir) => JSON.stringify({
+      cwd,
+      ...(workspacePaths ? { workspacePaths } : {}),
+      ...(convId ? { conversationId: convId } : {}),
+      ...(artDir ? { artifactDirectoryPath: artDir } : {}),
+      hookEventName: 'PreInvocation',
+      invocationNum: 1,
+    });
+
+    const firstFail = evaluatePreEditResult(
+      makeEdit(repoA, null, path.join(repoA, 'src', 'hub.ts'), 'return 2;', 'agy-retry-1', symArt),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(firstFail.stdout), { decision: 'allow' });
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makePreInv(repoA, null, 'agy-retry-1', symArt)).stdout), {});
+
+    // Recover queue path and retry edit in the SAME session -> brief must still be delivered
+    fs.unlinkSync(sessionsDirA);
+    const recoveredArt = path.join(tmp, 'recovered-art');
+    const retryAllow = evaluatePreEditResult(
+      makeEdit(repoA, null, path.join(repoA, 'src', 'hub.ts'), 'return 3;', 'agy-retry-1', recoveredArt),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(retryAllow.stdout), { decision: 'allow' });
+    const retryPreInv = JSON.parse(evaluatePreInvocationResult(makePreInv(repoA, null, 'agy-retry-1', recoveredArt)).stdout);
+    assert.match(retryPreInv.injectSteps[0].systemMessage.systemMessage, /\[design-impact\]/);
+
+    // Duplicate edit in the same session after successful enqueue stays muted
+    evaluatePreEditResult(
+      makeEdit(repoA, null, path.join(repoA, 'src', 'hub.ts'), 'return 4;', 'agy-retry-1', recoveredArt),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makePreInv(repoA, null, 'agy-retry-1', recoveredArt)).stdout), {});
+
+    // 2a. P1 #2: multi-root git fallback with two valid git repos consumes repoB even though repoA comes first
+    const multiEdit = evaluatePreEditResult(
+      makeEdit(repoA, [repoA, repoB], path.join(repoB, 'src', 'hub.ts'), 'return 2;', 'agy-multi-1', null),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(multiEdit.stdout), { decision: 'allow' });
+    const multiPreInv = JSON.parse(evaluatePreInvocationResult(makePreInv(repoA, [repoA, repoB], 'agy-multi-1', null)).stdout);
+    assert.match(multiPreInv.injectSteps[0].systemMessage.systemMessage, /\[design-impact\]/);
+    assert.match(multiPreInv.injectSteps[0].systemMessage.systemMessage, /marker-b/);
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makePreInv(repoA, [repoA, repoB], 'agy-multi-1', null)).stdout), {});
+
+    // 2b. P1 #2: non-git first root + symlinked sibling sessionsDir never touch symlink target and still use repoB
+    const leakFile = path.join(tmp, 'external-leak.txt');
+    fs.writeFileSync(leakFile, 'LEAK\n');
+    const symSessions = path.join(tmp, 'sym-sessions-target');
+    fs.mkdirSync(symSessions, { recursive: true });
+    fs.rmSync(sessionsDirA, { recursive: true, force: true });
+    fs.symlinkSync(symSessions, sessionsDirA);
+
+    const fallbackPayload = JSON.parse(makePreInv(noGit, [noGit, repoA, repoB], 'agy-multi-2', null));
+    assert.equal(enqueuePreInvocationBrief(fallbackPayload, [noGit, repoA, repoB], '[design-impact] fallback second root'), true);
+    assert.deepEqual(fs.readdirSync(symSessions), [], 'symlinked sessionsDir must never be written');
+    const secondRootInv = JSON.parse(evaluatePreInvocationResult(JSON.stringify(fallbackPayload)).stdout);
+    assert.equal(secondRootInv.injectSteps[0].systemMessage.systemMessage, '[design-impact] fallback second root');
+    assert.equal(fs.readFileSync(leakFile, 'utf8'), 'LEAK\n');
+
+    // 3. P1 #3: updatedAt must be finite number within TTL (fail-closed)
+    const now = Date.parse('2026-06-01T12:00:00.000Z');
+    const ttlMs = 30 * 60 * 1000;
+    const ttlArt = path.join(tmp, 'ttl-art');
+    const ttlScratch = path.join(ttlArt, 'scratch');
+    fs.mkdirSync(ttlScratch, { recursive: true });
+    const ttlQueue = path.join(ttlScratch, '.code-ratchet-pre-invocation.ndjson');
+    const badLines = [
+      JSON.stringify({ v: 1, conversationId: 'agy-ttl', text: 'missing-ts' }),
+      JSON.stringify({ v: 1, conversationId: 'agy-ttl', updatedAt: null, text: 'null-ts' }),
+      `{"v":1,"conversationId":"agy-ttl","updatedAt":1e999,"text":"inf-ts"}`,
+      JSON.stringify({ v: 1, conversationId: 'agy-ttl', updatedAt: now - ttlMs - 1, text: 'expired-ts' }),
+    ];
+    fs.writeFileSync(ttlQueue, `${badLines.join('\n')}\n`);
+    const ttlPayload = makePreInv(repoB, null, 'agy-ttl', ttlArt);
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(ttlPayload, { now }).stdout), {});
+
+    fs.writeFileSync(ttlQueue, `${JSON.stringify({ v: 1, conversationId: 'agy-ttl', updatedAt: now - 1000, text: 'fresh-ts' })}\n`);
+    const freshOut = JSON.parse(evaluatePreInvocationResult(ttlPayload, { now }).stdout);
+    assert.equal(freshOut.injectSteps[0].systemMessage.systemMessage, 'fresh-ts');
+
+    // 4. P1 #3: CLI lazy internal error telemetry on malformed JSON; clean calls record nothing
+    const fakeHome = path.join(tmp, 'telemetry-home');
+    const env = { ...process.env, CODE_RATCHET_HOME: fakeHome };
+    const emptyOut = execFileSync(process.execPath, [PRE_INVOCATION_HOOK_PATH, '--harness', 'antigravity'], {
+      input: '', encoding: 'utf8', env,
+    });
+    assert.deepEqual(JSON.parse(emptyOut), {});
+    const cleanOut = execFileSync(process.execPath, [PRE_INVOCATION_HOOK_PATH, '--harness', 'antigravity'], {
+      input: makePreInv(repoB, null, 'agy-clean', ttlArt), encoding: 'utf8', env,
+    });
+    assert.deepEqual(JSON.parse(cleanOut), {});
+    assert.equal(readGlobalInternalErrors({ homeDir: fakeHome }).length, 0);
+
+    const badOut = execFileSync(process.execPath, [PRE_INVOCATION_HOOK_PATH, '--harness', 'antigravity'], {
+      input: '{not valid json', encoding: 'utf8', env,
+    });
+    assert.deepEqual(JSON.parse(badOut), {});
+    const recorded = readGlobalInternalErrors({ homeDir: fakeHome });
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].source, 'pre-invocation');
+    assert.equal(recorded[0].harness, 'antigravity');
   });
 });
 
