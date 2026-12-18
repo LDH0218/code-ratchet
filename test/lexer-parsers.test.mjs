@@ -645,3 +645,43 @@ test('Gen 16 -> 17 upgrade freezes newly-unmasked clean legacy functions without
     assert.ok(!chk.errors.some(e => e.includes('src/legacy.ts::legacyMultiline')));
   });
 });
+
+test('P0 #4: scanPattern and scanInlineSvgBlocks do not skip lines with leading block comment or # followed by code', () => {
+  const tsAnyRule = { id: 'ts-any', pattern: '\\bany\\b', codeOnly: true };
+  const emptyCatchRule = {
+    id: 'ts-empty-catch',
+    pattern: '(?:\\bcatch\\s*(?:\\([^)]*\\))?\\s*\\{\\s*\\})',
+    codeOnly: true,
+  };
+  const svgRule = {
+    id: 'svg-inline-bloat',
+    pattern: '<svg\\b(?=[^\\n]{180,})[^\\n]*<(?:path|rect|circle)\\b',
+  };
+
+  // Positive: code after leading /* */ and JS private field #x: any and Rust #[...] must be scanned
+  const hitsAny = scanPattern('/* */ const x: any = 1;\nclass C { #x: any = 1; }\n', tsAnyRule, null, null, '.ts');
+  assert.equal(hitsAny.length, 2, `expected 2 hits for leading comment + private field, got ${JSON.stringify(hitsAny)}`);
+
+  const hitsCatch = scanPattern('/* */ try { f(); } catch (e) {}\n', emptyCatchRule, null, null, '.ts');
+  assert.equal(hitsCatch.length, 1, 'leading /* */ must not bypass ts-empty-catch');
+
+  const primitives = Array.from({ length: 30 }, (_, idx) => `<path d="M${idx} 0" />`).join('\n');
+  const svgSrc = `/* */ <svg viewBox="0 0 10 10">\n${primitives}\n</svg>\n`;
+  const hitsSvg = scanPattern(svgSrc, svgRule, null, null, '.tsx');
+  assert.equal(hitsSvg.length, 1, 'leading /* */ before <svg> must not bypass scanInlineSvgBlocks');
+
+  const rustAttrRule = { id: 'rust-allow', pattern: 'allow\\(dead_code\\)' };
+  const hitsRust = scanPattern('#[allow(dead_code)]\nfn f() {}\n', rustAttrRule, null, null, '.rs');
+  assert.equal(hitsRust.length, 1, 'Rust #[...] attribute must not be skipped as comment');
+
+  // Negative: pure comment lines remain skipped with zero false positives
+  const pureComments = [
+    '// const x: any = 1;',
+    '/* const y: any = 2; */',
+    '/**',
+    ' * const z: any = 3;',
+    ' */',
+  ].join('\n');
+  assert.equal(scanPattern(pureComments, tsAnyRule, null, null, '.ts').length, 0);
+  assert.equal(scanPattern('# any python comment\n', { id: 'py-any', pattern: '\\bany\\b' }, null, null, '.py').length, 0);
+});

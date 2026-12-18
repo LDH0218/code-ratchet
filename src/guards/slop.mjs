@@ -7,9 +7,9 @@ import { JS_TS_EXTS, isTestFilePath, matchesPathPattern, placeholderSizeExcludes
 import { resolveGitDir } from '../env-paths.mjs';
 
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
-const DEFAULT_DUP_MIN_LINES = 10;
+export const DEFAULT_DUP_MIN_LINES = 10;
 const DEFAULT_DUP_MIN_BODY_LINES = 8;
-const DEFAULT_DUP_MIN_TOKENS = 40;
+export const DEFAULT_DUP_MIN_TOKENS = 40;
 const CACHE_VERSION = 1;
 const CACHE_FILENAME = 'code-ratchet.cache.json';
 const MAX_CACHE_ENTRIES = 10000;

@@ -16,6 +16,7 @@ import {
   walkSourceFiles,
 } from '../src/core.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
+import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck } from '../src/evaluate.mjs';
 import { maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from '../src/evolve.mjs';
 import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
@@ -543,4 +544,149 @@ test('B-08 + O-11: boy-scout and churn use -c core.quotepath=false and timeout',
     assert.ok(touched);
     assert.equal(touched.get('foo').touched, true);
   });
+});
+
+test('P0 #1/#2/#3: extraChecks commit-gate trust/onCommit and config-diff bypass hardening', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    const homeDir = path.join(sandbox, 'home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    const marker = path.join(sandbox, 'commit-extra.txt');
+    const cmd = `node -e "require('fs').writeFileSync(process.env.RATCHET_COMMIT_MARKER, 'ran')"`;
+    process.env.RATCHET_COMMIT_MARKER = marker;
+    try {
+      // Positive: untrusted extraChecks in isCommitGate is skipped with warning
+      const cfg = {
+        roots: ['src'],
+        fileSize: { defaultMaxLines: 1000, maxLines: {} },
+        extraChecks: [{ name: 'gate-check', command: cmd, onCommit: true }],
+      };
+      const errsUntrusted = [];
+      const warnsUntrusted = [];
+      runProjectExtraChecks(repo, cfg, { isHook: true, isCommitGate: true, homeDir }, null, errsUntrusted, warnsUntrusted);
+      assert.equal(fs.existsSync(marker), false, 'untrusted extraChecks must not execute in isCommitGate');
+      assert.ok(warnsUntrusted.some(w => w.includes('[extra:gate-check]') && w.toLowerCase().includes('untrusted')));
+
+      // Positive: onCommit: false is skipped in isCommitGate even when trusted
+      trustExtraCheck(repo, cmd, { homeDir });
+      const cfgOnCommitFalse = { ...cfg, extraChecks: [{ name: 'gate-check', command: cmd, onCommit: false }] };
+      runProjectExtraChecks(repo, cfgOnCommitFalse, { isHook: true, isCommitGate: true, homeDir }, null, [], []);
+      assert.equal(fs.existsSync(marker), false, 'onCommit: false must skip in isCommitGate');
+
+      // Negative: trusted extraChecks with onCommit !== false executes in isCommitGate and surfaces failures
+      runProjectExtraChecks(repo, cfg, { isHook: true, isCommitGate: true, homeDir }, null, [], []);
+      assert.equal(fs.existsSync(marker), true, 'trusted extraChecks must run in isCommitGate');
+      const failCmd = 'node -e "process.exit(1)"';
+      trustExtraCheck(repo, failCmd, { homeDir });
+      const failErrs = [];
+      runProjectExtraChecks(
+        repo,
+        { ...cfg, extraChecks: [{ name: 'must-fail', command: failCmd }] },
+        { isHook: true, isCommitGate: true, homeDir },
+        null,
+        failErrs,
+        []
+      );
+      assert.ok(failErrs.some(e => e.includes('[extra:must-fail]')));
+    } finally {
+      delete process.env.RATCHET_COMMIT_MARKER;
+    }
+  });
+
+  const diff = (a, b) => classifyRatchetConfigEdit(JSON.stringify(a), JSON.stringify(b));
+
+  // #1 config-diff: adding extraChecks from absent/empty/non-empty & enabling commit.runExtraChecks
+  assert.equal(diff({ version: 1 }, { version: 1, extraChecks: [{ name: 'x', command: 'echo 1' }] }).allow, false);
+  assert.equal(diff({ version: 1, extraChecks: [] }, { version: 1, extraChecks: [{ name: 'x', command: 'echo 1' }] }).allow, false);
+  assert.equal(
+    diff(
+      { version: 1, extraChecks: [{ name: 'a', command: 'echo a' }] },
+      { version: 1, extraChecks: [{ name: 'a', command: 'echo a' }, { name: 'b', command: 'echo b' }] }
+    ).allow,
+    false
+  );
+  assert.equal(
+    diff(
+      { version: 1, extraChecks: [{ name: 'a', command: 'echo a' }], commit: { mode: 'strict' } },
+      { version: 1, extraChecks: [{ name: 'a', command: 'echo a' }], commit: { mode: 'strict', runExtraChecks: true } }
+    ).allow,
+    false
+  );
+  // Reverse: enabling runExtraChecks with no extraChecks configured is allowed
+  assert.equal(
+    diff({ version: 1, commit: { mode: 'strict' } }, { version: 1, commit: { mode: 'strict', runExtraChecks: true } }).allow,
+    true
+  );
+
+  // #2 config-diff: noUndef.baselinePending self-laundering
+  assert.equal(
+    diff({ version: 1, noUndef: { mode: 'auto' } }, { version: 1, noUndef: { mode: 'auto', baselinePending: true } }).allow,
+    false
+  );
+  assert.equal(
+    diff({ version: 1, noUndef: { mode: 'auto', baselinePending: true } }, { version: 1, noUndef: { mode: 'auto' } }).allow,
+    true
+  );
+
+  // #3 config-diff: default cap baselines, zeroDisables from undefined, layout allowlist deletion,
+  // commit.calibrated downgrade, and stricter tierMaxLines/tierMaxScores deletion
+  assert.equal(diff({ version: 1, fileSize: { maxLines: {} } }, { version: 1, fileSize: { defaultMaxLines: 1500, maxLines: {} } }).allow, false);
+  assert.equal(diff({ version: 1, fileSize: { maxLines: {} } }, { version: 1, fileSize: { defaultMaxLines: 900, maxLines: {} } }).allow, true);
+  assert.equal(diff({ version: 1, functionSize: { maxLines: {} } }, { version: 1, functionSize: { defaultMaxLines: 170, maxLines: {} } }).allow, false);
+  assert.equal(diff({ version: 1, functionSize: { maxLines: {} } }, { version: 1, functionSize: { defaultMaxLines: 150, maxLines: {} } }).allow, true);
+  assert.equal(diff({ version: 1, docSync: { mode: 'error' } }, { version: 1, docSync: { mode: 'error', maxAgentDocLines: 0 } }).allow, false);
+  assert.equal(diff({ version: 1, docSync: { mode: 'error' } }, { version: 1, docSync: { mode: 'error', maxAgentDocLines: 120 } }).allow, true);
+  assert.equal(diff({ version: 1, fragmentation: { mode: 'error' } }, { version: 1, fragmentation: { mode: 'error', maxParams: 9 } }).allow, false);
+  assert.equal(diff({ version: 1, fragmentation: { mode: 'error' } }, { version: 1, fragmentation: { mode: 'error', maxParams: 6 } }).allow, true);
+  assert.equal(diff({ version: 1, duplicateCode: { mode: 'warn' } }, { version: 1, duplicateCode: { mode: 'warn', minLines: 20 } }).allow, false);
+  assert.equal(diff({ version: 1, hardcoding: { mode: 'error' } }, { version: 1, hardcoding: { mode: 'error', minEnvFiles: 5 } }).allow, false);
+  assert.equal(diff({ version: 1, commit: { mode: 'strict' } }, { version: 1, commit: { mode: 'strict', maxFiles: 25 } }).allow, false);
+
+  // Layout allowSubdirs / allowExtensions deletion
+  const layoutBase = {
+    version: 1,
+    layout: { mode: 'error', rules: [{ id: 'r1', dir: 'src', allowSubdirs: ['core'], allowExtensions: ['.mjs'] }] },
+  };
+  assert.equal(
+    diff(layoutBase, { version: 1, layout: { mode: 'error', rules: [{ id: 'r1', dir: 'src', allowExtensions: ['.mjs'] }] } }).allow,
+    false
+  );
+  assert.equal(
+    diff(layoutBase, { version: 1, layout: { mode: 'error', rules: [{ id: 'r1', dir: 'src', allowSubdirs: ['core'] }] } }).allow,
+    false
+  );
+
+  // commit.calibrated true -> false blocked, first calibration false -> true allowed
+  assert.equal(
+    diff({ version: 1, commit: { mode: 'strict', calibrated: true } }, { version: 1, commit: { mode: 'strict', calibrated: false } }).allow,
+    false
+  );
+  assert.equal(
+    diff({ version: 1, commit: { mode: 'strict', calibrated: false } }, { version: 1, commit: { mode: 'strict', calibrated: true } }).allow,
+    true
+  );
+
+  // Stricter tierMaxLines / tierMaxScores deletion blocked; looser tier deletion allowed
+  assert.equal(
+    diff(
+      { version: 1, fileSize: { defaultMaxLines: 1000, tierMaxLines: { '.ts': 500 }, maxLines: {} } },
+      { version: 1, fileSize: { defaultMaxLines: 1000, tierMaxLines: {}, maxLines: {} } }
+    ).allow,
+    false
+  );
+  assert.equal(
+    diff(
+      { version: 1, complexity: { defaultMaxScore: 40, tierMaxScores: { '.ts': 25 }, maxScores: {} } },
+      { version: 1, complexity: { defaultMaxScore: 40, maxScores: {} } }
+    ).allow,
+    false
+  );
+  assert.equal(
+    diff(
+      { version: 1, functionSize: { defaultMaxLines: 150, tierMaxLines: { '.tsx': 250 }, maxLines: {} } },
+      { version: 1, functionSize: { defaultMaxLines: 150, tierMaxLines: {}, maxLines: {} } }
+    ).allow,
+    true
+  );
 });

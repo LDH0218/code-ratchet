@@ -265,7 +265,14 @@ function countSvgTagDelta(rawLine, inOpeningSvgTag) {
   return { delta: opens - closes, nextInOpen };
 }
 
-function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines) {
+const LEADING_COMMENT_CANDIDATE_RE = /^\s*(\/\/|#|\/\*|\*|--\s)/;
+
+function isPureLeadingCommentLine(rawLine, i, getStripped) {
+  if (!LEADING_COMMENT_CANDIDATE_RE.test(rawLine)) return false;
+  return (getStripped()[i] ?? '').trim().length === 0;
+}
+
+function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines, getStripped) {
   const hits = [];
   let svgDepth = 0;
   let inOpeningSvgTag = false;
@@ -275,7 +282,7 @@ function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines) 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
     if (stopRe && stopRe.test(rawLine)) break;
-    if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(rawLine)) continue;
+    if (rule.skipCommentLines !== false && isPureLeadingCommentLine(rawLine, i, getStripped)) continue;
     const prevDepth = svgDepth;
     const { delta, nextInOpen } = countSvgTagDelta(rawLine, inOpeningSvgTag);
     inOpeningSvgTag = nextInOpen;
@@ -301,11 +308,11 @@ function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines) 
   return hits;
 }
 
-function finalizePatternHits(hits, content, lines, directives, rule, stopRe) {
+function finalizePatternHits(hits, content, lines, directives, rule, stopRe, getStripped) {
   if (rule.id !== 'svg-inline-bloat' || !content.includes('<svg')) return hits;
   const existingHitLines = new Set(hits.map(h => h.line));
   const scanLines = lines ?? content.split('\n');
-  hits.push(...scanInlineSvgBlocks(scanLines, directives, rule, stopRe, existingHitLines));
+  hits.push(...scanInlineSvgBlocks(scanLines, directives, rule, stopRe, existingHitLines, getStripped));
   return hits;
 }
 
@@ -334,7 +341,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const getStripped = () => (stripped ??= stripCodeByLine(content, ext));
   if (!longLineMinLen && !stopRe && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
     const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/g/g, ''));
-    if (!quickRe.test(content)) return finalizePatternHits([], content, null, directives, rule, stopRe);
+    if (!quickRe.test(content)) return finalizePatternHits([], content, null, directives, rule, stopRe, getStripped);
   }
   const hits = [];
   const lines = content.split('\n');
@@ -344,7 +351,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
     const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
     if (stopRe && stopRe.test(rawLine)) break;
     if (isLineIgnoredByDirective(directives, i + 1, rule.id)) continue;
-    if (rule.skipCommentLines !== false && /^\s*(\/\/|#|\/\*|\*|--\s)/.test(rawLine)) continue;
+    if (rule.skipCommentLines !== false && isPureLeadingCommentLine(rawLine, i, getStripped)) continue;
     let scanTarget = codeOnly ? (stripped[i] ?? '') : rawLine;
     if (longLineMinLen) {
       if (scanTarget.length >= longLineMinLen && !(skipProse && isSkippedLongLine(rawLine, i, getStripped))) {
@@ -363,7 +370,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
       hits.push({ line: i + 1, match: m[0] });
     }
   }
-  return finalizePatternHits(hits, content, lines, directives, rule, stopRe);
+  return finalizePatternHits(hits, content, lines, directives, rule, stopRe, getStripped);
 }
 
 /**

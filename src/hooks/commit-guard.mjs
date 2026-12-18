@@ -333,6 +333,8 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
       skipExternalBins: Boolean(options.skipExternalBins),
       skipWarnings: true,
       skipExtraChecks: Boolean(options.skipExtraChecks),
+      homeDir: options.homeDir,
+      trustExtraChecks: options.trustExtraChecks,
     });
     if (chk && !chk.ok && Array.isArray(chk.errors)) {
       for (const err of chk.errors.slice(0, 8)) {
@@ -952,6 +954,8 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
       isCommitGate: true,
       deferCutoverToCommitMsg: hasManagedCommitMsgHook(root),
       skipExtraChecks: !commitCfg.runExtraChecks,
+      homeDir: deps.homeDir,
+      trustExtraChecks: deps.trustExtraChecks,
     }).errors;
   } else if (stage === 'commit-msg') {
     if (!msgFile || !fs.existsSync(msgFile)) {

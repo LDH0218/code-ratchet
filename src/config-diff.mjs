@@ -1,4 +1,9 @@
-import { DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
+import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
+import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './guards/fragmentation.mjs';
+import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './guards/hardcoding.mjs';
+import { DEFAULT_DUP_MIN_LINES, DEFAULT_DUP_MIN_TOKENS } from './guards/slop.mjs';
+import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
+import { DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES } from './rules.mjs';
 
 const MODE_RANK = {
   off: 0,
@@ -70,7 +75,7 @@ function diffBoolExemption(oldVal, newVal, defaultVal, label, relaxations) {
   }
 }
 
-function diffCapNumber(oldVal, newVal, label, relaxations, zeroDisables = false) {
+function diffCapNumber(oldVal, newVal, label, relaxations, zeroDisables = false, defaultVal = undefined) {
   if (oldVal === newVal) return;
   if (oldVal !== undefined && newVal === undefined) {
     relaxations.push(`removing cap ${label}`);
@@ -80,12 +85,13 @@ function diffCapNumber(oldVal, newVal, label, relaxations, zeroDisables = false)
     relaxations.push(`invalid cap ${label}`);
     return;
   }
-  if (zeroDisables && typeof oldVal === 'number' && oldVal > 0 && newVal === 0) {
-    relaxations.push(`disabling ${label} (${oldVal} -> 0)`);
+  const effOld = oldVal === undefined ? defaultVal : oldVal;
+  if (zeroDisables && typeof effOld === 'number' && effOld > 0 && newVal === 0) {
+    relaxations.push(`disabling ${label} (${effOld} -> 0)`);
     return;
   }
-  if (typeof oldVal === 'number' && typeof newVal === 'number' && newVal > oldVal) {
-    relaxations.push(`raising ${label} (${oldVal} -> ${newVal})`);
+  if (typeof effOld === 'number' && typeof newVal === 'number' && newVal > effOld) {
+    relaxations.push(`raising ${label} (${effOld} -> ${newVal})`);
   }
 }
 
@@ -224,9 +230,18 @@ function diffSizeSection(oldSec, newSec, spec, relaxations) {
     return;
   }
   if (name !== 'fileSize') diffBoolGuard(oldSec.enabled, newSec.enabled, true, `${name}.enabled`, relaxations);
-  diffCapNumber(oldSec[capKey], newSec[capKey], `${name}.${capKey}`, relaxations);
+  diffCapNumber(oldSec[capKey], newSec[capKey], `${name}.${capKey}`, relaxations, false, defaultCap);
   const effCap = typeof oldSec[capKey] === 'number' ? oldSec[capKey] : defaultCap;
+  const newEffCap = typeof newSec[capKey] === 'number' ? newSec[capKey] : defaultCap;
   diffNumericMap(oldSec[tierKey], newSec[tierKey], `${name}.${tierKey}`, relaxations, effCap);
+  if (isPlainObject(oldSec[tierKey])) {
+    const newTier = isPlainObject(newSec[tierKey]) ? newSec[tierKey] : {};
+    for (const [k, ov] of Object.entries(oldSec[tierKey])) {
+      if (typeof ov === 'number' && !Object.hasOwn(newTier, k) && ov < newEffCap) {
+        relaxations.push(`removing stricter ${name}.${tierKey}["${k}"] (${ov} -> ${newEffCap})`);
+      }
+    }
+  }
   diffNumericMap(oldSec[mapKey], newSec[mapKey], `${name}.${mapKey}`, relaxations);
   if (name === 'fileSize') {
     diffScopeList(oldSec.roots, newSec.roots, 'fileSize.roots', relaxations);
@@ -272,14 +287,24 @@ function diffPatternsSection(oldPats, newPats, relaxations) {
 }
 
 function diffExtraChecks(oldChecks, newChecks, relaxations) {
-  if (!Array.isArray(oldChecks) || oldChecks.length === 0) return;
+  const keyOf = c => c.name ?? c.command;
+  const oldList = Array.isArray(oldChecks) ? oldChecks : [];
+  if (oldList.length === 0) {
+    if (Array.isArray(newChecks) && newChecks.length > 0) {
+      for (const nc of newChecks) {
+        if (!isPlainObject(nc)) relaxations.push('invalid extraCheck');
+        else relaxations.push(`adding extraCheck "${keyOf(nc)}"`);
+      }
+    }
+    return;
+  }
   if (!Array.isArray(newChecks)) {
     relaxations.push('removing extraChecks');
     return;
   }
-  const keyOf = c => c.name ?? c.command;
+  const oldByKey = new Map(oldList.filter(isPlainObject).map(c => [keyOf(c), c]));
   const newByKey = new Map(newChecks.filter(isPlainObject).map(c => [keyOf(c), c]));
-  for (const oc of oldChecks) {
+  for (const oc of oldList) {
     if (!isPlainObject(oc)) continue;
     const key = keyOf(oc);
     const nc = newByKey.get(key);
@@ -292,6 +317,14 @@ function diffExtraChecks(oldChecks, newChecks, relaxations) {
     diffBoolGuard(oc.onCommit, nc.onCommit, true, `extraChecks[${key}].onCommit`, relaxations);
     diffScopeList(oc.extensions, nc.extensions, `extraChecks[${key}].extensions`, relaxations);
     diffFloorNumber(oc.timeoutSec, nc.timeoutSec, 10, `extraChecks[${key}].timeoutSec`, relaxations);
+  }
+  for (const nc of newChecks) {
+    if (!isPlainObject(nc)) {
+      relaxations.push('invalid extraCheck');
+      continue;
+    }
+    const key = keyOf(nc);
+    if (!oldByKey.has(key)) relaxations.push(`adding extraCheck "${key}"`);
   }
 }
 
@@ -424,12 +457,18 @@ function diffLayoutRule(oldRule, newRule, relaxations) {
   const p = `layout.rules[${oldRule.id}]`;
   diffMode(oldRule.mode, newRule.mode, 'error', `${p}.mode`, relaxations);
   if (oldRule.dir !== newRule.dir) relaxations.push(`modifying ${p}.dir`);
-  if (Array.isArray(oldRule.allowSubdirs)) diffExemptSet(oldRule.allowSubdirs, newRule.allowSubdirs, `${p}.allowSubdirs`, relaxations);
+  if (Array.isArray(oldRule.allowSubdirs)) {
+    if (newRule.allowSubdirs === undefined) relaxations.push(`removing ${p}.allowSubdirs`);
+    else diffExemptSet(oldRule.allowSubdirs, newRule.allowSubdirs, `${p}.allowSubdirs`, relaxations);
+  }
   diffRequiredSet(oldRule.denySubdirs, newRule.denySubdirs, `${p}.denySubdirs`, relaxations);
   diffBoolGuard(oldRule.denyRootFiles, newRule.denyRootFiles, false, `${p}.denyRootFiles`, relaxations);
   diffExemptSet(oldRule.allowRootFiles, newRule.allowRootFiles, `${p}.allowRootFiles`, relaxations);
   diffRequiredSet(oldRule.denyExtensions, newRule.denyExtensions, `${p}.denyExtensions`, relaxations);
-  if (Array.isArray(oldRule.allowExtensions)) diffExemptSet(oldRule.allowExtensions, newRule.allowExtensions, `${p}.allowExtensions`, relaxations);
+  if (Array.isArray(oldRule.allowExtensions)) {
+    if (newRule.allowExtensions === undefined) relaxations.push(`removing ${p}.allowExtensions`);
+    else diffExemptSet(oldRule.allowExtensions, newRule.allowExtensions, `${p}.allowExtensions`, relaxations);
+  }
   diffCapNumber(oldRule.maxEntries, newRule.maxEntries, `${p}.maxEntries`, relaxations);
   diffBoolExemption(oldRule.trackedOnly, newRule.trackedOnly, false, `${p}.trackedOnly`, relaxations);
   diffExemptSet(oldRule.exclude, newRule.exclude, `${p}.exclude`, relaxations);
@@ -538,21 +577,30 @@ function diffParitySection(oldRaw, newRaw, relaxations) {
   }
 }
 
-function diffCommitSection(oldRaw, newRaw, relaxations) {
+function diffCommitSection(oldRaw, newRaw, relaxations, newHasExtraChecks = false) {
   const o = normalizeSection(oldRaw, 'strict');
   const n = normalizeSection(newRaw, 'strict');
-  if (!o) return;
+  if (!o) {
+    if (n && !n.__invalid && n.runExtraChecks === true && newHasExtraChecks) {
+      relaxations.push('enabling commit.runExtraChecks');
+    }
+    return;
+  }
   if (!n || n.__invalid) {
     if (isSectionActive(o, 'strict')) relaxations.push('removing commit');
     return;
   }
   diffMode(o.mode, n.mode, 'strict', 'commit.mode', relaxations);
-  diffCapNumber(o.maxFiles, n.maxFiles, 'commit.maxFiles', relaxations);
-  diffCapNumber(o.maxLines, n.maxLines, 'commit.maxLines', relaxations);
+  diffBoolGuard(o.calibrated, n.calibrated, false, 'commit.calibrated', relaxations);
+  diffCapNumber(o.maxFiles, n.maxFiles, 'commit.maxFiles', relaxations, false, DEFAULT_COMMIT_MAX_FILES);
+  diffCapNumber(o.maxLines, n.maxLines, 'commit.maxLines', relaxations, false, DEFAULT_COMMIT_MAX_LINES);
   diffBoolGuard(o.requireBody, n.requireBody, true, 'commit.requireBody', relaxations);
   diffBoolGuard(o.blockNoVerify, n.blockNoVerify, true, 'commit.blockNoVerify', relaxations);
   diffBoolGuard(o.blockBulkAddCommit, n.blockBulkAddCommit, true, 'commit.blockBulkAddCommit', relaxations);
   diffBoolGuard(o.runExtraChecks, n.runExtraChecks, false, 'commit.runExtraChecks', relaxations);
+  if (o.runExtraChecks !== true && n.runExtraChecks === true && newHasExtraChecks) {
+    relaxations.push('enabling commit.runExtraChecks');
+  }
   diffBoolGuard(o.requireOpsOnBreaking, n.requireOpsOnBreaking, false, 'commit.requireOpsOnBreaking', relaxations);
   diffExemptSet(o.allowMixedPaths, n.allowMixedPaths, 'commit.allowMixedPaths', relaxations);
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
@@ -620,7 +668,11 @@ function diffStandardGuardSection(name, oldRaw, newRaw, spec, relaxations) {
   if (spec.hasMode) diffMode(o.mode, n.mode, spec.defaultMode ?? 'error', `${name}.mode`, relaxations);
   for (const [k, defMode] of spec.subModes ?? []) diffMode(o[k], n[k], defMode, `${name}.${k}`, relaxations);
   for (const [k, defVal] of spec.boolGuards ?? []) diffBoolGuard(o[k], n[k], defVal, `${name}.${k}`, relaxations);
-  for (const k of spec.caps ?? []) diffCapNumber(o[k], n[k], `${name}.${k}`, relaxations, spec.zeroDisablesCap === k);
+  for (const [k, defVal] of spec.boolExemptions ?? []) diffBoolExemption(o[k], n[k], defVal, `${name}.${k}`, relaxations);
+  for (const capSpec of spec.caps ?? []) {
+    const [k, defVal] = Array.isArray(capSpec) ? capSpec : [capSpec, undefined];
+    diffCapNumber(o[k], n[k], `${name}.${k}`, relaxations, spec.zeroDisablesCap === k, defVal);
+  }
   for (const k of spec.scopeLists ?? []) diffScopeList(o[k], n[k], `${name}.${k}`, relaxations);
   for (const k of spec.exemptSets ?? []) diffExemptSet(o[k], n[k], `${name}.${k}`, relaxations);
   diffGuardBaseline(name, spec.baseline, o.baseline, n.baseline, relaxations);
@@ -648,11 +700,11 @@ const GUARD_SPECS = [
     exemptSets: ['exclude'], baseline: 'numbers',
   }],
   ['duplicateCode', {
-    hasMode: true, caps: ['minLines', 'minTokens'],
+    hasMode: true, caps: [['minLines', DEFAULT_DUP_MIN_LINES], ['minTokens', DEFAULT_DUP_MIN_TOKENS]],
     exemptSets: ['exclude'], baseline: 'list',
   }],
   ['fragmentation', {
-    hasMode: true, caps: ['maxParams', 'maxProps'],
+    hasMode: true, caps: [['maxParams', DEFAULT_MAX_PARAMS], ['maxProps', DEFAULT_MAX_PROPS]],
     boolGuards: [['companionWarn', true]], exemptSets: ['exclude'], baseline: 'numbers',
   }],
   ['testIntegrity', {
@@ -661,17 +713,18 @@ const GUARD_SPECS = [
     boolGuards: [['noAssertWarn', true]], exemptSets: ['exclude'], baseline: 'numbers',
   }],
   ['hardcoding', {
-    hasMode: true, caps: ['minEnvFiles', 'minLiteralFiles'],
+    hasMode: true, caps: [['minEnvFiles', DEFAULT_MIN_ENV_FILES], ['minLiteralFiles', DEFAULT_MIN_LITERAL_FILES]],
     boolGuards: [['userPath', true], ['localhost', true], ['envFallback', true]],
     exemptSets: ['exclude', 'ignore'], baseline: 'hardcoding',
   }],
   ['syncIo', { hasMode: true, exemptSets: ['exclude'], baseline: 'numbers' }],
   ['noUndef', {
     hasMode: true, trueMode: 'auto', defaultMode: 'auto',
+    boolExemptions: [['baselinePending', false]],
     exemptSets: ['exclude'], baseline: 'numbers',
   }],
   ['docSync', {
-    hasMode: true, caps: ['maxAgentDocLines'], zeroDisablesCap: 'maxAgentDocLines',
+    hasMode: true, caps: [['maxAgentDocLines', DEFAULT_MAX_AGENT_DOC_LINES]], zeroDisablesCap: 'maxAgentDocLines',
     scopeLists: ['docs'],
     boolGuards: [['blockHandoff', true], ['checkScripts', true], ['checkPaths', true]],
     exemptSets: ['exclude'], baseline: 'docSync',
@@ -758,13 +811,13 @@ export function classifyRatchetConfigEdit(oldRaw, newRaw) {
   diffExemptSet(oldCfg.ignore, newCfg.ignore, 'ignore', relaxations);
 
   diffSizeSection(oldCfg.fileSize, newCfg.fileSize, {
-    name: 'fileSize', capKey: 'defaultMaxLines', tierKey: 'tierMaxLines', mapKey: 'maxLines', defaultCap: 800,
+    name: 'fileSize', capKey: 'defaultMaxLines', tierKey: 'tierMaxLines', mapKey: 'maxLines', defaultCap: DEFAULT_MAX_LINES,
   }, relaxations);
   diffSizeSection(oldCfg.functionSize, newCfg.functionSize, {
-    name: 'functionSize', capKey: 'defaultMaxLines', tierKey: 'tierMaxLines', mapKey: 'maxLines', defaultCap: 180,
+    name: 'functionSize', capKey: 'defaultMaxLines', tierKey: 'tierMaxLines', mapKey: 'maxLines', defaultCap: DEFAULT_MAX_FN_LINES,
   }, relaxations);
   diffSizeSection(oldCfg.complexity, newCfg.complexity, {
-    name: 'complexity', capKey: 'defaultMaxScore', tierKey: 'tierMaxScores', mapKey: 'maxScores', defaultCap: 40,
+    name: 'complexity', capKey: 'defaultMaxScore', tierKey: 'tierMaxScores', mapKey: 'maxScores', defaultCap: DEFAULT_MAX_COMPLEXITY,
   }, relaxations);
 
   diffPatternsSection(oldCfg.patterns, newCfg.patterns, relaxations);
@@ -779,7 +832,8 @@ export function classifyRatchetConfigEdit(oldRaw, newRaw) {
   diffParitySection(oldCfg.parity, newCfg.parity, relaxations);
   diffBoundariesSection(oldCfg.boundaries, newCfg.boundaries, relaxations);
   diffLayoutSection(oldCfg.layout, newCfg.layout, relaxations);
-  diffCommitSection(oldCfg.commit, newCfg.commit, relaxations);
+  const newHasExtraChecks = Array.isArray(newCfg.extraChecks) && newCfg.extraChecks.length > 0;
+  diffCommitSection(oldCfg.commit, newCfg.commit, relaxations, newHasExtraChecks);
   diffDirectiveBudget(oldCfg.directiveBudget, newCfg.directiveBudget, relaxations);
 
   for (const k of new Set([...Object.keys(oldCfg), ...Object.keys(newCfg)])) {

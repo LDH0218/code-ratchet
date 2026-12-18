@@ -42,6 +42,7 @@ import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
 import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
 import { buildFleetScorecard } from '../src/telemetry/fleet-scorecard.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
+import { trustExtraCheck } from '../src/evaluate.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { scanFileLex, scanLinesLex, stripCodeByLine, stripCommentsByLine } from '../src/lexer.mjs';
 import { evaluateNoUndef, measureNoUndef } from '../src/guards/no-undef.mjs';
@@ -4156,14 +4157,19 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     assert.equal(badChainRes.decision, 'deny');
     assert.match(badChainRes.reason, /\[commit:mixed-modules\] \(Commit #2\)/);
 
-    // commit-gate skips slow/failing extraChecks by default and honors runExtraChecks: true
-    cfgObj.extraChecks = [{ name: 'slow-fail', command: 'node -e "process.exit(1)"', timeoutSec: 5 }];
+    // commit-gate skips slow/failing extraChecks by default, requires trust in hook mode, and honors runExtraChecks: true once trusted
+    const extraCmd = 'node -e "process.exit(1)"';
+    const extraHome = path.join(path.dirname(repo), '.isolated-home');
+    cfgObj.extraChecks = [{ name: 'slow-fail', command: extraCmd, timeoutSec: 5 }];
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
     execSync('git add src/platform/config.mjs', { cwd: repo, stdio: 'ignore' });
-    assert.equal(runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck }).ok, true);
+    assert.equal(runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck, homeDir: extraHome }).ok, true);
     cfgObj.commit.runExtraChecks = true;
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
-    const withExtraGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck });
+    const untrustedExtraGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck, homeDir: extraHome });
+    assert.equal(untrustedExtraGate.ok, true, 'untrusted extraChecks must be skipped in commit-gate');
+    trustExtraCheck(repo, extraCmd, { homeDir: extraHome });
+    const withExtraGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck, homeDir: extraHome });
     assert.equal(withExtraGate.ok, false);
     assert.ok(withExtraGate.errors.some(e => e.includes('[extra:slow-fail]')));
     delete cfgObj.extraChecks;
