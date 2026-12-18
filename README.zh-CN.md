@@ -19,7 +19,7 @@
 
 把越来越多规矩堆进 `AGENTS.md` / `CLAUDE.md` 只会制造 **Context Rot（上下文腐烂）**——文档越写越长、会话一长就被模型忘光；而把传统严格 Linter 直接套进老项目，瞬间爆出几百个历史红错根本没法干活。
 
-**`code-ratchet` 用确定性的物理边界与只降不升的 `.ratchet.json` 基线替代臃肿的提示词约束**：通过清晰的三阶段护栏分工——**设计期（Design-time）**改前影响面简报（`audit --impact` + Claude Code 非阻断 `PreToolUse` `additionalContext`）、**实时期（Real-time）**原生钩子（落盘前 **`PreToolUse` `< 1 ms`** + 收工时 **`Stop` `~2–22 ms`**）与**提交期（Commit-time）**`commit-gate` 跨文件收口及防漏提醒——把自带 `FIX:` 修法的报错直接打回让 AI 当场改干净：
+**`code-ratchet` 用确定性的物理边界与只降不升的 `.ratchet.json` 基线替代臃肿的提示词约束**：通过清晰的三阶段护栏分工——**设计期（Design-time）**改前影响面简报（`audit --impact` + 非阻断 Claude `PreToolUse` `additionalContext` / Antigravity `PreInvocation` `injectSteps`）、**实时期（Real-time）**原生钩子（落盘前 **`PreToolUse` `< 1 ms`** + 收工时 **`Stop` `~2–22 ms`**）与**提交期（Commit-time）**`commit-gate` 跨文件收口及防漏提醒——把自带 `FIX:` 修法的报错直接打回让 AI 当场改干净：
 
 ```text
 [code-ratchet] Blocked 5 new regression(s). Fix them before finishing:
@@ -226,7 +226,7 @@ codex plugin add ratchet@code-ratchet
 | :--- | :--- | :--- | :--- |
 | **Claude Code** | `PreToolUse`（含 `additionalContext`）+ `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
 | **Codex CLI** | `PreToolUse`（`apply_patch`）+ `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
-| **Antigravity** | `PreToolUse` + `Stop` 原生插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
+| **Antigravity** | `PreToolUse` + `PreInvocation`（`injectSteps`）+ `Stop` 原生插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` 钩子 | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
 | **OpenCode** | `session.idle` 插件 | `~/.config/opencode/plugins/code-ratchet.mjs` | `client.session.prompt(...)` |
 | **Factory Droid** | `Stop` 钩子 | `~/.factory/settings.json` | `{"decision":"block","reason":"..."}` |

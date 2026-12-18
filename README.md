@@ -19,7 +19,7 @@ AI coding agents rarely fail loudly—they rot codebases quietly. They violate l
 
 Piling prose warnings into `AGENTS.md` / `CLAUDE.md` causes **Context Rot**—rules bloat the prompt and fade under long sessions—while turning on strict linters explodes legacy repos with hundreds of existing errors.
 
-**`code-ratchet` replaces prose warnings with deterministic physical boundaries and shrink-only `.ratchet.json` baselines.** It enforces a clean three-stage workflow — **Design-time** impact briefs (`audit --impact` + non-blocking Claude Code `PreToolUse` `additionalContext`), **Real-time** hooks (**`PreToolUse` in `< 1 ms`** before bad edits hit disk + **`Stop` in ~2–22 ms**), and **Commit-time** `commit-gate` cross-file closure & anti-forgetting reminders — feeding actionable `FIX:` instructions straight back into the agent loop:
+**`code-ratchet` replaces prose warnings with deterministic physical boundaries and shrink-only `.ratchet.json` baselines.** It enforces a clean three-stage workflow — **Design-time** impact briefs (`audit --impact` + non-blocking Claude `PreToolUse` `additionalContext` / Antigravity `PreInvocation` `injectSteps`), **Real-time** hooks (**`PreToolUse` in `< 1 ms`** before bad edits hit disk + **`Stop` in ~2–22 ms**), and **Commit-time** `commit-gate` cross-file closure & anti-forgetting reminders — feeding actionable `FIX:` instructions straight back into the agent loop:
 
 ```text
 [code-ratchet] Blocked 5 new regression(s). Fix them before finishing:
@@ -226,7 +226,7 @@ Pure Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor prefil
 | :--- | :--- | :--- | :--- |
 | **Claude Code** | `PreToolUse` (incl. `additionalContext`) + `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
 | **Codex CLI** | `PreToolUse` (`apply_patch`) + `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
-| **Antigravity** | `PreToolUse` + `Stop` native plugin | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
+| **Antigravity** | `PreToolUse` + `PreInvocation` (`injectSteps`) + `Stop` native plugin | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` hook | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
 | **OpenCode** | `session.idle` plugin | `~/.config/opencode/plugins/code-ratchet.mjs` | `client.session.prompt(...)` |
 | **Factory Droid** | `Stop` hook | `~/.factory/settings.json` | `{"decision":"block","reason":"..."}` |
