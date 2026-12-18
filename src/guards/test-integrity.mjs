@@ -353,7 +353,7 @@ export function measureTestIntegrity(root, config, options) {
   const testIntegrityDetails = {};
   const testIntegrityWarnings = [];
   if (!tiCfg.enabled) {
-    return { currentTestSkips, testIntegrityDetails, testIntegrityWarnings };
+    return { currentTestSkips, testIntegrityDetails, testIntegrityWarnings, testScannedFiles: [] };
   }
 
   const { walkSourceFiles, relPath, filterRelSet, changedFilterSet, lexCache } = options;
@@ -391,7 +391,7 @@ export function measureTestIntegrity(root, config, options) {
       testIntegrityWarnings.push({ file: rel, ...w });
     }
   }
-  return { currentTestSkips, testIntegrityDetails, testIntegrityWarnings };
+  return { currentTestSkips, testIntegrityDetails, testIntegrityWarnings, testScannedFiles: files };
 }
 
 export function evaluateTestIntegrity(m, config, scopeSet, errors, tightenHints) {

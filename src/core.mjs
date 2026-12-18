@@ -341,9 +341,18 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     isHook: Boolean(measureOpts.isHook), filterRelSet,
   });
 
+  const antiGamingFiles = [
+    ...new Set([
+      ...allFiles,
+      ...(testIntegrityMetrics.testScannedFiles ?? []),
+      ...(slopMetrics.placeholderScannedFiles ?? []),
+      ...(docSyncMetrics.docScannedFiles ?? []),
+    ]),
+  ];
+
   return {
     isPartial: Boolean(filterRelSet),
-    sizeFiles: rawSizeFiles, allScannedFiles: allFiles,
+    sizeFiles: rawSizeFiles, allScannedFiles: allFiles, antiGamingFiles,
     ...sizeMetrics, ...deadMetrics, ...slopMetrics, ...testIntegrityMetrics, ...fragMetrics,
     ...hardcodingMetrics, ...syncIoMetrics, ...noUndefMetrics, ...docSyncMetrics, ...boundariesMetrics,
     ...layoutMetrics,
@@ -400,7 +409,7 @@ export function initConfig(root) {
     const { stackTags, config } = detectProjectProfile(root);
     const m = measureConfig(root, config);
     applyInitialBaselines(config, m);
-    const dirBudget = measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], relPath);
+    const dirBudget = measureDirectiveBudget(root, m.antiGamingFiles ?? [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], relPath);
     if (Object.keys(dirBudget).length > 0) config.directiveBudget = dirBudget;
     const outPath = path.join(root, CONFIG_NAME);
     writeConfigAtomic(outPath, config);
@@ -421,7 +430,7 @@ function applyReconcileForProject(root, policy, options = {}) {
     const config = readValidatedConfig(cfgPath);
     const m = measureConfig(root, config);
     const dirBudget = policy.mode === 'update'
-      ? measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], relPath)
+      ? measureDirectiveBudget(root, m.antiGamingFiles ?? [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], relPath)
       : undefined;
     const { config: nextConfig, changes } = reconcileBudgets(config, m, policy, dirBudget);
     if (!dryRun) writeConfigAtomic(cfgPath, nextConfig);
@@ -522,7 +531,8 @@ export function runCheck(root, options = {}) {
 
   // 5. Anti-gaming guard (blocks unauthorized new escape hatches vs HEAD) & yellow-zone warnings
   if (options.antiGaming !== false) {
-    errors.push(...checkAntiGaming(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], config, changedRelSet, relPath));
+    const antiGamingTargets = m.antiGamingFiles ?? [...m.allScannedFiles, ...(m.docScannedFiles ?? [])];
+    errors.push(...checkAntiGaming(root, antiGamingTargets, config, changedRelSet, relPath));
   }
   // 5b. Closure-stage checks (dead exports, thin shims, duplicates, fragmentation:companionWarn, doc-sync) run in commit-gate & CLI check;
   //     Stop Hook stays fast & focused on real-time guardrails (placeholders, test integrity, signature bloat, hardcoding, boundaries, sync-io, no-undef)

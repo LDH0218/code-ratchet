@@ -1853,11 +1853,18 @@ test('red-team P0-1/P0-4/P1-5/P2-2: toolchain strictness hardening blocks bypass
     expectBlocked(symTsPath, '{"compilerOptions":{"strict":false}}\n', /compilerOptions\.strict/, 'symlink tsconfig weakening');
 
     // P0-1/P0-4/P2-2 Negative / Zero-FP:
-    // 1. Adding valid non-off override & removing off rule & upgrading oxlint category all ALLOW
+    // 1. Adding valid non-weakening override & removing off rule & upgrading oxlint category all ALLOW,
+    //    while adding an override that downgrades top-level error -> warn is blocked
+    expectBlocked(
+      eslintPath,
+      '{"extends":["eslint:recommended","plugin:@typescript-eslint/strict"],"rules":{"no-console":"error"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"error"}},{"files":["*.test.ts"],"rules":{"no-console":"warn"}}]}\n',
+      /weakening override rule "no-console"/,
+      'override downgrading top-level error to warn'
+    );
     assert.equal(
       evalWrite(
         eslintPath,
-        '{"extends":["eslint:recommended","plugin:@typescript-eslint/strict"],"rules":{"no-console":"error"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"error"}},{"files":["*.test.ts"],"rules":{"no-console":"warn"}}]}\n'
+        '{"extends":["eslint:recommended","plugin:@typescript-eslint/strict"],"rules":{"no-console":"error"},"overrides":[{"files":["*.ts"],"rules":{"no-eval":"error"}},{"files":["*.test.ts"],"rules":{"no-debugger":"warn"}}]}\n'
       ).decision,
       'allow'
     );

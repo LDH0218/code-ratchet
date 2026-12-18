@@ -501,6 +501,7 @@ export function measureSlopAndDuplicates(root, config, options) {
 
   const currentPlaceholders = {};
   const placeholderDetails = {};
+  let placeholderScannedFiles = [];
 
   if (placeholderCfg.enabled) {
     const { walkSourceFiles, relPath, isSizeExemptPath, scanFunctions, filterRelSet, changedFilterSet } = options;
@@ -513,6 +514,7 @@ export function measureSlopAndDuplicates(root, config, options) {
         return !placeholderCfg.exclude.some(ex => matchesPathPattern(rel, ex));
       }
     );
+    placeholderScannedFiles = files;
     for (const file of files) {
       const rel = relPath(root, file);
       const ext = path.extname(rel);
@@ -531,7 +533,7 @@ export function measureSlopAndDuplicates(root, config, options) {
     ? { duplicatePairs: [], currentDuplicatePairs: [] }
     : collectDuplicatePairs(root, config, dupCfg, options, cache);
 
-  return { currentPlaceholders, placeholderDetails, ...dupRes };
+  return { currentPlaceholders, placeholderDetails, placeholderScannedFiles, ...dupRes };
 }
 
 function evaluatePlaceholderBudget(m, pCfg, scopeSet, errors, tightenHints) {

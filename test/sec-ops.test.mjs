@@ -6,7 +6,9 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LOCK_NAME, withConfigLock, writeConfigAtomic } from '../src/config-io.mjs';
-import { initConfig } from '../src/core.mjs';
+import { approveConfig, initConfig, relPath, runCheck } from '../src/core.mjs';
+import { classifyToolchainConfigEdit } from '../src/guards/toolchain-config.mjs';
+import { checkAntiGaming, measureDirectiveBudget } from '../src/surgery.mjs';
 import {
   GLOBAL_HARNESSES,
   installAllHarnesses,
@@ -430,4 +432,181 @@ test('O-12: check-meta script verifies manifests, zero dependencies, and hook sc
   const res = spawnSync(process.execPath, [CHECK_META_PATH], { encoding: 'utf8', cwd: REPO_ROOT });
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /\[check-meta\] PASS/);
+});
+
+test('P1 #9: checkAntiGaming and directiveBudget cover test/ files and allow after approve', async () => {
+  await withTempDir(tmp => {
+    const repo = path.join(tmp, 'repo');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'app.mjs'), 'export const add = (a, b) => a + b;\n');
+    fs.writeFileSync(
+      path.join(repo, 'test', 'app.test.mjs'),
+      "import assert from 'node:assert/strict';\nassert.equal(1 + 1, 2);\n"
+    );
+    initConfig(repo);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    // Positive: adding ratchet-ignore-file in test/ is blocked by [anti-gaming] in full and changedOnly check
+    fs.writeFileSync(
+      path.join(repo, 'test', 'app.test.mjs'),
+      "// ratchet-ignore-file\nimport assert from 'node:assert/strict';\nassert.equal(1 + 1, 2);\n"
+    );
+    const blockedFull = runCheck(repo, { readOnly: true });
+    assert.equal(blockedFull.ok, false);
+    assert.ok(blockedFull.errors.some(e => e.includes('[anti-gaming]') && e.includes('test/app.test.mjs')));
+
+    const blockedHook = runCheck(repo, { changedOnly: true, isHook: true, readOnly: true });
+    assert.equal(blockedHook.ok, false);
+    assert.ok(blockedHook.errors.some(e => e.includes('[anti-gaming]') && e.includes('test/app.test.mjs')));
+
+    // Negative: approveConfig records directiveBudget for test/app.test.mjs and subsequent check passes
+    approveConfig(repo);
+    const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.equal(cfg.directiveBudget?.['test/app.test.mjs']?.ignoreFile, true);
+    const afterApprove = runCheck(repo, { readOnly: true });
+    assert.equal(afterApprove.ok, true, `expected pass after approve, got: ${afterApprove.errors.join('; ')}`);
+  });
+});
+
+test('P1 #10: toolchain-config blocks override removal/downgrade, Biome groups, tsconfig scope, mypy strict family, and non-string newRaw', () => {
+  // (a) ESLint/Oxlint overrides: removing strict override & new override downgrading top-level error -> warn
+  const eslintOld = JSON.stringify({
+    rules: { 'no-explicit-any': 'error' },
+    overrides: [{ files: ['src/**/*.ts'], rules: { 'no-console': 'error' } }],
+  });
+  const eslintDropOverride = JSON.stringify({ rules: { 'no-explicit-any': 'error' }, overrides: [] });
+  assert.equal(classifyToolchainConfigEdit('.eslintrc.json', eslintOld, eslintDropOverride).allow, false);
+  const eslintChangeGlob = JSON.stringify({
+    rules: { 'no-explicit-any': 'error' },
+    overrides: [{ files: ['src/only-one.ts'], rules: { 'no-console': 'error' } }],
+  });
+  assert.equal(classifyToolchainConfigEdit('.eslintrc.json', eslintOld, eslintChangeGlob).allow, false);
+  const eslintDowngradeOverride = JSON.stringify({
+    rules: { 'no-explicit-any': 'error' },
+    overrides: [
+      { files: ['src/**/*.ts'], rules: { 'no-console': 'error' } },
+      { files: ['src/legacy/**'], rules: { 'no-explicit-any': 'warn' } },
+    ],
+  });
+  assert.equal(classifyToolchainConfigEdit('.eslintrc.json', eslintOld, eslintDowngradeOverride).allow, false);
+  // Reverse: adding stricter override is allowed
+  const eslintTightenOverride = JSON.stringify({
+    rules: { 'no-explicit-any': 'error' },
+    overrides: [
+      { files: ['src/**/*.ts'], rules: { 'no-console': 'error' } },
+      { files: ['src/strict/**'], rules: { 'no-undef': 'error' } },
+    ],
+  });
+  assert.equal(classifyToolchainConfigEdit('.eslintrc.json', eslintOld, eslintTightenOverride).allow, true);
+
+  // (b) Biome group-level "off", group recommended: false, rules.all: false
+  const biomeOld = JSON.stringify({ linter: { rules: { recommended: true, all: true, correctness: { recommended: true } } } });
+  assert.equal(
+    classifyToolchainConfigEdit('biome.json', biomeOld, JSON.stringify({ linter: { rules: { recommended: true, all: true, correctness: 'off' } } })).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'biome.json',
+      biomeOld,
+      JSON.stringify({ linter: { rules: { recommended: true, all: true, correctness: { recommended: false } } } })
+    ).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'biome.json',
+      biomeOld,
+      JSON.stringify({ linter: { rules: { recommended: true, all: false, correctness: { recommended: true } } } })
+    ).allow,
+    false
+  );
+
+  // (c) tsconfig include / files narrowing or clearing
+  const tsOld = JSON.stringify({ compilerOptions: { strict: true }, include: ['src', 'lib'] });
+  assert.equal(classifyToolchainConfigEdit('tsconfig.json', tsOld, JSON.stringify({ compilerOptions: { strict: true }, include: ['src'] })).allow, false);
+  assert.equal(classifyToolchainConfigEdit('tsconfig.json', tsOld, JSON.stringify({ compilerOptions: { strict: true }, include: [] })).allow, false);
+  assert.equal(
+    classifyToolchainConfigEdit('tsconfig.json', JSON.stringify({ compilerOptions: { strict: true } }), JSON.stringify({ compilerOptions: { strict: true }, files: ['src/a.ts'] })).allow,
+    false
+  );
+  // Reverse: expanding include is allowed
+  assert.equal(
+    classifyToolchainConfigEdit('tsconfig.json', tsOld, JSON.stringify({ compilerOptions: { strict: true }, include: ['src', 'lib', 'scripts'] })).allow,
+    true
+  );
+
+  // (d) mypy strict = true implied sub-flags
+  const mypyOld = '[tool.mypy]\nstrict = true\n';
+  assert.equal(
+    classifyToolchainConfigEdit('pyproject.toml', mypyOld, '[tool.mypy]\nstrict = true\ndisallow_untyped_defs = false\n').allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit('pyproject.toml', mypyOld, '[tool.mypy]\nstrict = true\nwarn_return_any = false\n').allow,
+    false
+  );
+  // Reverse: explicitly affirming strict sub-flag true is allowed
+  assert.equal(
+    classifyToolchainConfigEdit('pyproject.toml', mypyOld, '[tool.mypy]\nstrict = true\ndisallow_untyped_defs = true\n').allow,
+    true
+  );
+
+  // (e) non-string newRaw fails closed
+  assert.equal(classifyToolchainConfigEdit('tsconfig.json', tsOld, undefined).allow, false);
+  assert.equal(classifyToolchainConfigEdit('tsconfig.json', tsOld, 123).allow, false);
+});
+
+test('P1 #11: withConfigLock throws LOCK_TIMEOUT on unremovable stale lock dir and atomically reclaims dead-PID lock', async () => {
+  await withTempDir(tmp => {
+    const repoDirLock = path.join(tmp, 'repo-dir-lock');
+    fs.mkdirSync(repoDirLock, { recursive: true });
+    const dirLockPath = path.join(repoDirLock, LOCK_NAME);
+    fs.mkdirSync(dirLockPath);
+    const past = new Date(Date.now() - 120_000);
+    fs.utimesSync(dirLockPath, past, past);
+
+    const start = Date.now();
+    assert.throws(
+      () => withConfigLock(repoDirLock, () => 'never', { timeoutMs: 80, staleMs: 1000 }),
+      err => err?.code === 'LOCK_TIMEOUT'
+    );
+    assert.ok(Date.now() - start < 2000, 'LOCK_TIMEOUT must terminate promptly without spinning');
+
+    // Dead PID stale lock file is safely reclaimed via atomic rename + unlink
+    const repoDeadPid = path.join(tmp, 'repo-dead-pid');
+    fs.mkdirSync(repoDeadPid, { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDeadPid, LOCK_NAME),
+      JSON.stringify({ pid: 99999999, token: 'dead', createdAt: Date.now() })
+    );
+    const out = withConfigLock(repoDeadPid, () => 'acquired', { timeoutMs: 500, staleMs: 60_000 });
+    assert.equal(out, 'acquired');
+    const leftovers = fs.readdirSync(repoDeadPid).filter(f => f.startsWith(LOCK_NAME));
+    assert.deepEqual(leftovers, [], 'no lock or stale tombstone files should remain');
+  });
+});
+
+test('P1 #12: measureDirectiveBudget and checkAntiGaming safely skip missing and >2 MiB files', async () => {
+  await withTempDir(tmp => {
+    const repo = path.join(tmp, 'repo');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const hugeFile = path.join(repo, 'src', 'huge.js');
+    const missingFile = path.join(repo, 'src', 'vanished.js');
+    fs.writeFileSync(hugeFile, `${'// ratchet-ignore-file\n'}${'a'.repeat(2 * 1024 * 1024 + 64)}`);
+    const normalFile = path.join(repo, 'src', 'ok.js');
+    fs.writeFileSync(normalFile, '// ratchet-ignore-file\nexport const x = 1;\n');
+
+    const budget = measureDirectiveBudget(repo, [missingFile, hugeFile, normalFile], relPath);
+    assert.equal(budget['src/ok.js']?.ignoreFile, true);
+    assert.equal(budget['src/huge.js'], undefined);
+    assert.equal(budget['src/vanished.js'], undefined);
+
+    const errors = checkAntiGaming(repo, [missingFile, hugeFile], { antiGaming: { enabled: true } }, null, relPath);
+    assert.deepEqual(errors, []);
+  });
 });

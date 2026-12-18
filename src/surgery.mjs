@@ -35,10 +35,23 @@ function extractDirectives(content, ext = '') {
   };
 }
 
+const MAX_DIRECTIVE_FILE_BYTES = 2 * 1024 * 1024;
+
+function readTextWithinLimit(file) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > MAX_DIRECTIVE_FILE_BYTES) return null;
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 export function measureDirectiveBudget(root, files, relPathFn) {
   const budget = {};
   for (const file of files) {
-    const content = fs.readFileSync(file, 'utf8');
+    const content = readTextWithinLimit(file);
+    if (content === null) continue;
     const rel = relPathFn(root, file);
     const ext = path.extname(file);
     const d = extractDirectives(content, ext);
@@ -87,6 +100,71 @@ function hasGitHead(root) {
   }
 }
 
+function evaluateAntiGamingCandidate(cand, root, blessedMap, emptyDir, errors) {
+  const { rel, ext, cur, curSup } = cand;
+  const headRaw = readGitHeadFile(root, rel);
+  const base = headRaw !== null ? extractDirectives(headRaw, ext) : emptyDir;
+  const blessed = blessedMap[rel] ?? {};
+
+  const allowedIgnoreFile = Boolean(base.ignoreFile || blessed.ignoreFile);
+  if (cur.ignoreFile && !allowedIgnoreFile) {
+    const msg = "unauthorized 'ratchet-ignore-file' added";
+    errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet approve' if user-approved)`);
+  }
+
+  const allowedMaxLines = Math.max(base.maxLines ?? 0, blessed.maxLines ?? 0);
+  if (cur.maxLines !== null && cur.maxLines > allowedMaxLines) {
+    const msg = `unauthorized 'ratchet-max-lines: ${cur.maxLines}' added/raised`;
+    errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet approve' if user-approved)`);
+  }
+
+  const allowedFnCount = Math.max(base.maxFnLines.length, blessed.fnCount ?? 0);
+  const allowedFnCap = Math.max(
+    base.maxFnLines.length > 0 ? Math.max(...base.maxFnLines) : 0,
+    blessed.maxFnCap ?? 0
+  );
+  const curFnCap = cur.maxFnLines.length > 0 ? Math.max(...cur.maxFnLines) : 0;
+  if (cur.maxFnLines.length > allowedFnCount || curFnCap > allowedFnCap) {
+    const msg = `unauthorized 'ratchet-max-fn-lines: ${curFnCap}' added/raised`;
+    errors.push(`[anti-gaming] ${rel}: ${msg} (split function instead; run 'code-ratchet approve' if user-approved)`);
+  }
+
+  const allowedCompCount = Math.max(base.maxComplexity.length, blessed.complexityCount ?? 0);
+  const allowedCompCap = Math.max(
+    base.maxComplexity.length > 0 ? Math.max(...base.maxComplexity) : 0,
+    blessed.maxComplexityCap ?? 0
+  );
+  const curCompCap = cur.maxComplexity.length > 0 ? Math.max(...cur.maxComplexity) : 0;
+  if (cur.maxComplexity.length > allowedCompCount || curCompCap > allowedCompCap) {
+    const msg = `unauthorized 'ratchet-max-complexity: ${curCompCap}' added/raised`;
+    errors.push(`[anti-gaming] ${rel}: ${msg} (flatten nesting instead; run 'code-ratchet approve' if user-approved)`);
+  }
+
+  const allowedInline = Math.max(base.inlineIgnores, blessed.inlineIgnores ?? 0);
+  if (cur.inlineIgnores > allowedInline) {
+    const msg = `unauthorized 'ratchet-ignore' comment added (${cur.inlineIgnores} > baseline ${allowedInline})`;
+    errors.push(`[anti-gaming] ${rel}: ${msg}; fix root cause or run 'code-ratchet approve'`);
+  }
+
+  if (curSup.count > 0) {
+    const baseSup = headRaw !== null
+      ? parseToolSuppressions(headRaw, ext, { isTest: isTestFilePath(rel) })
+      : { count: 0, fileWide: false, hits: [] };
+    const allowedSup = Math.max(baseSup.count, blessed.toolSuppressions ?? 0);
+    const escalatedFileWide = Boolean(curSup.fileWide && !baseSup.fileWide && !blessed.toolSuppressionsFileWide);
+    if (curSup.count > allowedSup || escalatedFileWide) {
+      const kinds = [...new Set(curSup.hits.map(h => h.kind))].slice(0, 3).join(', ');
+      const detail = escalatedFileWide && curSup.count <= allowedSup
+        ? `file-wide suppression escalated (${kinds})`
+        : `${kinds}; ${curSup.count} > baseline ${allowedSup}`;
+      errors.push(
+        `[anti-gaming:suppression] ${rel}: unauthorized tool suppression added (${detail}) ` +
+          "— fix root cause or run 'code-ratchet approve'"
+      );
+    }
+  }
+}
+
 export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn) {
   if (config.antiGaming?.enabled === false) return [];
   const checkSuppressions = config.antiGaming?.toolSuppressions !== false;
@@ -98,7 +176,8 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
   const emptyDir = { ignoreFile: false, maxLines: null, maxFnLines: [], maxComplexity: [], inlineIgnores: 0, total: 0 };
   const candidates = [];
   for (const file of targets) {
-    const content = fs.readFileSync(file, 'utf8');
+    const content = readTextWithinLimit(file);
+    if (content === null) continue;
     const rel = relPathFn(root, file);
     const ext = path.extname(file);
     const cur = content.includes('ratchet-') ? extractDirectives(content, ext) : emptyDir;
@@ -111,69 +190,8 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
 
   const blessedMap = config.directiveBudget ?? {};
   const errors = [];
-
-  for (const { rel, ext, cur, curSup } of candidates) {
-    const headRaw = readGitHeadFile(root, rel);
-    const base = headRaw !== null ? extractDirectives(headRaw, ext) : emptyDir;
-    const blessed = blessedMap[rel] ?? {};
-
-    const allowedIgnoreFile = Boolean(base.ignoreFile || blessed.ignoreFile);
-    if (cur.ignoreFile && !allowedIgnoreFile) {
-      const msg = "unauthorized 'ratchet-ignore-file' added";
-      errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet approve' if user-approved)`);
-    }
-
-    const allowedMaxLines = Math.max(base.maxLines ?? 0, blessed.maxLines ?? 0);
-    if (cur.maxLines !== null && cur.maxLines > allowedMaxLines) {
-      const msg = `unauthorized 'ratchet-max-lines: ${cur.maxLines}' added/raised`;
-      errors.push(`[anti-gaming] ${rel}: ${msg} (refactor instead; run 'code-ratchet approve' if user-approved)`);
-    }
-
-    const allowedFnCount = Math.max(base.maxFnLines.length, blessed.fnCount ?? 0);
-    const allowedFnCap = Math.max(
-      base.maxFnLines.length > 0 ? Math.max(...base.maxFnLines) : 0,
-      blessed.maxFnCap ?? 0
-    );
-    const curFnCap = cur.maxFnLines.length > 0 ? Math.max(...cur.maxFnLines) : 0;
-    if (cur.maxFnLines.length > allowedFnCount || curFnCap > allowedFnCap) {
-      const msg = `unauthorized 'ratchet-max-fn-lines: ${curFnCap}' added/raised`;
-      errors.push(`[anti-gaming] ${rel}: ${msg} (split function instead; run 'code-ratchet approve' if user-approved)`);
-    }
-
-    const allowedCompCount = Math.max(base.maxComplexity.length, blessed.complexityCount ?? 0);
-    const allowedCompCap = Math.max(
-      base.maxComplexity.length > 0 ? Math.max(...base.maxComplexity) : 0,
-      blessed.maxComplexityCap ?? 0
-    );
-    const curCompCap = cur.maxComplexity.length > 0 ? Math.max(...cur.maxComplexity) : 0;
-    if (cur.maxComplexity.length > allowedCompCount || curCompCap > allowedCompCap) {
-      const msg = `unauthorized 'ratchet-max-complexity: ${curCompCap}' added/raised`;
-      errors.push(`[anti-gaming] ${rel}: ${msg} (flatten nesting instead; run 'code-ratchet approve' if user-approved)`);
-    }
-
-    const allowedInline = Math.max(base.inlineIgnores, blessed.inlineIgnores ?? 0);
-    if (cur.inlineIgnores > allowedInline) {
-      const msg = `unauthorized 'ratchet-ignore' comment added (${cur.inlineIgnores} > baseline ${allowedInline})`;
-      errors.push(`[anti-gaming] ${rel}: ${msg}; fix root cause or run 'code-ratchet approve'`);
-    }
-
-    if (curSup.count > 0) {
-      const baseSup = headRaw !== null
-        ? parseToolSuppressions(headRaw, ext, { isTest: isTestFilePath(rel) })
-        : { count: 0, fileWide: false, hits: [] };
-      const allowedSup = Math.max(baseSup.count, blessed.toolSuppressions ?? 0);
-      const escalatedFileWide = Boolean(curSup.fileWide && !baseSup.fileWide && !blessed.toolSuppressionsFileWide);
-      if (curSup.count > allowedSup || escalatedFileWide) {
-        const kinds = [...new Set(curSup.hits.map(h => h.kind))].slice(0, 3).join(', ');
-        const detail = escalatedFileWide && curSup.count <= allowedSup
-          ? `file-wide suppression escalated (${kinds})`
-          : `${kinds}; ${curSup.count} > baseline ${allowedSup}`;
-        errors.push(
-          `[anti-gaming:suppression] ${rel}: unauthorized tool suppression added (${detail}) ` +
-            "— fix root cause or run 'code-ratchet approve'"
-        );
-      }
-    }
+  for (const cand of candidates) {
+    evaluateAntiGamingCandidate(cand, root, blessedMap, emptyDir, errors);
   }
   return errors;
 }

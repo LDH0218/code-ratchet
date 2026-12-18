@@ -24,10 +24,11 @@ function isPidAlive(pid) {
 function isLockStale(lockPath, staleMs) {
   let stat;
   try {
-    stat = fs.statSync(lockPath);
+    stat = fs.lstatSync(lockPath);
   } catch {
     return false;
   }
+  if (!stat.isFile()) return false;
   const ageMs = Date.now() - stat.mtimeMs;
   if (ageMs > staleMs) return true;
   try {
@@ -39,6 +40,22 @@ function isLockStale(lockPath, staleMs) {
   } catch {
     return ageMs > 5000;
   }
+}
+
+function tryReclaimStaleLock(lockPath) {
+  const suffix = `${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  const tombstone = `${lockPath}.stale.${suffix}`;
+  try {
+    fs.renameSync(lockPath, tombstone);
+  } catch {
+    return false;
+  }
+  try {
+    fs.rmSync(tombstone, { force: true });
+  } catch {
+    /* ignore concurrent cleanup */
+  }
+  return true;
 }
 
 function tryAcquireLockOnce(lockPath, token) {
@@ -64,16 +81,11 @@ export function withConfigLock(root, fn, options = {}) {
   const token = crypto.randomUUID();
 
   while (!tryAcquireLockOnce(lockPath, token)) {
-    if (isLockStale(lockPath, staleMs)) {
-      try {
-        fs.rmSync(lockPath, { force: true });
-      } catch {
-        /* ignore concurrent cleanup */
-      }
-      continue;
-    }
     if (Date.now() >= deadline) {
       throw makeContractError('LOCK_TIMEOUT', `Timed out acquiring ${LOCK_NAME} in ${root}`);
+    }
+    if (isLockStale(lockPath, staleMs) && tryReclaimStaleLock(lockPath)) {
+      continue;
     }
     sleepSync(25);
   }

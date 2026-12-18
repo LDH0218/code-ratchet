@@ -13,6 +13,21 @@ const TS_STRICT_FLAGS = [
   'noFallthroughCasesInSwitch', 'noUncheckedIndexedAccess', 'exactOptionalPropertyTypes', 'checkJs',
 ];
 const TS_SKIP_FLAGS = ['skipLibCheck', 'skipDefaultLibCheck'];
+const MYPY_STRICT_FAMILY = new Set([
+  'disallow_untyped_defs',
+  'check_untyped_defs',
+  'warn_return_any',
+  'disallow_any_generics',
+  'disallow_subclassing_any',
+  'disallow_untyped_calls',
+  'disallow_incomplete_defs',
+  'disallow_untyped_decorators',
+  'warn_redundant_casts',
+  'warn_unused_ignores',
+  'no_implicit_reexport',
+  'strict_equality',
+  'extra_checks',
+]);
 const PY_BOOL_STRICT_KEYS = new Set(['strict', 'disallow_untyped_defs', 'check_untyped_defs', 'warn_return_any']);
 const PY_LIST_EXEMPT_KEYS = new Set(['ignore', 'extend-ignore', 'exclude', 'extend-exclude']);
 const PYRIGHT_MODE_RANK = { off: 0, basic: 1, standard: 2, strict: 3 };
@@ -117,6 +132,26 @@ function sameTsExtends(oldVal, newVal) {
   return o.every((item, idx) => item === n[idx]);
 }
 
+function diffTsScopeField(oldCfg, newCfg, key, otherKey, relaxations) {
+  const oldVal = oldCfg[key];
+  const newVal = newCfg[key];
+  if (newVal !== undefined && !Array.isArray(newVal)) {
+    relaxations.push(`invalid tsconfig.${key}`);
+    return;
+  }
+  if (Array.isArray(oldVal)) {
+    if (Array.isArray(newVal)) {
+      const nSet = new Set(newVal);
+      const removed = oldVal.filter(item => !nSet.has(item));
+      if (removed.length > 0) relaxations.push(`removing from tsconfig.${key} (${removed.slice(0, 2).join(', ')})`);
+    }
+    return;
+  }
+  if (!Array.isArray(oldCfg[otherKey]) && Array.isArray(newVal)) {
+    relaxations.push(`narrowing tsconfig.${key}`);
+  }
+}
+
 function diffTsconfigStrictness(oldCfg, newCfg, relaxations) {
   const hasExtends = oldCfg.extends !== undefined;
   if (hasExtends) {
@@ -138,6 +173,8 @@ function diffTsconfigStrictness(oldCfg, newCfg, relaxations) {
   for (const k of TS_SKIP_FLAGS) {
     if (oldCo[k] !== true && newCo[k] === true) relaxations.push(`enabling compilerOptions.${k}`);
   }
+  diffTsScopeField(oldCfg, newCfg, 'include', 'files', relaxations);
+  diffTsScopeField(oldCfg, newCfg, 'files', 'include', relaxations);
   diffAddedExempts(oldCfg.exclude, newCfg.exclude, 'tsconfig.exclude', relaxations);
 }
 
@@ -163,8 +200,14 @@ function collectLinterRulesMap(cfg) {
   const map = collectSeverityObjectMap(cfg.rules);
   if (isPlainObject(cfg.linter?.rules)) {
     for (const [group, entry] of Object.entries(cfg.linter.rules)) {
-      if (!isPlainObject(entry)) continue;
+      if (group === 'recommended' || group === 'all') continue;
+      if (!isPlainObject(entry)) {
+        const sev = normalizeLinterRuleSeverity(entry);
+        if (sev !== undefined) map.set(group, sev);
+        continue;
+      }
       for (const [id, val] of Object.entries(entry)) {
+        if (id === 'recommended' || id === 'all') continue;
         const sev = normalizeLinterRuleSeverity(val);
         if (sev !== undefined) map.set(`${group}/${id}`, sev);
       }
@@ -173,11 +216,43 @@ function collectLinterRulesMap(cfg) {
   return map;
 }
 
-function diffSeverityMap(oldMap, newMap, kindLabel, relaxations) {
+function diffBiomeRuleToggles(oldRules, newRules, prefix, relaxations) {
+  const o = isPlainObject(oldRules) ? oldRules : {};
+  const n = isPlainObject(newRules) ? newRules : {};
+  if (o.recommended !== false && n.recommended === false) {
+    relaxations.push(`disabling ${prefix}rules.recommended`);
+  }
+  if (o.all !== false && n.all === false) {
+    relaxations.push(`disabling ${prefix}rules.all`);
+  } else if (o.all === true && n.all === undefined) {
+    relaxations.push(`removing ${prefix}rules.all`);
+  }
+  const groups = new Set([...Object.keys(o), ...Object.keys(n)]);
+  for (const group of groups) {
+    if (group === 'recommended' || group === 'all') continue;
+    const og = isPlainObject(o[group]) ? o[group] : {};
+    const ng = isPlainObject(n[group]) ? n[group] : {};
+    if (og.recommended !== false && ng.recommended === false) {
+      relaxations.push(`disabling ${prefix}rules.${group}.recommended`);
+    }
+    if (og.all !== false && ng.all === false) {
+      relaxations.push(`disabling ${prefix}rules.${group}.all`);
+    } else if (og.all === true && ng.all === undefined) {
+      relaxations.push(`removing ${prefix}rules.${group}.all`);
+    }
+  }
+}
+
+function diffSeverityMap(oldMap, newMap, kindLabel, relaxations, baselineMap = null) {
   for (const [id, newSev] of newMap) {
     const oldSev = oldMap.get(id);
-    if (oldSev !== undefined && newSev < oldSev) relaxations.push(`weakening ${kindLabel} "${id}"`);
-    else if (oldSev === undefined && newSev === 0) relaxations.push(`disabling ${kindLabel} "${id}"`);
+    if (oldSev !== undefined && newSev < oldSev) {
+      relaxations.push(`weakening ${kindLabel} "${id}"`);
+    } else if (oldSev === undefined && newSev === 0) {
+      relaxations.push(`disabling ${kindLabel} "${id}"`);
+    } else if (oldSev === undefined && baselineMap?.has(id) && newSev < baselineMap.get(id)) {
+      relaxations.push(`weakening ${kindLabel} "${id}"`);
+    }
   }
   for (const [id, oldSev] of oldMap) {
     if (oldSev > 0 && !newMap.has(id)) relaxations.push(`removing ${kindLabel} "${id}"`);
@@ -225,27 +300,50 @@ function indexOverrides(list) {
   return map;
 }
 
-function diffLinterOverrides(oldList, newList, relaxations) {
+function hasStrictOverrideConfig(entry) {
+  if (entry.linter?.enabled === true) return true;
+  if (entry.linter?.rules?.recommended === true || entry.linter?.rules?.all === true) return true;
+  if (isPlainObject(entry.linter?.rules)) {
+    for (const [group, val] of Object.entries(entry.linter.rules)) {
+      if (group === 'recommended' || group === 'all') continue;
+      if (isPlainObject(val) && (val.recommended === true || val.all === true)) return true;
+    }
+  }
+  for (const sev of collectLinterRulesMap(entry).values()) {
+    if (sev > 0) return true;
+  }
+  for (const sev of collectSeverityObjectMap(entry.categories).values()) {
+    if (sev > 0) return true;
+  }
+  const exts = normalizeExtendsList(entry.extends);
+  return Boolean(exts && exts.length > 0);
+}
+
+function diffLinterOverrides(oldList, newList, topOldRules, relaxations) {
   const oldMap = indexOverrides(oldList);
   const newMap = indexOverrides(newList);
+  for (const [key, oldEntry] of oldMap) {
+    if (!newMap.has(key) && hasStrictOverrideConfig(oldEntry)) {
+      relaxations.push('removing or narrowing strict linter override');
+    }
+  }
   for (const [key, newEntry] of newMap) {
     const oldEntry = oldMap.get(key);
     const newRules = collectLinterRulesMap(newEntry);
     if (!oldEntry) {
       if (newEntry.linter?.enabled === false) relaxations.push('disabling override linter.enabled');
-      if (newEntry.linter?.rules?.recommended === false) relaxations.push('disabling override linter.rules.recommended');
+      diffBiomeRuleToggles(undefined, newEntry.linter?.rules, 'override linter.', relaxations);
       for (const [id, sev] of newRules) {
         if (sev === 0) relaxations.push(`disabling override rule "${id}"`);
+        else if (topOldRules.has(id) && sev < topOldRules.get(id)) relaxations.push(`weakening override rule "${id}"`);
       }
       continue;
     }
     if (oldEntry.linter?.enabled !== false && newEntry.linter?.enabled === false) {
       relaxations.push('disabling override linter.enabled');
     }
-    if (oldEntry.linter?.rules?.recommended !== false && newEntry.linter?.rules?.recommended === false) {
-      relaxations.push('disabling override linter.rules.recommended');
-    }
-    diffSeverityMap(collectLinterRulesMap(oldEntry), newRules, 'override rule', relaxations);
+    diffBiomeRuleToggles(oldEntry.linter?.rules, newEntry.linter?.rules, 'override linter.', relaxations);
+    diffSeverityMap(collectLinterRulesMap(oldEntry), newRules, 'override rule', relaxations, topOldRules);
   }
 }
 
@@ -253,13 +351,12 @@ function diffJsonLinterStrictness(oldCfg, newCfg, relaxations) {
   if (oldCfg.linter?.enabled !== false && newCfg.linter?.enabled === false) {
     relaxations.push('disabling linter.enabled');
   }
-  if (oldCfg.linter?.rules?.recommended !== false && newCfg.linter?.rules?.recommended === false) {
-    relaxations.push('disabling linter.rules.recommended');
-  }
+  diffBiomeRuleToggles(oldCfg.linter?.rules, newCfg.linter?.rules, 'linter.', relaxations);
   diffLinterExtends(oldCfg.extends, newCfg.extends, relaxations);
-  diffSeverityMap(collectLinterRulesMap(oldCfg), collectLinterRulesMap(newCfg), 'rule', relaxations);
+  const topOldRules = collectLinterRulesMap(oldCfg);
+  diffSeverityMap(topOldRules, collectLinterRulesMap(newCfg), 'rule', relaxations);
   diffSeverityMap(collectSeverityObjectMap(oldCfg.categories), collectSeverityObjectMap(newCfg.categories), 'category', relaxations);
-  diffLinterOverrides(oldCfg.overrides, newCfg.overrides, relaxations);
+  diffLinterOverrides(oldCfg.overrides, newCfg.overrides, topOldRules, relaxations);
   diffAddedExempts(oldCfg.ignorePatterns, newCfg.ignorePatterns, 'ignorePatterns', relaxations);
   diffAddedExempts(oldCfg.files?.ignore, newCfg.files?.ignore, 'files.ignore', relaxations);
 }
@@ -527,6 +624,13 @@ function diffPyTomlStrictness(rel, oldRaw, newRaw, relaxations) {
         relaxations.push(n.bools[k] === false ? `disabling ${sec}.${k}` : `removing ${sec}.${k}`);
       }
     }
+    if (sec === 'mypy' && o.bools.strict === true) {
+      for (const k of MYPY_STRICT_FAMILY) {
+        if (o.bools[k] !== true && o.bools[k] !== false && n.bools[k] === false) {
+          relaxations.push(`disabling ${sec}.${k}`);
+        }
+      }
+    }
     if (o.bools.ignore_errors !== true && n.bools.ignore_errors === true) {
       relaxations.push(`enabling ${sec}.ignore_errors`);
     }
@@ -544,7 +648,8 @@ export function classifyToolchainConfigEdit(rel, oldRaw, newRaw) {
   const kind = getToolchainConfigKind(rel);
   if (!kind || oldRaw === null || oldRaw === undefined) return { allow: true, relaxations: [] };
   if (newRaw === null) return { allow: false, relaxations: ['deleting toolchain strictness config'] };
-  if (typeof newRaw !== 'string' || oldRaw === newRaw) return { allow: true, relaxations: [] };
+  if (typeof newRaw !== 'string') return { allow: false, relaxations: ['destructive or unprojected toolchain config edit'] };
+  if (oldRaw === newRaw) return { allow: true, relaxations: [] };
 
   const relaxations = [];
   if (kind === 'tsconfig' || kind === 'json-linter') {

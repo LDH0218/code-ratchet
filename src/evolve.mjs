@@ -470,7 +470,7 @@ function computeUpgradedConfig(root, config, options, deps) {
   }
   const refreshDirectiveBudget = flags.prevEngineGen < deps.CURRENT_ENGINE_GEN && !config.directiveBudget;
   const dirBudget = refreshDirectiveBudget
-    ? measureDirectiveBudget(root, [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], deps.relPath)
+    ? measureDirectiveBudget(root, m.antiGamingFiles ?? [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], deps.relPath)
     : undefined;
   const gitChanged = flags.prevEngineGen < 24 && typeof deps.listGitChangedRelFiles === 'function'
     ? deps.listGitChangedRelFiles(root)
