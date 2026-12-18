@@ -12,6 +12,7 @@ import { evaluateHookResult } from '../src/hooks/hook.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STOP_HOOK = path.join(ROOT, 'scripts', 'stop-hook.mjs');
 const PRE_EDIT_HOOK = path.join(ROOT, 'scripts', 'pre-edit-hook.mjs');
+const PRE_INVOCATION_HOOK = path.join(ROOT, 'scripts', 'pre-invocation-hook.mjs');
 
 function median(nums) {
   const sorted = [...nums].sort((a, b) => a - b);
@@ -68,6 +69,26 @@ try {
   const preEditWallMs = Math.min(...preEditSamples);
   const netPreEditOverheadMs = Math.max(0, preEditWallMs - bareNodeMs);
 
+  // 1c. Unconfigured repo Pre-Invocation hook cold subprocess net overhead (< 15ms above bare Node spawn)
+  const preInvocationPayload = JSON.stringify({
+    cwd: emptyRepo,
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+  });
+  const preInvocationSamples = [];
+  for (let i = 0; i < 7; i++) {
+    const t0 = performance.now();
+    const out = execFileSync(process.execPath, [PRE_INVOCATION_HOOK, '--harness', 'antigravity'], {
+      input: preInvocationPayload,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(out), {});
+    preInvocationSamples.push(performance.now() - t0);
+  }
+  const preInvocationWallMs = Math.min(...preInvocationSamples);
+  const netPreInvocationOverheadMs = Math.max(0, preInvocationWallMs - bareNodeMs);
+
   // In-process hook evaluation (< 2ms)
   const inProcSamples = [];
   for (let i = 0; i < 15; i++) {
@@ -111,6 +132,10 @@ try {
 
   assert.ok(netHookOverheadMs < 15, `Net hook cold-skip overhead exceeded 15ms SLA: ${netHookOverheadMs.toFixed(2)}ms`);
   assert.ok(netPreEditOverheadMs < 15, `Net pre-edit cold-skip overhead exceeded 15ms SLA: ${netPreEditOverheadMs.toFixed(2)}ms`);
+  assert.ok(
+    netPreInvocationOverheadMs < 15,
+    `Net pre-invocation cold-skip overhead exceeded 15ms SLA: ${netPreInvocationOverheadMs.toFixed(2)}ms`
+  );
   assert.ok(inProcMs < 2, `In-process hook skip exceeded 2ms SLA: ${inProcMs.toFixed(2)}ms`);
   assert.ok(engineIncrMs < 10, `Pure incremental engine check exceeded 10ms SLA: ${engineIncrMs.toFixed(2)}ms`);
   assert.ok(incrMedianMs < 65, `Full git-spawn incremental check exceeded 65ms SLA: ${incrMedianMs.toFixed(2)}ms`);
@@ -118,6 +143,7 @@ try {
   const msg = [
     `netColdOverhead=+${netHookOverheadMs.toFixed(1)}ms (<15ms)`,
     `netPreEditOverhead=+${netPreEditOverheadMs.toFixed(1)}ms (<15ms)`,
+    `netPreInvocationOverhead=+${netPreInvocationOverheadMs.toFixed(1)}ms (<15ms)`,
     `inProc=${inProcMs.toFixed(2)}ms (<2ms)`,
     `incrEngine=${engineIncrMs.toFixed(2)}ms (<10ms)`,
     `incrWithGit=${incrMedianMs.toFixed(1)}ms`,

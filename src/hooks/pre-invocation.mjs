@@ -4,14 +4,26 @@ import path from 'node:path';
 import process from 'node:process';
 import { resolveGitDir } from '../env-paths.mjs';
 import { collectCandidateDirs, findRatchetConfigDir } from './hook-paths.mjs';
-import { extractSessionId } from './sessions.mjs';
+import {
+  PRE_INVOCATION_QUEUE_TTL_MS,
+  SESSIONS_DIR,
+  extractSessionId,
+  isGitPreInvocationQueueFile,
+  pruneStaleQueueFiles,
+} from './sessions.mjs';
 
 export const MAX_IMPACT_CONTEXT_CHARS = 800;
 
 const QUEUE_VERSION = 1;
 const QUEUE_FILENAME = '.code-ratchet-pre-invocation.ndjson';
-const SESSIONS_DIR = 'code-ratchet-sessions';
-const QUEUE_TTL_MS = 30 * 60 * 1000;
+
+function isArtifactQueueFile(name) {
+  return name === QUEUE_FILENAME || (name.startsWith(`${QUEUE_FILENAME}.`) && name.endsWith('.claim'));
+}
+
+function isQueueClaimFile(name, queueFileName) {
+  return name.startsWith(`${queueFileName}.`) && name.endsWith('.claim');
+}
 
 function hashSessionKey(sessionId) {
   return crypto.createHash('sha1').update(String(sessionId)).digest('hex').slice(0, 16);
@@ -89,7 +101,11 @@ export function enqueuePreInvocationBrief(payload, fallbackRoots, text, options 
   };
 
   try {
-    fs.mkdirSync(path.dirname(queuePath), { recursive: true, mode: 0o700 });
+    const queueDir = path.dirname(queuePath);
+    fs.mkdirSync(queueDir, { recursive: true, mode: 0o700 });
+    const baseName = path.basename(queuePath);
+    const matcher = baseName === QUEUE_FILENAME ? isArtifactQueueFile : isGitPreInvocationQueueFile;
+    pruneStaleQueueFiles(queueDir, matcher, now);
     fs.appendFileSync(queuePath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
     return true;
   } catch {
@@ -119,7 +135,11 @@ function appendClaimedBriefs(raw, sessionId, now, seen, texts) {
       continue;
     }
     if (!parsed || parsed.v !== QUEUE_VERSION || typeof parsed.text !== 'string' || !parsed.text.trim()) continue;
-    if (typeof parsed.updatedAt !== 'number' || !Number.isFinite(parsed.updatedAt) || now - parsed.updatedAt > QUEUE_TTL_MS) {
+    if (
+      typeof parsed.updatedAt !== 'number' ||
+      !Number.isFinite(parsed.updatedAt) ||
+      now - parsed.updatedAt > PRE_INVOCATION_QUEUE_TTL_MS
+    ) {
       continue;
     }
     if (sessionId && parsed.conversationId && parsed.conversationId !== sessionId) continue;
@@ -137,6 +157,12 @@ function consumePreInvocationBriefs(payload, options = {}) {
   const seen = new Set();
   const texts = [];
   for (const queuePath of queuePaths) {
+    const baseName = path.basename(queuePath);
+    pruneStaleQueueFiles(
+      path.dirname(queuePath),
+      name => isQueueClaimFile(name, baseName),
+      now
+    );
     if (!isNonSymlinkIfPresent(queuePath)) continue;
     const claimPath = claimQueueFile(queuePath);
     if (!claimPath) continue;

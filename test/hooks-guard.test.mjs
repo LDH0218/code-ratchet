@@ -20,6 +20,7 @@ import {
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { enqueuePreInvocationBrief, evaluatePreInvocationResult } from '../src/hooks/pre-invocation.mjs';
+import { recordSessionTouch } from '../src/hooks/sessions.mjs';
 import { readGlobalInternalErrors, readRepoStats } from '../src/telemetry/stats.mjs';
 import { parseErrorLocation } from '../src/telemetry/stats-outcomes.mjs';
 
@@ -2689,6 +2690,106 @@ test('PreInvocation P1 regressions: retry dedup on enqueue failure, multi-root f
     assert.equal(recorded.length, 1);
     assert.equal(recorded[0].source, 'pre-invocation');
     assert.equal(recorded[0].harness, 'antigravity');
+  });
+});
+
+test('PreInvocation P2 #1: expired queue/claim pruning cleans stale files without touching fresh, reserved, user, or symlink files', () => {
+  withTempDir(tmp => {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(repo);
+    commitAll(repo, 'chore(src): seed repo');
+
+    const now = Date.now();
+    const expiredQueueDate = new Date(now - 31 * 60 * 1000);
+    const expiredClaimDate = new Date(now - 6 * 60 * 1000);
+    const freshQueueDate = new Date(now - 10 * 60 * 1000);
+    const freshClaimDate = new Date(now - 60 * 1000);
+    const writeWithMtime = (filePath, content, mtime) => {
+      fs.writeFileSync(filePath, content);
+      fs.utimesSync(filePath, mtime, mtime);
+    };
+
+    // 1. Git sessionsDir: loadAndPruneSessions via recordSessionTouch
+    const sessionsDir = path.join(repo, '.git', 'code-ratchet-sessions');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    const externalTarget = path.join(tmp, 'external-keep.txt');
+    writeWithMtime(externalTarget, 'KEEP-EXTERNAL\n', expiredQueueDate);
+
+    const staleGitQueue = path.join(sessionsDir, 'pre-invocation-0123456789abcdef.ndjson');
+    const staleGitClaim = path.join(sessionsDir, 'pre-invocation-0123456789abcdef.ndjson.1234.deadbeef.claim');
+    const freshGitQueue = path.join(sessionsDir, 'pre-invocation-fedcba9876543210.ndjson');
+    const freshGitClaim = path.join(sessionsDir, 'pre-invocation-fedcba9876543210.ndjson.5678.cafebabe.claim');
+    const clineRetries = path.join(sessionsDir, 'cline-retries.json');
+    const gitSymQueue = path.join(sessionsDir, 'pre-invocation-aaaaaaaaaaaaaaaa.ndjson');
+    const gitSymClaim = path.join(sessionsDir, 'pre-invocation-bbbbbbbbbbbbbbbb.ndjson.9999.00001111.claim');
+
+    writeWithMtime(staleGitQueue, '{"v":1}\n', expiredQueueDate);
+    writeWithMtime(staleGitClaim, '{"v":1}\n', expiredClaimDate);
+    writeWithMtime(freshGitQueue, '{"v":1}\n', freshQueueDate);
+    writeWithMtime(freshGitClaim, '{"v":1}\n', freshClaimDate);
+    writeWithMtime(clineRetries, '{"t":1}\n', expiredQueueDate);
+    fs.symlinkSync(externalTarget, gitSymQueue);
+    fs.symlinkSync(externalTarget, gitSymClaim);
+
+    recordSessionTouch(repo, 'active-sess', ['src/a.ts'], { now });
+
+    assert.equal(fs.existsSync(staleGitQueue), false, 'expired git pre-invocation .ndjson must be pruned');
+    assert.equal(fs.existsSync(staleGitClaim), false, 'expired git pre-invocation .claim must be pruned');
+    assert.equal(fs.existsSync(freshGitQueue), true, 'fresh git pre-invocation .ndjson must survive');
+    assert.equal(fs.existsSync(freshGitClaim), true, 'fresh git pre-invocation .claim must survive');
+    assert.equal(fs.existsSync(clineRetries), true, 'cline-retries.json must survive');
+    assert.equal(fs.lstatSync(gitSymQueue).isSymbolicLink(), true, 'symlinked .ndjson must not be removed');
+    assert.equal(fs.lstatSync(gitSymClaim).isSymbolicLink(), true, 'symlinked .claim must not be removed');
+    assert.equal(fs.readFileSync(externalTarget, 'utf8'), 'KEEP-EXTERNAL\n', 'symlink target must remain intact');
+
+    // 2. Artifact scratch dir: enqueuePreInvocationBrief prunes expired .ndjson and .claim;
+    //    consume (evaluatePreInvocationResult) prunes expired .claim files matching queue prefix.
+    const artDir = path.join(tmp, 'art-dir');
+    const scratchDir = path.join(artDir, 'scratch');
+    fs.mkdirSync(scratchDir, { recursive: true });
+
+    const artQueue = path.join(scratchDir, '.code-ratchet-pre-invocation.ndjson');
+    const staleArtClaim = path.join(scratchDir, '.code-ratchet-pre-invocation.ndjson.1111.aaaa1111.claim');
+    const freshArtClaim = path.join(scratchDir, '.code-ratchet-pre-invocation.ndjson.2222.bbbb2222.claim');
+    const artSymClaim = path.join(scratchDir, '.code-ratchet-pre-invocation.ndjson.3333.cccc3333.claim');
+    const userNotes = path.join(scratchDir, 'notes.txt');
+    const userBackup = path.join(scratchDir, '.code-ratchet-pre-invocation.ndjson.bak');
+
+    writeWithMtime(artQueue, JSON.stringify({ v: 1, conversationId: 'art-s', updatedAt: now - 31 * 60 * 1000, text: 'STALE' }) + '\n', expiredQueueDate);
+    writeWithMtime(staleArtClaim, '{"v":1}\n', expiredClaimDate);
+    writeWithMtime(freshArtClaim, '{"v":1}\n', freshClaimDate);
+    writeWithMtime(userNotes, 'user notes\n', expiredQueueDate);
+    writeWithMtime(userBackup, 'backup\n', expiredQueueDate);
+    fs.symlinkSync(externalTarget, artSymClaim);
+
+    const artPayload = { conversationId: 'art-s', artifactDirectoryPath: artDir };
+    assert.equal(enqueuePreInvocationBrief(artPayload, repo, 'FRESH-BRIEF', { now }), true);
+
+    assert.equal(fs.existsSync(staleArtClaim), false, 'expired artifact .claim must be pruned on enqueue');
+    assert.equal(fs.existsSync(freshArtClaim), true, 'fresh artifact .claim must survive enqueue');
+    assert.equal(fs.existsSync(userNotes), true, 'user scratch/notes.txt must survive');
+    assert.equal(fs.existsSync(userBackup), true, 'unrelated scratch backup file must survive');
+    assert.equal(fs.lstatSync(artSymClaim).isSymbolicLink(), true, 'symlinked artifact .claim must survive');
+    assert.equal(fs.readFileSync(externalTarget, 'utf8'), 'KEEP-EXTERNAL\n');
+
+    const queuedLines = fs.readFileSync(artQueue, 'utf8').trim().split('\n');
+    assert.equal(queuedLines.length, 1, 'expired artifact .ndjson must be pruned before appending fresh brief');
+    assert.equal(JSON.parse(queuedLines[0]).text, 'FRESH-BRIEF');
+
+    // Add another stale .claim and verify consume (evaluatePreInvocationResult) also cleans it up
+    const staleConsumeClaim = path.join(scratchDir, '.code-ratchet-pre-invocation.ndjson.4444.dddd4444.claim');
+    writeWithMtime(staleConsumeClaim, '{"v":1}\n', expiredClaimDate);
+    const consumed = JSON.parse(evaluatePreInvocationResult(JSON.stringify(artPayload), { now }).stdout);
+    assert.equal(consumed.injectSteps[0].systemMessage.systemMessage, 'FRESH-BRIEF');
+    assert.equal(fs.existsSync(staleConsumeClaim), false, 'expired artifact .claim must be pruned on consume');
+    assert.equal(fs.existsSync(freshArtClaim), true, 'fresh artifact .claim must survive consume');
+    assert.equal(fs.existsSync(userNotes), true, 'user scratch/notes.txt must survive consume');
+    assert.equal(fs.lstatSync(artSymClaim).isSymbolicLink(), true, 'symlinked artifact .claim must survive consume');
+    assert.equal(fs.readFileSync(externalTarget, 'utf8'), 'KEEP-EXTERNAL\n');
   });
 });
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
-import { readStdinBounded } from '../src/hooks/hook-paths.mjs';
+import { findRatchetConfigDir, readStdinBounded } from '../src/hooks/hook-paths.mjs';
 
 const startMs = performance.now();
 
@@ -39,16 +39,6 @@ function looksLikeGitCommitCommand(cmd) {
   if (!cmd || typeof cmd !== 'string') return false;
   const normalized = cmd.replace(/["'\\]/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ' ');
   return /\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(normalized);
-}
-
-function findRatchetConfigDir(startDir) {
-  let dir = path.resolve(startDir);
-  while (true) {
-    if (fs.existsSync(path.join(dir, '.ratchet.json'))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
 }
 
 function extractCodexPatchPaths(patchText) {

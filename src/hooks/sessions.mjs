@@ -4,11 +4,14 @@ import path from 'node:path';
 import process from 'node:process';
 import { resolveGitDir } from '../env-paths.mjs';
 
-const SESSIONS_DIR = 'code-ratchet-sessions';
+export const SESSIONS_DIR = 'code-ratchet-sessions';
 const RESERVED_SESSION_FILES = new Set(['cline-retries.json']);
 const REMINDERS_FILENAME = 'code-ratchet-reminders.json';
 const SESSION_VERSION = 1;
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
+export const PRE_INVOCATION_QUEUE_TTL_MS = DEFAULT_SESSION_TTL_MS;
+const PRE_INVOCATION_CLAIM_TTL_MS = 5 * 60 * 1000;
+const GIT_PRE_INVOCATION_FILE_RE = /^pre-invocation-[0-9a-f]+\.ndjson(?:\.\d+\.[0-9a-f]+\.claim)?$/;
 const DEFAULT_REMINDER_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_REMINDER_SESSIONS = 32;
 const MAX_KEYS_PER_SESSION = 16;
@@ -127,6 +130,44 @@ function writeSessionAtomic(filePath, data) {
   }
 }
 
+export function isGitPreInvocationQueueFile(name) {
+  return GIT_PRE_INVOCATION_FILE_RE.test(name);
+}
+
+function pruneFileIfExpired(fullPath, now, maxAgeMs) {
+  if (!Number.isFinite(now)) return;
+  let stat;
+  try {
+    stat = fs.lstatSync(fullPath);
+  } catch {
+    return;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return;
+  if (!Number.isFinite(stat.mtimeMs) || now - stat.mtimeMs <= maxAgeMs) return;
+  try {
+    fs.rmSync(fullPath, { force: true });
+  } catch {
+    /* ignore cleanup race */
+  }
+}
+
+export function pruneStaleQueueFiles(dir, matcher, now, options = {}) {
+  if (!Number.isFinite(now)) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const queueTtlMs = options.queueTtlMs ?? PRE_INVOCATION_QUEUE_TTL_MS;
+  const claimTtlMs = options.claimTtlMs ?? PRE_INVOCATION_CLAIM_TTL_MS;
+  for (const entry of entries) {
+    if (!entry.isFile() || !matcher(entry.name)) continue;
+    const ttl = entry.name.endsWith('.claim') ? claimTtlMs : queueTtlMs;
+    pruneFileIfExpired(path.join(dir, entry.name), now, ttl);
+  }
+}
+
 function loadAndPruneSessions(sessionsDir, now, ttlMs) {
   let entries;
   try {
@@ -136,8 +177,14 @@ function loadAndPruneSessions(sessionsDir, now, ttlMs) {
   }
   const active = [];
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json') || RESERVED_SESSION_FILES.has(entry.name)) continue;
+    if (!entry.isFile()) continue;
     const full = path.join(sessionsDir, entry.name);
+    if (isGitPreInvocationQueueFile(entry.name)) {
+      const maxAgeMs = entry.name.endsWith('.claim') ? PRE_INVOCATION_CLAIM_TTL_MS : ttlMs;
+      pruneFileIfExpired(full, now, maxAgeMs);
+      continue;
+    }
+    if (!entry.name.endsWith('.json') || RESERVED_SESSION_FILES.has(entry.name)) continue;
     const parsed = readSessionFileSafe(full);
     if (!parsed || typeof parsed.updatedAt !== 'number' || now - parsed.updatedAt > ttlMs || !isSessionAlive(parsed)) {
       try {
