@@ -2515,6 +2515,7 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     assert.match(firstBody.reason, /\[parity:ab-pair\]/);
     assert.match(firstBody.reason, /src\/alpha\.ts/);
     assert.equal(readRepoStats(repo)?.preEditBlocked ?? 0, blockedBefore, 'parity reminder must not inflate preEditBlocked');
+    assert.ok((readRepoStats(repo)?.parityReminders ?? 0) >= 1, 'parity reminder must be counted in repo stats');
 
     const retryPartial = evaluatePreEditResult(
       makeCommitPayload(validCmd, 'conv-parity-1'),
@@ -2597,6 +2598,50 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     assert.match(wsFirst.stderr, /\[parity:ab-pair\]/);
     const wsRetry = evaluateHookResult(windsurfPayload, { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
     assert.equal(wsRetry.exitCode, 0);
+
+    // 6. Mixed downgrade: docSync denies while CODE_RATCHET_PARITY_REMINDER=warn downgrades parity to stderr (not deny reason)
+    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 99;\n');
+    execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
+    const mixedDowngrade = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-mixed-downgrade'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_PARITY_REMINDER: 'warn' } }
+    );
+    const mixedBody = JSON.parse(mixedDowngrade.stdout);
+    assert.equal(mixedBody.decision, 'deny');
+    assert.match(mixedBody.reason, /\[doc-sync:ref\]/);
+    assert.doesNotMatch(mixedBody.reason, /commit allowed/i, 'downgraded parity warning must not leak into deny reason');
+    assert.match(mixedDowngrade.stderr, /\[parity:ab-pair\]/);
+
+    // 7. parity.mode === 'error' hard-blocks in both PreToolUse (retry still denies, env cannot downgrade) and git pre-commit
+    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '--', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
+    cfg.parity.mode = 'error';
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(ratchet): upgrade parity mode to error');
+
+    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 10;\n');
+    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
+    const errFirst = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-err'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_PARITY_REMINDER: 'warn' } }
+    );
+    assert.equal(JSON.parse(errFirst.stdout).decision, 'deny');
+    assert.match(JSON.parse(errFirst.stdout).reason, /\[commit:parity\]/);
+    const errRetry = evaluatePreEditResult(
+      makeCommitPayload(validCmd, 'conv-parity-err'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(errRetry.stdout).decision, 'deny', 'parity.mode=error must NOT bypass on retry');
+    const gitHookErr = runCommitGate('pre-commit', repo);
+    assert.equal(gitHookErr.ok, false);
+    assert.ok(gitHookErr.errors.some(e => e.includes('[commit:parity]')));
+
+    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 10;\n');
+    execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
+    const errFullOk = runCommitGate('pre-commit', repo);
+    assert.equal(errFullOk.ok, true, `full parity group must pass parity.mode=error, got: ${errFullOk.errors.join('; ')}`);
   });
 });
 
@@ -2720,6 +2765,47 @@ test('pure R100 renames exempt maxFiles & directory moves while blocking mixed r
       repo
     );
     assert.equal(singleRenameFeat.decision, 'allow', `single rename in normal feat must not false-positive, got: ${singleRenameFeat.reasons.join('; ')}`);
+
+    // 7. Negative: pureDirRename must NOT allow piggybacking substantive edits in toScope or moving files out of shared anchors
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['mv', 'src/admin/panel.ts', 'src/wallet/panel.ts'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'mod-16.ts'), bigLogic);
+    execFileSync('git', ['add', 'src/wallet/mod-16.ts'], { cwd: repo, stdio: 'ignore' });
+    const piggybackDirMv = evaluatePreCommitCommand(
+      'git commit -m "refactor(wallet): move panel and rewrite mod-16" -m "Why: mix\nChanges: move + 95L\nVerified: ok"',
+      repo
+    );
+    assert.equal(piggybackDirMv.decision, 'deny', 'cross-scope R100 + unrelated edit in toScope must NOT bypass mixed-modules');
+    assert.ok(piggybackDirMv.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    // 8. Negative: chained `git mv` on a dirty modified file preserves line count (does not launder into 0L R100), and `-n` is ignored
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    const hugeLines = Array.from({ length: 650 }, (_, i) => `export const dirty_${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'mod-16.ts'), hugeLines);
+    const dirtyChainedMv = evaluatePreCommitCommand(
+      'git mv src/wallet/mod-16.ts src/wallet/mod-16-renamed.ts && git commit -m "refactor(wallet): move mod-16" -m "Why: move\nChanges: rename\nVerified: ok"',
+      repo
+    );
+    assert.equal(dirtyChainedMv.decision, 'deny', 'dirty file chained git mv must preserve changed lines and hit commit:too-large');
+    assert.ok(dirtyChainedMv.reasons.some(r => r.includes('[commit:too-large]')));
+
+    const dryRunMv = evaluatePreCommitCommand(
+      'git mv -n src/admin/panel.ts src/wallet/panel.ts && git add src/wallet/mod-16.ts && git commit -m "refactor(wallet): dry run mv" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(dryRunMv.reasons.some(r => r.includes('[commit:mixed-modules]')), false, 'git mv -n dry-run must not invent a cross-module move');
+
+    // Moving a file OUT of an allowCutover (risk: 'shared') module must NOT be exempted by pureDirRename
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    cfg.commit.modules.admin.risk = 'shared';
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(ratchet): mark admin as shared anchor');
+    execFileSync('git', ['mv', 'src/admin/panel.ts', 'src/wallet/panel.ts'], { cwd: repo, stdio: 'ignore' });
+    const sharedMoveOut = evaluatePreCommitCommand(
+      'git commit -m "refactor(wallet): move shared panel out" -m "Why: move\nChanges: move\nVerified: ok"',
+      repo
+    );
+    assert.equal(sharedMoveOut.decision, 'deny', 'moving file out of shared anchor must require breaking cutover, not pureDirRename');
   });
 });
 
@@ -2985,5 +3071,27 @@ test('commit:too-large exempts stylesheets, applies UI 2x / per-module maxLines,
     tightenModCap.commit.modules['admin-web'].maxLines = 500;
     const diffTightenMod = classifyRatchetConfigEdit(modCapRaw, JSON.stringify(tightenModCap));
     assert.equal(diffTightenMod.allow, true, `tightening module maxLines must allow, got: ${diffTightenMod.relaxations.join('; ')}`);
+
+    // 4. Deleting a module with stricter maxLines (< global) must be blocked; deleting a looser/default module is allowed
+    const strictModRaw = JSON.stringify(tightenModCap);
+    const deleteStrictMod = JSON.parse(strictModRaw);
+    delete deleteStrictMod.commit.modules['admin-web'];
+    const diffDeleteStrict = classifyRatchetConfigEdit(strictModRaw, JSON.stringify(deleteStrictMod));
+    assert.equal(diffDeleteStrict.allow, false, 'deleting a module with stricter maxLines must be flagged as relaxation');
+    assert.ok(diffDeleteStrict.relaxations.some(r => r.includes('commit.modules.admin-web.maxLines')));
+
+    const deleteLooserUiMod = JSON.parse(baseCfgRaw);
+    delete deleteLooserUiMod.commit.modules['admin-web'];
+    const diffDeleteLooser = classifyRatchetConfigEdit(baseCfgRaw, JSON.stringify(deleteLooserUiMod));
+    assert.equal(diffDeleteLooser.allow, true, `deleting a looser/default module must allow, got: ${diffDeleteLooser.relaxations.join('; ')}`);
+
+    // 5. Reverse scope-collision check: unmapped root dir sharing a UI module's name must NOT inherit 2x UI maxLines
+    const collisionCfg = resolveCommitConfig({
+      mode: 'strict',
+      maxLines: 600,
+      modules: { ui: { paths: ['packages/web/**'], risk: 'ui' } },
+    });
+    assert.equal(classifyFileModule('packages/web/App.tsx', collisionCfg).maxLines, 1200);
+    assert.equal(classifyFileModule('ui/script.ts', collisionCfg).maxLines, 600);
   });
 });

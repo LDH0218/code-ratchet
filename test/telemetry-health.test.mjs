@@ -1530,15 +1530,25 @@ test('Scorecard tracks commit:* sub-rules without fake precision and REPEATED_RU
     for (let i = 0; i < 4; i++) {
       recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[commit:too-large] Staged 900 changed lines'], now: nowIso, homeDir: fakeHome });
     }
-    // Ask-only anti-gaming confirmation asks must NOT fire REPEATED_RULE_BLOCK
+    // Ask-only confirmation asks (both anti-gaming and test-integrity) must NOT fire REPEATED_RULE_BLOCK
     for (let i = 0; i < 4; i++) {
       recordRunStats(repo, { source: 'pre-edit', asked: true, errors: ['[pre-edit:anti-gaming] .ratchet.json'], now: nowIso, homeDir: fakeHome });
+      recordRunStats(repo, { source: 'pre-edit', asked: true, errors: ['[pre-edit:test-integrity] test/a.test.ts: skipped'], now: nowIso, homeDir: fakeHome });
     }
-    // Push commit:too-large out of stats.recent with 28 unrelated events + 2 hot-pair long-line blocks
-    for (let i = 0; i < 28; i++) {
+    // Hard-denied protected-path rolled out of stats.recent MUST still surface via daily 2d
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[pre-edit:protected-path] gen/a.ts: protected'], now: nowIso, homeDir: fakeHome });
+    }
+    // 5 rolled-out commit:too-large blocks + 2 recent hotPair blocks -> BOTH hotPair (2x) and total burst (11x) surface
+    for (let i = 0; i < 5; i++) {
+      recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: [`[commit:too-large] src/p${i}.tsx: Staged 900 changed lines`], now: nowIso, homeDir: fakeHome });
+    }
+    // Push earlier events out of stats.recent with 26 unrelated events + 2 hot-pair commit:too-large + 2 hot-pair long-line blocks
+    for (let i = 0; i < 26; i++) {
       recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[commit:msg] Missing scope'], now: nowIso, homeDir: fakeHome });
     }
     for (let i = 0; i < 2; i++) {
+      recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[commit:too-large] src/hot.tsx: Staged 950 changed lines'], now: nowIso, homeDir: fakeHome });
       recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[long-line] src/a.ts: 1 > 0'], now: nowIso, homeDir: fakeHome });
     }
 
@@ -1546,8 +1556,12 @@ test('Scorecard tracks commit:* sub-rules without fake precision and REPEATED_RU
     const rep = fleet.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
     assert.ok(rep, 'expected REPEATED_RULE_BLOCK anomaly');
     assert.ok(rep.evidence.some(e => e.target === 'long-line @ src/a.ts' && e.count === 2), 'hotPair must remain');
-    assert.ok(rep.evidence.some(e => e.target === 'commit:too-large' && e.count === 4), 'rolled-over daily 2d burst must surface');
+    assert.equal(rep.evidence.some(e => e.target === 'long-line'), false, 'exact-count hotPair must not duplicate rule entry');
+    assert.ok(rep.evidence.some(e => e.target === 'commit:too-large @ src/hot.tsx' && e.count === 2), 'hotPair for commit:too-large must surface');
+    assert.ok(rep.evidence.some(e => e.target === 'commit:too-large' && e.count === 11), 'rolled-over daily 2d burst must not be masked by a small hotPair');
+    assert.ok(rep.evidence.some(e => e.target === 'pre-edit:protected-path' && e.count === 3), 'hard-denied protected-path must not be filtered as ask-only');
     assert.equal(rep.evidence.some(e => e.target.includes('anti-gaming')), false, 'ask-only anti-gaming must not enter REPEATED_RULE_BLOCK');
+    assert.equal(rep.evidence.some(e => e.target.includes('test-integrity')), false, 'ask-only test-integrity must not enter REPEATED_RULE_BLOCK');
 
     // Auto-heal reverse check: if now is 3 days later, stale daily buckets must NOT emit REPEATED_RULE_BLOCK
     const threeDaysLater = new Date(Date.now() + 3 * 86400_000).toISOString();

@@ -1562,6 +1562,19 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     const leafBrief = lookupPreEditImpactBrief(repo, 'src/leaf/helper.mjs', cfg);
     assert.equal(leafBrief, null, 'ordinary leaf file must return null immediately');
 
+    // Stale/unknown cache version must be ignored by lookupPreEditImpactBrief instead of trusting stale schema
+    fs.writeFileSync(
+      path.join(repo, '.git', 'code-ratchet.imports.cache.json'),
+      JSON.stringify({ v: 999, fp: 'test', files: cacheFiles })
+    );
+    const staleBrief = lookupPreEditImpactBrief(repo, 'src/shared/core.mjs', cfg);
+    assert.equal(staleBrief?.fanIn ?? 0, 0, 'mismatched imports cache version must yield fanIn=0');
+    // Restore valid v=5 cache for subsequent assertions
+    fs.writeFileSync(
+      path.join(repo, '.git', 'code-ratchet.imports.cache.json'),
+      JSON.stringify({ v: 5, fp: 'test', files: cacheFiles })
+    );
+
     // 11C. CLI audit --impact modes: explicit dir, cwd without dir, auto git changed files, clean tree error
     const cliJson = JSON.parse(
       execFileSync(process.execPath, [CLI, 'audit', repo, '--impact', 'src/shared/core.mjs', '--json'], { encoding: 'utf8' })

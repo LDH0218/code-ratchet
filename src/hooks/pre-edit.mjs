@@ -355,13 +355,19 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
         durationKind: 'shell-commit',
         blocked: false,
         docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
+        parityReminder: Boolean(commitGate.parityReminder),
         durationMs: elapsedMs(),
       });
     }
-    const msgParts = [];
-    if (commitGate.docSyncReminder) msgParts.push(commitGate.docSyncReminder.message);
-    if (commitGate.parityReminder) msgParts.push(commitGate.parityReminder.message);
-    return formatPreEditResponse(harness, 'deny', msgParts.join('\n'));
+    const denyParts = [];
+    const warnParts = [];
+    for (const rem of [commitGate.docSyncReminder, commitGate.parityReminder]) {
+      if (!rem) continue;
+      if (rem.downgraded) warnParts.push(rem.message);
+      else denyParts.push(rem.message);
+    }
+    const denied = formatPreEditResponse(harness, 'deny', denyParts.join('\n'));
+    return warnParts.length > 0 ? { ...denied, stderr: `${denied.stderr ?? ''}${warnParts.join('\n')}\n` } : denied;
   }
   if (commitGate.root) {
     recordRunStats(commitGate.root, {
@@ -369,6 +375,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
       durationKind: 'shell-commit',
       blocked: false,
       docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
+      parityReminder: Boolean(commitGate.parityReminder),
       durationMs: elapsedMs(),
     });
   }

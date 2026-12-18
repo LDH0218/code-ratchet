@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
-import { collectParityReminder } from '../guards/parity.mjs';
+import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.mjs';
 import { collectUnlinkedImportTargets } from './hook-proto.mjs';
 import { detectCommitModules } from '../profiles.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
@@ -316,6 +316,8 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
     const tooLargeErr = formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLines);
     if (tooLargeErr) errors.push(tooLargeErr);
     errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, options.headerMeta ?? null));
+    const parityErr = evaluateParityHardGate(staged, options.parity);
+    if (parityErr) errors.push(parityErr);
   }
 
   if (typeof options.runCheckFn === 'function') {
@@ -565,6 +567,7 @@ function applyGitMvArgs(rest, cmdDir, state) {
   const targets = [];
   for (const arg of rest) {
     if (!afterDash && arg === '--') { afterDash = true; continue; }
+    if (!afterDash && (arg === '-n' || arg === '--dry-run' || (/^-[A-Za-z]+$/.test(arg) && arg.includes('n')))) return;
     if (!afterDash && arg.startsWith('-')) continue;
     targets.push(arg);
   }
@@ -645,7 +648,8 @@ function resolveTxStagedEntries(root, baseStaged, remainingWt, tx, lastCommitted
   let isWholeTreeAdd = tx.bulkAdd;
   let isWholeTreeUpdate = tx.updateTrackedAdd;
 
-  for (const mvEntry of expandChainedMoves(root, tx.chainedMoves)) {
+  const existingByFile = new Map([...remainingWt.map(e => [e.file, e]), ...merged.entries()]);
+  for (const mvEntry of expandChainedMoves(root, tx.chainedMoves, existingByFile)) {
     if (mvEntry.oldFile) merged.delete(mvEntry.oldFile);
     merged.set(mvEntry.file, mvEntry);
   }
@@ -741,6 +745,7 @@ function evaluateSingleTx(tx, state) {
       stagedEntries,
       headerMeta,
       deferCutoverToCommitMsg,
+      parity: state.parity,
       runCheckFn: deps.runCheckFn,
       skipExtraChecks: !commitCfg.runExtraChecks,
       skipExternalBins: true,
@@ -789,18 +794,11 @@ function buildCommitDocSyncKey(root, reminder) {
   return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
 }
 
-function shouldDowngradeDocSyncReminder(env) {
+function shouldDowngradeReminder(env, envKey) {
   const src = env && typeof env === 'object' ? env : process.env;
   const nonInteractive = String(src?.CODE_RATCHET_NON_INTERACTIVE ?? '').trim().toLowerCase();
   if (nonInteractive === '1' || nonInteractive === 'true') return true;
-  return String(src?.CODE_RATCHET_DOC_SYNC_REMINDER ?? '').trim().toLowerCase() === 'warn';
-}
-
-function shouldDowngradeParityReminder(env) {
-  const src = env && typeof env === 'object' ? env : process.env;
-  const nonInteractive = String(src?.CODE_RATCHET_NON_INTERACTIVE ?? '').trim().toLowerCase();
-  if (nonInteractive === '1' || nonInteractive === 'true') return true;
-  return String(src?.CODE_RATCHET_PARITY_REMINDER ?? '').trim().toLowerCase() === 'warn';
+  return String(src?.[envKey] ?? '').trim().toLowerCase() === 'warn';
 }
 
 function buildCommitParityKey(root, reminder) {
@@ -827,6 +825,7 @@ function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, dow
     : '(Check cited doc; update & stage docs if drifted, or re-run git commit as-is if docs still hold.)';
   return {
     kind: reminder.kind,
+    downgraded,
     message: `${reminder.message} ${suffix}`,
   };
 }
@@ -834,7 +833,7 @@ function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, dow
 function resolveCommitParityReminder(root, stagedRelSet, config, sessionId, downgraded = false) {
   if (stagedRelSet.size === 0) return null;
   const reminder = collectParityReminder(stagedRelSet, config, root);
-  if (!reminder) return null;
+  if (!reminder || reminder.mode !== 'warn') return null;
   const dedupScope = sessionId || 'commit-gate-default';
   const key = buildCommitParityKey(root, reminder);
   if (hasSessionReminderKey(root, dedupScope, key)) return null;
@@ -845,6 +844,7 @@ function resolveCommitParityReminder(root, stagedRelSet, config, sessionId, down
   return {
     kind: reminder.kind,
     mode: reminder.mode,
+    downgraded,
     groups: reminder.groups,
     message: `${reminder.message} ${suffix}`,
   };
@@ -892,7 +892,8 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
 
   for (let idx = 0; idx < txs.length; idx++) {
     const txOut = evaluateSingleTx(txs[idx], {
-      root, commitCfg, wtEntries, pendingStaged, committedInChain, lastCommittedEntries, lastCommittedMessage, deps,
+      root, commitCfg, parity: config.parity, wtEntries, pendingStaged, committedInChain,
+      lastCommittedEntries, lastCommittedMessage, deps,
     });
     const { reasons: txReasons, stagedFiles } = txOut;
     lastCommittedEntries = txOut.committedEntries;
@@ -915,8 +916,8 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
     return { decision: 'deny', reasons, root, docSyncReminder: null, parityReminder: null };
   }
 
-  const downgradeDocSync = commitCfg.mode === 'warn' || shouldDowngradeDocSyncReminder(deps.env);
-  const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeParityReminder(deps.env);
+  const downgradeDocSync = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
+  const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_PARITY_REMINDER');
   const docSyncReminder = resolveCommitDocSyncReminder(
     root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync
   );
@@ -947,6 +948,7 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
   if (stage === 'pre-commit') {
     errors = evaluateStagedCommit(root, commitCfg, {
       runCheckFn: deps.runCheckFn,
+      parity: config.parity,
       isCommitGate: true,
       deferCutoverToCommitMsg: hasManagedCommitMsgHook(root),
       skipExtraChecks: !commitCfg.runExtraChecks,

@@ -174,13 +174,14 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, options, al
       blocked: cg.decision === 'deny' && cg.reasons.length > 0,
       errors: cg.reasons,
       docSyncReminder: cg.docSyncReminder?.kind ?? null,
+      parityReminder: Boolean(cg.parityReminder),
     });
   }
   if (cg.decision === 'deny') {
     if (cg.reasons.length > 0) allErrors.push(...cg.reasons);
     else {
-      if (cg.docSyncReminder) allErrors.push(cg.docSyncReminder.message);
-      if (cg.parityReminder) allErrors.push(cg.parityReminder.message);
+      if (cg.docSyncReminder && !cg.docSyncReminder.downgraded) allErrors.push(cg.docSyncReminder.message);
+      if (cg.parityReminder && !cg.parityReminder.downgraded) allErrors.push(cg.parityReminder.message);
     }
   }
 }

@@ -89,7 +89,7 @@ function summarizeRecentDaily(stats, todayIso, health) {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     commitGatePass: 0, commitGateBlocked: 0,
-    docSyncReminders: 0, docSyncRefReminders: 0,
+    docSyncReminders: 0, docSyncRefReminders: 0, parityReminders: 0,
     approvals: 0, autoTightens: 0, violations: 0,
   };
   let hasAny = false;
@@ -162,24 +162,29 @@ function isInRadarWindow(entry, nowMs) {
   return Number.isFinite(ts) && (nowMs - ts) <= RADAR_WINDOW_MS;
 }
 
-const ASK_ONLY_RULES = new Set(['pre-edit:anti-gaming', 'pre-edit:protected-path']);
-
-function buildRepeatedRuleEntries(pairCounts, ruleCounts, pairSamples, ruleSamples, byRule2d) {
+function buildRepeatedRuleEntries(pairCounts, ruleCounts, pairSamples, ruleSamples, byRule2d, askedByRule2d) {
   for (const [rule, count] of Object.entries(byRule2d ?? {})) {
-    if (ASK_ONLY_RULES.has(rule) || typeof count !== 'number') continue;
-    if (count > (ruleCounts.get(rule) ?? 0)) ruleCounts.set(rule, count);
+    if (typeof count !== 'number') continue;
+    const askedCount = typeof askedByRule2d?.[rule] === 'number' ? askedByRule2d[rule] : 0;
+    const blockedCount = count - askedCount;
+    if (blockedCount > (ruleCounts.get(rule) ?? 0)) ruleCounts.set(rule, blockedCount);
   }
   const hotPairs = [...pairCounts.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]);
   const hotRules = [...ruleCounts.entries()].filter(([, n]) => n >= 3).sort((a, b) => b[1] - a[1]);
-  const pairRuleSet = new Set(hotPairs.map(([k]) => k.split(' @ ')[0]));
-  const extraHotRules = hotRules.filter(([r]) => !pairRuleSet.has(r));
+  const pairSumByRule = new Map();
+  for (const [k, n] of hotPairs) {
+    const r = k.split(' @ ')[0];
+    pairSumByRule.set(r, (pairSumByRule.get(r) ?? 0) + n);
+  }
+  const extraHotRules = hotRules.filter(([r, n]) => !pairSumByRule.has(r) || (n - pairSumByRule.get(r)) >= 3);
   return [
     ...hotPairs.map(([k, n]) => ({ target: k, count: n, sample: pairSamples.get(k) ?? null })),
     ...extraHotRules.map(([k, n]) => ({ target: k, count: n, sample: ruleSamples.get(k) ?? null })),
   ].sort((a, b) => b.count - a.count || a.target.localeCompare(b.target));
 }
 
-function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, nowMs = Date.now(), byRule2d = null) {
+function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, opts = {}) {
+  const { nowMs = Date.now(), byRule2d = null, askedByRule2d = null } = opts;
   if (!stats) return;
   const recent = (Array.isArray(stats.recent) ? stats.recent : []).filter(e => isInRadarWindow(e, nowMs));
   const bypasses = recent.filter(e => e?.kind === 'bypassed');
@@ -204,7 +209,7 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, nowMs =
       collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairSamples);
     }
   }
-  const combined = buildRepeatedRuleEntries(pairCounts, ruleCounts, pairSamples, ruleSamples, byRule2d);
+  const combined = buildRepeatedRuleEntries(pairCounts, ruleCounts, pairSamples, ruleSamples, byRule2d, askedByRule2d);
   if (combined.length > 0) {
     const shown = combined.slice(0, 6);
     const items = shown.map(e => `${e.target} (${e.count}x)`);
@@ -665,7 +670,11 @@ function readRepoConfigSafe(repoPath) {
 function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
   const statAnomalies = [];
   const health = summarizeRecentHealth(stats, nowIso);
-  collectStatAnomalies(repoName, repoPath, stats, cfg, statAnomalies, Date.parse(nowIso), health.byRule2d);
+  collectStatAnomalies(repoName, repoPath, stats, cfg, statAnomalies, {
+    nowMs: Date.parse(nowIso),
+    byRule2d: health.byRule2d,
+    askedByRule2d: health.askedByRule2d,
+  });
   if (stats) collectHealthAnomalies(repoName, repoPath, health, statAnomalies);
   const statsSummary = stats ? {
     since: String(stats.since ?? '').slice(0, 10),

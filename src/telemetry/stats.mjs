@@ -43,7 +43,7 @@ function createEmptyStats(nowIso) {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     commitGatePass: 0, commitGateBlocked: 0, preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     approvals: 0, approvalsByRule: {}, onboardingApprovals: 0, onboardingByRule: {}, tightenedByRule: {}, baselineInitial: {},
-    docSyncReminders: 0, docSyncRefReminders: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
+    docSyncReminders: 0, docSyncRefReminders: 0, parityReminders: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
     internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0,
     maxPreEditMs: 0, slowPreEditCount: 0, maxShellCommitMs: 0, slowShellCommitCount: 0,
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
@@ -268,6 +268,10 @@ function applyRunSignalCounters(stats, nowIso, event) {
       stats.docSyncRefReminders = (stats.docSyncRefReminders ?? 0) + 1;
       bumpDailyBucket(stats, nowIso, 'docSyncRefReminders');
     }
+  }
+  if (event.parityReminder) {
+    stats.parityReminders = (stats.parityReminders ?? 0) + 1;
+    bumpDailyBucket(stats, nowIso, 'parityReminders');
   }
   if (event.noUndefSkippedReason !== undefined && event.noUndefSkippedReason !== 'no-target-files') {
     stats.lastNoUndefSkippedReason = event.noUndefSkippedReason;

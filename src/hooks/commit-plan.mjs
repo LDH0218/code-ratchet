@@ -280,9 +280,13 @@ export function classifyFileModule(rel, commitCfg, root = null) {
     (isTest && moduleSpec?.explicitExemptTooLarge !== false) ||
     Boolean(moduleSpec?.exemptTooLarge);
   const allowCutover = Boolean(moduleSpec?.allowCutover);
+  const defaultMaxLines = commitCfg.maxLines ?? DEFAULT_COMMIT_MAX_LINES;
 
   if (explicit) {
-    return { file: norm, scope: explicit.name, risk: explicit.risk, isTest, isExempt, isTooLargeExempt, allowCutover };
+    const maxLines = Number.isInteger(moduleSpec?.maxLines) ? moduleSpec.maxLines : defaultMaxLines;
+    return {
+      file: norm, scope: explicit.name, risk: explicit.risk, isTest, isExempt, isTooLargeExempt, allowCutover, maxLines,
+    };
   }
   if (isTest) {
     const bound = bindCompanionTestByImports(root, norm, commitCfg.modules) ?? bindCompanionTestModule(norm, commitCfg.modules);
@@ -292,21 +296,34 @@ export function classifyFileModule(rel, commitCfg, root = null) {
         baseTooLargeExempt ||
         boundSpec?.explicitExemptTooLarge !== false ||
         Boolean(boundSpec?.exemptTooLarge);
+      const boundMaxLines = Number.isInteger(boundSpec?.maxLines) ? boundSpec.maxLines : defaultMaxLines;
       return {
         file: norm, scope: bound.name, risk: bound.risk, isTest: true, isExempt,
-        isTooLargeExempt: boundTooLargeExempt, allowCutover: false,
+        isTooLargeExempt: boundTooLargeExempt, allowCutover: false, maxLines: boundMaxLines,
       };
     }
-    return { file: norm, scope: 'test', risk: 'test', isTest: true, isExempt, isTooLargeExempt, allowCutover: false };
+    return {
+      file: norm, scope: 'test', risk: 'test', isTest: true, isExempt, isTooLargeExempt, allowCutover: false,
+      maxLines: defaultMaxLines,
+    };
   }
   if (/^(?:docs\/|[^/]+\.md$|assets\/)/i.test(norm)) {
-    return { file: norm, scope: 'docs', risk: 'docs', isTest: false, isExempt, isTooLargeExempt, allowCutover: false };
+    return {
+      file: norm, scope: 'docs', risk: 'docs', isTest: false, isExempt, isTooLargeExempt, allowCutover: false,
+      maxLines: defaultMaxLines,
+    };
   }
   if (CHORE_FILE_RE.test(norm)) {
-    return { file: norm, scope: 'chore', risk: 'chore', isTest: false, isExempt, isTooLargeExempt, allowCutover: false };
+    return {
+      file: norm, scope: 'chore', risk: 'chore', isTest: false, isExempt, isTooLargeExempt, allowCutover: false,
+      maxLines: defaultMaxLines,
+    };
   }
   const top = norm.includes('/') ? norm.split('/')[0] : 'root';
-  return { file: norm, scope: top, risk: 'business', isTest: false, isExempt, isTooLargeExempt, allowCutover: false };
+  return {
+    file: norm, scope: top, risk: 'business', isTest: false, isExempt, isTooLargeExempt, allowCutover: false,
+    maxLines: defaultMaxLines,
+  };
 }
 
 /** Return true for modifications/deletions/renames of existing tracked files (excluding pure adds/copies). */
@@ -319,15 +336,27 @@ function isExistingChangeStatus(status) {
 function detectPureDirRename(modules, crossScopePairs) {
   if (modules.size !== 2 || crossScopePairs.length === 0) return null;
   const first = crossScopePairs[0];
-  if (!first.pure || first.toAllowCutover) return null;
+  if (!first.pure || first.fromAllowCutover || first.toAllowCutover) return null;
   const movedFromFiles = new Set();
+  const movedToFiles = new Set();
   for (const pair of crossScopePairs) {
-    if (!pair.pure || pair.from !== first.from || pair.to !== first.to || pair.toAllowCutover) return null;
+    if (
+      !pair.pure ||
+      pair.from !== first.from ||
+      pair.to !== first.to ||
+      pair.fromAllowCutover ||
+      pair.toAllowCutover
+    ) {
+      return null;
+    }
     movedFromFiles.add(pair.oldFile);
+    movedToFiles.add(pair.newFile);
   }
   const fromFiles = modules.get(first.from);
-  if (!fromFiles || !modules.has(first.to)) return null;
+  const toFiles = modules.get(first.to);
+  if (!fromFiles || !toFiles) return null;
   if (!fromFiles.every(f => movedFromFiles.has(f))) return null;
+  if (!toFiles.every(f => movedToFiles.has(f))) return null;
   return { fromScope: first.from, toScope: first.to };
 }
 
@@ -360,6 +389,8 @@ export function findContractCutoverAnchors(stagedEntries, commitCfg, root = null
           from: oldInfo.scope,
           to: info.scope,
           oldFile: oldInfo.file,
+          newFile: info.file,
+          fromAllowCutover: oldInfo.allowCutover,
           toAllowCutover: info.allowCutover,
           pure: isPureRenameEntry(entry),
         });
@@ -429,8 +460,7 @@ export function resolveEffectiveCommitMaxLines(entries, commitCfg, root = null) 
     if (info.isExempt || isPureRenameEntry(s) || info.isTooLargeExempt) continue;
     const status = s.status ?? inferWorkingTreeStatus(s);
     if (status === 'A' || status === 'D') continue;
-    const modSpec = commitCfg.modules?.[info.scope];
-    const cap = Number.isInteger(modSpec?.maxLines) ? modSpec.maxLines : commitCfg.maxLines;
+    const cap = Number.isInteger(info.maxLines) ? info.maxLines : commitCfg.maxLines;
     if (cap < minCap) minCap = cap;
   }
   return minCap === Infinity ? commitCfg.maxLines : minCap;
@@ -447,14 +477,15 @@ export function formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLi
 
   if (sizeSummary.fileCount > commitCfg.maxFiles) {
     return (
-      `[commit:too-large] ${leadFile}Staged ${sizeSummary.fileCount} files > cap ${commitCfg.maxFiles}` +
+      `[commit:too-large] Staged ${sizeSummary.fileCount} files > cap ${commitCfg.maxFiles}` +
       `${scopePart}${topPart} — FIX: split into smaller commits`
     );
   }
   if (sizeSummary.totalLines > effectiveMaxLines) {
+    const multiTopPart = entries.length > 1 ? topPart : '';
     return (
       `[commit:too-large] ${leadFile}Staged ${sizeSummary.totalLines} changed lines across ${sizeSummary.fileCount} file(s)` +
-      `${scopePart}${topPart} > cap ${effectiveMaxLines} — FIX: separate pure refactors from behavior changes`
+      `${scopePart}${multiTopPart} > cap ${effectiveMaxLines} — FIX: separate pure refactors from behavior changes`
     );
   }
   return null;
@@ -507,21 +538,32 @@ function isDirSafe(absPath) {
   try { return fs.statSync(absPath).isDirectory(); } catch { return false; }
 }
 
-function expandMoveSource(root, srcAbs, srcRel, targetRel, expanded) {
+function buildChainedMoveEntry(srcRel, targetRel, existingByFile) {
+  const prev = existingByFile?.get(srcRel);
+  const prevLines = prev ? (prev.total ?? prev.lines ?? 0) : 0;
+  const prevDirty = Boolean(
+    prev && (prevLines > 0 || (prev.status && !PURE_RENAME_STATUS_RE.test(prev.status)) || (prev.xy && prev.xy !== '  ' && prev.xy !== 'R '))
+  );
+  return prevDirty
+    ? { file: targetRel, oldFile: srcRel, status: 'R', total: prevLines }
+    : { file: targetRel, oldFile: srcRel, status: 'R100', total: 0 };
+}
+
+function expandMoveSource(root, srcAbs, srcRel, targetRel, expanded, existingByFile) {
   if (!isDirSafe(srcAbs)) {
-    expanded.push({ file: targetRel, oldFile: srcRel, status: 'R100', total: 0 });
+    expanded.push(buildChainedMoveEntry(srcRel, targetRel, existingByFile));
     return;
   }
   const tracked = runGitRaw(root, ['ls-files', '-z', '--', srcRel]).split('\0').filter(Boolean);
   for (const item of tracked) {
     const normItem = toPosix(item);
     const suffix = normItem.startsWith(`${srcRel}/`) ? normItem.slice(srcRel.length + 1) : path.posix.basename(normItem);
-    expanded.push({ file: path.posix.join(targetRel, suffix), oldFile: normItem, status: 'R100', total: 0 });
+    expanded.push(buildChainedMoveEntry(normItem, path.posix.join(targetRel, suffix), existingByFile));
   }
 }
 
-/** Expand chained `git mv <sources...> <dest>` commands into virtual R100 staged entries for PreToolUse preview. */
-export function expandChainedMoves(root, chainedMoves) {
+/** Expand chained `git mv <sources...> <dest>` commands into virtual staged entries for PreToolUse preview. */
+export function expandChainedMoves(root, chainedMoves, existingByFile = null) {
   if (!Array.isArray(chainedMoves) || chainedMoves.length === 0) return [];
   const expanded = [];
   for (const mv of chainedMoves) {
@@ -536,7 +578,7 @@ export function expandChainedMoves(root, chainedMoves) {
       const base = path.posix.basename(srcRel);
       const targetRel = destIsDir ? (destRel && destRel !== '.' ? path.posix.join(destRel, base) : base) : destRel;
       if (!targetRel || targetRel.startsWith('..')) continue;
-      expandMoveSource(root, srcAbs, srcRel, targetRel, expanded);
+      expandMoveSource(root, srcAbs, srcRel, targetRel, expanded, existingByFile);
     }
   }
   return expanded;

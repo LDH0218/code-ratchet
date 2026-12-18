@@ -473,19 +473,30 @@ function resolveCommitModuleFlags(entry, baseMaxLines) {
   };
 }
 
-function diffCommitModules(oldMods, newMods, relaxations, baseMaxLines = DEFAULT_COMMIT_MAX_LINES) {
-  if (!isPlainObject(newMods)) return;
+function diffCommitModules(
+  oldMods, newMods, relaxations, oldBaseMax = DEFAULT_COMMIT_MAX_LINES, newBaseMax = oldBaseMax
+) {
   const oldMap = isPlainObject(oldMods) ? oldMods : {};
-  for (const [name, newEntry] of Object.entries(newMods)) {
-    const oldFlags = resolveCommitModuleFlags(oldMap[name], baseMaxLines);
-    const newFlags = resolveCommitModuleFlags(newEntry, baseMaxLines);
-    diffBoolExemption(
-      oldFlags.exemptTooLarge, newFlags.exemptTooLarge, false, `commit.modules.${name}.exemptTooLarge`, relaxations
-    );
-    diffBoolExemption(
-      oldFlags.allowCutover, newFlags.allowCutover, false, `commit.modules.${name}.allowCutover`, relaxations
-    );
-    diffCapNumber(oldFlags.maxLines, newFlags.maxLines, `commit.modules.${name}.maxLines`, relaxations);
+  const newMap = isPlainObject(newMods) ? newMods : {};
+  if (isPlainObject(newMods)) {
+    for (const [name, newEntry] of Object.entries(newMap)) {
+      const oldFlags = resolveCommitModuleFlags(oldMap[name], oldBaseMax);
+      const newFlags = resolveCommitModuleFlags(newEntry, oldBaseMax);
+      diffBoolExemption(
+        oldFlags.exemptTooLarge, newFlags.exemptTooLarge, false, `commit.modules.${name}.exemptTooLarge`, relaxations
+      );
+      diffBoolExemption(
+        oldFlags.allowCutover, newFlags.allowCutover, false, `commit.modules.${name}.allowCutover`, relaxations
+      );
+      diffCapNumber(oldFlags.maxLines, newFlags.maxLines, `commit.modules.${name}.maxLines`, relaxations);
+    }
+  }
+  for (const [name, oldEntry] of Object.entries(oldMap)) {
+    if (Object.hasOwn(newMap, name)) continue;
+    const oldFlags = resolveCommitModuleFlags(oldEntry, oldBaseMax);
+    if (typeof oldFlags.maxLines === 'number' && oldFlags.maxLines < newBaseMax) {
+      relaxations.push(`removing stricter commit.modules.${name}.maxLines (${oldFlags.maxLines} -> ${newBaseMax})`);
+    }
   }
 }
 
@@ -547,7 +558,8 @@ function diffCommitSection(oldRaw, newRaw, relaxations) {
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
   diffRequiredSet(o.opsPaths, n.opsPaths, 'commit.opsPaths', relaxations);
   const oldBaseMax = Number.isInteger(o.maxLines) ? o.maxLines : DEFAULT_COMMIT_MAX_LINES;
-  if (o.calibrated === true) diffCommitModules(o.modules, n.modules, relaxations, oldBaseMax);
+  const newBaseMax = Number.isInteger(n.maxLines) ? n.maxLines : DEFAULT_COMMIT_MAX_LINES;
+  if (o.calibrated === true) diffCommitModules(o.modules, n.modules, relaxations, oldBaseMax, newBaseMax);
 }
 
 function normalizeBoyScout(val) {

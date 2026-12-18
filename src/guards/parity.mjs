@@ -134,3 +134,21 @@ export function collectParityReminder(stagedRelSet, config, _root = null) {
       `verify untouched sibling(s): ${untouchedPreview}${reasonSuffix}`,
   };
 }
+
+/** Enforce hard-blocking parity errors when parity.mode === 'error'. */
+export function evaluateParityHardGate(stagedEntries, rawParity) {
+  const parityCfg = resolveParityConfig(rawParity);
+  if (parityCfg.mode !== 'error' || !Array.isArray(stagedEntries) || stagedEntries.length === 0) return null;
+  const stagedRelSet = new Set(stagedEntries.map(s => (typeof s === 'string' ? s : s?.file)).filter(Boolean));
+  const rem = collectParityReminder(stagedRelSet, { parity: parityCfg });
+  if (!rem) return null;
+  const ids = rem.groups.map(g => g.id).join(',');
+  const touchedPreview = formatPreviewList([...new Set(rem.groups.flatMap(g => g.touched))], 3);
+  const untouchedPreview = formatPreviewList([...new Set(rem.groups.flatMap(g => g.untouched))], 4);
+  const reasons = [...new Set(rem.groups.map(g => g.reason).filter(Boolean))];
+  const reasonSuffix = reasons.length > 0 ? ` (${reasons.join('; ')})` : '';
+  return (
+    `[commit:parity] Staged ${touchedPreview}; missing required parity sibling(s) [${ids}]: ` +
+    `${untouchedPreview}${reasonSuffix} — FIX: update & stage untouched sibling(s) together`
+  );
+}

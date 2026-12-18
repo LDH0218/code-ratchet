@@ -12,14 +12,14 @@ import { scanFileLex } from '../lexer.mjs';
 import { relPath, resolveContainedPath, walkSourceFiles } from '../repo-walk.mjs';
 import { isTestFilePath } from '../rules.mjs';
 import {
+  CACHE_FILENAME as IMPORTS_CACHE_FILENAME,
+  CACHE_VERSION as IMPORTS_CACHE_VERSION,
   IMPORT_EXTS,
   computeManifestFingerprint,
   getGlobRegex,
   nodeKeyForRel,
 } from './boundaries-graph.mjs';
 
-const IMPORTS_CACHE_FILENAME = 'code-ratchet.imports.cache.json';
-const IMPORTS_CACHE_VERSION = 5;
 const IMPACT_CACHE_FILENAME = 'code-ratchet.impact.cache.json';
 const IMPACT_CACHE_VERSION = 1;
 const MAX_SCAN_BYTES = 2 * 1024 * 1024;
@@ -258,21 +258,19 @@ function getCachedDirectDependents(rec, rel) {
     return [];
   }
   const filesMap = ensureParsedImportsCache(rec);
-  if (!filesMap) return [];
-  const out = new Set();
-  for (const [importerRel, entry] of Object.entries(filesMap)) {
-    if (!entry || entry.ignoreFile || importerRel === rel || isTestFilePath(importerRel) || !Array.isArray(entry.int)) {
-      continue;
-    }
-    for (const tuple of entry.int) {
-      const target = Array.isArray(tuple) ? tuple[0] : (tuple?.target ?? null);
-      if (target === rel || (nk !== rel && target === nk)) {
-        out.add(importerRel);
-        break;
+  if (!filesMap || rec.v !== IMPORTS_CACHE_VERSION) return [];
+  if (!rec.revMap) {
+    const revMap = new Map();
+    for (const [importerRel, entry] of Object.entries(filesMap)) {
+      if (!entry || entry.ignoreFile || isTestFilePath(importerRel) || !Array.isArray(entry.int)) continue;
+      for (const tuple of entry.int) {
+        const target = Array.isArray(tuple) ? tuple[0] : (tuple?.target ?? null);
+        if (target && target !== importerRel) addRevTarget(revMap, target, importerRel);
       }
     }
+    rec.revMap = revMap;
   }
-  return [...out].sort();
+  return [...collectRevSet(rec.revMap, rel)].sort();
 }
 
 function addRevTarget(map, target, importer) {
@@ -311,10 +309,7 @@ function recordFileImports(absFile, rel, isTest, ctx) {
 function buildReverseImportIndex(resolvedRoot, config) {
   const ignore = config?.ignore ?? [];
   const aliases = config?.boundaries?.aliases ?? {};
-  const scanRoots = Array.isArray(config?.roots) && config.roots.length > 0
-    ? [...new Set(['.', ...config.roots])]
-    : ['.'];
-  const allFiles = walkSourceFiles(resolvedRoot, scanRoots, IMPORT_EXTS, ignore);
+  const allFiles = walkSourceFiles(resolvedRoot, ['.'], IMPORT_EXTS, ignore);
   const gitDir = resolveGitDir(resolvedRoot);
   const cachePath = gitDir ? path.join(gitDir, IMPORTS_CACHE_FILENAME) : null;
   const cached = readImportsCacheFile(cachePath);

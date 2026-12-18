@@ -7,8 +7,8 @@ import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
 import { summarizeTarjanSccs } from './scc.mjs';
 
-const CACHE_FILENAME = 'code-ratchet.imports.cache.json';
-const CACHE_VERSION = 5;
+export const CACHE_FILENAME = 'code-ratchet.imports.cache.json';
+export const CACHE_VERSION = 5;
 const MAX_CACHE_ENTRIES = 10000;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SCC_BFS_STARTS = 200;
