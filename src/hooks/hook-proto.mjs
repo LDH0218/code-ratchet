@@ -3,10 +3,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import process from 'node:process';
 import { resolveGitDir } from '../env-paths.mjs';
+import {
+  RATCHET_CFG_FILE,
+  collectCandidateDirs,
+  collectExplicitPayloadDirs,
+  resolveRatchetTargetDirs,
+} from './hook-paths.mjs';
 
-const RATCHET_CFG_FILE = '.ratchet.json';
+export { collectCandidateDirs, resolveRatchetTargetDirs };
+
 const CLINE_RETRY_TTL_MS = 15 * 60 * 1000;
 const CLINE_RETRY_CAP = 2;
 
@@ -30,18 +36,6 @@ function bypassStopHookActiveInfo(payload) {
   return payload.stop_hook_active === true
     ? { bypassed: true, kind: 'retry-cap', reason: 'stop_hook_active' }
     : NO_BYPASS;
-}
-
-function collectExplicitPayloadDirs(payload) {
-  if (!payload || typeof payload !== 'object') return [];
-  const raw = [
-    payload.cwd,
-    payload.workspaceInfo?.rootPath,
-    ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : []),
-    ...(Array.isArray(payload.workspace_roots) ? payload.workspace_roots : []),
-    ...(Array.isArray(payload.workspaceRoots) ? payload.workspaceRoots : []),
-  ];
-  return [...new Set(raw.filter(d => typeof d === 'string' && d.trim().length > 0).map(d => path.resolve(d)))];
 }
 
 function resolveClineRetryStatePath(dirs) {
@@ -260,14 +254,6 @@ export function getHookBypassReason(harness, payload, options = {}) {
 
 export function shouldBypassHook(harness, payload) {
   return getHookBypassReason(harness, payload).bypassed;
-}
-
-export function collectCandidateDirs(payload, fallbackCwd = process.cwd()) {
-  const candidates = collectExplicitPayloadDirs(payload);
-  if (candidates.length === 0 && typeof fallbackCwd === 'string' && fallbackCwd.trim().length > 0) {
-    candidates.push(path.resolve(fallbackCwd));
-  }
-  return [...new Set(candidates.map(d => path.resolve(d)))];
 }
 
 export function formatAllowResult(harness) {

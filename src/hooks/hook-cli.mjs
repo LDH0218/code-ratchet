@@ -1,29 +1,56 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import {
-  HARNESS_PROTOCOLS,
+  ALLOW_STDOUT_BY_HARNESS,
+  RATCHET_CFG_FILE,
   collectCandidateDirs,
-  detectHarness,
-  formatAllowResult,
-  getHookBypassReason,
-} from './hook-proto.mjs';
-import { resolveGitDir } from '../env-paths.mjs';
+  resolveRatchetTargetDirs,
+} from './hook-paths.mjs';
 
-const RATCHET_CFG_FILE = '.ratchet.json';
+function isValidHarness(name) {
+  return typeof name === 'string' && Object.prototype.hasOwnProperty.call(ALLOW_STDOUT_BY_HARNESS, name);
+}
 
 function resolveSafeFallbackHarness(explicitHarness) {
   if (typeof explicitHarness === 'string') {
     const norm = explicitHarness.trim().toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(HARNESS_PROTOCOLS, norm)) return norm;
+    if (isValidHarness(norm)) return norm;
   }
   return 'antigravity';
 }
 
-function listQuickChangedFiles(dir) {
+function detectHarnessFast(payload, explicitHarness) {
+  if (explicitHarness !== undefined) {
+    const norm = typeof explicitHarness === 'string' ? explicitHarness.trim().toLowerCase() : '';
+    if (!isValidHarness(norm)) {
+      const err = new Error(`Unsupported harness '${explicitHarness}' (expected one of: ${Object.keys(ALLOW_STDOUT_BY_HARNESS).join(', ')})`);
+      err.code = 'INVALID_ARGUMENT';
+      throw err;
+    }
+    return norm;
+  }
+  if (!payload || typeof payload !== 'object') return 'antigravity';
+  if ('clineVersion' in payload || 'preToolUse' in payload || Array.isArray(payload.workspaceRoots)) return 'cline';
+  if (typeof payload.hook_event_name === 'string' && (payload.hook_event_name.includes('cascade') || payload.hook_event_name.startsWith('pre_'))) {
+    return 'windsurf';
+  }
+  if (payload.hook_event_name === 'stop' || 'loop_count' in payload || Array.isArray(payload.workspace_roots)) return 'cursor';
+  if ('terminationReason' in payload || 'continuationActive' in payload || Array.isArray(payload.workspacePaths)) return 'antigravity';
+  if (payload.hook_event_name === 'Stop' || 'stop_hook_active' in payload) return 'claude';
+  return 'antigravity';
+}
+
+function writeAllowStdout(harness) {
+  const out = ALLOW_STDOUT_BY_HARNESS[harness] ?? '';
+  if (out) process.stdout.write(out);
+}
+
+async function listQuickChangedFiles(dir) {
+  const { resolveGitDir } = await import('../env-paths.mjs');
   if (!resolveGitDir(dir)) return null;
+  const { execFileSync } = await import('node:child_process');
   try {
     const out = execFileSync('git', ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], {
       cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500, maxBuffer: 4 * 1024 * 1024,
@@ -44,12 +71,12 @@ function listQuickChangedFiles(dir) {
   }
 }
 
-async function recordFastPathRetryBypass(candidateDirs, reason, startMs) {
+async function recordFastPathRetryBypass(targetDirs, reason, startMs) {
   const durationMs = typeof startMs === 'number' ? Math.max(0, Math.round(performance.now() - startMs)) : undefined;
   const { recordRunStats } = await import('../telemetry/stats.mjs');
-  for (const dir of candidateDirs) {
+  for (const dir of targetDirs) {
     if (!fs.existsSync(path.join(dir, RATCHET_CFG_FILE))) continue;
-    const changed = listQuickChangedFiles(dir);
+    const changed = await listQuickChangedFiles(dir);
     if (changed !== null && changed.length === 0) continue;
     recordRunStats(dir, {
       source: 'hook',
@@ -70,22 +97,22 @@ async function prepareHookFastPath(explicitHarness, startMs, ctx) {
   }
   const trimmed = (raw ?? '').trim();
   const payload = trimmed ? JSON.parse(trimmed) : {};
-  const candidateDirs = collectCandidateDirs(payload);
-  ctx.fallbackRoot = candidateDirs.find(d => fs.existsSync(path.join(d, RATCHET_CFG_FILE))) ?? candidateDirs[0] ?? null;
-  const harness = detectHarness(payload, explicitHarness);
+  const harness = detectHarnessFast(payload, explicitHarness);
   ctx.harness = harness;
-  const bypass = getHookBypassReason(harness, payload, { dirs: candidateDirs });
-  if (bypass.bypassed) {
-    if (bypass.kind === 'retry-cap') {
-      await recordFastPathRetryBypass(candidateDirs, bypass.reason, startMs);
-    }
-    const allow = formatAllowResult(harness);
-    if (allow.stdout) process.stdout.write(allow.stdout);
+  const candidateDirs = collectCandidateDirs(payload);
+  const targetDirs = resolveRatchetTargetDirs(candidateDirs, harness, payload);
+  ctx.fallbackRoot = targetDirs[0] ?? candidateDirs[0] ?? null;
+  if (targetDirs.length === 0) {
+    writeAllowStdout(harness);
     return null;
   }
-  if (!candidateDirs.some(d => fs.existsSync(path.join(d, RATCHET_CFG_FILE)))) {
-    const allow = formatAllowResult(harness);
-    if (allow.stdout) process.stdout.write(allow.stdout);
+  const { getHookBypassReason } = await import('./hook-proto.mjs');
+  const bypass = getHookBypassReason(harness, payload, { dirs: targetDirs });
+  if (bypass.bypassed) {
+    if (bypass.kind === 'retry-cap') {
+      await recordFastPathRetryBypass(targetDirs, bypass.reason, startMs);
+    }
+    writeAllowStdout(harness);
     return null;
   }
   return { raw };
@@ -103,8 +130,7 @@ export async function runHookCliFast(explicitHarness, options = {}) {
     if (res.stderr) process.stderr.write(res.stderr);
     if (res.exitCode !== 0) process.exit(res.exitCode);
   } catch (err) {
-    const allow = formatAllowResult(ctx.harness);
-    if (allow.stdout) process.stdout.write(allow.stdout);
+    writeAllowStdout(ctx.harness);
     if (err?.code === 'INVALID_ARGUMENT') {
       process.stderr.write(`[code-ratchet] skipped: ${err.message}\n`);
     } else {

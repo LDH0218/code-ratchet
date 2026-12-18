@@ -625,7 +625,7 @@ async function handleHookCommand(flags) {
   const harnessArg = typeof flags.harness === 'string' ? flags.harness : undefined;
   if (flags.event === 'pre-edit') {
     const { runPreEditCliFast } = await import('../src/hooks/pre-edit.mjs');
-    runPreEditCliFast(harnessArg);
+    await runPreEditCliFast(harnessArg);
     return;
   }
   const { runHookCliFast } = await import('../src/hooks/hook-cli.mjs');

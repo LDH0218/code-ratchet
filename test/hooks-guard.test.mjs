@@ -3500,3 +3500,97 @@ test('P0 #8: commit-guard seals pathspecs, pathspec reset, multi-repo chains, ho
     }
   });
 });
+
+test('Hook discovery: monorepo subdir Stop Hook, Windsurf cd/git -C, pre-edit CLI await, and Codex plugin matcher', () => {
+  withTempDir(tmp => {
+    const parentDir = path.join(tmp, 'workspace');
+    const repo = path.join(parentDir, 'mono-repo');
+    const subDir = path.join(repo, 'packages', 'web', 'src');
+    const externalDir = path.join(tmp, 'unconfigured');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(externalDir, { recursive: true });
+
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(subDir, 'app.ts'), 'export const ok = 1;\n');
+    const { config } = initConfig(repo);
+    config.commit = {
+      mode: 'strict', calibrated: true, blockNoVerify: true, blockBulkAddCommit: true, requireBody: false,
+      modules: { web: { paths: ['packages/**'], risk: 'business' } },
+    };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(config, null, 2)}\n`);
+    commitAll(repo, 'chore(web): initial');
+
+    // Introduce a real Stop-hook violation (ts-empty-catch)
+    fs.writeFileSync(path.join(subDir, 'app.ts'), 'export function boom() { try { return 1; } catch {} }\n');
+
+    // 1. Subdirectory Stop Hook (in-process & real stop-hook.mjs subprocess) discovers ancestor .ratchet.json and blocks
+    const subPayload = JSON.stringify({ cwd: subDir, hook_event_name: 'Stop', stop_hook_active: false });
+    const inProcSub = evaluateHookResult(subPayload, { harness: 'claude', disableAutoEvolve: true });
+    assert.equal(inProcSub.exitCode, 0);
+    assert.equal(JSON.parse(inProcSub.stdout).decision, 'block', `subdir Stop Hook must block, got ${inProcSub.stdout}`);
+
+    const cliSub = spawnSync(process.execPath, [STOP_HOOK_PATH, '--harness', 'claude'], {
+      input: subPayload, encoding: 'utf8',
+    });
+    assert.equal(cliSub.status, 0);
+    assert.equal(JSON.parse(cliSub.stdout).decision, 'block', `stop-hook.mjs from subdir must block, got ${cliSub.stdout}`);
+
+    // 2. Windsurf from parent directory (no .ratchet.json) executing cd/relative cd/git -C into repo blocks --no-verify
+    const windsurfCmds = [
+      `cd "${repo}" && git commit --no-verify -m "feat(web): sneak"`,
+      'cd mono-repo && git commit --no-verify -m "feat(web): sneak rel"',
+      `git -C "${repo}" commit --no-verify -m "feat(web): sneak -C"`,
+    ];
+    for (const cmdLine of windsurfCmds) {
+      const wsPayload = JSON.stringify({
+        cwd: parentDir,
+        hook_event_name: 'pre_run_command',
+        tool_info: { command_line: cmdLine },
+      });
+      const wsCli = spawnSync(process.execPath, [STOP_HOOK_PATH, '--harness', 'windsurf'], {
+        input: wsPayload, encoding: 'utf8',
+      });
+      assert.equal(wsCli.status, 2, `Windsurf stop-hook.mjs must block '${cmdLine}', stderr=${wsCli.stderr}`);
+      assert.match(wsCli.stderr, /\[commit:anti-bypass\]/);
+    }
+
+    // 3. Reverse: unconfigured external dir fast-path allows for both Claude Stop Hook and Windsurf cd
+    const extClaude = spawnSync(process.execPath, [STOP_HOOK_PATH, '--harness', 'claude'], {
+      input: JSON.stringify({ cwd: externalDir, hook_event_name: 'Stop', stop_hook_active: false }),
+      encoding: 'utf8',
+    });
+    assert.equal(extClaude.status, 0);
+    assert.equal(extClaude.stdout, '');
+
+    const extWs = spawnSync(process.execPath, [STOP_HOOK_PATH, '--harness', 'windsurf'], {
+      input: JSON.stringify({
+        cwd: tmp,
+        hook_event_name: 'pre_run_command',
+        tool_info: { command_line: `cd "${externalDir}" && git commit --no-verify -m "wip"` },
+      }),
+      encoding: 'utf8',
+    });
+    assert.equal(extWs.status, 0);
+    assert.equal(extWs.stderr, '');
+
+    // 4. bin/code-ratchet.mjs hook --event pre-edit awaits runPreEditCliFast cleanly
+    const binPath = path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs');
+    const preEditCli = spawnSync(process.execPath, [binPath, 'hook', '--event', 'pre-edit', '--harness', 'antigravity'], {
+      input: JSON.stringify({
+        cwd: externalDir,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'edit_file', args: { TargetFile: path.join(externalDir, 'a.ts') } },
+      }),
+      encoding: 'utf8',
+    });
+    assert.equal(preEditCli.status, 0, `bin hook --event pre-edit failed: ${preEditCli.stderr}`);
+    assert.equal(JSON.parse(preEditCli.stdout).decision, 'allow');
+
+    // 5. hooks/hooks.json includes Codex shell|exec_command tools in PreToolUse matcher
+    const pluginHooks = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'hooks', 'hooks.json'), 'utf8'));
+    const matcher = pluginHooks.hooks.PreToolUse[0].matcher;
+    assert.match(matcher, /\bshell\b/);
+    assert.match(matcher, /\bexec_command\b/);
+    assert.match(matcher, /\bapply_patch\b/);
+  });
+});

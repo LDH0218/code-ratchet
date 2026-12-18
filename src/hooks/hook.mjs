@@ -24,6 +24,7 @@ import {
   formatBlockResult,
   getHookBypassReason,
   recordClineBlockResult,
+  resolveRatchetTargetDirs,
   shouldBypassHook,
 } from './hook-proto.mjs';
 import { extractBaselineCountsFromConfig } from '../telemetry/fleet-scorecard.mjs';
@@ -153,10 +154,13 @@ function recordRetryCapBypass(candidateDirs, reason, startMs) {
   }
 }
 
-function evaluateWindsurfGate(payload, activeTargets, candidateDirs, options, allErrors) {
+function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs, options, allErrors) {
   const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
-  const baseDir = activeTargets[0]?.dir ??
-    candidateDirs.find(d => fs.existsSync(path.join(d, CONFIG_NAME))) ??
+  const explicitCwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? path.resolve(payload.cwd) : null;
+  const baseDir = explicitCwd ??
+    candidateDirs[0] ??
+    activeTargets[0]?.dir ??
+    targetDirs[0] ??
     options.cwd ??
     process.cwd();
   const cg = evaluatePreCommitCommand(cmdLine, baseDir, {
@@ -202,16 +206,17 @@ export function evaluateHookResult(rawStdin, options = {}) {
 
   const harness = detectHarness(payload, options.harness);
   const candidateDirs = collectCandidateDirs(payload, options.cwd);
-  const bypass = getHookBypassReason(harness, payload, { dirs: candidateDirs });
+  const targetDirs = resolveRatchetTargetDirs(candidateDirs, harness, payload);
+  const effectiveDirs = targetDirs.length > 0 ? targetDirs : candidateDirs;
+  const bypass = getHookBypassReason(harness, payload, { dirs: effectiveDirs });
   if (bypass.bypassed) {
-    if (bypass.kind === 'retry-cap') recordRetryCapBypass(candidateDirs, bypass.reason, startMs);
+    if (bypass.kind === 'retry-cap') recordRetryCapBypass(targetDirs, bypass.reason, startMs);
     return formatAllowResult(harness);
   }
 
   const sessionId = extractSessionId(payload);
   const activeTargets = [];
-  for (const dir of candidateDirs) {
-    if (!fs.existsSync(path.join(dir, CONFIG_NAME))) continue;
+  for (const dir of targetDirs) {
     const changed = listGitChangedRelFiles(dir);
     if (changed?.gitError) {
       recordRunStats(dir, { source: 'hook', skipped: true, skipReason: 'git-timeout', durationMs: elapsedMs() });
@@ -227,7 +232,7 @@ export function evaluateHookResult(rawStdin, options = {}) {
   }
 
   const allErrors = [];
-  if (harness === 'windsurf') evaluateWindsurfGate(payload, activeTargets, candidateDirs, options, allErrors);
+  if (harness === 'windsurf') evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs, options, allErrors);
   if (activeTargets.length === 0 && allErrors.length === 0) return formatAllowResult(harness);
 
   const diagNotes = [];
@@ -237,7 +242,7 @@ export function evaluateHookResult(rawStdin, options = {}) {
     if (out.diag) diagNotes.push(out.diag);
     allErrors.push(...out.errors);
   }
-  if (harness === 'cline') recordClineBlockResult(payload, candidateDirs, allErrors.length > 0);
+  if (harness === 'cline') recordClineBlockResult(payload, effectiveDirs, allErrors.length > 0);
   if (allErrors.length === 0) {
     const allow = formatAllowResult(harness);
     return diagNotes.length > 0 ? { ...allow, stderr: `${allow.stderr}${diagNotes.join('\n')}\n` } : allow;

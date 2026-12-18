@@ -39,21 +39,52 @@ function writeExecutableAtomic(filePath, content) {
   }
 }
 
-function writeTextAtomic(filePath, text, mode = 0o666) {
-  const dir = path.dirname(filePath);
+function resolveWriteTarget(filePath) {
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      try {
+        return fs.realpathSync(filePath);
+      } catch {
+        return path.resolve(path.dirname(filePath), fs.readlinkSync(filePath));
+      }
+    }
+  } catch {
+    /* file does not exist yet */
+  }
+  return filePath;
+}
+
+function writeTextAtomic(filePath, text, mode) {
+  const targetPath = resolveWriteTarget(filePath);
+  let existingMode = null;
+  try {
+    existingMode = fs.statSync(targetPath).mode & 0o777;
+  } catch {
+    /* file does not exist yet */
+  }
+  const effectiveMode = mode !== undefined ? mode : (existingMode ?? 0o666);
+  const preserveExactMode = mode !== undefined || existingMode !== null;
+  const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const rand = crypto.randomBytes(4).toString('hex');
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${rand}.tmp`);
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.${rand}.tmp`);
   try {
-    const fd = fs.openSync(tmpPath, 'wx', mode);
+    const fd = fs.openSync(tmpPath, 'wx', effectiveMode);
     try {
       fs.writeFileSync(fd, text, 'utf8');
     } finally {
       fs.closeSync(fd);
     }
+    if (preserveExactMode) {
+      try {
+        fs.chmodSync(tmpPath, effectiveMode);
+      } catch {
+        /* ignore on Windows */
+      }
+    }
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
-        fs.renameSync(tmpPath, filePath);
+        fs.renameSync(tmpPath, targetPath);
         return;
       } catch (err) {
         if ((err?.code === 'EPERM' || err?.code === 'EACCES') && attempt < 3) {
@@ -90,6 +121,27 @@ function stripManagedBlock(text) {
 
 function isOurEntry(entry) {
   return JSON.stringify(entry ?? '').includes(MARKER);
+}
+
+function stripManagedFromHookList(list) {
+  if (!Array.isArray(list)) return { list: [], changed: false };
+  const next = [];
+  let changed = false;
+  for (const item of list) {
+    if (item && typeof item === 'object' && Array.isArray(item.hooks)) {
+      const remaining = item.hooks.filter(sub => !isOurEntry(sub));
+      if (remaining.length !== item.hooks.length) {
+        changed = true;
+        if (remaining.length > 0) next.push({ ...item, hooks: remaining });
+        continue;
+      }
+    } else if (isOurEntry(item)) {
+      changed = true;
+      continue;
+    }
+    next.push(item);
+  }
+  return { list: next, changed };
 }
 
 function isSymbolicLinkSafe(targetPath) {
@@ -277,6 +329,16 @@ function installClineHarness(home, binPath) {
       `Existing custom Cline PreToolUse hook found at ${hookFile}; chain '${buildHookCommand('cline', binPath)}' manually to avoid overwriting.`
     );
   }
+  if (existing && existing.includes(MARKER) && !existing.includes(BLOCK_START)) {
+    writeSlashCommandFile(path.join(home, 'Documents', 'Cline', 'Workflows', 'ratchet.md'), binPath);
+    return {
+      target: 'cline',
+      path: hookFile,
+      slashCommand: '/ratchet.md',
+      installed: true,
+      note: 'Existing custom Cline PreToolUse hook already references code-ratchet; preserved without overwriting.',
+    };
+  }
   const cmdLine = `exec ${buildHookCommand('cline', binPath)}`;
   if (existing.includes(BLOCK_START)) {
     writeManagedGitHook(hookFile, cmdLine);
@@ -288,7 +350,7 @@ function installClineHarness(home, binPath) {
 }
 
 function upsertClaudeHookEntry(data, key, matcher, command, timeout) {
-  const list = Array.isArray(data.hooks[key]) ? data.hooks[key].filter(item => !isOurEntry(item)) : [];
+  const { list } = stripManagedFromHookList(data.hooks[key]);
   list.push({ matcher, hooks: [{ type: 'command', command, timeout }] });
   data.hooks[key] = list;
 }
@@ -297,7 +359,7 @@ function installJsonStopHarness(target, cfgPath, hooksKey, entry, cmdFile, binPa
   const data = readJsonSafe(cfgPath);
   if (target === 'cursor' && !data.version) data.version = 1;
   data.hooks = data.hooks ?? {};
-  const list = Array.isArray(data.hooks[hooksKey]) ? data.hooks[hooksKey].filter(item => !isOurEntry(item)) : [];
+  const { list } = stripManagedFromHookList(data.hooks[hooksKey]);
   list.push(entry);
   data.hooks[hooksKey] = list;
   writeJsonAtomic(cfgPath, data);
@@ -396,15 +458,17 @@ function removeManagedStopEntries(cfgPath, keys = 'Stop') {
   let touched = false;
   for (const key of keyList) {
     if (!Array.isArray(data.hooks?.[key])) continue;
-    data.hooks[key] = data.hooks[key].filter(item => !isOurEntry(item));
-    if (data.hooks[key].length === 0) delete data.hooks[key];
+    const { list, changed } = stripManagedFromHookList(data.hooks[key]);
+    if (!changed) continue;
+    if (list.length === 0) delete data.hooks[key];
+    else data.hooks[key] = list;
     touched = true;
   }
   if (touched) {
     if (data.hooks && Object.keys(data.hooks).length === 0) delete data.hooks;
     writeJsonAtomic(cfgPath, data);
   }
-  return { path: cfgPath, removed: true };
+  return { path: cfgPath, removed: touched };
 }
 
 function removeFileAndResult(target, filePath) {
@@ -436,7 +500,10 @@ export function uninstallHarness(target, options = {}) {
     fs.rmSync(path.join(home, '.codex', 'skills', 'ratchet'), { recursive: true, force: true });
     const cfgPath = path.join(home, '.codex', 'config.toml');
     if (!fs.existsSync(cfgPath)) return { target, path: cfgPath, removed: false };
-    const cleaned = stripManagedBlock(fs.readFileSync(cfgPath, 'utf8')).trimEnd();
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    const stripped = stripManagedBlock(raw);
+    if (stripped === raw) return { target, path: cfgPath, removed: false };
+    const cleaned = stripped.trimEnd();
     writeTextAtomic(cfgPath, cleaned ? `${cleaned}\n` : '');
     return { target, path: cfgPath, removed: true };
   }
@@ -497,7 +564,10 @@ function writeManagedGitHook(hookFile, commandLine) {
 
 function removeManagedGitHook(hookFile) {
   if (!fs.existsSync(hookFile)) return false;
-  const cleaned = stripManagedBlock(fs.readFileSync(hookFile, 'utf8')).trim();
+  const raw = fs.readFileSync(hookFile, 'utf8');
+  const stripped = stripManagedBlock(raw);
+  if (stripped === raw) return false;
+  const cleaned = stripped.trim();
   if (!cleaned || cleaned === '#!/bin/sh' || cleaned === '#!/usr/bin/env sh') fs.rmSync(hookFile, { force: true });
   else writeTextAtomic(hookFile, `${cleaned}\n`, 0o755);
   return true;

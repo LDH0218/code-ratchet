@@ -610,3 +610,106 @@ test('P1 #12: measureDirectiveBudget and checkAntiGaming safely skip missing and
     assert.deepEqual(errors, []);
   });
 });
+
+test('Installer hardening: Cline custom-chained preservation, symlink & 0600 mode preservation, grouped hook preservation, no-op uninstall', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+
+    // 1. Custom Cline hook that manually chains code-ratchet (has MARKER, no BLOCK_START) must NEVER be overwritten
+    const clineHook = path.join(fakeHome, 'Documents', 'Cline', 'Hooks', 'PreToolUse');
+    fs.mkdirSync(path.dirname(clineHook), { recursive: true });
+    const manualClineScript = '#!/usr/bin/env sh\necho "custom guard"\nnode /opt/code-ratchet/scripts/stop-hook.mjs --harness cline\n';
+    fs.writeFileSync(clineHook, manualClineScript, { mode: 0o755 });
+    const clineRes = installHarness('cline', { homeDir: fakeHome });
+    assert.equal(clineRes.installed, true);
+    assert.match(clineRes.note ?? '', /preserved without overwriting/i);
+    assert.equal(fs.readFileSync(clineHook, 'utf8'), manualClineScript, 'custom manually chained Cline hook must remain untouched');
+    assert.ok(fs.existsSync(path.join(fakeHome, 'Documents', 'Cline', 'Workflows', 'ratchet.md')));
+
+    // 2. writeTextAtomic preserves symlinks and 0600 permissions (never breaks dotfiles symlink or relaxes 0600 -> 0644)
+    const dotfilesDir = path.join(tmp, 'dotfiles');
+    fs.mkdirSync(dotfilesDir, { recursive: true });
+    const realClaudeSettings = path.join(dotfilesDir, 'claude-settings.json');
+    fs.writeFileSync(realClaudeSettings, JSON.stringify({
+      apiKeyHelper: 'secret-cmd',
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [
+              { type: 'command', command: 'user-pre-bash-audit' },
+              { type: 'command', command: 'node /old/code-ratchet/scripts/pre-edit-hook.mjs --harness claude' },
+            ],
+          },
+        ],
+      },
+    }, null, 2));
+    fs.chmodSync(realClaudeSettings, 0o600);
+    const claudeDir = path.join(fakeHome, '.claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const claudeSettingsLink = path.join(claudeDir, 'settings.json');
+    fs.symlinkSync(realClaudeSettings, claudeSettingsLink);
+
+    installHarness('claude', { homeDir: fakeHome });
+    assert.equal(fs.lstatSync(claudeSettingsLink).isSymbolicLink(), true, 'dotfiles symlink must not be severed');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(realClaudeSettings).mode & 0o777, 0o600, '0600 permission must be preserved');
+    }
+
+    // 3. Nested matcher group with sibling user custom hook preserves the user hook on both install and uninstall
+    const afterInstallClaude = JSON.parse(fs.readFileSync(realClaudeSettings, 'utf8'));
+    const bashGroup = afterInstallClaude.hooks.PreToolUse.find(g => g.matcher === 'Bash');
+    assert.ok(bashGroup, 'existing matcher group with sibling user hook must remain');
+    assert.deepEqual(bashGroup.hooks, [{ type: 'command', command: 'user-pre-bash-audit' }]);
+    assert.ok(afterInstallClaude.hooks.PreToolUse.some(g => JSON.stringify(g).includes('code-ratchet')));
+
+    const unClaude1 = uninstallHarness('claude', { homeDir: fakeHome });
+    assert.equal(unClaude1.removed, true);
+    const afterUninstallClaude = JSON.parse(fs.readFileSync(realClaudeSettings, 'utf8'));
+    assert.deepEqual(afterUninstallClaude.hooks.PreToolUse, [
+      { matcher: 'Bash', hooks: [{ type: 'command', command: 'user-pre-bash-audit' }] },
+    ]);
+    assert.equal(afterUninstallClaude.hooks.Stop, undefined);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(realClaudeSettings).mode & 0o777, 0o600, '0600 permission must remain preserved after uninstall');
+    }
+
+    // 4. No-op uninstall does NOT rewrite untouched files and reports removed: false
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(realClaudeSettings, past, past);
+    const claudeMtimeBefore = fs.statSync(realClaudeSettings).mtimeMs;
+    const unClaude2 = uninstallHarness('claude', { homeDir: fakeHome });
+    assert.equal(unClaude2.removed, false);
+    assert.equal(fs.statSync(realClaudeSettings).mtimeMs, claudeMtimeBefore, 'no-op Claude uninstall must not rewrite settings.json');
+
+    const codexCfg = path.join(fakeHome, '.codex', 'config.toml');
+    fs.mkdirSync(path.dirname(codexCfg), { recursive: true });
+    fs.writeFileSync(codexCfg, 'model = "gpt-5.4"\n', { mode: 0o600 });
+    fs.utimesSync(codexCfg, past, past);
+    const codexMtimeBefore = fs.statSync(codexCfg).mtimeMs;
+    const unCodexNoop = uninstallHarness('codex', { homeDir: fakeHome });
+    assert.equal(unCodexNoop.removed, false);
+    assert.equal(fs.statSync(codexCfg).mtimeMs, codexMtimeBefore, 'no-op Codex uninstall must not rewrite config.toml');
+
+    // Reverse: Codex install + uninstall preserves 0600 and removes managed block cleanly
+    installHarness('codex', { homeDir: fakeHome });
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(codexCfg).mode & 0o777, 0o600, 'Codex config.toml must stay 0600 after install');
+    }
+    const unCodexReal = uninstallHarness('codex', { homeDir: fakeHome });
+    assert.equal(unCodexReal.removed, true);
+    assert.equal(fs.readFileSync(codexCfg, 'utf8'), 'model = "gpt-5.4"\n');
+
+    // No-op Git hook uninstall must not touch custom user pre-commit hook
+    const repo = path.join(tmp, 'git-noop');
+    initGitRepo(repo);
+    const preCommit = path.join(repo, '.git', 'hooks', 'pre-commit');
+    fs.writeFileSync(preCommit, '#!/bin/sh\necho "user hook"\n', { mode: 0o755 });
+    fs.utimesSync(preCommit, past, past);
+    const gitMtimeBefore = fs.statSync(preCommit).mtimeMs;
+    const unGitNoop = uninstallGitHook(repo);
+    assert.equal(unGitNoop.removed, false);
+    assert.equal(fs.statSync(preCommit).mtimeMs, gitMtimeBefore, 'no-op git hook uninstall must not rewrite custom hook');
+  });
+});
