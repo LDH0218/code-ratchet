@@ -38,6 +38,7 @@ function isStandardLockfile(filePath) {
 }
 
 const TOO_LARGE_EXEMPT_EXTS = new Set([
+  '.css', '.scss', '.sass', '.less',
   '.json', '.jsonl', '.ndjson', '.csv', '.tsv', '.snap',
   '.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.avif', '.bmp', '.tiff',
   '.woff', '.woff2', '.ttf', '.otf', '.eot',
@@ -91,6 +92,7 @@ export function resolveCommitConfig(rawCommit) {
   if (rawCommit === undefined || rawCommit === false) return defaults;
   if (typeof rawCommit === 'string') return { ...defaults, mode: rawCommit };
 
+  const baseMaxLines = rawCommit.maxLines ?? DEFAULT_COMMIT_MAX_LINES;
   const modules = {};
   for (const [name, entry] of Object.entries(rawCommit.modules ?? {})) {
     const paths = Array.isArray(entry) ? entry : (entry?.paths ?? []);
@@ -99,13 +101,20 @@ export function resolveCommitConfig(rawCommit) {
     const explicitExemptTooLarge = Array.isArray(entry) ? undefined : entry?.exemptTooLarge;
     const exemptTooLarge = explicitExemptTooLarge ?? (risk === 'data' || risk === 'test');
     const allowCutover = Array.isArray(entry) ? false : (entry?.allowCutover ?? (risk === 'shared'));
-    modules[name] = { paths: [...paths], risk, testPaths, exemptTooLarge, explicitExemptTooLarge, allowCutover };
+    const explicitMaxLines = Array.isArray(entry) ? undefined : entry?.maxLines;
+    const maxLines = Number.isInteger(explicitMaxLines)
+      ? explicitMaxLines
+      : (risk === 'ui' ? Math.round(baseMaxLines * 2) : baseMaxLines);
+    modules[name] = {
+      paths: [...paths], risk, testPaths, exemptTooLarge, explicitExemptTooLarge, allowCutover,
+      maxLines, explicitMaxLines,
+    };
   }
   return {
     mode: rawCommit.mode ?? 'strict',
     calibrated: rawCommit.calibrated === true,
     maxFiles: rawCommit.maxFiles ?? DEFAULT_COMMIT_MAX_FILES,
-    maxLines: rawCommit.maxLines ?? DEFAULT_COMMIT_MAX_LINES,
+    maxLines: baseMaxLines,
     requireBody: rawCommit.requireBody !== false,
     blockNoVerify: rawCommit.blockNoVerify !== false,
     blockBulkAddCommit: rawCommit.blockBulkAddCommit !== false,
@@ -388,6 +397,7 @@ export function summarizeCommitSize(staged, commitCfg, root = null) {
   let pureRenameCount = 0;
   let addedCodeFiles = 0;
   let addedCodeLines = 0;
+  const countedEntries = [];
   for (const s of staged) {
     const info = classifyFileModule(s.file, commitCfg, root);
     if (info.isExempt) continue;
@@ -402,10 +412,52 @@ export function summarizeCommitSize(staged, commitCfg, root = null) {
       continue;
     }
     if (s.status === 'D') continue;
+    const lines = s.total ?? 0;
     fileCount++;
-    totalLines += s.total ?? 0;
+    totalLines += lines;
+    countedEntries.push({ file: info.file, scope: info.scope, total: lines });
   }
-  return { fileCount, totalLines, pureRenameCount, addedCodeFiles, addedCodeLines };
+  countedEntries.sort((a, b) => b.total - a.total || a.file.localeCompare(b.file));
+  return { fileCount, totalLines, pureRenameCount, addedCodeFiles, addedCodeLines, countedEntries };
+}
+
+/** Resolve strictest effective commit.maxLines across all counted modified files (UI modules default to 2x). */
+export function resolveEffectiveCommitMaxLines(entries, commitCfg, root = null) {
+  let minCap = Infinity;
+  for (const s of entries ?? []) {
+    const info = classifyFileModule(s.file, commitCfg, root);
+    if (info.isExempt || isPureRenameEntry(s) || info.isTooLargeExempt) continue;
+    const status = s.status ?? inferWorkingTreeStatus(s);
+    if (status === 'A' || status === 'D') continue;
+    const modSpec = commitCfg.modules?.[info.scope];
+    const cap = Number.isInteger(modSpec?.maxLines) ? modSpec.maxLines : commitCfg.maxLines;
+    if (cap < minCap) minCap = cap;
+  }
+  return minCap === Infinity ? commitCfg.maxLines : minCap;
+}
+
+/** Format a contextual [commit:too-large] error including scope and top culprit files, or return null if within caps. */
+export function formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLines = commitCfg.maxLines) {
+  const entries = Array.isArray(sizeSummary?.countedEntries) ? sizeSummary.countedEntries : [];
+  const leadFile = entries[0]?.file ? `${entries[0].file}: ` : '';
+  const scopes = [...new Set(entries.map(e => e.scope).filter(Boolean))].slice(0, 3);
+  const scopePart = scopes.length > 0 ? ` [${scopes.join(', ')}]` : '';
+  const topFiles = entries.slice(0, 2).map(e => `${e.file} (${e.total}L)`).join(', ');
+  const topPart = topFiles ? ` — top: ${topFiles}` : '';
+
+  if (sizeSummary.fileCount > commitCfg.maxFiles) {
+    return (
+      `[commit:too-large] ${leadFile}Staged ${sizeSummary.fileCount} files > cap ${commitCfg.maxFiles}` +
+      `${scopePart}${topPart} — FIX: split into smaller commits`
+    );
+  }
+  if (sizeSummary.totalLines > effectiveMaxLines) {
+    return (
+      `[commit:too-large] ${leadFile}Staged ${sizeSummary.totalLines} changed lines across ${sizeSummary.fileCount} file(s)` +
+      `${scopePart}${topPart} > cap ${effectiveMaxLines} — FIX: separate pure refactors from behavior changes`
+    );
+  }
+  return null;
 }
 
 /** Enforce separation between bulk pure R100 renames and substantive behavior changes. */
@@ -706,11 +758,12 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       exemptMerged = true;
     }
     const warnings = [];
+    const batchMaxLines = resolveEffectiveCommitMaxLines(g.entries, commitCfg, root);
     if (g.cappedFiles > commitCfg.maxFiles) {
       warnings.push(`Batch has ${g.cappedFiles} files (> cap ${commitCfg.maxFiles}); split by sub-feature`);
     }
-    if (g.cappedLines > commitCfg.maxLines) {
-      warnings.push(`Batch has ~${g.cappedLines} lines (> cap ${commitCfg.maxLines}); split refactor vs behavior`);
+    if (g.cappedLines > batchMaxLines) {
+      warnings.push(`Batch has ~${g.cappedLines} lines (> cap ${batchMaxLines}); split refactor vs behavior`);
     }
     const opsHits = findOpsTriggeredPaths(g.entries, commitCfg);
     const headerDesc = g.isRenameBatch

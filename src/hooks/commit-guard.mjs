@@ -17,12 +17,14 @@ import {
   findContractCutoverAnchors,
   findOpsTriggeredPaths,
   formatCommitPlanText,
+  formatCommitTooLargeError,
   getHeadCommitFiles,
   getHeadCommitMessage,
   getStagedFilesInfo,
   getWorkingTreeEntries,
   inferWorkingTreeStatus,
   resolveCommitConfig,
+  resolveEffectiveCommitMaxLines,
   STRUCTURAL_COMMIT_TYPES,
   summarizeCommitSize,
   toPosix,
@@ -310,17 +312,9 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
     }
 
     const sizeSummary = summarizeCommitSize(staged, commitCfg, root);
-    const { fileCount, totalLines } = sizeSummary;
-    if (fileCount > commitCfg.maxFiles) {
-      errors.push(
-        `[commit:too-large] Staged ${fileCount} files > cap ${commitCfg.maxFiles} — FIX: split into smaller commits`
-      );
-    } else if (totalLines > commitCfg.maxLines) {
-      errors.push(
-        `[commit:too-large] Staged ${totalLines} changed lines > cap ${commitCfg.maxLines}` +
-        ' — FIX: separate pure refactors from behavior changes'
-      );
-    }
+    const effectiveMaxLines = resolveEffectiveCommitMaxLines(staged, commitCfg, root);
+    const tooLargeErr = formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLines);
+    if (tooLargeErr) errors.push(tooLargeErr);
     errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, options.headerMeta ?? null));
   }
 

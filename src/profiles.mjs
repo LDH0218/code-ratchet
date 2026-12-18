@@ -22,7 +22,7 @@ import {
 export { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN };
 
 export const DEFAULT_COMMIT_MAX_FILES = 15;
-export const DEFAULT_COMMIT_MAX_LINES = 600;
+export const DEFAULT_COMMIT_MAX_LINES = 800;
 
 const COMMIT_LAYER_RULES = [
   ['platform', 'src/platform', 'infra'],

@@ -61,7 +61,7 @@ export const SCORECARD_RULE_GROUPS = [
   },
   {
     id: 'commit:*', label: 'commit:*', analyzer: 'cheap-regex',
-    prefix: 'commit:', canonicalKeys: [],
+    prefix: 'commit:', canonicalKeys: [], approvalTracked: false,
   },
   {
     id: 'hardcoding', label: 'hardcoding', analyzer: 'cheap-regex',
@@ -103,7 +103,7 @@ export const SCORECARD_RULE_GROUPS = [
   },
   {
     id: 'extra:*', label: 'extra:*', analyzer: 'heavy-graph',
-    prefix: 'extra:', canonicalKeys: [],
+    prefix: 'extra:', canonicalKeys: [], approvalTracked: false,
   },
   {
     id: 'patterns', label: 'patterns', analyzer: 'cheap-regex', dynamic: true,
@@ -361,8 +361,13 @@ export function classifyRuleRoiStatus(rule) {
 }
 
 function finalizeRuleEntry(base) {
-  const { overrideRate, precisionPct } = computePrecisionMetrics(base.caught, base.approvals);
-  const recent2dMetrics = computePrecisionMetrics(base.caught2d, base.approvals2d);
+  const noApproval = base.approvalTracked === false;
+  const { overrideRate, precisionPct } = noApproval
+    ? { overrideRate: null, precisionPct: null }
+    : computePrecisionMetrics(base.caught, base.approvals);
+  const recent2dMetrics = noApproval
+    ? { overrideRate: null, precisionPct: null }
+    : computePrecisionMetrics(base.caught2d, base.approvals2d);
   const reduced = Math.max(base.tightened, base.initial - base.current);
   const burnPct = base.initial > 0 ? Math.round(((base.initial - base.current) / base.initial) * 1000) / 10 : null;
   const entry = {
@@ -418,8 +423,30 @@ function aggregateRuleMetrics(repos, group) {
 
   return finalizeRuleEntry({
     id: group.id, label: group.label, analyzer: group.analyzer, isWatermarkCap: Boolean(group.isWatermarkCap),
+    ...(group.approvalTracked === false ? { approvalTracked: false } : {}),
     caught, approvals, onboarded, caught2d, approvals2d, current, initial, tightened,
   });
+}
+
+function aggregateCommitSubRules(repos) {
+  const bySub = new Map();
+  for (const repo of repos) {
+    for (const [k, v] of Object.entries(repo.statsSummary?.byRule ?? {})) {
+      if (!k.startsWith('commit:') || !(v > 0)) continue;
+      const row = bySub.get(k) ?? { id: k, label: k, caught: 0, caught2d: 0 };
+      row.caught += v;
+      bySub.set(k, row);
+    }
+    for (const [k, v] of Object.entries(repo.recent2d?.byRule ?? {})) {
+      if (!k.startsWith('commit:') || !(v > 0)) continue;
+      const row = bySub.get(k) ?? { id: k, label: k, caught: 0, caught2d: 0 };
+      row.caught2d += v;
+      bySub.set(k, row);
+    }
+  }
+  return [...bySub.values()]
+    .map(r => ({ id: r.id, label: r.label, caught: r.caught, recent2d: { caught: r.caught2d } }))
+    .sort((a, b) => b.recent2d.caught - a.recent2d.caught || b.caught - a.caught || a.id.localeCompare(b.id));
 }
 
 function collectMapPatternKeys(map, stripPreEdit, legacyLayoutSet, target) {
@@ -578,7 +605,12 @@ export function buildFleetScorecard(repos = []) {
     }
   }
 
-  const rules = SCORECARD_RULE_GROUPS.map(g => (g.dynamic ? aggregatePatternsGroup(repos) : aggregateRuleMetrics(repos, g)));
+  const commitDetails = aggregateCommitSubRules(repos);
+  const rules = SCORECARD_RULE_GROUPS.map(g => {
+    if (g.dynamic) return aggregatePatternsGroup(repos);
+    const entry = aggregateRuleMetrics(repos, g);
+    return g.id === 'commit:*' ? { ...entry, details: commitDetails } : entry;
+  });
   const rulesById = Object.fromEntries(rules.map(r => [r.id, r]));
 
   return {
@@ -741,6 +773,13 @@ export function formatFleetScorecardLines(scorecard) {
   );
   for (const r of nonSilent) {
     lines.push(formatScorecardRuleLine(r, '    - ', 15));
+    if (r.id === 'commit:*' && Array.isArray(r.details) && r.details.length > 0) {
+      const parts = r.details.slice(0, 6).map(d =>
+        d.recent2d?.caught > 0 ? `${d.id}=${d.caught} (48h=${d.recent2d.caught})` : `${d.id}=${d.caught}`
+      );
+      const more = r.details.length > 6 ? `, +${r.details.length - 6} more` : '';
+      lines.push(`        · breakdown: ${parts.join(', ')}${more}`);
+    }
     if (r.id === 'patterns' && Array.isArray(r.details) && r.details.length > 0) {
       const activePats = r.details.filter(p => (p.status ?? classifyRuleRoiStatus(p)) !== 'SILENT');
       const silentPats = r.details.filter(p => (p.status ?? classifyRuleRoiStatus(p)) === 'SILENT');

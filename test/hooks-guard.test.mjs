@@ -20,6 +20,7 @@ import {
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { readRepoStats } from '../src/telemetry/stats.mjs';
+import { parseErrorLocation } from '../src/telemetry/stats-outcomes.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PRE_EDIT_HOOK_PATH = path.join(ROOT_DIR, 'scripts', 'pre-edit-hook.mjs');
@@ -2858,5 +2859,131 @@ test('commit.opsPaths and commit.requireOpsOnBreaking enforce OPS: line and conf
     const diffDisabledBreaking = classifyRatchetConfigEdit(strictCfgRaw, JSON.stringify(loosenBreakingOps));
     assert.equal(diffDisabledBreaking.allow, false);
     assert.ok(diffDisabledBreaking.relaxations.some(r => r.includes('commit.requireOpsOnBreaking')));
+  });
+});
+
+test('commit:too-large exempts stylesheets, applies UI 2x / per-module maxLines, enriches errors, and blocks relaxation', () => {
+  assert.equal(resolveCommitConfig({ mode: 'strict' }).maxLines, 800, 'default commit.maxLines must be 800');
+  const makeLines = (prefix, count) =>
+    Array.from({ length: count }, (_, i) => `${prefix}_${i}`).join('\n') + '\n';
+
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'admin-web', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'engine'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'contracts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'styles.css'), makeLines('.c1', 400).replace(/^(.+)/gm, '$1 { color: red; }'));
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'arb.scss'), makeLines('.s1', 400).replace(/^(.+)/gm, '$1 { margin: 0; }'));
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'Dashboard.tsx'), makeLines('// v1', 400) + 'export const Dashboard = () => null;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'calc.ts'), makeLines('// e1', 400) + 'export const calc = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'api.ts'), 'export const API_VER = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.roots = ['admin-web/src', 'src'];
+    cfg.extensions = [...new Set([...(cfg.extensions ?? []), '.css', '.scss', '.tsx', '.ts'])];
+    cfg.fileSize.roots = ['admin-web/src', 'src'];
+    cfg.fileSize.defaultMaxLines = 1000;
+    cfg.fileSize.tierMaxLines = { ...cfg.fileSize.tierMaxLines, '.css': 1000, '.scss': 1000, '.tsx': 1000, '.ts': 1000 };
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxLines: 600,
+      modules: {
+        'admin-web': { paths: ['admin-web/**'], risk: 'ui' },
+        engine: { paths: ['src/engine/**'], risk: 'business' },
+        contracts: { paths: ['src/contracts/**'], risk: 'shared' },
+      },
+    };
+    const baseCfgRaw = `${JSON.stringify(cfg, null, 2)}\n`;
+    fs.writeFileSync(cfgPath, baseCfgRaw);
+    commitAll(repo, 'chore(engine): initial');
+
+    // 1. Positive: pure CSS/SCSS reskin (> 600 lines each) passes commit:too-large
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'styles.css'), makeLines('.c2', 500).replace(/^(.+)/gm, '$1 { color: blue; }'));
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'arb.scss'), makeLines('.s2', 450).replace(/^(.+)/gm, '$1 { padding: 0; }'));
+    execFileSync('git', ['add', 'admin-web/src/styles.css', 'admin-web/src/arb.scss'], { cwd: repo, stdio: 'ignore' });
+    const cssGate = runCommitGate('pre-commit', repo);
+    assert.equal(cssGate.ok, true, `CSS/SCSS reskin should pass commit:too-large, got: ${cssGate.errors.join('; ')}`);
+
+    // Reverse 1a: mixing CSS with business file still triggers commit:mixed-modules
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'calc.ts'), makeLines('// e1', 400) + 'export const calc = () => 2;\n');
+    execFileSync('git', ['add', 'src/engine/calc.ts'], { cwd: repo, stdio: 'ignore' });
+    const cssMixCmd = evaluatePreCommitCommand(
+      'git commit -m "feat(admin-web): restyle and tweak engine" -m "Why: test\nChanges: mix\nVerified: ok"',
+      repo
+    );
+    assert.equal(cssMixCmd.decision, 'deny');
+    assert.ok(cssMixCmd.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    // Reverse 1b: oversized CSS > fileSize cap (1000L) is still blocked by fileSize
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'styles.css'), makeLines('.big', 1050).replace(/^(.+)/gm, '$1 { color: red; }'));
+    execFileSync('git', ['add', 'admin-web/src/styles.css'], { cwd: repo, stdio: 'ignore' });
+    const cssCapGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck });
+    assert.equal(cssCapGate.ok, false);
+    assert.ok(cssCapGate.errors.some(e => e.includes('[file-size]') && e.includes('styles.css')));
+
+    // 2. Positive: risk:'ui' gets 2x maxLines (1200L on 600L repo) -> 950L TSX passes
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'Dashboard.tsx'), makeLines('// v2', 550) + 'export const Dashboard = () => <div>ok</div>;\n');
+    execFileSync('git', ['add', 'admin-web/src/Dashboard.tsx'], { cwd: repo, stdio: 'ignore' });
+    const uiGate = runCommitGate('pre-commit', repo);
+    assert.equal(uiGate.ok, true, `UI 950L change should pass under 2x cap (1200L), got: ${uiGate.errors.join('; ')}`);
+
+    // Reverse 2a: business module still enforces 600L cap and emits contextual file path extractable by parseErrorLocation
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'calc.ts'), makeLines('// e2', 550) + 'export const calc = () => 2;\n');
+    execFileSync('git', ['add', 'src/engine/calc.ts'], { cwd: repo, stdio: 'ignore' });
+    const bizGate = runCommitGate('pre-commit', repo);
+    assert.equal(bizGate.ok, false);
+    const bizErr = bizGate.errors.find(e => e.includes('[commit:too-large]'));
+    assert.ok(bizErr && bizErr.includes('cap 600') && bizErr.includes('src/engine/calc.ts'), `unexpected err: ${bizErr}`);
+    assert.equal(parseErrorLocation(bizErr).file, 'src/engine/calc.ts');
+
+    // Reverse 2b: breaking cutover mixing ui (950L) + business + shared uses Math.min (600L) and blocks
+    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'api.ts'), 'export const API_VER = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'calc.ts'), makeLines('// e1', 400) + 'export const calc = () => 3;\n');
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'Dashboard.tsx'), makeLines('// v2', 550) + 'export const Dashboard = () => <div>v2</div>;\n');
+    execFileSync('git', ['add', 'src/contracts/api.ts', 'src/engine/calc.ts', 'admin-web/src/Dashboard.tsx'], { cwd: repo, stdio: 'ignore' });
+    const mixedCutoverCmd = evaluatePreCommitCommand(
+      'git commit -m "refactor(contracts)!: cutover v2" -m "Why: api v2\nChanges: ui + engine\nVerified: ok"',
+      repo
+    );
+    assert.equal(mixedCutoverCmd.decision, 'deny');
+    assert.ok(mixedCutoverCmd.reasons.some(r => r.includes('[commit:too-large]') && r.includes('cap 600')));
+
+    // 3. Explicit per-module maxLines override + config-diff anti-relaxation
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    const modCapCfg = JSON.parse(baseCfgRaw);
+    modCapCfg.commit.modules['admin-web'].maxLines = 700;
+    const modCapRaw = `${JSON.stringify(modCapCfg, null, 2)}\n`;
+    fs.writeFileSync(cfgPath, modCapRaw);
+    commitAll(repo, 'chore(admin-web): set explicit ui commit maxLines');
+
+    fs.writeFileSync(path.join(repo, 'admin-web', 'src', 'Dashboard.tsx'), makeLines('// v2', 550) + 'export const Dashboard = () => <div>v2</div>;\n');
+    execFileSync('git', ['add', 'admin-web/src/Dashboard.tsx'], { cwd: repo, stdio: 'ignore' });
+    const explicitCapGate = runCommitGate('pre-commit', repo);
+    assert.equal(explicitCapGate.ok, false);
+    assert.ok(explicitCapGate.errors.some(e => e.includes('[commit:too-large]') && e.includes('cap 700')));
+
+    const raiseModCap = JSON.parse(modCapRaw);
+    raiseModCap.commit.modules['admin-web'].maxLines = 1200;
+    const diffRaiseMod = classifyRatchetConfigEdit(modCapRaw, JSON.stringify(raiseModCap));
+    assert.equal(diffRaiseMod.allow, false);
+    assert.ok(diffRaiseMod.relaxations.some(r => r.includes('commit.modules.admin-web.maxLines')));
+
+    const spoofUiRisk = JSON.parse(modCapRaw);
+    spoofUiRisk.commit.modules.engine.risk = 'ui';
+    const diffSpoofRisk = classifyRatchetConfigEdit(modCapRaw, JSON.stringify(spoofUiRisk));
+    assert.equal(diffSpoofRisk.allow, false);
+    assert.ok(diffSpoofRisk.relaxations.some(r => r.includes('commit.modules.engine.maxLines')));
+
+    const tightenModCap = JSON.parse(modCapRaw);
+    tightenModCap.commit.modules['admin-web'].maxLines = 500;
+    const diffTightenMod = classifyRatchetConfigEdit(modCapRaw, JSON.stringify(tightenModCap));
+    assert.equal(diffTightenMod.allow, true, `tightening module maxLines must allow, got: ${diffTightenMod.relaxations.join('; ')}`);
   });
 });

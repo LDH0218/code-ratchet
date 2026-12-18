@@ -1,3 +1,5 @@
+import { DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
+
 const MODE_RANK = {
   off: 0,
   warn: 1,
@@ -458,29 +460,32 @@ function diffLayoutSection(oldRaw, newRaw, relaxations) {
   diffSymbolBaselineMap(o.baseline, n.baseline, 'layout.baseline', relaxations);
 }
 
-function resolveCommitModuleFlags(entry) {
+function resolveCommitModuleFlags(entry, baseMaxLines) {
   if (!entry || Array.isArray(entry) || !isPlainObject(entry)) {
-    return { exemptTooLarge: false, allowCutover: false };
+    return { exemptTooLarge: false, allowCutover: false, maxLines: baseMaxLines };
   }
   const risk = typeof entry.risk === 'string' ? entry.risk : 'business';
+  const defaultModMax = risk === 'ui' ? Math.round(baseMaxLines * 2) : baseMaxLines;
   return {
     exemptTooLarge: entry.exemptTooLarge ?? (risk === 'data' || risk === 'test'),
     allowCutover: entry.allowCutover ?? (risk === 'shared'),
+    maxLines: entry.maxLines !== undefined ? entry.maxLines : defaultModMax,
   };
 }
 
-function diffCommitModules(oldMods, newMods, relaxations) {
+function diffCommitModules(oldMods, newMods, relaxations, baseMaxLines = DEFAULT_COMMIT_MAX_LINES) {
   if (!isPlainObject(newMods)) return;
   const oldMap = isPlainObject(oldMods) ? oldMods : {};
   for (const [name, newEntry] of Object.entries(newMods)) {
-    const oldFlags = resolveCommitModuleFlags(oldMap[name]);
-    const newFlags = resolveCommitModuleFlags(newEntry);
+    const oldFlags = resolveCommitModuleFlags(oldMap[name], baseMaxLines);
+    const newFlags = resolveCommitModuleFlags(newEntry, baseMaxLines);
     diffBoolExemption(
       oldFlags.exemptTooLarge, newFlags.exemptTooLarge, false, `commit.modules.${name}.exemptTooLarge`, relaxations
     );
     diffBoolExemption(
       oldFlags.allowCutover, newFlags.allowCutover, false, `commit.modules.${name}.allowCutover`, relaxations
     );
+    diffCapNumber(oldFlags.maxLines, newFlags.maxLines, `commit.modules.${name}.maxLines`, relaxations);
   }
 }
 
@@ -541,7 +546,8 @@ function diffCommitSection(oldRaw, newRaw, relaxations) {
   diffExemptSet(o.allowMixedPaths, n.allowMixedPaths, 'commit.allowMixedPaths', relaxations);
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
   diffRequiredSet(o.opsPaths, n.opsPaths, 'commit.opsPaths', relaxations);
-  if (o.calibrated === true) diffCommitModules(o.modules, n.modules, relaxations);
+  const oldBaseMax = Number.isInteger(o.maxLines) ? o.maxLines : DEFAULT_COMMIT_MAX_LINES;
+  if (o.calibrated === true) diffCommitModules(o.modules, n.modules, relaxations, oldBaseMax);
 }
 
 function normalizeBoyScout(val) {

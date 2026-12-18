@@ -286,6 +286,7 @@ function validateCommitModuleEntry(entry, label) {
   assertStringArray(entry.paths, `${label}.paths`, { nonEmpty: true });
   if (entry.risk !== undefined) assertModeEnum(entry.risk, `${label}.risk`, VALID_COMMIT_RISKS);
   if (entry.testPaths !== undefined) assertStringArray(entry.testPaths, `${label}.testPaths`);
+  if (entry.maxLines !== undefined) assertPositiveInt(entry.maxLines, `${label}.maxLines`);
   assertOptionalBool(entry.exemptTooLarge, `${label}.exemptTooLarge`);
   assertOptionalBool(entry.allowCutover, `${label}.allowCutover`);
 }

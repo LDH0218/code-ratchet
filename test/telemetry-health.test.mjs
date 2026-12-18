@@ -1489,3 +1489,69 @@ test('P2-1: Windsurf commit-gate records invalid-config skip instead of commitGa
     assert.equal(okStats.skipReasons?.['invalid-config'], undefined);
   });
 });
+
+test('Scorecard tracks commit:* sub-rules without fake precision and REPEATED_RULE_BLOCK surfaces daily rule bursts', async () => {
+  // 1. Scorecard: commit:* and extra:* report precisionPct=null (n/a prec), populate sub-rule breakdown
+  const card = buildFleetScorecard([{
+    name: 'demo-commit',
+    path: '/tmp/demo-commit',
+    statsSummary: { byRule: { 'commit:too-large': 5, 'commit:msg': 3, 'extra:fmt': 2 }, approvalsByRule: {} },
+    recent2d: { byRule: { 'commit:too-large': 4, 'extra:fmt': 1 }, approvalsByRule: {} },
+  }]);
+  const commitRule = card.rulesById['commit:*'];
+  const extraRule = card.rulesById['extra:*'];
+  assert.equal(commitRule.caught, 8);
+  assert.equal(commitRule.precisionPct, null, 'commit:* must not report fake 100% precision');
+  assert.equal(commitRule.recent2d.precisionPct, null);
+  assert.equal(commitRule.status, 'ACTIVE');
+  assert.equal(extraRule.precisionPct, null, 'extra:* must not report fake 100% precision');
+  assert.deepEqual(
+    commitRule.details.map(d => [d.id, d.caught, d.recent2d.caught]),
+    [['commit:too-large', 5, 4], ['commit:msg', 3, 0]]
+  );
+  const formatted = formatFleetScorecardLines(card).join('\n');
+  assert.match(formatted, /commit:\*\s+caught=8.*n\/a prec/);
+  assert.match(formatted, /breakdown:\s+commit:too-large=5 \(48h=4\), commit:msg=3/);
+
+  // 2. REPEATED_RULE_BLOCK: merges daily 2d counts even after stats.recent rollover & when hotPairs exist,
+  //    excludes ask-only anti-gaming rules, and auto-heals once >2d old.
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'burst-repo');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(repo);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: repo, stdio: 'ignore' });
+
+    const nowIso = new Date().toISOString();
+    // 4 blocks on commit:too-large that get pushed out of the 30-item stats.recent ring buffer
+    for (let i = 0; i < 4; i++) {
+      recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[commit:too-large] Staged 900 changed lines'], now: nowIso, homeDir: fakeHome });
+    }
+    // Ask-only anti-gaming confirmation asks must NOT fire REPEATED_RULE_BLOCK
+    for (let i = 0; i < 4; i++) {
+      recordRunStats(repo, { source: 'pre-edit', asked: true, errors: ['[pre-edit:anti-gaming] .ratchet.json'], now: nowIso, homeDir: fakeHome });
+    }
+    // Push commit:too-large out of stats.recent with 28 unrelated events + 2 hot-pair long-line blocks
+    for (let i = 0; i < 28; i++) {
+      recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[commit:msg] Missing scope'], now: nowIso, homeDir: fakeHome });
+    }
+    for (let i = 0; i < 2; i++) {
+      recordRunStats(repo, { source: 'pre-edit', blocked: true, errors: ['[long-line] src/a.ts: 1 > 0'], now: nowIso, homeDir: fakeHome });
+    }
+
+    const fleet = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true });
+    const rep = fleet.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
+    assert.ok(rep, 'expected REPEATED_RULE_BLOCK anomaly');
+    assert.ok(rep.evidence.some(e => e.target === 'long-line @ src/a.ts' && e.count === 2), 'hotPair must remain');
+    assert.ok(rep.evidence.some(e => e.target === 'commit:too-large' && e.count === 4), 'rolled-over daily 2d burst must surface');
+    assert.equal(rep.evidence.some(e => e.target.includes('anti-gaming')), false, 'ask-only anti-gaming must not enter REPEATED_RULE_BLOCK');
+
+    // Auto-heal reverse check: if now is 3 days later, stale daily buckets must NOT emit REPEATED_RULE_BLOCK
+    const threeDaysLater = new Date(Date.now() + 3 * 86400_000).toISOString();
+    const healed = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true, now: threeDaysLater });
+    assert.equal(healed.anomalies.some(a => a.kind === 'REPEATED_RULE_BLOCK'), false);
+  });
+});
