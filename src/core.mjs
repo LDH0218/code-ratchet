@@ -545,8 +545,9 @@ export function runCheck(root, options = {}) {
   if (!options.skipWarnings && m.oversizedWarnings?.length) {
     warnings.push(...m.oversizedWarnings);
   }
-  evaluateSyncIo(m, config, filterRelSet, errors, tightenHints, warnings);
-  evaluateNoUndef(m, config, filterRelSet, errors, tightenHints, warnings, options);
+  const scopedGuardFilter = filterRelSet ?? deadExportFilterSet;
+  evaluateSyncIo(m, config, scopedGuardFilter, errors, tightenHints, warnings);
+  evaluateNoUndef(m, config, scopedGuardFilter, errors, tightenHints, warnings, options);
   if (!isStopHook) evaluateDocSync(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   evaluateBoundaries(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   evaluateLayout(m, config, errors, tightenHints, options.skipWarnings ? null : warnings);

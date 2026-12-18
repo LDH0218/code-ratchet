@@ -179,7 +179,8 @@ function getRustCrateForDir(resolver, rel) {
   let cur = fromDirRel;
   let found = null;
   while (true) {
-    if (cache.has(cur)) { found = cache.get(cur); break; }
+    const cached = cache.get(cur);
+    if (cached && cached.crateName) { found = cached; break; }
     visited.push(cur);
     const cargoAbs = cur === '.' ? path.join(resolver.root, 'Cargo.toml') : path.join(resolver.root, cur, 'Cargo.toml');
     const txt = resolver.readText(cargoAbs);
@@ -193,9 +194,13 @@ function getRustCrateForDir(resolver, rel) {
     cur = parent;
   }
 
-  const resolved = found ?? inferFallbackCrate(rel);
-  for (const d of visited) cache.set(d, resolved);
-  return resolved;
+  if (found) {
+    for (const d of visited) cache.set(d, found);
+    return found;
+  }
+  const fallback = inferFallbackCrate(rel);
+  cache.set(fromDirRel, fallback);
+  return fallback;
 }
 
 function getRustSelfDir(rel) {

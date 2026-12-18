@@ -460,9 +460,16 @@ export function formatTestIntegrityWarnings(m, config) {
   return warnings;
 }
 
+function isHardTestIntegrityHit(hit, tiCfg) {
+  if (hit.category === 'disabled') return false;
+  if (hit.category === 'tautology') return tiCfg.tautology === 'error';
+  if (hit.category === 'empty') return tiCfg.emptyTest === 'error';
+  return true;
+}
+
 export function evaluateTestIntegrityDelta({ hits, oldHits = [], baselineCount = 0, tiCfg, rel, denyErrors, askReasons }) {
-  const newHard = hits.filter(h => h.category !== 'disabled');
-  const oldHard = oldHits.filter(h => h.category !== 'disabled');
+  const newHard = hits.filter(h => isHardTestIntegrityHit(h, tiCfg));
+  const oldHard = oldHits.filter(h => isHardTestIntegrityHit(h, tiCfg));
   if (newHard.length > oldHard.length) {
     const preview = newHard.slice(0, 3).map(h => `L${h.line} [${h.kind}] ${h.detail}`).join('; ');
     denyErrors.push(

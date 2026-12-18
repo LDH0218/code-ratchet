@@ -674,7 +674,7 @@ export function measureDocSync(root, config, opts = {}) {
   return empty;
 }
 
-export function evaluateDocSync(m, config, _filterRelSet, errors, tightenHints, warnings = null) {
+export function evaluateDocSync(m, config, filterRelSet, errors, tightenHints, warnings = null) {
   const docCfg = resolveDocSyncConfig(config.docSync);
   if (docCfg.mode === 'off') return;
   const buckets = [
@@ -713,15 +713,16 @@ export function evaluateDocSync(m, config, _filterRelSet, errors, tightenHints, 
       }
     }
     for (const [docRel, prev] of Object.entries(b.baselineMap ?? {})) {
+      if (filterRelSet && !filterRelSet.has(docRel)) continue;
       if (prev > 0 && !(docRel in (b.currentMap ?? {}))) {
         tightenHints.push(`${b.tag} ${docRel} cleared (baseline ${prev})`);
       }
     }
   }
-  evaluateDocBloat(m, docCfg, errors, tightenHints, warnings);
+  evaluateDocBloat(m, docCfg, filterRelSet, errors, tightenHints, warnings);
 }
 
-function evaluateDocBloat(m, docCfg, errors, tightenHints, warnings) {
+function evaluateDocBloat(m, docCfg, filterRelSet, errors, tightenHints, warnings) {
   const bloatBase = docCfg.baseline.bloat ?? {};
   const liveBloat = m.currentDocBloat ?? {};
   for (const item of m.docBloatFiles ?? []) {
@@ -746,6 +747,7 @@ function evaluateDocBloat(m, docCfg, errors, tightenHints, warnings) {
     }
   }
   for (const [docRel, prev] of Object.entries(bloatBase)) {
+    if (filterRelSet && !filterRelSet.has(docRel)) continue;
     if (prev > 0 && !(docRel in liveBloat)) {
       tightenHints.push(`doc-sync:bloat ${docRel} cleared (baseline ${prev})`);
     }

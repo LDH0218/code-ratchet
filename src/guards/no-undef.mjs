@@ -331,7 +331,11 @@ export function measureNoUndef(root, config, deps) {
     const content = lex?.content ?? deps.readFileSafe?.(abs);
     if (content != null) {
       const dirs = lex?.directives ?? parseFileDirectives(content);
-      if (dirs.ignoreFile || isLineIgnoredByDirective(dirs, line, 'no-undef')) continue;
+      if (
+        dirs.ignoreFile ||
+        isLineIgnoredByDirective(dirs, line, 'no-undef') ||
+        isLineIgnoredByDirective(dirs, line - 1, 'no-undef')
+      ) continue;
     }
     currentNoUndef[rel] = (currentNoUndef[rel] ?? 0) + 1;
     if (!noUndefDetails[rel]) noUndefDetails[rel] = [];

@@ -921,3 +921,81 @@ test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-
     ], [], 're: raw + target matching');
   });
 });
+
+test('Contract 42: JS/TS and Rust resolvers never pollute ancestor directory caches', async () => {
+  const { createProjectResolver, extractFileImports } = await import('../src/imports/index.mjs');
+
+  // 1. JS/TS: subdirectory tsconfig must not pollute root dir cache on shared ProjectResolver
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'root-pkg', imports: { '#shared': './src/root-shared.ts' } }),
+      'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@app/*': ['src/root/*'] } } }),
+      'src/root/foo.ts': 'export const rootFoo = 1;\n',
+      'src/root-shared.ts': 'export const shared = 1;\n',
+      'web/tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@app/*': ['src/*'] } } }),
+      'web/src/foo.ts': 'export const webFoo = 2;\n',
+      'web/app.ts': "import { webFoo } from '@app/foo';\nimport { shared } from '#shared';\nexport const x = [webFoo, shared];\n",
+      'main.ts': "import { rootFoo } from '@app/foo';\nexport const y = rootFoo;\n",
+    });
+    const resolver = createProjectResolver(repo);
+    const webEdges = extractFileImports(fs.readFileSync(path.join(repo, 'web/app.ts'), 'utf8'), 'web/app.ts', '.ts', resolver);
+    const rootEdges = extractFileImports(fs.readFileSync(path.join(repo, 'main.ts'), 'utf8'), 'main.ts', '.ts', resolver);
+
+    assert.ok(webEdges.some(e => e.raw === '@app/foo' && e.target === 'web/src/foo.ts'), `web edges: ${JSON.stringify(webEdges)}`);
+    assert.ok(webEdges.some(e => e.raw === '#shared' && e.target === 'src/root-shared.ts'), `web #shared: ${JSON.stringify(webEdges)}`);
+    assert.ok(rootEdges.some(e => e.raw === '@app/foo' && e.target === 'src/root/foo.ts'), `root edges: ${JSON.stringify(rootEdges)}`);
+  });
+
+  // 2. JS/TS reverse: single root tsconfig caches across nested subdirectories
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@core/*': ['src/core/*'] } } }),
+      'src/core/util.ts': 'export const util = 1;\n',
+      'src/a/b/one.ts': "import { util } from '@core/util';\nexport const one = util;\n",
+      'src/a/two.ts': "import { util } from '@core/util';\nexport const two = util;\n",
+    });
+    const resolver = createProjectResolver(repo);
+    const e1 = extractFileImports(fs.readFileSync(path.join(repo, 'src/a/b/one.ts'), 'utf8'), 'src/a/b/one.ts', '.ts', resolver);
+    const e2 = extractFileImports(fs.readFileSync(path.join(repo, 'src/a/two.ts'), 'utf8'), 'src/a/two.ts', '.ts', resolver);
+
+    assert.equal(e1[0]?.target, 'src/core/util.ts');
+    assert.equal(e2[0]?.target, 'src/core/util.ts');
+    assert.strictEqual(resolver.cache.jsTs.get('src/a/b'), resolver.cache.jsTs.get('src/a'));
+  });
+
+  // 3. Rust: fallback crate without Cargo.toml must not pollute ancestor or sibling directories
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'alpha/helper.rs': 'use crate::root_util;\n',
+      'alpha/src/util.rs': 'pub fn a() {}\n',
+      'alpha/src/main.rs': 'use crate::util;\n',
+      'beta/src/util.rs': 'pub fn b() {}\n',
+      'beta/src/main.rs': 'use crate::util;\n',
+    });
+    const resolver = createProjectResolver(repo);
+    extractFileImports('use crate::root_util;\n', 'alpha/helper.rs', '.rs', resolver);
+    const alphaEdges = extractFileImports('use crate::util;\n', 'alpha/src/main.rs', '.rs', resolver);
+    const betaEdges = extractFileImports('use crate::util;\n', 'beta/src/main.rs', '.rs', resolver);
+
+    assert.equal(alphaEdges[0]?.target, 'alpha/src/util.rs');
+    assert.equal(betaEdges[0]?.target, 'beta/src/util.rs');
+    assert.equal(resolver.cache.rust.has('.'), false, 'fallback crate must not pollute root cache');
+  });
+
+  // 4. Rust reverse: single Cargo.toml caches crate across nested subdirs
+  withTempDir(repo => {
+    writeFiles(repo, {
+      'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
+      'src/util.rs': 'pub fn u() {}\n',
+      'src/a/b/mod.rs': 'use crate::util;\n',
+      'src/a/c.rs': 'use crate::util;\n',
+    });
+    const resolver = createProjectResolver(repo);
+    const e1 = extractFileImports('use crate::util;\n', 'src/a/b/mod.rs', '.rs', resolver);
+    const e2 = extractFileImports('use crate::util;\n', 'src/a/c.rs', '.rs', resolver);
+
+    assert.equal(e1[0]?.target, 'src/util.rs');
+    assert.equal(e2[0]?.target, 'src/util.rs');
+    assert.strictEqual(resolver.cache.rust.get('src/a/b'), resolver.cache.rust.get('src/a'));
+  });
+});

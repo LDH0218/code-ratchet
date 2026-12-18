@@ -5616,3 +5616,237 @@ test('Contract 40: v1.6.1 Cut #5c/#6a/#6b — base64 long-line skip, smart test-
     }
   });
 });
+
+test('Contract 43: testIntegrity warn PreToolUse, prev-line ignore for sync-io/no-undef, and scoped tightenHints', () => {
+  // 1. #15: testIntegrity warn mode allows tautology/emptyTest in PreToolUse while error mode still denies
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    const testFile = path.join(repo, 'test', 'sample.test.mjs');
+    fs.writeFileSync(testFile, 'import assert from "node:assert/strict";\ntest("base", () => { assert.equal(1 + 1, 2); });\n');
+    const baseCfg = {
+      version: 1,
+      roots: ['src', 'test'],
+      extensions: ['.mjs'],
+      ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} },
+      functionSize: { enabled: false },
+      complexity: { enabled: false },
+      patterns: [],
+      deadExports: { enabled: false },
+      thinShim: 'off',
+      antiGaming: { enabled: false },
+      testIntegrity: { enabled: true, disabledMode: 'error', tautology: 'warn', emptyTest: 'warn', noAssertWarn: false, exclude: [], baseline: {} },
+    };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify(baseCfg, null, 2));
+
+    const warnPayload = JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: {
+        name: 'write_file',
+        args: {
+          Path: testFile,
+          Content: 'import assert from "node:assert/strict";\ntest("taut", () => { assert.ok(true); });\ntest("empty", () => {});\n',
+        },
+      },
+    });
+    const warnOut = JSON.parse(evaluatePreEditResult(warnPayload, { harness: 'antigravity' }).stdout);
+    assert.equal(warnOut.decision, 'allow', `warn mode must allow tautology & emptyTest in PreToolUse, got ${JSON.stringify(warnOut)}`);
+
+    // Focused test (.only) must still be hard-denied even when tautology/emptyTest are warn
+    const focusedPayload = JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: {
+        name: 'write_file',
+        args: { Path: testFile, Content: 'test.only("focus", () => { expect(1).toBe(2); });\n' },
+      },
+    });
+    const focusedOut = JSON.parse(evaluatePreEditResult(focusedPayload, { harness: 'antigravity' }).stdout);
+    assert.equal(focusedOut.decision, 'deny');
+    assert.match(focusedOut.reason, /\[pre-edit:test-integrity\]/);
+
+    // Reverse: error mode must hard-deny both tautology and emptyTest
+    baseCfg.testIntegrity.tautology = 'error';
+    baseCfg.testIntegrity.emptyTest = 'error';
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify(baseCfg, null, 2));
+    const errOut = JSON.parse(evaluatePreEditResult(warnPayload, { harness: 'antigravity' }).stdout);
+    assert.equal(errOut.decision, 'deny', 'error mode must hard-deny tautology and emptyTest');
+    assert.match(errOut.reason, /\[pre-edit:test-integrity\]/);
+  });
+
+  // 2. #16: Previous-line ignore directives for sync-io & no-undef work; 2-line gap or wrong rule still fail
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1,
+      roots: ['src'],
+      extensions: ['.mjs'],
+      ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} },
+      functionSize: { enabled: false },
+      complexity: { enabled: false },
+      patterns: [],
+      deadExports: { enabled: false },
+      thinShim: 'off',
+      testIntegrity: false,
+      antiGaming: { enabled: false },
+      syncIo: { mode: 'error', scope: 'async', exclude: [], baseline: {} },
+      noUndef: 'off',
+    }, null, 2));
+
+    // Positive: previous-line ignore exempts sync-io & sync-io-in-async
+    fs.writeFileSync(path.join(repo, 'src', 'svc.mjs'), [
+      'import fs from "node:fs";',
+      'export async function load() {',
+      '  // ratchet-ignore:sync-io',
+      '  const a = fs.readFileSync("a.txt", "utf8");',
+      '  // ratchet-ignore:sync-io-in-async',
+      '  const b = fs.readFileSync("b.txt", "utf8");',
+      '  return a + b;',
+      '}',
+    ].join('\n'));
+    assert.equal(runCheck(repo, { readOnly: true }).ok, true);
+
+    // Reverse: 2-line gap or wrong rule name must still be blocked
+    fs.writeFileSync(path.join(repo, 'src', 'svc.mjs'), [
+      'import fs from "node:fs";',
+      'export async function load() {',
+      '  // ratchet-ignore:sync-io',
+      '  const pad = 1;',
+      '  const a = fs.readFileSync("a.txt", "utf8");',
+      '  // ratchet-ignore:no-undef',
+      '  const b = fs.readFileSync("b.txt", "utf8");',
+      '  return pad + a + b;',
+      '}',
+    ].join('\n'));
+    const badSync = runCheck(repo, { readOnly: true });
+    assert.equal(badSync.ok, false);
+    assert.ok(badSync.errors.some(e => e.includes('[sync-io]') && e.includes('src/svc.mjs: 2 > baseline 0')));
+
+    // no-undef with deterministic stub oxlint binary
+    const stubBin = path.join(repo, 'stub-oxlint.mjs');
+    fs.writeFileSync(stubBin, [
+      `#!${process.execPath}`,
+      'import fs from "node:fs";',
+      'const files = process.argv.slice(2).filter(a => a.endsWith(".mjs"));',
+      'const diagnostics = [];',
+      'for (const f of files) {',
+      '  const lines = fs.readFileSync(f, "utf8").split("\\n");',
+      '  lines.forEach((l, i) => {',
+      '    if (l.includes("missingSymbol()")) diagnostics.push({ filename: f, message: "missingSymbol is not defined", labels: [{ span: { line: i + 1 } }] });',
+      '  });',
+      '}',
+      'process.stdout.write(JSON.stringify({ diagnostics }));',
+    ].join('\n'), { mode: 0o755 });
+
+    const nuFile = path.join(repo, 'src', 'nu.mjs');
+    fs.writeFileSync(nuFile, [
+      'export function ok() {',
+      '  // ratchet-ignore:no-undef',
+      '  return missingSymbol();',
+      '}',
+    ].join('\n'));
+    const cfgNu = { roots: ['src'], ignore: [], noUndef: { mode: 'error', exclude: [], baseline: {} } };
+    const mOk = measureNoUndef(repo, cfgNu, {
+      walkSourceFiles: () => [nuFile],
+      relPath: (r, f) => path.relative(r, f).split(path.sep).join('/'),
+      readFileSafe: f => fs.readFileSync(f, 'utf8'),
+      detectOxlintBin: () => stubBin,
+      platform: 'linux',
+    });
+    assert.deepEqual(mOk.currentNoUndef, {}, 'previous-line no-undef ignore directive must exempt diagnostic');
+
+    fs.writeFileSync(nuFile, [
+      'export function bad() {',
+      '  // ratchet-ignore:no-undef',
+      '  const gap = 1;',
+      '  const a = missingSymbol();',
+      '  // ratchet-ignore:sync-io',
+      '  const b = missingSymbol();',
+      '  return gap + a + b;',
+      '}',
+    ].join('\n'));
+    const mBad = measureNoUndef(repo, cfgNu, {
+      walkSourceFiles: () => [nuFile],
+      relPath: (r, f) => path.relative(r, f).split(path.sep).join('/'),
+      readFileSafe: f => fs.readFileSync(f, 'utf8'),
+      detectOxlintBin: () => stubBin,
+      platform: 'linux',
+    });
+    assert.equal(mBad.currentNoUndef['src/nu.mjs'], 2, '2-line gap and mismatched rule must still report no-undef');
+  });
+
+  // 3. #17: Scoped runCheck (isCommitGate & changedRelSet) must NOT emit false cleared/cleaned tightenHints
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'README.md'), 'See `src/missing-file.mjs` for details.\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 160 }, (_, i) => `line ${i + 1}`).join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.mjs'), 'import fs from "node:fs";\nexport async function r() { return fs.readFileSync("x", "utf8"); }\n');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.mjs'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1,
+      roots: ['src'],
+      extensions: ['.mjs'],
+      ignore: [],
+      fileSize: { defaultMaxLines: 800, maxLines: {} },
+      functionSize: { enabled: false },
+      complexity: { enabled: false },
+      patterns: [],
+      deadExports: { enabled: false },
+      thinShim: 'off',
+      testIntegrity: false,
+      antiGaming: { enabled: false },
+      syncIo: { mode: 'error', scope: 'async', exclude: [], baseline: { 'src/legacy.mjs': 1 } },
+      noUndef: { mode: 'error', exclude: [], baseline: { 'src/legacy.mjs': 1 } },
+      docSync: {
+        mode: 'error', maxAgentDocLines: 150, blockHandoff: true, checkScripts: false, checkPaths: true, exclude: [],
+        baseline: { paths: { 'README.md': 1 }, scripts: {}, handoff: {}, bloat: { 'AGENTS.md': 160 } },
+      },
+    }, null, 2));
+
+    // Scoped commit-gate touching only src/clean.mjs must not falsely clear README.md/AGENTS.md or clean src/legacy.mjs
+    const commitScoped = runCheck(repo, {
+      isCommitGate: true, changedOnly: true, changedRelSet: new Set(['src/clean.mjs']), readOnly: true,
+    });
+    assert.equal(commitScoped.ok, true, `unexpected errors: ${commitScoped.errors.join('; ')}`);
+    assert.ok(!commitScoped.tightenHints.some(h => h.includes('README.md') || h.includes('AGENTS.md')),
+      `unscanned docs must not emit cleared hints: ${commitScoped.tightenHints.join('; ')}`);
+    assert.ok(!commitScoped.tightenHints.some(h => h.includes('src/legacy.mjs')),
+      `unscanned baseline file must not emit cleaned hints: ${commitScoped.tightenHints.join('; ')}`);
+
+    // Scoped changedRelSet with changedOnly: false (filterRelSet=null, deadExportFilterSet=Set) must not falsely clean syncIo/noUndef
+    const partialChanged = runCheck(repo, {
+      changedOnly: false, changedRelSet: new Set(['src/clean.mjs']), readOnly: true, includeMeasurement: true,
+    });
+    assert.equal(partialChanged.ok, true, `unexpected errors: ${partialChanged.errors.join('; ')}`);
+    assert.ok(!partialChanged.tightenHints.some(h => h.includes('syncIo · src/legacy.mjs cleaned') || h.includes('noUndef · src/legacy.mjs cleaned')),
+      `unscanned syncIo/noUndef baseline must not emit cleaned hints: ${partialChanged.tightenHints.join('; ')}`);
+
+    // Deterministic noUndef check regardless of host oxlint availability: scoped changedRelSet must not clean unscanned noUndef baseline
+    const simulatedNoUndefScoped = runCheck(repo, {
+      changedOnly: false,
+      changedRelSet: new Set(['src/clean.mjs']),
+      readOnly: true,
+      measurement: { ...partialChanged.measurement, noUndefSkippedReason: null, currentNoUndef: {}, noUndefDetails: {} },
+    });
+    assert.equal(simulatedNoUndefScoped.ok, true);
+    assert.ok(!simulatedNoUndefScoped.tightenHints.some(h => h.includes('noUndef · src/legacy.mjs cleaned')),
+      `unscanned noUndef baseline must not emit cleaned hint: ${simulatedNoUndefScoped.tightenHints.join('; ')}`);
+
+    // Reverse: after real cleanup, full runCheck emits cleared/cleaned tightenHints
+    fs.writeFileSync(path.join(repo, 'README.md'), 'See `src/clean.mjs` for details.\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Compact\n');
+    fs.writeFileSync(path.join(repo, 'src', 'legacy.mjs'), 'export async function r() { return 1; }\n');
+    const fullAfterClean = runCheck(repo, { readOnly: true, includeMeasurement: true });
+    assert.equal(fullAfterClean.ok, true, `unexpected errors: ${fullAfterClean.errors.join('; ')}`);
+    assert.ok(fullAfterClean.tightenHints.some(h => h.includes('doc-sync:path README.md cleared')));
+    assert.ok(fullAfterClean.tightenHints.some(h => h.includes('doc-sync:bloat AGENTS.md cleared')));
+    assert.ok(fullAfterClean.tightenHints.some(h => h.includes('syncIo · src/legacy.mjs cleaned')));
+    const simulatedNoUndefFull = runCheck(repo, {
+      readOnly: true,
+      measurement: { ...fullAfterClean.measurement, noUndefSkippedReason: null, currentNoUndef: {}, noUndefDetails: {} },
+    });
+    assert.ok(simulatedNoUndefFull.tightenHints.some(h => h.includes('noUndef · src/legacy.mjs cleaned')));
+  });
+});

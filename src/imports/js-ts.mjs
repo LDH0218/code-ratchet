@@ -257,31 +257,44 @@ function findNearestManifests(resolver, fromDirRel) {
   let cur = fromDirRel;
   let tsCfgAbs = null;
   let pkgAbs = null;
+  let tsCfgHitIdx = -1;
+  let pkgHitIdx = -1;
   while (true) {
+    const idx = visited.length;
     visited.push(cur);
     const dirAbs = cur === '.' ? resolver.root : path.join(resolver.root, cur);
-    tsCfgAbs ??= ['tsconfig.json', 'jsconfig.json'].map(f => path.join(dirAbs, f)).find(p => resolver.isFile(p)) ?? null;
-    if (!pkgAbs && resolver.isFile(path.join(dirAbs, 'package.json'))) pkgAbs = path.join(dirAbs, 'package.json');
+    if (!tsCfgAbs) {
+      tsCfgAbs = ['tsconfig.json', 'jsconfig.json'].map(f => path.join(dirAbs, f)).find(p => resolver.isFile(p)) ?? null;
+      if (tsCfgAbs) tsCfgHitIdx = idx;
+    }
+    if (!pkgAbs && resolver.isFile(path.join(dirAbs, 'package.json'))) {
+      pkgAbs = path.join(dirAbs, 'package.json');
+      pkgHitIdx = idx;
+    }
     if ((tsCfgAbs && pkgAbs) || cur === '.') break;
     const parent = path.posix.dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
-  return { visited, tsCfgAbs, pkgAbs };
+  const safeCacheEnd = Math.min(
+    tsCfgHitIdx === -1 ? visited.length - 1 : tsCfgHitIdx,
+    pkgHitIdx === -1 ? visited.length - 1 : pkgHitIdx
+  );
+  return { cacheableDirs: visited.slice(0, safeCacheEnd + 1), tsCfgAbs, pkgAbs };
 }
 
 function getJsTsDirConfig(resolver, fromDirRel) {
   if (!resolver.cache.jsTs) resolver.cache.jsTs = new Map();
   const cache = resolver.cache.jsTs;
   if (cache.has(fromDirRel)) return cache.get(fromDirRel);
-  const { visited, tsCfgAbs, pkgAbs } = findNearestManifests(resolver, fromDirRel);
+  const { cacheableDirs, tsCfgAbs, pkgAbs } = findNearestManifests(resolver, fromDirRel);
   const tsCfg = tsCfgAbs ? loadTsConfigChain(resolver, tsCfgAbs, 0, new Set()) : { baseUrlRel: null, paths: [] };
   const result = {
     baseUrlRel: tsCfg.baseUrlRel,
     paths: tsCfg.paths,
     pkgImports: pkgAbs ? loadPkgSubpathImports(resolver, pkgAbs) : [],
   };
-  for (const d of visited) if (!cache.has(d)) cache.set(d, result);
+  for (const d of cacheableDirs) if (!cache.has(d)) cache.set(d, result);
   return result;
 }
 

@@ -63,7 +63,9 @@ function isSyncIoTarget(rel, ext, config, syncCfg) {
 function isSyncIoIgnored(directives, lineNum) {
   return (
     isLineIgnoredByDirective(directives, lineNum, 'sync-io') ||
-    isLineIgnoredByDirective(directives, lineNum, 'sync-io-in-async')
+    isLineIgnoredByDirective(directives, lineNum - 1, 'sync-io') ||
+    isLineIgnoredByDirective(directives, lineNum, 'sync-io-in-async') ||
+    isLineIgnoredByDirective(directives, lineNum - 1, 'sync-io-in-async')
   );
 }
 
