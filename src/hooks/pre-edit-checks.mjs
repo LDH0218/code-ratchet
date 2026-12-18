@@ -272,10 +272,146 @@ function checkAddedToolSuppressions(target, addedLines, config, state) {
   }
 }
 
+function countInlineTokens(inlineMap) {
+  const counts = new Map();
+  if (!(inlineMap instanceof Map)) return counts;
+  for (const val of inlineMap.values()) {
+    if (val === 'all') {
+      counts.set('__all__', (counts.get('__all__') ?? 0) + 1);
+    } else if (val instanceof Set) {
+      for (const ruleId of val) counts.set(ruleId, (counts.get(ruleId) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function computeAddedDirectiveDelta(oldDirs, newDirs) {
+  const addedIgnoreFile = Boolean(!oldDirs?.ignoreFile && newDirs?.ignoreFile);
+  const oldMaxLines = oldDirs?.maxLines ?? 0;
+  const addedMaxLines = newDirs?.maxLines != null && newDirs.maxLines > oldMaxLines ? 1 : 0;
+  const oldFn = oldDirs?.maxFnLines ?? [];
+  const newFn = newDirs?.maxFnLines ?? [];
+  const oldFnMax = oldFn.length > 0 ? Math.max(...oldFn.map(x => x.value)) : 0;
+  const newFnMax = newFn.length > 0 ? Math.max(...newFn.map(x => x.value)) : 0;
+  const addedFn = newFn.length > oldFn.length ? newFn.length - oldFn.length : (newFnMax > oldFnMax ? 1 : 0);
+  const oldComp = oldDirs?.maxComplexity ?? [];
+  const newComp = newDirs?.maxComplexity ?? [];
+  const oldCompMax = oldComp.length > 0 ? Math.max(...oldComp.map(x => x.value)) : 0;
+  const newCompMax = newComp.length > 0 ? Math.max(...newComp.map(x => x.value)) : 0;
+  const addedComp = newComp.length > oldComp.length ? newComp.length - oldComp.length : (newCompMax > oldCompMax ? 1 : 0);
+  const oldInlineCount = oldDirs?.inlineIgnores ?? 0;
+  const newInlineCount = newDirs?.inlineIgnores ?? 0;
+  let addedInline = Math.max(0, newInlineCount - oldInlineCount);
+  if (addedInline === 0 && newInlineCount > 0) {
+    const oldTokens = countInlineTokens(oldDirs?.inlineIgnoresByLine);
+    const newTokens = countInlineTokens(newDirs?.inlineIgnoresByLine);
+    for (const [tok, cnt] of newTokens) {
+      if (cnt > (oldTokens.get(tok) ?? 0)) {
+        addedInline += cnt - (oldTokens.get(tok) ?? 0);
+      }
+    }
+  }
+  return {
+    ignoreFile: addedIgnoreFile,
+    total: (addedIgnoreFile ? 1 : 0) + addedMaxLines + addedFn + addedComp + addedInline,
+  };
+}
+
+function retainAllowedCapEntries(oldEntries, newEntries) {
+  const pool = new Map();
+  const exactSet = new Set();
+  for (const e of oldEntries ?? []) {
+    pool.set(e.value, (pool.get(e.value) ?? 0) + 1);
+    exactSet.add(`${e.line}:${e.value}`);
+  }
+  const kept = [];
+  const unmatched = [];
+  for (const e of newEntries ?? []) {
+    const exactKey = `${e.line}:${e.value}`;
+    if (exactSet.has(exactKey) && (pool.get(e.value) ?? 0) > 0) {
+      exactSet.delete(exactKey);
+      pool.set(e.value, pool.get(e.value) - 1);
+      kept.push(e);
+    } else {
+      unmatched.push(e);
+    }
+  }
+  for (const e of unmatched) {
+    if ((pool.get(e.value) ?? 0) > 0) {
+      pool.set(e.value, pool.get(e.value) - 1);
+      kept.push(e);
+    }
+  }
+  const byLine = new Map();
+  for (const e of kept) {
+    byLine.set(e.line, Math.max(byLine.get(e.line) ?? 0, e.value));
+  }
+  return { list: kept, byLine };
+}
+
+function retainAllowedInlineIgnores(oldMap, newMap) {
+  const pool = countInlineTokens(oldMap);
+  const kept = new Map();
+  if (!(newMap instanceof Map)) return { byLine: kept, count: 0 };
+  const take = tok => {
+    const rem = pool.get(tok) ?? 0;
+    if (rem <= 0) return false;
+    pool.set(tok, rem - 1);
+    return true;
+  };
+  const addKept = (line, tok) => {
+    if (tok === '__all__') {
+      kept.set(line, 'all');
+      return;
+    }
+    const cur = kept.get(line);
+    if (cur === 'all') return;
+    const set = cur instanceof Set ? cur : new Set();
+    set.add(tok);
+    kept.set(line, set);
+  };
+  const deferred = [];
+  for (const [line, val] of newMap) {
+    const oldVal = oldMap instanceof Map ? oldMap.get(line) : undefined;
+    const tokens = val === 'all' ? ['__all__'] : (val instanceof Set ? [...val] : []);
+    for (const tok of tokens) {
+      const exactMatch = (tok === '__all__' && oldVal === 'all') || (oldVal instanceof Set && oldVal.has(tok));
+      if (exactMatch && take(tok)) addKept(line, tok);
+      else deferred.push([line, tok]);
+    }
+  }
+  for (const [line, tok] of deferred) {
+    if (take(tok)) addKept(line, tok);
+  }
+  let count = 0;
+  for (const val of kept.values()) count += val === 'all' ? 1 : val.size;
+  return { byLine: kept, count };
+}
+
+function sanitizeProjectedDirectives(oldDirectives, parsedNewDirectives) {
+  const ignoreFile = Boolean(oldDirectives?.ignoreFile && parsedNewDirectives.ignoreFile);
+  const maxLines = oldDirectives?.maxLines != null && parsedNewDirectives.maxLines != null
+    ? Math.min(oldDirectives.maxLines, parsedNewDirectives.maxLines)
+    : null;
+  const fnCaps = retainAllowedCapEntries(oldDirectives?.maxFnLines, parsedNewDirectives.maxFnLines);
+  const compCaps = retainAllowedCapEntries(oldDirectives?.maxComplexity, parsedNewDirectives.maxComplexity);
+  const inline = retainAllowedInlineIgnores(oldDirectives?.inlineIgnoresByLine, parsedNewDirectives.inlineIgnoresByLine);
+  return {
+    ignoreFile,
+    maxLines,
+    maxFnLines: fnCaps.list,
+    maxFnCapByLine: fnCaps.byLine,
+    maxComplexity: compCaps.list,
+    maxComplexityByLine: compCaps.byLine,
+    inlineIgnoresByLine: inline.byLine,
+    inlineIgnores: inline.count,
+    total: (ignoreFile ? 1 : 0) + (maxLines !== null ? 1 : 0) + fnCaps.list.length + compCaps.list.length + inline.count,
+  };
+}
+
 export function checkAddedTextHygiene(target, addedLines, config, state) {
-  const { denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedIgnoreFile } = state;
+  const { denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedDirectives, projectedIgnoreFile, projectedContent } = state;
   const { rel, ext, sizeExclude, checkPlaceholders } = target;
-  let reportedRatchetDir = false;
   if (addedLines.length > 0) {
     const addedText = addedLines.join('\n');
     const configExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
@@ -313,34 +449,44 @@ export function checkAddedTextHygiene(target, addedLines, config, state) {
       }
       evaluateAddedTextHardcoding({ rel, ext, addedText, config, denyErrors });
     }
-
-    if (config.antiGaming?.enabled !== false && addedText.includes('ratchet-')) {
-      const addedDirs = parseFileDirectives(addedText, ext);
-      if (addedDirs.total > 0) {
-        pushAntiGamingDirectiveAsk(target, addedDirs, oldDirectives, askReasons, highRiskAskReasons);
-        reportedRatchetDir = true;
-      }
-    }
   }
-  if (!reportedRatchetDir && config.antiGaming?.enabled !== false && !oldDirectives.ignoreFile && projectedIgnoreFile) {
-    pushAntiGamingDirectiveAsk(target, { ignoreFile: true, total: 1 }, oldDirectives, askReasons, highRiskAskReasons);
+  if (config.antiGaming?.enabled !== false) {
+    if (typeof projectedContent === 'string') {
+      const projDirs = projectedDirectives ?? parseFileDirectives(projectedContent, ext);
+      const delta = computeAddedDirectiveDelta(oldDirectives, projDirs);
+      if (delta.total > 0) {
+        pushAntiGamingDirectiveAsk(target, delta, oldDirectives, askReasons, highRiskAskReasons);
+      }
+    } else if (addedLines.length > 0) {
+      const addedText = addedLines.join('\n');
+      if (addedText.includes('ratchet-')) {
+        const addedDirs = parseFileDirectives(addedText, ext);
+        if (addedDirs.total > 0) {
+          pushAntiGamingDirectiveAsk(target, addedDirs, oldDirectives, askReasons, highRiskAskReasons);
+        }
+      }
+    } else if (!oldDirectives.ignoreFile && projectedIgnoreFile) {
+      pushAntiGamingDirectiveAsk(target, { ignoreFile: true, total: 1 }, oldDirectives, askReasons, highRiskAskReasons);
+    }
   }
   checkAddedToolSuppressions(target, addedLines, config, state);
 }
 
 export function checkProjectedFileGuardrails(params) {
   const {
-    root, rel, ext, oldContent, projectedContent, oldDirectives, config, inConfigRoots, inSizeScope,
+    root, rel, ext, oldContent, projectedContent, oldDirectives, projectedDirectives, config, inConfigRoots, inSizeScope,
     sizeExclude, denyErrors, askReasons,
   } = params;
   if (ext.toLowerCase() === '.md') {
     evaluatePreEditDocSync({ rel, ext, oldContent, config, denyErrors });
     return;
   }
-  const parsedNewDirectives = parseFileDirectives(projectedContent, ext);
+  const parsedNewDirectives = projectedDirectives ?? parseFileDirectives(projectedContent, ext);
   if (parsedNewDirectives.ignoreFile && oldDirectives?.ignoreFile) return;
-  // Never let an unapproved ratchet-ignore-file added in this edit skip hard deny checks
-  const newDirectives = parsedNewDirectives.ignoreFile ? { ...parsedNewDirectives, ignoreFile: false } : parsedNewDirectives;
+  // Never let unapproved directives added in this edit weaken hard deny checks
+  const newDirectives = config.antiGaming?.enabled === false
+    ? (parsedNewDirectives.ignoreFile ? { ...parsedNewDirectives, ignoreFile: false } : parsedNewDirectives)
+    : sanitizeProjectedDirectives(oldDirectives, parsedNewDirectives);
 
   const newLex = scanFileLex(projectedContent, ext);
   const newStripped = newLex.codeLines;

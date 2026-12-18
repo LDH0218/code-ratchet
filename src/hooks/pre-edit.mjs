@@ -32,14 +32,24 @@ const MAX_IMPACT_CONTEXT_CHARS = 800;
 
 const relPath = (root, full) => path.relative(root, full).split(path.sep).join('/');
 
-function findRatchetRootForFile(absFilePath) {
-  let dir = path.dirname(absFilePath);
+function findRatchetRootFromDir(startDir) {
+  let dir = startDir;
   while (true) {
     if (fs.existsSync(path.join(dir, CONFIG_NAME))) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
   }
+}
+
+function findRatchetRootForFile(absFilePath) {
+  const lexicalRoot = findRatchetRootFromDir(path.dirname(absFilePath));
+  if (lexicalRoot) return lexicalRoot;
+  const realPath = resolveRealPathWithFallback(absFilePath);
+  if (realPath !== absFilePath) {
+    return findRatchetRootFromDir(path.dirname(realPath));
+  }
+  return null;
 }
 
 function isIgnoredByConfig(rel, ignorePaths = []) {
@@ -96,35 +106,45 @@ function checkToolchainConfigEdit(realTarget, toolchainRel, op, config, highRisk
   );
 }
 
-function checkSingleOperation(op, root, config, state) {
-  const { denyErrors, highRiskAskReasons, askReasons } = state;
+function resolveOperationTarget(op, root, denyErrors) {
   const lexicalRel = relPath(root, op.absPath);
-  if (lexicalRel.startsWith('..')) return;
+  const lexicalInside = !lexicalRel.startsWith('..') && !path.isAbsolute(lexicalRel);
   const realRoot = resolveRealPathWithFallback(root);
   const realTarget = resolveRealPathWithFallback(op.absPath);
   const realRel = relPath(realRoot, realTarget);
-  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+  const realInside = !realRel.startsWith('..') && !path.isAbsolute(realRel);
+  if (!lexicalInside && !realInside) return null;
+  if (lexicalInside && !realInside) {
     denyErrors.push(
       `[pre-edit:protected-path] ${lexicalRel}: symlink target resolves outside repository root`
     );
-    return;
+    return null;
   }
+  return { effectiveLexicalRel: lexicalInside ? lexicalRel : realRel, realTarget, realRel };
+}
 
-  if (isConfigPathRel(lexicalRel) || isConfigPathRel(realRel)) {
+function checkSingleOperation(op, root, config, state) {
+  const { denyErrors, highRiskAskReasons, askReasons } = state;
+  const resolved = resolveOperationTarget(op, root, denyErrors);
+  if (!resolved) return;
+  const { effectiveLexicalRel, realTarget, realRel } = resolved;
+
+  if (isConfigPathRel(effectiveLexicalRel) || isConfigPathRel(realRel)) {
     checkRatchetConfigEdit(root, op, config, highRiskAskReasons);
     return;
   }
 
-  if (isToolchainConfigFile(lexicalRel) || isToolchainConfigFile(realRel)) {
-    const isRootToolchain = !lexicalRel.includes('/') || !realRel.includes('/');
-    const ignoredFixture = !isRootToolchain && (isIgnoredByConfig(lexicalRel, config.ignore) || isIgnoredByConfig(realRel, config.ignore));
+  if (isToolchainConfigFile(effectiveLexicalRel) || isToolchainConfigFile(realRel)) {
+    const isRootToolchain = !effectiveLexicalRel.includes('/') || !realRel.includes('/');
+    const ignoredFixture =
+      !isRootToolchain && (isIgnoredByConfig(effectiveLexicalRel, config.ignore) || isIgnoredByConfig(realRel, config.ignore));
     if (!ignoredFixture) {
-      const toolchainRel = isToolchainConfigFile(realRel) ? realRel : lexicalRel;
+      const toolchainRel = isToolchainConfigFile(realRel) ? realRel : effectiveLexicalRel;
       checkToolchainConfigEdit(realTarget, toolchainRel, op, config, highRiskAskReasons);
     }
   }
 
-  if (matchesProtectedPath(lexicalRel, config.protectedPaths) || matchesProtectedPath(realRel, config.protectedPaths)) {
+  if (matchesProtectedPath(effectiveLexicalRel, config.protectedPaths) || matchesProtectedPath(realRel, config.protectedPaths)) {
     denyErrors.push(
       `[pre-edit:protected-path] ${realRel}: matches .ratchet.json protectedPaths — do not edit protected or generated files directly`
     );
@@ -163,11 +183,12 @@ function checkSingleOperation(op, root, config, state) {
 
   const inConfigRoots = isInRoots(rel, config.roots ?? ['.']);
   const hasProjected = typeof op.projectedContent === 'string';
-  const projectedIgnoreFile = hasProjected ? parseFileDirectives(op.projectedContent, ext).ignoreFile : false;
+  const projectedDirectives = hasProjected ? parseFileDirectives(op.projectedContent, ext) : null;
+  const projectedIgnoreFile = projectedDirectives?.ignoreFile ?? false;
   if (hasProjected) {
     checkProjectedFileGuardrails({
       root, rel, ext, oldContent: op.oldContent, projectedContent: op.projectedContent, oldDirectives,
-      config, inConfigRoots, inSizeScope, sizeExclude, denyErrors, askReasons,
+      projectedDirectives, config, inConfigRoots, inSizeScope, sizeExclude, denyErrors, askReasons,
     });
   }
   checkAddedTextHygiene(
@@ -175,14 +196,16 @@ function checkSingleOperation(op, root, config, state) {
     op.addedLines,
     config,
     {
-      denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedIgnoreFile,
+      denyErrors, askReasons, highRiskAskReasons, oldDirectives, projectedDirectives, projectedIgnoreFile,
       oldContent: op.oldContent, projectedContent: op.projectedContent,
     }
   );
 }
 
 function detectPreEditHarness(payload, explicitHarness) {
-  if (payload?.tool_name === 'apply_patch') return 'codex';
+  if (payload?.tool_name === 'apply_patch' || payload?.tool_name === 'shell' || payload?.tool_name === 'exec_command') {
+    return 'codex';
+  }
   if (explicitHarness) return String(explicitHarness).trim().toLowerCase();
   if (payload?.toolCall || payload?.hookEventName === 'PreToolUse') return 'antigravity';
   if (payload?.tool_name || payload?.hook_event_name === 'PreToolUse') return 'claude';
@@ -311,9 +334,17 @@ function recordPreEditTouches(touchedByRoot, sessionId) {
   }
 }
 
+function resolvePayloadCwd(payload, fallbackCwd = process.cwd()) {
+  const candidates = [payload?.cwd, payload?.workspacePaths?.[0], payload?.workspace_roots?.[0], fallbackCwd];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c;
+  }
+  return process.cwd();
+}
+
 function extractShellCommitCall(payload, fallbackCwd = process.cwd()) {
   if (!payload || typeof payload !== 'object') return null;
-  const cwd = payload.cwd ?? payload.workspacePaths?.[0] ?? payload.workspace_roots?.[0] ?? fallbackCwd;
+  const cwd = resolvePayloadCwd(payload, fallbackCwd);
   const toolName = payload.toolCall?.name ?? payload.tool_name ?? payload.tool ?? '';
   if (!SHELL_TOOLS.has(toolName)) return null;
   const args = payload.toolCall?.args ?? payload.tool_input ?? payload.arguments ?? payload.args ?? {};
@@ -389,6 +420,16 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   return warnParts.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${warnParts.join('\n')}\n` } : allow;
 }
 
+function recordAllowedOpTouch(op, root, config, harness, touchedByRoot, impactCandidates) {
+  const realRel = relPath(resolveRealPathWithFallback(root), resolveRealPathWithFallback(op.absPath));
+  const realInside = Boolean(realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel));
+  const touchPath = realInside ? path.join(root, realRel) : op.absPath;
+  appendRootItems(touchedByRoot, root, [touchPath]);
+  if (harness === 'claude' && !op.isDeleteOnly && !isRatchetConfigOp(op, root) && realInside && !isIgnoredByConfig(realRel, config.ignore)) {
+    impactCandidates.push({ root, rel: realRel, config });
+  }
+}
+
 export function evaluatePreEditResult(rawStdin, options = {}) {
   const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
   const elapsedMs = () => Math.max(0, Math.round(performance.now() - startMs));
@@ -438,13 +479,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     appendRootItems(askByRoot, root, askReasons.slice(prevAsk));
     const askFallsThroughToAllow = harness !== 'antigravity' && harness !== 'claude';
     if (denyErrors.length === prevDeny && (askReasons.length === prevAsk || askFallsThroughToAllow)) {
-      appendRootItems(touchedByRoot, root, [op.absPath]);
-      if (harness === 'claude' && !op.isDeleteOnly && !isRatchetConfigOp(op, root)) {
-        const realRel = relPath(resolveRealPathWithFallback(root), resolveRealPathWithFallback(op.absPath));
-        if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel) && !isIgnoredByConfig(realRel, config.ignore)) {
-          impactCandidates.push({ root, rel: realRel, config });
-        }
-      }
+      recordAllowedOpTouch(op, root, config, harness, touchedByRoot, impactCandidates);
     }
   }
 

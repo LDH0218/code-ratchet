@@ -13,7 +13,9 @@ const explicit = idx !== -1 ? process.argv[idx + 1] : undefined;
 
 function resolveFallbackHarness(payload) {
   if (explicit) return explicit;
-  if (payload?.tool_name === 'apply_patch') return 'codex';
+  if (payload?.tool_name === 'apply_patch' || payload?.tool_name === 'shell' || payload?.tool_name === 'exec_command') {
+    return 'codex';
+  }
   if (payload?.toolCall || payload?.hookEventName === 'PreToolUse') return 'antigravity';
   if (payload?.tool_name || payload?.hook_event_name === 'PreToolUse') return 'claude';
   return 'antigravity';
@@ -62,10 +64,33 @@ function extractCodexPatchPaths(patchText) {
   return paths;
 }
 
+function resolveRealDir(absPath) {
+  const realFn = fs.realpathSync.native ?? fs.realpathSync;
+  for (let cur = absPath; ; cur = path.dirname(cur)) {
+    try {
+      const real = realFn(cur);
+      return cur === absPath ? path.dirname(real) : real;
+    } catch {
+      if (path.dirname(cur) === cur) return path.dirname(absPath);
+    }
+  }
+}
+
+function resolveValidCwd(payload) {
+  const candidates = [payload?.cwd, payload?.workspacePaths?.[0], payload?.workspace_roots?.[0]];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c;
+  }
+  return process.cwd();
+}
+
 function pushResolvedDir(dirs, baseCwd, rawPath) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return;
   const abs = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(baseCwd, rawPath);
-  dirs.push(path.dirname(abs));
+  const lexicalDir = path.dirname(abs);
+  dirs.push(lexicalDir);
+  const realDir = resolveRealDir(abs);
+  if (realDir !== lexicalDir) dirs.push(realDir);
 }
 
 function collectToolTargetDirs(payload, toolName, baseCwd, dirs) {
@@ -92,7 +117,7 @@ function collectToolTargetDirs(payload, toolName, baseCwd, dirs) {
 }
 
 function extractTargetStartDirs(payload, toolName, shellCmd) {
-  const baseCwd = payload?.cwd ?? payload?.workspacePaths?.[0] ?? payload?.workspace_roots?.[0] ?? process.cwd();
+  const baseCwd = resolveValidCwd(payload);
   const dirs = [];
   collectToolTargetDirs(payload, toolName, baseCwd, dirs);
   if (shellCmd) {
@@ -133,22 +158,23 @@ try {
   process.exit(0);
 }
 
-const toolName = payload?.toolCall?.name ?? payload?.tool_name ?? payload?.tool ?? '';
-const isApplyEditsMcp = toolName === 'call_mcp_tool' && payload?.toolCall?.args?.ToolName === 'apply_edits';
-const shellCmd = SHELL_TOOLS.has(toolName) ? extractShellCommandQuick(payload) : '';
-const isGitCommitShell = Boolean(shellCmd && looksLikeGitCommitCommand(shellCmd));
-if (!EDIT_TOOLS.has(toolName) && !isApplyEditsMcp && !isGitCommitShell) {
-  emitAllow(resolveFallbackHarness(payload));
-  process.exit(0);
-}
-
-const candidateDirs = extractTargetStartDirs(payload, toolName, isGitCommitShell ? shellCmd : '');
-if (!candidateDirs.some(findRatchetConfigDir)) {
-  emitAllow(resolveFallbackHarness(payload));
-  process.exit(0);
-}
-
+let candidateDirs = [];
 try {
+  const toolName = payload?.toolCall?.name ?? payload?.tool_name ?? payload?.tool ?? '';
+  const isApplyEditsMcp = toolName === 'call_mcp_tool' && payload?.toolCall?.args?.ToolName === 'apply_edits';
+  const shellCmd = SHELL_TOOLS.has(toolName) ? extractShellCommandQuick(payload) : '';
+  const isGitCommitShell = Boolean(shellCmd && looksLikeGitCommitCommand(shellCmd));
+  if (!EDIT_TOOLS.has(toolName) && !isApplyEditsMcp && !isGitCommitShell) {
+    emitAllow(resolveFallbackHarness(payload));
+    process.exit(0);
+  }
+
+  candidateDirs = extractTargetStartDirs(payload, toolName, isGitCommitShell ? shellCmd : '');
+  if (!candidateDirs.some(findRatchetConfigDir)) {
+    emitAllow(resolveFallbackHarness(payload));
+    process.exit(0);
+  }
+
   const { evaluatePreEditResult } = await import('../src/hooks/pre-edit.mjs');
   let runCheckFn;
   if (isGitCommitShell) {

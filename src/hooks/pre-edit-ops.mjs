@@ -192,21 +192,32 @@ function flushCodexPatchEntry(cur, ops) {
     return;
   }
   if (cur.mode !== 'update') return;
-  if (cur.moveToAbsPath && cur.moveToAbsPath !== cur.absPath) {
+  const isMove = Boolean(cur.moveToAbsPath && cur.moveToAbsPath !== cur.absPath);
+  if (isMove) {
     ops.push({
       absPath: cur.absPath, oldContent: null, projectedContent: null, currentLines: 0,
       netDelta: 0, newLineCount: 0, isFullWrite: false, isDeleteOnly: true, addedLines: [],
     });
   }
   const targetAbs = cur.moveToAbsPath ?? cur.absPath;
-  const oldContent = readExistingSafe(cur.absPath);
+  const srcContent = readExistingSafe(cur.absPath);
+  const oldContent = isMove ? readExistingSafe(targetAbs) : srcContent;
   const currentLines = countLines(oldContent);
-  const projectedContent = applyCodexPatchToText(oldContent, cur.hunks);
-  const newLineCount = projectedContent !== null ? countLines(projectedContent) : currentLines + (cur.added - cur.removed);
-  const netDelta = projectedContent !== null ? newLineCount - currentLines : (cur.added - cur.removed);
+  const projectedContent = isMove && cur.hunks.length === 0
+    ? srcContent
+    : applyCodexPatchToText(srcContent, cur.hunks);
+  const newLineCount = projectedContent !== null
+    ? countLines(projectedContent)
+    : (isMove ? countLines(srcContent) + (cur.added - cur.removed) : currentLines + (cur.added - cur.removed));
+  const netDelta = projectedContent !== null
+    ? newLineCount - currentLines
+    : (isMove ? newLineCount - currentLines : (cur.added - cur.removed));
+  const addedLines = isMove && projectedContent !== null
+    ? diffAddedLines(oldContent ?? '', projectedContent)
+    : cur.addedLines;
   ops.push({
     absPath: targetAbs, oldContent, projectedContent, currentLines, netDelta,
-    newLineCount, isFullWrite: false, addedLines: cur.addedLines,
+    newLineCount, isFullWrite: isMove, addedLines,
   });
 }
 
@@ -363,7 +374,9 @@ function extractClaudeOrCodexOps(toolName, toolInput, cwd) {
 
 export function extractPreEditOperations(payload, fallbackCwd = process.cwd()) {
   if (!payload || typeof payload !== 'object') return [];
-  const cwd = payload.cwd ?? payload.workspacePaths?.[0] ?? payload.workspace_roots?.[0] ?? fallbackCwd;
+  const rawCwd = [payload.cwd, payload.workspacePaths?.[0], payload.workspace_roots?.[0], fallbackCwd]
+    .find(v => typeof v === 'string' && v.trim());
+  const cwd = rawCwd ?? process.cwd();
   if (payload.toolCall && typeof payload.toolCall === 'object') {
     return extractAntigravityOps(payload.toolCall, cwd);
   }

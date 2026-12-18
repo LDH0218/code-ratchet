@@ -3691,16 +3691,30 @@ test('Contract 25: hardcoding guardrails (PreToolUse single-file & cross-file de
       assert.doesNotMatch(out.reason, /\|\|\s*['"]['"]/, `deny guidance must never suggest || '' bypass: ${out.reason}`);
     }
 
-    // 4. Human-approval escape hatch: // ratchet-ignore:hardcoding clears hardcoding deny and triggers anti-gaming ask
-    const escaped = preEdit(repo, {
+    // 4. Unapproved // ratchet-ignore:hardcoding added in the same edit must NOT clear hardcoding deny,
+    //    while an existing blessed directive in oldContent continues to be honored on subsequent edits
+    const unapprovedEscape = preEdit(repo, {
       name: 'write_file',
       args: {
         Path: path.join(repo, 'src', 'local-daemon.ts'),
         Content: "// ratchet-ignore:hardcoding\nexport const DAEMON = 'http://127.0.0.1:18765/tts';\n",
       },
     });
-    assert.equal(escaped.decision, 'ask', `expected human approval ask, got ${JSON.stringify(escaped)}`);
-    assert.match(escaped.reason, /\[pre-edit:anti-gaming\]/);
+    assert.equal(unapprovedEscape.decision, 'deny', `expected deny for unapproved same-edit ignore, got ${JSON.stringify(unapprovedEscape)}`);
+    assert.match(unapprovedEscape.reason, /\[pre-edit:hardcoding\]/);
+
+    const existingDaemon = path.join(repo, 'src', 'local-daemon.ts');
+    fs.writeFileSync(existingDaemon, "// ratchet-ignore:hardcoding\nexport const DAEMON = 'http://127.0.0.1:18765/tts';\nexport const VER = 1;\n");
+    const keepExistingEscape = preEdit(repo, {
+      name: 'edit_file',
+      args: {
+        Path: existingDaemon,
+        Target: 'export const VER = 1;',
+        Replacement: 'export const VER = 2;',
+      },
+    });
+    assert.equal(keepExistingEscape.decision, 'allow', `existing directive must remain honored, got ${JSON.stringify(keepExistingEscape)}`);
+    fs.rmSync(existingDaemon, { force: true });
 
     // 5. Cross-file envSpread & literalDrift: PreToolUse allows creating a new shared module (no chicken-and-egg refactoring deadlock),
     //    while Stop-hook/runCheck blocks if duplication remains at turn end

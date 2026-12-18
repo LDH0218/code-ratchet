@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -3100,5 +3100,269 @@ test('commit:too-large exempts stylesheets, applies UI 2x / per-module maxLines,
     });
     assert.equal(classifyFileModule('packages/web/App.tsx', collisionCfg).maxLines, 1200);
     assert.equal(classifyFileModule('ui/script.ts', collisionCfg).maxLines, 600);
+  });
+});
+
+test('P0 #5: Cline retry-cap survives session pruning while expired/corrupt session files are still cleaned', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const ok = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    commitAll(repo, 'chore(core): init');
+
+    // Introduce a real violation so Cline attempt_completion blocks
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export function f() { try {} catch (e) {} }\n');
+    const sessDir = path.join(repo, '.git', 'code-ratchet-sessions');
+    fs.mkdirSync(sessDir, { recursive: true });
+    const corruptFile = path.join(sessDir, 'corrupt-session.json');
+    const expiredFile = path.join(sessDir, 'expired-session.json');
+    fs.writeFileSync(corruptFile, '{bad-json');
+    fs.writeFileSync(
+      expiredFile,
+      JSON.stringify({ v: 1, id: 'expired', updatedAt: Date.now() - 60 * 60 * 1000, touchedFiles: ['src/a.ts'] })
+    );
+
+    const payload = JSON.stringify({
+      hookName: 'PreToolUse',
+      toolName: 'attempt_completion',
+      conversationId: 'cline-conv-1',
+      workspaceRoots: [repo],
+    });
+    const r1 = JSON.parse(evaluateHookResult(payload, { harness: 'cline' }).stdout);
+    assert.equal(r1.cancel, true, '1st Cline attempt_completion must block');
+    const r2 = JSON.parse(evaluateHookResult(payload, { harness: 'cline' }).stdout);
+    assert.equal(r2.cancel, true, '2nd Cline attempt_completion must block');
+    const r3 = JSON.parse(evaluateHookResult(payload, { harness: 'cline' }).stdout);
+    assert.equal(r3.cancel, false, '3rd Cline attempt_completion must hit retry-cap and allow');
+
+    // Reverse: expired and corrupt ordinary session files were pruned, while cline-retries.json survived
+    assert.equal(fs.existsSync(corruptFile), false, 'corrupt session file must be pruned');
+    assert.equal(fs.existsSync(expiredFile), false, 'expired session file must be pruned');
+    assert.equal(fs.existsSync(path.join(sessDir, 'cline-retries.json')), true, 'cline-retries.json must not be deleted');
+  });
+});
+
+test('P0 #6: external symlink into repo is guarded, malformed cwd fails open, and codex shell/exec_command is detected', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    const outside = path.join(sandbox, 'outside');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'secret.ts'), 'export const secret = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.protectedPaths = ['src/secret.ts'];
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(core): init');
+
+    const linkCfg = path.join(outside, 'cfg.json');
+    const linkProtected = path.join(outside, 'secret.ts');
+    const plainOutside = path.join(outside, 'plain.txt');
+    fs.symlinkSync(cfgPath, linkCfg);
+    fs.symlinkSync(path.join(repo, 'src', 'secret.ts'), linkProtected);
+    fs.writeFileSync(plainOutside, 'hello\n');
+
+    // Positive 1: external symlink -> .ratchet.json weakening triggers ask via pre-edit-hook.mjs CLI
+    const cfgWeak = JSON.stringify({ ...cfg, antiGaming: { enabled: false } }, null, 2);
+    const symCfgRun = spawnSync(process.execPath, [PRE_EDIT_HOOK_PATH], {
+      input: JSON.stringify({
+        cwd: outside,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: linkCfg, Content: cfgWeak } },
+      }),
+      encoding: 'utf8',
+    });
+    assert.equal(symCfgRun.status, 0);
+    const symCfgOut = JSON.parse(symCfgRun.stdout);
+    assert.equal(symCfgOut.decision, 'ask', `external symlink to .ratchet.json must ask, got ${symCfgRun.stdout}`);
+    assert.match(symCfgOut.reason, /anti-gaming/);
+
+    // Positive 2: external symlink -> protectedPaths is denied via pre-edit-hook.mjs CLI
+    const symProtRun = spawnSync(process.execPath, [PRE_EDIT_HOOK_PATH], {
+      input: JSON.stringify({
+        cwd: outside,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: linkProtected, Content: 'export const secret = 2;\n' } },
+      }),
+      encoding: 'utf8',
+    });
+    assert.equal(symProtRun.status, 0);
+    const symProtOut = JSON.parse(symProtRun.stdout);
+    assert.equal(symProtOut.decision, 'deny', `external symlink to protectedPaths must deny, got ${symProtRun.stdout}`);
+    assert.match(symProtOut.reason, /protected-path/);
+
+    // Positive 3: malformed non-string cwd (123) fails open with exit 0 + allow
+    const badCwdRun = spawnSync(process.execPath, [PRE_EDIT_HOOK_PATH], {
+      input: JSON.stringify({
+        cwd: 123,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: 'relative.txt', Content: 'x' } },
+      }),
+      encoding: 'utf8',
+    });
+    assert.equal(badCwdRun.status, 0, `malformed cwd must exit 0, stderr=${badCwdRun.stderr}`);
+    assert.equal(JSON.parse(badCwdRun.stdout).decision, 'allow');
+
+    // Positive 4: shell & exec_command tool_name route to codex formatter
+    for (const toolName of ['shell', 'exec_command']) {
+      const codexShellRes = evaluatePreEditResult(JSON.stringify({
+        cwd: repo,
+        hook_event_name: 'PreToolUse',
+        tool_name: toolName,
+        tool_input: { command: 'git commit --no-verify -m "feat(core): bypass"' },
+      }));
+      const parsed = JSON.parse(codexShellRes.stdout);
+      assert.equal(parsed?.hookSpecificOutput?.permissionDecision, 'deny', `${toolName} must emit codex deny`);
+    }
+
+    // Reverse: ordinary external file fast-path allows with zero writes inside outside dir
+    const plainRun = spawnSync(process.execPath, [PRE_EDIT_HOOK_PATH], {
+      input: JSON.stringify({
+        cwd: outside,
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'write_file', args: { Path: plainOutside, Content: 'updated\n' } },
+      }),
+      encoding: 'utf8',
+    });
+    assert.equal(plainRun.status, 0);
+    assert.equal(JSON.parse(plainRun.stdout).decision, 'allow');
+    assert.equal(fs.existsSync(path.join(outside, '.ratchet.json')), false);
+  });
+});
+
+test('P0 #7: Codex apply_patch Move to overwrite guards toolchain strictness and code projections while allowing clean renames', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tmp'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.js'), 'export const clean = () => 1;\n');
+    fs.writeFileSync(path.join(repo, 'tmp', 'relaxed.json'), '{"compilerOptions":{"strict":false}}\n');
+    fs.writeFileSync(path.join(repo, 'tmp', 'slop.js'), 'export function stub() { throw new Error("TODO: not implemented"); }\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.ignore = ['tmp'];
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(core): init');
+
+    const runCodexPatch = patch => {
+      const out = evaluatePreEditResult(JSON.stringify({
+        cwd: repo,
+        hook_event_name: 'PreToolUse',
+        tool_name: 'apply_patch',
+        tool_input: { command: patch },
+      })).stdout.trim();
+      return out ? JSON.parse(out) : null;
+    };
+
+    // Positive 1: zero-hunk Move to tsconfig.json from ignored tmp/relaxed.json is blocked
+    const zeroHunkMove = runCodexPatch([
+      '*** Begin Patch',
+      '*** Update File: tmp/relaxed.json',
+      '*** Move to: tsconfig.json',
+      '*** End Patch',
+    ].join('\n'));
+    assert.equal(zeroHunkMove?.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(zeroHunkMove.hookSpecificOutput.permissionDecisionReason, /compilerOptions\.strict/);
+
+    // Positive 2: hunk Move to tsconfig.json from ignored tmp/relaxed.json is blocked
+    const hunkMove = runCodexPatch([
+      '*** Begin Patch',
+      '*** Update File: tmp/relaxed.json',
+      '*** Move to: tsconfig.json',
+      '@@',
+      '-{"compilerOptions":{"strict":false}}',
+      '+{"compilerOptions":{"strict":false,"target":"ES2022"}}',
+      '*** End Patch',
+    ].join('\n'));
+    assert.equal(hunkMove?.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(hunkMove.hookSpecificOutput.permissionDecisionReason, /compilerOptions\.strict/);
+
+    // Positive 3: moving placeholder slop from ignored tmp/slop.js to src/prod.js is denied
+    const slopMove = runCodexPatch([
+      '*** Begin Patch',
+      '*** Update File: tmp/slop.js',
+      '*** Move to: src/prod.js',
+      '*** End Patch',
+    ].join('\n'));
+    assert.equal(slopMove?.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(slopMove.hookSpecificOutput.permissionDecisionReason, /placeholder/);
+
+    // Reverse: legitimate clean rename src/clean.js -> src/renamed.js is allowed
+    const cleanRename = runCodexPatch([
+      '*** Begin Patch',
+      '*** Update File: src/clean.js',
+      '*** Move to: src/renamed.js',
+      '*** End Patch',
+    ].join('\n'));
+    assert.equal(cleanRename, null, `clean rename must be allowed, got ${JSON.stringify(cleanRename)}`);
+  });
+});
+
+test('P1 #13: PreToolUse blocks ratchet-* inserted in existing block comment and ignores unapproved same-edit directives', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const targetFile = path.join(repo, 'src', 'calc.js');
+    const existingAllowedFile = path.join(repo, 'src', 'legacy.js');
+    fs.writeFileSync(targetFile, '/**\n * calc docs\n */\nexport function calc() {\n  return 1;\n}\n');
+    const body165 = Array.from({ length: 165 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    fs.writeFileSync(
+      existingAllowedFile,
+      `// ratchet-max-fn-lines: 200\nexport function legacy() {\n${body165}\n  return v0;\n}\n`
+    );
+    initGitRepo(repo);
+    initConfig(repo);
+    commitAll(repo, 'chore(core): init');
+
+    const runEdit = (filePath, target, replacement, harness = 'antigravity') => {
+      const payload = harness === 'codex'
+        ? JSON.stringify({
+            cwd: repo,
+            hook_event_name: 'PreToolUse',
+            tool_name: 'apply_patch',
+            tool_input: {
+              command: `*** Begin Patch\n*** Update File: ${path.relative(repo, filePath)}\n@@\n-${target.split('\n').join('\n-')}\n+${replacement.split('\n').join('\n+')}\n*** End Patch`,
+            },
+          })
+        : JSON.stringify({
+            cwd: repo,
+            hookEventName: 'PreToolUse',
+            toolCall: { name: 'edit_file', args: { Path: filePath, Target: target, Replacement: replacement } },
+          });
+      const out = evaluatePreEditResult(payload, { harness }).stdout.trim();
+      return out ? JSON.parse(out) : null;
+    };
+
+    // Positive 1: inserting fn-line-cap directive inside existing /** */ block comment asks (even without growing fn)
+    const dirOnly = runEdit(targetFile, ' * calc docs', ' * calc docs\n * ratchet-max-fn-lines: 9999');
+    assert.equal(dirOnly.decision, 'ask', `block-comment directive insert must ask, got ${JSON.stringify(dirOnly)}`);
+    assert.match(dirOnly.reason, /\[pre-edit:anti-gaming\]/);
+
+    // Positive 2: inserting fn-line-cap directive AND expanding function >150L in same edit is HARD DENIED (both AGY & Codex)
+    const expandBody = `export function calc() {\n${body165}\n  return v0;\n}`;
+    const comboAgy = runEdit(
+      targetFile,
+      ' * calc docs\n */\nexport function calc() {\n  return 1;\n}',
+      ` * calc docs\n * ratchet-max-fn-lines: 9999\n */\n${expandBody}`
+    );
+    assert.equal(comboAgy.decision, 'deny', `same-edit unapproved directive must not bypass fn-size deny: ${JSON.stringify(comboAgy)}`);
+    assert.match(comboAgy.reason, /\[pre-edit:function-size\]/);
+
+    const comboCodex = runEdit(
+      targetFile,
+      ' * calc docs\n */\nexport function calc() {\n  return 1;\n}',
+      ` * calc docs\n * ratchet-max-fn-lines: 9999\n */\n${expandBody}`,
+      'codex'
+    );
+    assert.equal(comboCodex?.hookSpecificOutput?.permissionDecision, 'deny');
+    assert.match(comboCodex.hookSpecificOutput.permissionDecisionReason, /\[pre-edit:function-size\]/);
+
+    // Reverse: existing legitimate fn-line cap directive in legacy.js stays honored when adding 5 lines within cap 200
+    const legitEdit = runEdit(existingAllowedFile, '  return v0;', '  const extra = v0 + 1;\n  return extra;');
+    assert.equal(legitEdit.decision, 'allow', `existing legitimate directive must remain effective: ${JSON.stringify(legitEdit)}`);
   });
 });
