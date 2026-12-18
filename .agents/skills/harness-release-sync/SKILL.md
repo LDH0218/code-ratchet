@@ -29,8 +29,8 @@ Load this skill when modifying hook adapters (`src/hooks/hook.mjs`, `src/hooks/p
 | Target | Matched Tools | Allow Output | Deny / Ask Output |
 | :--- | :--- | :--- | :--- |
 | `antigravity` | `edit_file\|write_file\|call_mcp_tool\|run_command` | `{"decision":"allow"}` | `{"decision":"deny"\|"ask","reason":"..."}` |
-| `claude` | `Edit\|Write\|MultiEdit\|Bash` | empty (`exit 0`) | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"\|"ask","permissionDecisionReason":"..."}}` |
-| `codex` | `apply_patch\|Bash` | empty (`exit 0`) | `deny` via `hookSpecificOutput` (`ask` maps to `allow` on Codex) |
+| `claude` | `Edit\|Write\|MultiEdit\|apply_patch\|Bash` | empty (`exit 0`), or `hookSpecificOutput.additionalContext` for session-once impact brief | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"\|"ask","permissionDecisionReason":"..."}}` |
+| `codex` | `apply_patch\|Bash` | empty (`exit 0`) | `deny` via `hookSpecificOutput` (high-risk `ask` such as `.ratchet.json` / toolchain anti-gaming upgrades to `deny`; low-risk `ask` falls back to `allow`) |
 
 ## 2. Dual Hook Manifests (Do Not Consolidate)
 
@@ -40,7 +40,7 @@ Load this skill when modifying hook adapters (`src/hooks/hook.mjs`, `src/hooks/p
 ## 3. Checklist for Adding / Updating a Harness
 
 1. `src/hooks/hook-proto.mjs`, `src/hooks/hook.mjs` & `src/hooks/pre-edit.mjs`: Update `HARNESS_PROTOCOLS` / `DETECT_ORDER` and pre-edit formatters; never add standalone `gemini` CLI.
-2. `src/hooks/installer.mjs`: Update `GLOBAL_HARNESSES`, `installHarness()`, `uninstallHarness()`, and `detectInstalledHarnesses()`. Reuse `buildSlashCommandMarkdown()` / `buildCodexSkillMarkdown()`.
+2. `src/hooks/installer.mjs` & `src/hooks/installer-templates.mjs`: Update `GLOBAL_HARNESSES`, `installHarness()`, `uninstallHarness()`, and `detectInstalledHarnesses()`. Reuse `buildSlashCommandMarkdown()` / `buildCodexSkillMarkdown()` from `src/hooks/installer-templates.mjs`.
 3. `bin/code-ratchet.mjs`: Update `GLOBAL_HARNESS_FLAGS`, `COMMAND_FLAGS`, and `printHelp()`.
 4. `test/contracts.test.mjs` & `test/ratchet.test.mjs`: Add protocol assertions and isolated `homeDir` install/uninstall tests.
 
