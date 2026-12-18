@@ -8,6 +8,7 @@ import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.
 import { collectUnlinkedImportTargets } from './hook-proto.mjs';
 import { detectCommitModules } from '../profiles.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
+import { matchesPathPattern } from '../rules.mjs';
 import { parseGitTransactions } from './commit-shell.mjs';
 import { hasSessionReminderKey, recordSessionReminderKey } from './sessions.mjs';
 import { recordRunStats } from '../telemetry/stats.mjs';
@@ -344,32 +345,92 @@ function toStagedFromWt(wtEntry) {
   };
 }
 
-function resolveTxStagedEntries(root, baseStaged, remainingWt, tx, lastCommittedEntries = null) {
-  const merged = new Map(baseStaged.map(s => [s.file, s]));
-  let isWholeTreeAdd = tx.bulkAdd;
-  let isWholeTreeUpdate = tx.updateTrackedAdd;
+function resolvePathspecRel(root, dir, rawSpec) {
+  const clean = rawSpec === ':/' || rawSpec === '/' ? '.' : rawSpec;
+  return toPosix(path.relative(root, path.resolve(dir, clean))).replace(/\/+$/, '');
+}
 
-  const existingByFile = new Map([...remainingWt.map(e => [e.file, e]), ...merged.entries()]);
-  for (const mvEntry of expandChainedMoves(root, tx.chainedMoves, existingByFile)) {
-    if (mvEntry.oldFile) merged.delete(mvEntry.oldFile);
-    merged.set(mvEntry.file, mvEntry);
+function matchesGitPathspec(filePath, relSpec) {
+  if (relSpec === '' || relSpec === '.') return true;
+  if (relSpec.startsWith('..')) return false;
+  if (filePath === relSpec || filePath.startsWith(`${relSpec}/`)) return true;
+  if (/[*?]/.test(relSpec)) return matchesPathPattern(filePath, relSpec);
+  return false;
+}
+
+function applyChainedReset(root, merged, op) {
+  const rel = resolvePathspecRel(root, op.dir, op.target);
+  if (rel === '' || rel === '.') {
+    merged.clear();
+    return true;
   }
+  for (const fileKey of [...merged.keys()]) {
+    if (matchesGitPathspec(fileKey, rel)) merged.delete(fileKey);
+  }
+  return false;
+}
 
-  for (const item of tx.chainedAdds) {
-    const cleanTarget = item.target === ':/' || item.target === '/' ? '.' : item.target;
-    const rel = toPosix(path.relative(root, path.resolve(item.dir, cleanTarget))).replace(/\/+$/, '');
-    if (rel === '' || rel === '.') {
-      if (item.trackedOnly) isWholeTreeUpdate = true;
-      else isWholeTreeAdd = true;
-      continue;
+function applyChainedAdd(root, merged, remainingWt, op) {
+  const rel = resolvePathspecRel(root, op.dir, op.target);
+  if (rel === '' || rel === '.') {
+    return { wholeAdd: !op.trackedOnly, wholeUpdate: Boolean(op.trackedOnly) };
+  }
+  for (const wtEntry of remainingWt) {
+    if (op.trackedOnly && wtEntry.isUntracked) continue;
+    if (matchesGitPathspec(wtEntry.file, rel)) merged.set(wtEntry.file, toStagedFromWt(wtEntry));
+  }
+  return { wholeAdd: false, wholeUpdate: false };
+}
+
+function applyChainedIndexOps(root, merged, remainingWt, chainedOps) {
+  let isWholeTreeAdd = false;
+  let isWholeTreeUpdate = false;
+  for (const op of chainedOps ?? []) {
+    if (op.kind === 'mv') {
+      const existingByFile = new Map([...remainingWt.map(e => [e.file, e]), ...merged.entries()]);
+      for (const mvEntry of expandChainedMoves(root, [op], existingByFile)) {
+        if (mvEntry.oldFile) merged.delete(mvEntry.oldFile);
+        merged.set(mvEntry.file, mvEntry);
+      }
+    } else if (op.kind === 'reset') {
+      if (applyChainedReset(root, merged, op)) {
+        isWholeTreeAdd = false;
+        isWholeTreeUpdate = false;
+      }
+    } else if (op.kind === 'add') {
+      const res = applyChainedAdd(root, merged, remainingWt, op);
+      if (res.wholeAdd) isWholeTreeAdd = true;
+      if (res.wholeUpdate) isWholeTreeUpdate = true;
+    }
+  }
+  return { isWholeTreeAdd, isWholeTreeUpdate };
+}
+
+function applyCommitPathspecs(root, merged, remainingWt, tx) {
+  if (!Array.isArray(tx.pathspecs) || tx.pathspecs.length === 0) return merged;
+  const specs = tx.pathspecs.map(s => resolvePathspecRel(root, tx.targetDir, s));
+  const targetMap = tx.includeMode ? merged : new Map();
+  for (const rel of specs) {
+    if (!tx.includeMode) {
+      for (const [fileKey, entry] of merged) {
+        if (matchesGitPathspec(fileKey, rel)) targetMap.set(fileKey, entry);
+      }
     }
     for (const wtEntry of remainingWt) {
-      if (item.trackedOnly && wtEntry.isUntracked) continue;
-      if (wtEntry.file === rel || wtEntry.file.startsWith(`${rel}/`)) {
-        merged.set(wtEntry.file, toStagedFromWt(wtEntry));
+      if (wtEntry.isUntracked && !merged.has(wtEntry.file)) continue;
+      if (matchesGitPathspec(wtEntry.file, rel)) {
+        targetMap.set(wtEntry.file, toStagedFromWt(wtEntry));
       }
     }
   }
+  return targetMap;
+}
+
+function resolveTxStagedEntries(root, baseStaged, remainingWt, tx, lastCommittedEntries = null) {
+  const merged = new Map(baseStaged.map(s => [s.file, s]));
+  const chainFlags = applyChainedIndexOps(root, merged, remainingWt, tx.chainedOps);
+  const isWholeTreeAdd = tx.bulkAdd || chainFlags.isWholeTreeAdd;
+  const isWholeTreeUpdate = tx.updateTrackedAdd || chainFlags.isWholeTreeUpdate;
 
   if (isWholeTreeAdd || isWholeTreeUpdate || tx.commitAll) {
     for (const wtEntry of remainingWt) {
@@ -379,13 +440,18 @@ function resolveTxStagedEntries(root, baseStaged, remainingWt, tx, lastCommitted
     }
   }
 
+  const finalMap = applyCommitPathspecs(root, merged, remainingWt, tx);
   if (tx.isAmend) {
     const priorEntries = lastCommittedEntries ?? getHeadCommitFiles(root);
     for (const h of priorEntries) {
-      if (!merged.has(h.file)) merged.set(h.file, h);
+      if (!finalMap.has(h.file)) finalMap.set(h.file, h);
     }
   }
-  return { entries: [...merged.values()], isWholeTreeAdd, isWholeTreeUpdate };
+  const remainingPending =
+    Array.isArray(tx.pathspecs) && tx.pathspecs.length > 0 && !tx.includeMode
+      ? [...merged.values()].filter(e => !finalMap.has(e.file))
+      : [];
+  return { entries: [...finalMap.values()], remainingPending, isWholeTreeAdd, isWholeTreeUpdate };
 }
 
 function evaluateSingleTx(tx, state) {
@@ -403,7 +469,7 @@ function evaluateSingleTx(tx, state) {
 
   const remainingWt = wtEntries.filter(e => !committedInChain.has(e.file));
   const baseStaged = tx.sawReset ? [] : pendingStaged;
-  const { entries: stagedEntries, isWholeTreeAdd, isWholeTreeUpdate } = resolveTxStagedEntries(
+  const { entries: stagedEntries, remainingPending, isWholeTreeAdd, isWholeTreeUpdate } = resolveTxStagedEntries(
     root, baseStaged, remainingWt, tx, lastCommittedEntries
   );
 
@@ -468,6 +534,7 @@ function evaluateSingleTx(tx, state) {
     stagedFiles: isBypass ? [] : stagedEntries.map(s => s.file),
     committedEntries: stagedEntries,
     committedMessage: msgText,
+    remainingPending,
   };
 }
 
@@ -551,91 +618,151 @@ function resolveCommitParityReminder(root, stagedRelSet, config, sessionId, down
   };
 }
 
-export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
-  const txs = parseGitTransactions(commandLine, cwd);
-  if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
-
-  const root = findRepoRoot(txs[0].targetDir) ?? findRepoRoot(cwd);
-  if (!root) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
-
+function loadRepoTxState(root, repoStates) {
+  if (repoStates.has(root)) return repoStates.get(root);
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
-    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
+    const skipped = { skipped: true };
+    repoStates.set(root, skipped);
+    return skipped;
   }
   let config;
   try {
     config = readValidatedConfig(cfgPath);
   } catch (err) {
-    return {
-      decision: 'allow',
-      reasons: [],
-      root,
-      docSyncReminder: null,
-      parityReminder: null,
-      invalidConfig: err?.message ?? 'invalid config',
-    };
+    const invalid = { root, invalidConfig: err?.message ?? 'invalid config' };
+    repoStates.set(root, invalid);
+    return invalid;
   }
-
   const commitCfg = resolveCommitConfig(config.commit);
   if (commitCfg.mode === 'off') {
-    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
+    const skipped = { skipped: true };
+    repoStates.set(root, skipped);
+    return skipped;
   }
-
   const stagedNumstat = new Map();
   const stagedStatus = new Map();
-  let pendingStaged = getStagedFilesInfo(root, stagedNumstat, stagedStatus);
+  const pendingStaged = getStagedFilesInfo(root, stagedNumstat, stagedStatus);
   const wtEntries = getWorkingTreeEntries(root, stagedNumstat, stagedStatus);
-  const committedInChain = new Set();
-  const stagedForReminders = new Set();
-  const reasons = [];
-  let lastCommittedEntries = null;
-  let lastCommittedMessage = null;
+  const state = {
+    root,
+    config,
+    commitCfg,
+    pendingStaged,
+    wtEntries,
+    committedInChain: new Set(),
+    stagedForReminders: new Set(),
+    lastCommittedEntries: null,
+    lastCommittedMessage: null,
+  };
+  repoStates.set(root, state);
+  return state;
+}
+
+function prefixTxReasons(txReasons, txCount, idx) {
+  if (txCount <= 1) return txReasons;
+  return txReasons.map(r => r.replace(/^(\[[^\]]+\])\s*/, `$1 (Commit #${idx + 1}) `));
+}
+
+function resolveRemindersAcrossRepos(activeRepos, deps) {
+  for (const repoState of activeRepos) {
+    const { root, config, commitCfg, stagedForReminders } = repoState;
+    const downgradeDocSync = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
+    const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_PARITY_REMINDER');
+    const docSyncReminder = resolveCommitDocSyncReminder(
+      root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync
+    );
+    const parityReminder = resolveCommitParityReminder(
+      root, stagedForReminders, config, deps.sessionId ?? null, downgradeParity
+    );
+    if (docSyncReminder || parityReminder) {
+      const shouldDeny = (Boolean(docSyncReminder) && !downgradeDocSync) || (Boolean(parityReminder) && !downgradeParity);
+      return {
+        decision: shouldDeny ? 'deny' : 'allow',
+        reasons: [],
+        root,
+        docSyncReminder,
+        parityReminder,
+      };
+    }
+  }
+  return null;
+}
+
+export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
+  const txs = parseGitTransactions(commandLine, cwd);
+  if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
+
+  const repoStates = new Map();
+  const activeRepos = [];
+  const strictReasons = [];
+  const warnReasons = [];
+  let denyRoot = null;
+  let warnRoot = null;
+  let firstInvalid = null;
 
   for (let idx = 0; idx < txs.length; idx++) {
-    const txOut = evaluateSingleTx(txs[idx], {
-      root, commitCfg, parity: config.parity, wtEntries, pendingStaged, committedInChain,
-      lastCommittedEntries, lastCommittedMessage, deps,
+    const tx = txs[idx];
+    const txRoot = findRepoRoot(tx.targetDir);
+    if (!txRoot) continue;
+    const repoState = loadRepoTxState(txRoot, repoStates);
+    if (repoState.invalidConfig) {
+      firstInvalid ??= repoState;
+      continue;
+    }
+    if (repoState.skipped) continue;
+    if (!activeRepos.includes(repoState)) activeRepos.push(repoState);
+
+    const txOut = evaluateSingleTx(tx, {
+      root: repoState.root,
+      commitCfg: repoState.commitCfg,
+      parity: repoState.config.parity,
+      wtEntries: repoState.wtEntries,
+      pendingStaged: repoState.pendingStaged,
+      committedInChain: repoState.committedInChain,
+      lastCommittedEntries: repoState.lastCommittedEntries,
+      lastCommittedMessage: repoState.lastCommittedMessage,
+      deps,
     });
-    const { reasons: txReasons, stagedFiles } = txOut;
-    lastCommittedEntries = txOut.committedEntries;
-    lastCommittedMessage = txOut.committedMessage;
-    for (const f of stagedFiles) stagedForReminders.add(f);
-    if (txs.length > 1) {
-      for (const r of txReasons) {
-        reasons.push(r.replace(/^(\[[^\]]+\])\s*/, `$1 (Commit #${idx + 1}) `));
+    repoState.lastCommittedEntries = txOut.committedEntries;
+    repoState.lastCommittedMessage = txOut.committedMessage;
+    repoState.pendingStaged = txOut.remainingPending;
+    for (const f of txOut.stagedFiles) repoState.stagedForReminders.add(f);
+
+    const formatted = prefixTxReasons(txOut.reasons, txs.length, idx);
+    if (formatted.length > 0) {
+      if (repoState.commitCfg.mode === 'warn') {
+        warnRoot ??= repoState.root;
+        warnReasons.push(...formatted);
+      } else {
+        denyRoot ??= repoState.root;
+        strictReasons.push(...formatted);
       }
-    } else {
-      reasons.push(...txReasons);
     }
-    pendingStaged = [];
   }
 
-  if (reasons.length > 0) {
-    if (commitCfg.mode === 'warn') {
-      return { decision: 'allow', reasons, root, docSyncReminder: null, parityReminder: null };
+  if (strictReasons.length > 0) {
+    return { decision: 'deny', reasons: strictReasons, root: denyRoot, docSyncReminder: null, parityReminder: null };
+  }
+  if (activeRepos.length === 0) {
+    if (firstInvalid) {
+      return {
+        decision: 'allow',
+        reasons: [],
+        root: firstInvalid.root,
+        docSyncReminder: null,
+        parityReminder: null,
+        invalidConfig: firstInvalid.invalidConfig,
+      };
     }
-    return { decision: 'deny', reasons, root, docSyncReminder: null, parityReminder: null };
+    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
   }
-
-  const downgradeDocSync = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
-  const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_PARITY_REMINDER');
-  const docSyncReminder = resolveCommitDocSyncReminder(
-    root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync
-  );
-  const parityReminder = resolveCommitParityReminder(
-    root, stagedForReminders, config, deps.sessionId ?? null, downgradeParity
-  );
-  if (docSyncReminder || parityReminder) {
-    const shouldDeny = (Boolean(docSyncReminder) && !downgradeDocSync) || (Boolean(parityReminder) && !downgradeParity);
-    return {
-      decision: shouldDeny ? 'deny' : 'allow',
-      reasons: [],
-      root,
-      docSyncReminder,
-      parityReminder,
-    };
+  if (warnReasons.length > 0) {
+    return { decision: 'allow', reasons: warnReasons, root: warnRoot, docSyncReminder: null, parityReminder: null };
   }
-  return { decision: 'allow', reasons: [], root, docSyncReminder: null, parityReminder: null };
+  const reminderRes = resolveRemindersAcrossRepos(activeRepos, deps);
+  if (reminderRes) return reminderRes;
+  return { decision: 'allow', reasons: [], root: activeRepos[0].root, docSyncReminder: null, parityReminder: null };
 }
 
 export function runCommitGate(stage, root, msgFile, deps = {}) {

@@ -3366,3 +3366,137 @@ test('P1 #13: PreToolUse blocks ratchet-* inserted in existing block comment and
     assert.equal(legitEdit.decision, 'allow', `existing legitimate directive must remain effective: ${JSON.stringify(legitEdit)}`);
   });
 });
+
+test('P0 #8: commit-guard seals pathspecs, pathspec reset, multi-repo chains, hooksPath, redirections, bash -o, and command substitution', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'controlled');
+    const uncontrolled = path.join(sandbox, 'uncontrolled');
+    fs.mkdirSync(path.join(repo, 'src', 'moda'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'modb'), { recursive: true });
+    fs.mkdirSync(uncontrolled, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'modb', 'b.ts'), 'export const b = 1;\n');
+    fs.writeFileSync(path.join(uncontrolled, 'note.txt'), 'hi\n');
+    initGitRepo(repo);
+    initGitRepo(uncontrolled);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 800,
+      requireBody: true,
+      blockNoVerify: true,
+      blockBulkAddCommit: true,
+      modules: {
+        moda: { paths: ['src/moda/**'], risk: 'business' },
+        modb: { paths: ['src/modb/**'], risk: 'business' },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(ratchet): init multi-module repo');
+    commitAll(uncontrolled, 'init uncontrolled');
+
+    // Modify both tracked files (nothing staged yet)
+    fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'modb', 'b.ts'), 'export const b = 2;\n');
+
+    // 1. Positional pathspecs on git commit (default --only vs -i/--include)
+    const mixedPathspec = evaluatePreCommitCommand(
+      'git commit -m "feat(moda): sneak both modules" -m "Why: x\nChanges: y\nVerified: z" src/moda/a.ts src/modb/b.ts',
+      repo
+    );
+    assert.equal(mixedPathspec.decision, 'deny');
+    assert.ok(mixedPathspec.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    const includeMixed = evaluatePreCommitCommand(
+      'git add src/moda/a.ts && git commit -i -m "feat(moda): include b" -m "Why: x\nChanges: y\nVerified: z" src/modb/b.ts',
+      repo
+    );
+    assert.equal(includeMixed.decision, 'deny');
+    assert.ok(includeMixed.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    // Reverse 1: default --only pathspec commits only modb while preserving staged moda for next commit in chain
+    const onlyChainedOk = evaluatePreCommitCommand(
+      'git add src/moda/a.ts && ' +
+        'git commit -m "feat(modb): update b only" -m "Why: only b\nChanges: b\nVerified: ok" src/modb/b.ts && ' +
+        'git commit -m "feat(moda): update staged a" -m "Why: a\nChanges: a\nVerified: ok"',
+      repo
+    );
+    assert.equal(onlyChainedOk.decision, 'allow', `chained --only + staged commit must allow: ${JSON.stringify(onlyChainedOk)}`);
+
+    // 2. git reset with pathspec must NOT wipe other staged files
+    execFileSync('git', ['add', 'src/moda/a.ts', 'src/modb/b.ts'], { cwd: repo, stdio: 'ignore' });
+    const resetNoopBypass = evaluatePreCommitCommand(
+      'git reset HEAD -- src/nonexistent.ts && git commit -m "feat(moda): bypass reset" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(resetNoopBypass.decision, 'deny');
+    assert.ok(resetNoopBypass.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    const resetWrongScope = evaluatePreCommitCommand(
+      'git reset -- src/moda/a.ts && git commit -m "feat(moda): wrong scope" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(resetWrongScope.decision, 'deny');
+    assert.ok(resetWrongScope.reasons.some(r => r.includes('[commit:scope-mismatch]')));
+
+    // Reverse 2: resetting modb leaves only moda staged -> allowed; full reset + add moda -> allowed
+    const resetModBOk = evaluatePreCommitCommand(
+      'git reset -- src/modb/b.ts && git commit -m "feat(moda): only a left" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(resetModBOk.decision, 'allow', `pathspec reset leaving moda must allow: ${JSON.stringify(resetModBOk)}`);
+    const fullResetOk = evaluatePreCommitCommand(
+      'git reset && git add src/moda/a.ts && git commit -m "feat(moda): clean reset" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(fullResetOk.decision, 'allow', `full reset + single module add must allow: ${JSON.stringify(fullResetOk)}`);
+    execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
+
+    // 3. Multi-repo chain: uncontrolled first commit must NOT mask controlled second commit
+    const multiRepoBypass = evaluatePreCommitCommand(
+      `cd "${uncontrolled}" && git commit -m "wip" && cd "${repo}" && git commit --no-verify -m "feat(moda): sneak"`,
+      uncontrolled
+    );
+    assert.equal(multiRepoBypass.decision, 'deny');
+    assert.ok(multiRepoBypass.reasons.some(r => r.includes('[commit:anti-bypass]') && r.includes('Commit #2')));
+
+    const multiRepoClean = evaluatePreCommitCommand(
+      `cd "${uncontrolled}" && git commit -m "wip" && cd "${repo}" && git add src/moda/a.ts && git commit -m "feat(moda): update a safely" -m "Why: x\nChanges: y\nVerified: z"`,
+      uncontrolled
+    );
+    assert.equal(multiRepoClean.decision, 'allow', `clean multi-repo chain must allow: ${JSON.stringify(multiRepoClean)}`);
+
+    // 4. Shell bypass variants: GIT_CONFIG_PARAMETERS, --config-env two-arg, leading redirections, bash -o errexit -c, backticks, double-quoted $()
+    const bypassCommands = [
+      ['GIT_CONFIG_PARAMETERS', `GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m "feat(moda): env bypass" src/moda/a.ts`],
+      ['two-arg --config-env', 'git --config-env core.hooksPath=H commit -m "feat(moda): config-env" src/moda/a.ts'],
+      ['leading 2>/dev/null', '2>/dev/null git commit --no-verify -m "feat(moda): redir1" src/moda/a.ts'],
+      ['leading </dev/null', '</dev/null git commit --no-verify -m "feat(moda): redir2" src/moda/a.ts'],
+      ['leading 2>&1', '2>&1 git commit --no-verify -m "feat(moda): redir3" src/moda/a.ts'],
+      ['bash -o errexit -c', `bash -o errexit -c 'git commit --no-verify -m "feat(moda): nested" src/moda/a.ts'`],
+      ['backtick command sub', 'echo `git commit --no-verify -m "feat(moda): bt" src/moda/a.ts`'],
+      ['double-quoted $() sub', `echo "$(git commit --no-verify -m 'feat(moda): dqsub' src/moda/a.ts)"`],
+    ];
+    for (const [label, cmd] of bypassCommands) {
+      const res = evaluatePreCommitCommand(cmd, repo);
+      assert.equal(res.decision, 'deny', `${label} must be denied, got ${JSON.stringify(res)}`);
+      assert.ok(res.reasons.some(r => r.includes('[commit:anti-bypass]')), `${label}: expected anti-bypass, got ${res.reasons.join('; ')}`);
+    }
+
+    // Reverse 4: harmless echo literals (plain double-quoted, single-quoted $()/backtick, escaped \$()) must allow
+    const harmlessCommands = [
+      'echo "git commit --no-verify -m wip"',
+      `echo '$(git commit --no-verify -m wip)'`,
+      "echo '`git commit --no-verify -m wip`'",
+      'echo "\\$(git commit --no-verify -m wip)"',
+    ];
+    for (const cmd of harmlessCommands) {
+      const res = evaluatePreCommitCommand(cmd, repo);
+      assert.equal(res.decision, 'allow', `harmless command must allow: ${cmd} -> ${JSON.stringify(res)}`);
+    }
+  });
+});
