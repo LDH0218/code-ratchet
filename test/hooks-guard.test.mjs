@@ -19,11 +19,13 @@ import {
 } from '../src/hooks/hook-proto.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
+import { enqueuePreInvocationBrief, evaluatePreInvocationResult } from '../src/hooks/pre-invocation.mjs';
 import { readRepoStats } from '../src/telemetry/stats.mjs';
 import { parseErrorLocation } from '../src/telemetry/stats-outcomes.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PRE_EDIT_HOOK_PATH = path.join(ROOT_DIR, 'scripts', 'pre-edit-hook.mjs');
+const PRE_INVOCATION_HOOK_PATH = path.join(ROOT_DIR, 'scripts', 'pre-invocation-hook.mjs');
 const STOP_HOOK_PATH = path.join(ROOT_DIR, 'scripts', 'stop-hook.mjs');
 
 function withTempDir(fn) {
@@ -2420,20 +2422,100 @@ test('Claude PreToolUse design-time additionalContext: session-once dedup, leaf 
     assert.equal(newSessBody.hookSpecificOutput.permissionDecision, 'allow');
     assert.match(newSessBody.hookSpecificOutput.additionalContext, /\[design-impact\]/);
 
-    // 6. Antigravity & Codex remain completely clean without blocking or injecting additionalContext
-    const agyAllow = evaluatePreEditResult(
-      JSON.stringify({
-        cwd: repo,
-        conversationId: 'agy-sess-1',
-        hookEventName: 'PreToolUse',
-        toolCall: {
-          name: 'edit_file',
-          args: { Path: path.join(repo, 'src', 'hub.ts'), Target: 'return 1;', Replacement: 'return 2;' },
-        },
-      }),
+    // 6. Antigravity keeps PreToolUse strictly {"decision":"allow"}, queues brief for PreInvocation injectSteps, and Codex stays silent
+    const agyArtifactDir = path.join(repo, '.agy-artifacts');
+    const makeAgyEdit = (relFile, target, replacement, conversationId, includeArtifact = true) => JSON.stringify({
+      cwd: repo,
+      conversationId,
+      ...(includeArtifact ? { artifactDirectoryPath: agyArtifactDir } : {}),
+      hookEventName: 'PreToolUse',
+      toolCall: {
+        name: 'edit_file',
+        args: { Path: path.join(repo, relFile), Target: target, Replacement: replacement },
+      },
+    });
+    const makeAgyPreInvocation = (conversationId, includeArtifact = true) => JSON.stringify({
+      cwd: repo,
+      conversationId,
+      ...(includeArtifact ? { artifactDirectoryPath: agyArtifactDir } : {}),
+      hookEventName: 'PreInvocation',
+      invocationNum: 1,
+    });
+
+    // 6a. Ordinary leaf file does not enqueue anything on Antigravity
+    const agyLeaf = evaluatePreEditResult(makeAgyEdit('src/leaf.ts', 'return 1;', 'return 2;', 'agy-sess-1'), { harness: 'antigravity' });
+    assert.deepEqual(JSON.parse(agyLeaf.stdout), { decision: 'allow' });
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makeAgyPreInvocation('agy-sess-1')).stdout), {});
+
+    // 6b. Denied Antigravity edit must NOT enqueue or consume reminder dedup key
+    const agyDeny = evaluatePreEditResult(
+      makeAgyEdit(
+        'src/hub.ts',
+        'export function hubValue() { return 1; }',
+        'export function hubValue(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) { return a + h; }',
+        'agy-sess-1'
+      ),
       { harness: 'antigravity' }
     );
+    assert.equal(JSON.parse(agyDeny.stdout).decision, 'deny');
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makeAgyPreInvocation('agy-sess-1')).stdout), {});
+
+    // 6c. First allowed edit on high-signal file returns strict allow and delivers via PreInvocation CLI injectSteps
+    const agyAllow = evaluatePreEditResult(makeAgyEdit('src/hub.ts', 'return 1;', 'return 2;', 'agy-sess-1'), { harness: 'antigravity' });
     assert.deepEqual(JSON.parse(agyAllow.stdout), { decision: 'allow' });
+    const agyCliOut = execFileSync(process.execPath, [PRE_INVOCATION_HOOK_PATH, '--harness', 'antigravity'], {
+      input: makeAgyPreInvocation('agy-sess-1'),
+      encoding: 'utf8',
+    });
+    const agyPreInvBody = JSON.parse(agyCliOut);
+    assert.deepEqual(Object.keys(agyPreInvBody), ['injectSteps']);
+    assert.equal(agyPreInvBody.additionalContext, undefined);
+    const agyText = agyPreInvBody.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(agyText.length > 0 && agyText.length <= 800, `expected 1..800 chars, got ${agyText.length}`);
+    assert.match(agyText, /\[design-impact\]/);
+    assert.match(agyText, /src\/hub-sibling\.ts/);
+    assert.match(agyText, /REVIEW\.md:/);
+
+    // 6d. Queue is consumed atomically; second PreInvocation and duplicate edit in same session stay silent
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makeAgyPreInvocation('agy-sess-1')).stdout), {});
+    evaluatePreEditResult(makeAgyEdit('src/hub.ts', 'return 1;', 'return 3;', 'agy-sess-1'), { harness: 'antigravity' });
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makeAgyPreInvocation('agy-sess-1')).stdout), {});
+
+    // 6e. New session without artifactDirectoryPath falls back to .git/code-ratchet-sessions queue
+    const agyFallbackAllow = evaluatePreEditResult(
+      makeAgyEdit('src/hub.ts', 'return 1;', 'return 4;', 'agy-sess-2', false),
+      { harness: 'antigravity' }
+    );
+    assert.deepEqual(JSON.parse(agyFallbackAllow.stdout), { decision: 'allow' });
+    const agyFallbackBody = JSON.parse(evaluatePreInvocationResult(makeAgyPreInvocation('agy-sess-2', false)).stdout);
+    assert.match(agyFallbackBody.injectSteps[0].systemMessage.systemMessage, /\[design-impact\]/);
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(makeAgyPreInvocation('agy-sess-2', false)).stdout), {});
+
+    // 6f. Parallel NDJSON entries deduplicate, bound total length <= 800, and malformed/symlink queues fail-open
+    const agyParallelPayload = JSON.parse(makeAgyPreInvocation('agy-sess-3'));
+    assert.equal(enqueuePreInvocationBrief(agyParallelPayload, repo, '[design-impact] first brief'), true);
+    assert.equal(enqueuePreInvocationBrief(agyParallelPayload, repo, '[design-impact] first brief'), true);
+    assert.equal(enqueuePreInvocationBrief(agyParallelPayload, repo, 'x'.repeat(900)), true);
+    const agyMerged = JSON.parse(evaluatePreInvocationResult(JSON.stringify(agyParallelPayload)).stdout);
+    const mergedText = agyMerged.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(mergedText.length <= 800);
+    assert.equal((mergedText.match(/\[design-impact\] first brief/g) ?? []).length, 1);
+
+    const badCliOut = execFileSync(process.execPath, [PRE_INVOCATION_HOOK_PATH, '--harness', 'antigravity'], {
+      input: '{not valid json',
+      encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(badCliOut), {});
+
+    const symArtDir = path.join(repo, '.agy-sym-art');
+    const symScratch = path.join(symArtDir, 'scratch');
+    const secretFile = path.join(repo, 'secret.txt');
+    fs.mkdirSync(symScratch, { recursive: true });
+    fs.writeFileSync(secretFile, '{"v":1,"conversationId":"agy-sym","text":"LEAK"}\n');
+    fs.symlinkSync(secretFile, path.join(symScratch, '.code-ratchet-pre-invocation.ndjson'));
+    const symPayload = JSON.stringify({ conversationId: 'agy-sym', artifactDirectoryPath: symArtDir });
+    assert.equal(enqueuePreInvocationBrief(JSON.parse(symPayload), repo, 'should not write'), false);
+    assert.deepEqual(JSON.parse(evaluatePreInvocationResult(symPayload).stdout), {});
 
     const codexAllow = evaluatePreEditResult(
       JSON.stringify({

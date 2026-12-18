@@ -12,6 +12,7 @@ import { getDefaultSourceExts } from '../languages/registry.mjs';
 import { scanFunctions } from '../scanner.mjs';
 import { checkAddedTextHygiene, checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import { readStdinBounded } from './hook-paths.mjs';
+import { enqueuePreInvocationBrief, MAX_IMPACT_CONTEXT_CHARS } from './pre-invocation.mjs';
 import { extractPreEditOperations, resolveRealPathWithFallback } from './pre-edit-ops.mjs';
 import {
   defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, matchesPathPattern,
@@ -29,7 +30,6 @@ const DEFAULT_SOURCE_EXTS = getDefaultSourceExts();
 const IS_CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 const SHELL_TOOLS = new Set(['run_command', 'Bash', 'shell', 'exec_command']);
 const MAX_IMPACT_BRIEF_FILES = 2;
-const MAX_IMPACT_CONTEXT_CHARS = 800;
 
 const relPath = (root, full) => path.relative(root, full).split(path.sep).join('/');
 
@@ -253,11 +253,12 @@ function formatPreEditResponse(harness, kind, reason = '', additionalContext = '
   return { stdout: '{"decision":"allow"}\n', stderr: '', exitCode: 0 };
 }
 
-function collectClaudeImpactContext(impactCandidates, sessionId) {
-  if (!impactCandidates || impactCandidates.length === 0) return '';
+function collectImpactContext(impactCandidates, sessionId) {
+  if (!impactCandidates || impactCandidates.length === 0) return { text: '', roots: [] };
   const dedupScope = sessionId || 'pre-edit-impact-default';
   const seen = new Set();
   const briefs = [];
+  const roots = [];
   for (const { root, rel, config } of impactCandidates) {
     if (briefs.length >= MAX_IMPACT_BRIEF_FILES) break;
     const pairKey = `${root}\0${rel}`;
@@ -273,12 +274,14 @@ function collectClaudeImpactContext(impactCandidates, sessionId) {
     if (hasSessionReminderKey(root, dedupScope, brief.key)) continue;
     recordSessionReminderKey(root, dedupScope, brief.key);
     briefs.push(brief.briefText);
+    if (!roots.includes(root)) roots.push(root);
   }
-  if (briefs.length === 0) return '';
+  if (briefs.length === 0) return { text: '', roots: [] };
   const combined = briefs.join('\n\n');
-  return combined.length <= MAX_IMPACT_CONTEXT_CHARS
+  const text = combined.length <= MAX_IMPACT_CONTEXT_CHARS
     ? combined
     : `${combined.slice(0, MAX_IMPACT_CONTEXT_CHARS - 3)}...`;
+  return { text, roots };
 }
 
 function recordPreEditStatsByRoot(eventsByRoot, kind, durationMs) {
@@ -426,7 +429,8 @@ function recordAllowedOpTouch(op, root, config, harness, touchedByRoot, impactCa
   const realInside = Boolean(realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel));
   const touchPath = realInside ? path.join(root, realRel) : op.absPath;
   appendRootItems(touchedByRoot, root, [touchPath]);
-  if (harness === 'claude' && !op.isDeleteOnly && !isRatchetConfigOp(op, root) && realInside && !isIgnoredByConfig(realRel, config.ignore)) {
+  const wantsImpact = harness === 'claude' || harness === 'antigravity';
+  if (wantsImpact && !op.isDeleteOnly && !isRatchetConfigOp(op, root) && realInside && !isIgnoredByConfig(realRel, config.ignore)) {
     impactCandidates.push({ root, rel: realRel, config });
   }
 }
@@ -501,7 +505,13 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   for (const root of touchedByRoot.keys()) {
     recordRunStats(root, { source: 'pre-edit', blocked: false, durationMs: elapsedMs() });
   }
-  const additionalContext = harness === 'claude' ? collectClaudeImpactContext(impactCandidates, sessionId) : '';
+  const impact = (harness === 'claude' || harness === 'antigravity')
+    ? collectImpactContext(impactCandidates, sessionId)
+    : { text: '', roots: [] };
+  if (harness === 'antigravity' && impact.text) {
+    enqueuePreInvocationBrief(payload, impact.roots[0] ?? null, impact.text);
+  }
+  const additionalContext = harness === 'claude' ? impact.text : '';
   const invalidWarnings = flushInvalidConfigWarnings(invalidConfigRoots, elapsedMs);
   const allow = formatPreEditResponse(harness, 'allow', '', additionalContext);
   return invalidWarnings.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${invalidWarnings.join('\n')}\n` } : allow;

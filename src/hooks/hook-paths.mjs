@@ -65,7 +65,7 @@ export function collectCandidateDirs(payload, fallbackCwd = process.cwd()) {
   return [...new Set(candidates.map(d => path.resolve(d)))];
 }
 
-function findRatchetConfigDir(startDir) {
+export function findRatchetConfigDir(startDir) {
   if (typeof startDir !== 'string' || !startDir.trim()) return null;
   let dir = path.resolve(startDir);
   while (true) {
