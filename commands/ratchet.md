@@ -44,7 +44,7 @@ Act strictly in subtraction/hardening mode (no stealth features; remove scratch 
 ### Guardrails, Red Lines & Commands
 
 - **3-stage split**:
-  - **Design-time**: `audit [dir] --impact [files...]` before editing hubs/shared contracts (reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors & companion tests; Claude Code also auto-injects session-once non-blocking `additionalContext` on high-signal edits).
+  - **Design-time**: `audit [dir] --impact [files...]` before editing hubs/shared contracts (reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors & companion tests; Claude auto-injects via `PreToolUse` `additionalContext` and Antigravity via `PreInvocation` `injectSteps` on high-signal edits).
   - **Real-time (`PreToolUse` + `Stop`)**: single-file & immediate cross-file hard guardrails (including `fragmentation` `maxParams`/`maxProps` signature bloat), zero mid-work false positives.
   - **Commit-time (`commit-gate`)**: atomic commits, cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once anti-forgetting reminders (`doc-sync` + `parity`).
 - **Commands**: `check [--changed] [--readonly] [--debt] [--json]`, `status [--all] [--repo-only] [--debt] [--json]`, `audit [dir] [--brief|--recast|--impact [files...]|--mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]`, `approve [--dry-run]`, `install [--link]`, `uninstall` (internal agent plumbing: `commit-plan [dir] [--json]`).

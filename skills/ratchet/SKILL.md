@@ -28,7 +28,7 @@ Locate the zero-dependency runner in order:
 
 ## 3-Stage Guardrail Split
 
-- **Design-time (before editing hubs/shared contracts)**: `code-ratchet audit [dir] --impact [files...]` surfaces reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests (Claude Code also auto-injects a session-once non-blocking `additionalContext` brief on high-signal edits).
+- **Design-time (before editing hubs/shared contracts)**: `code-ratchet audit [dir] --impact [files...]` surfaces reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests (Claude auto-injects session-once non-blocking `additionalContext`, and Antigravity delivers it via `PreInvocation` `injectSteps` on high-signal edits).
 - **Real-time (`PreToolUse` + `Stop`)**: enforces single-file & immediate cross-file hard guardrails (including `fragmentation` `maxParams`/`maxProps` signature bloat) with zero mid-work false positives.
 - **Commit-time (`commit-gate`)**: enforces atomic commits, cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once anti-forgetting reminders (`doc-sync` + `parity`).
 
