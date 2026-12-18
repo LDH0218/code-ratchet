@@ -12,6 +12,7 @@ const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_REMINDER_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_REMINDER_SESSIONS = 32;
 const MAX_KEYS_PER_SESSION = 16;
+const SESSION_COMPACT_BYTES = 32 * 1024;
 
 export function extractSessionId(payload) {
   if (!payload || typeof payload !== 'object') return null;
@@ -40,16 +41,53 @@ function toRelPosix(root, filePath) {
   return rel.split(path.sep).join('/');
 }
 
+function isValidSessionRecord(parsed) {
+  return Boolean(
+    parsed &&
+    parsed.v === SESSION_VERSION &&
+    typeof parsed.id === 'string' &&
+    Array.isArray(parsed.touchedFiles)
+  );
+}
+
 function readSessionFileSafe(filePath) {
+  let raw;
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (parsed?.v === SESSION_VERSION && typeof parsed.id === 'string' && Array.isArray(parsed.touchedFiles)) {
-      return parsed;
-    }
+    raw = fs.readFileSync(filePath, 'utf8');
   } catch {
-    /* ignore corrupt or concurrent session file */
+    return null;
   }
-  return null;
+  const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
+  if (lines.length === 0) return null;
+  let merged = null;
+  const fileSet = new Set();
+  for (const line of lines) {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isValidSessionRecord(parsed)) continue;
+    if (!merged) {
+      merged = { ...parsed };
+    } else if (parsed.id === merged.id) {
+      if (typeof parsed.updatedAt === 'number' && (typeof merged.updatedAt !== 'number' || parsed.updatedAt >= merged.updatedAt)) {
+        merged.updatedAt = parsed.updatedAt;
+        if (typeof parsed.pid === 'number') merged.pid = parsed.pid;
+        if (typeof parsed.ownerPid === 'number') merged.ownerPid = parsed.ownerPid;
+        else if (typeof parsed.ppid === 'number') merged.ppid = parsed.ppid;
+      }
+    } else {
+      continue;
+    }
+    for (const f of parsed.touchedFiles) {
+      if (typeof f === 'string' && f) fileSet.add(f);
+    }
+  }
+  if (!merged) return null;
+  merged.touchedFiles = [...fileSet].sort();
+  return merged;
 }
 
 function isPidAlive(pid) {
@@ -132,17 +170,24 @@ export function recordSessionTouch(root, sessionId, filePaths, options = {}) {
   try {
     fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
     loadAndPruneSessions(sessionsDir, now, ttlMs);
-    const existing = readSessionFileSafe(filePath);
-    const merged = [...new Set([...(existing?.touchedFiles ?? []), ...rels])].sort();
     const ownerPid = options.ownerPid ?? options.ppid;
-    writeSessionAtomic(filePath, {
+    const record = {
       v: SESSION_VERSION,
       id,
       pid: process.pid,
       ...(typeof ownerPid === 'number' ? { ownerPid } : {}),
       updatedAt: now,
-      touchedFiles: merged,
-    });
+      touchedFiles: [...new Set(rels)].sort(),
+    };
+    fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+      if (fs.statSync(filePath).size > SESSION_COMPACT_BYTES) {
+        const compacted = readSessionFileSafe(filePath);
+        if (compacted) writeSessionAtomic(filePath, compacted);
+      }
+    } catch {
+      /* fail-open on concurrent compaction */
+    }
   } catch {
     /* fail-open on read-only gitdir */
   }

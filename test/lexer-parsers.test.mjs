@@ -684,4 +684,11 @@ test('P0 #4: scanPattern and scanInlineSvgBlocks do not skip lines with leading 
   ].join('\n');
   assert.equal(scanPattern(pureComments, tsAnyRule, null, null, '.ts').length, 0);
   assert.equal(scanPattern('# any python comment\n', { id: 'py-any', pattern: '\\bany\\b' }, null, null, '.py').length, 0);
+
+  // Sticky 'y' flag must not be skipped or leak lastIndex across files in fast-path
+  const stickyRule = { id: 'sticky-foo', pattern: 'foo', flags: 'y' };
+  const stickyMultiLine = scanPattern('bar\nfoo = 1;\n', stickyRule, null, null, '.ts');
+  assert.equal(stickyMultiLine.length, 1, 'sticky y flag must still detect match on line 2');
+  assert.equal(scanPattern('foo = 1;\n', stickyRule, null, null, '.ts').length, 1);
+  assert.equal(scanPattern('foo = 2;\n', stickyRule, null, null, '.ts').length, 1, 'sticky y flag must not leak lastIndex to next file');
 });

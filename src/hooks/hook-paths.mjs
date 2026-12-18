@@ -3,6 +3,34 @@ import path from 'node:path';
 import process from 'node:process';
 
 export const RATCHET_CFG_FILE = '.ratchet.json';
+const MAX_HOOK_STDIN_BYTES = 4 * 1024 * 1024;
+const STDIN_CHUNK_BYTES = 64 * 1024;
+
+export function readStdinBounded(maxBytes = MAX_HOOK_STDIN_BYTES) {
+  const chunks = [];
+  let total = 0;
+  let retries = 0;
+  const buf = Buffer.allocUnsafe(STDIN_CHUNK_BYTES);
+  while (true) {
+    let n = 0;
+    try {
+      n = fs.readSync(0, buf, 0, STDIN_CHUNK_BYTES, null);
+    } catch (err) {
+      if (err?.code === 'EAGAIN' && retries < 20) {
+        retries++;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        continue;
+      }
+      if (err?.code === 'EOF') break;
+      return { text: '', oversized: false };
+    }
+    if (n <= 0) break;
+    total += n;
+    if (total > maxBytes) return { text: '', oversized: true };
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return { text: Buffer.concat(chunks, total).toString('utf8'), oversized: false };
+}
 
 export const ALLOW_STDOUT_BY_HARNESS = Object.freeze({
   antigravity: '{}\n',

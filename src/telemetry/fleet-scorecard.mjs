@@ -56,6 +56,10 @@ export const SCORECARD_RULE_GROUPS = [
     byRuleKeys: ['nested-button', 'pre-edit:nested-button'], canonicalKeys: ['nested-button'],
   },
   {
+    id: 'tauri-ipc', label: 'tauri-ipc', analyzer: 'cheap-regex',
+    byRuleKeys: ['tauri-ipc'], canonicalKeys: ['tauri-ipc'], approvalTracked: false,
+  },
+  {
     id: 'sync-io', label: 'sync-io', analyzer: 'cheap-regex',
     byRuleKeys: ['sync-io', 'pre-edit:sync-io'], canonicalKeys: ['sync-io', 'syncIo'],
   },

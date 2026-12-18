@@ -113,20 +113,47 @@ function hasPythonEnvDirSegment(rel) {
   return false;
 }
 
+function hasIgnoredDirSegment(normRel, roots) {
+  const parts = normRel.split('/');
+  if (parts.length <= 1) return false;
+  const cleanRoots = roots
+    .map(r => toPosix(r).replace(/^\.\//, '').replace(/\/+$/, ''))
+    .filter(r => r && r !== '.');
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!IGNORED_DIRS.has(parts[i])) continue;
+    const prefix = parts.slice(0, i + 1).join('/');
+    const explicitlyRooted = cleanRoots.some(r => r === prefix || r.startsWith(`${prefix}/`));
+    if (!explicitlyRooted) return true;
+  }
+  return false;
+}
+
 function resolveFilteredFiles(root, roots, extSet, ignorePaths, filterRelSet) {
+  const absRoot = path.resolve(root);
+  const realRoot = realpathSafe(absRoot) ?? absRoot;
   const out = [];
   for (const rel of filterRelSet) {
-    if (!isRelInRoots(rel, roots) || isIgnoredRelPath(rel, ignorePaths) || hasPythonEnvDirSegment(rel)) continue;
-    if (extSet.size > 0 && !extSet.has(path.extname(rel))) continue;
-    if (!resolveContainedPath(root, rel)) continue;
-    const abs = path.resolve(root, rel);
+    const abs = path.resolve(absRoot, rel);
+    if (!isWithinPath(absRoot, abs)) continue;
+    const contained = resolveContainedPath(absRoot, rel);
+    if (!contained) continue;
+    const normRel = relPath(absRoot, abs);
+    const realRel = relPath(realRoot, contained);
+    const checkList = realRel !== normRel ? [normRel, realRel] : [normRel];
+    if (
+      !isRelInRoots(normRel, roots) ||
+      checkList.some(r => isIgnoredRelPath(r, ignorePaths) || hasPythonEnvDirSegment(r) || hasIgnoredDirSegment(r, roots))
+    ) {
+      continue;
+    }
+    if (extSet.size > 0 && !extSet.has(path.extname(normRel))) continue;
     try {
       if (fs.statSync(abs).isFile()) out.push(abs);
     } catch {
       /* deleted or unreadable file */
     }
   }
-  return out.sort();
+  return [...new Set(out)].sort();
 }
 
 export function walkSourceFiles(root, roots, exts, ignorePaths = [], filterRelSet = null) {

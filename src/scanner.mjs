@@ -339,8 +339,9 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const codeOnly = Boolean(rule.codeOnly || getCodeOnlyPatternIds().has(rule.id));
   let stripped = precomputedStripped ?? null;
   const getStripped = () => (stripped ??= stripCodeByLine(content, ext));
-  if (!longLineMinLen && !stopRe && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
-    const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/g/g, ''));
+  if (!longLineMinLen && !stopRe && !rawFlags.includes('y') && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
+    const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/[gy]/g, ''));
+    quickRe.lastIndex = 0;
     if (!quickRe.test(content)) return finalizePatternHits([], content, null, directives, rule, stopRe, getStripped);
   }
   const hits = [];

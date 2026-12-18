@@ -11,6 +11,7 @@ import { parseFileDirectives } from '../contracts.mjs';
 import { getDefaultSourceExts } from '../languages/registry.mjs';
 import { scanFunctions } from '../scanner.mjs';
 import { checkAddedTextHygiene, checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
+import { readStdinBounded } from './hook-paths.mjs';
 import { extractPreEditOperations, resolveRealPathWithFallback } from './pre-edit-ops.mjs';
 import {
   defaultCapForFile, DEFAULT_SIZE_EXCLUDES, isInRoots, isSizeExemptPath, matchesPathPattern,
@@ -506,17 +507,15 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   return invalidWarnings.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${invalidWarnings.join('\n')}\n` } : allow;
 }
 
-function readStdinSafe() {
-  try {
-    return fs.readFileSync(0, 'utf8');
-  } catch {
-    return '';
-  }
-}
-
 export async function runPreEditCliFast(explicitHarness, options = {}) {
   const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
-  const raw = readStdinSafe();
+  const stdinRes = readStdinBounded();
+  if (stdinRes.oversized) {
+    const fallback = formatPreEditResponse(detectPreEditHarness({}, explicitHarness), 'allow');
+    if (fallback.stdout) process.stdout.write(fallback.stdout);
+    return;
+  }
+  const raw = stdinRes.text;
   let parsed = null;
   try {
     let runCheckFn;

@@ -20,6 +20,8 @@ import {
 } from '../src/hooks/installer.mjs';
 import { recordSessionTouch, resolveSessionHookScope } from '../src/hooks/sessions.mjs';
 import { resolveGitDir } from '../src/env-paths.mjs';
+import { walkSourceFiles } from '../src/repo-walk.mjs';
+import { evaluateLayout, measureLayout, reconcileLayoutBaseline } from '../src/arch/layout.mjs';
 import { readRepoStats, recordRunStats } from '../src/telemetry/stats.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -711,5 +713,103 @@ test('Installer hardening: Cline custom-chained preservation, symlink & 0600 mod
     const unGitNoop = uninstallGitHook(repo);
     assert.equal(unGitNoop.removed, false);
     assert.equal(fs.statSync(preCommit).mtimeMs, gitMtimeBefore, 'no-op git hook uninstall must not rewrite custom hook');
+  });
+});
+
+test('P2 hardening: walkSourceFiles filter normalization, layout trackedOnly subdirs/skip, append-only sessions, and bounded hook stdin', async () => {
+  await withTempDir(tmp => {
+    // 1. walkSourceFiles(filterRelSet) normalizes '..' before checking roots/ignore and skips IGNORED_DIRS
+    const walkRepo = path.join(tmp, 'walk-repo');
+    fs.mkdirSync(path.join(walkRepo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(walkRepo, 'ignored'), { recursive: true });
+    fs.mkdirSync(path.join(walkRepo, 'vendor'), { recursive: true });
+    fs.mkdirSync(path.join(walkRepo, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(walkRepo, 'src', 'ok.js'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(walkRepo, 'ignored', 'secret.js'), 'export const s = 1;\n');
+    fs.writeFileSync(path.join(walkRepo, 'vendor', 'lib.js'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(walkRepo, 'dist', 'out.js'), 'export const d = 1;\n');
+
+    const filtered = walkSourceFiles(
+      walkRepo,
+      ['src', '.'],
+      ['.js'],
+      ['ignored'],
+      new Set(['src/../ignored/secret.js', 'vendor/lib.js', 'dist/out.js', 'src/ok.js'])
+    );
+    assert.deepEqual(filtered.map(f => relPath(walkRepo, f)), ['src/ok.js']);
+
+    // Reverse: explicitly configured root inside an IGNORED_DIRS name still works
+    const explicitDist = walkSourceFiles(walkRepo, ['dist'], ['.js'], [], new Set(['dist/out.js']));
+    assert.deepEqual(explicitDist.map(f => relPath(walkRepo, f)), ['dist/out.js']);
+
+    // 2. layout trackedOnly works in monorepo subdirs (ignores untracked, catches tracked) and skips safely when trackedSet is null
+    const mono = path.join(tmp, 'mono');
+    const subPkg = path.join(mono, 'packages', 'app');
+    fs.mkdirSync(path.join(subPkg, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(subPkg, 'src', 'index.js'), 'export const x = 1;\n');
+    initGitRepo(mono);
+    execFileSync('git', ['add', '.'], { cwd: mono, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: init mono'], { cwd: mono, stdio: 'ignore' });
+    fs.writeFileSync(path.join(subPkg, 'scratch.txt'), 'untracked local note\n');
+
+    const layoutCfg = {
+      layout: {
+        mode: 'error',
+        rules: [{ id: 'clean-root', dir: '.', denyRootFiles: true, trackedOnly: true }],
+        baseline: { 'clean-root': ['root-file:legacy.txt'] },
+      },
+    };
+    const subMeas = measureLayout(subPkg, layoutCfg);
+    assert.deepEqual(subMeas.currentLayout, {}, 'untracked file in monorepo subdir must be ignored by trackedOnly');
+    assert.deepEqual(subMeas.layoutSkippedRules, []);
+
+    // Adding a tracked loose file in subdir IS caught
+    fs.writeFileSync(path.join(subPkg, 'bad.txt'), 'tracked loose\n');
+    execFileSync('git', ['add', 'packages/app/bad.txt'], { cwd: mono, stdio: 'ignore' });
+    const subTrackedMeas = measureLayout(subPkg, layoutCfg);
+    assert.ok(subTrackedMeas.currentLayout['clean-root']?.includes('root-file:bad.txt'));
+
+    // When trackedSet is unavailable (null), trackedOnly rule skips safely & preserves baseline (no false tighten)
+    const unavailMeas = measureLayout(subPkg, layoutCfg, { trackedSet: null });
+    assert.deepEqual(unavailMeas.layoutSkippedRules, ['clean-root']);
+    const errs = [];
+    const hints = [];
+    const warns = [];
+    evaluateLayout(unavailMeas, layoutCfg, errs, hints, warns);
+    assert.equal(errs.length, 0);
+    assert.equal(hints.length, 0, 'skipped trackedOnly rule must not emit cleaned tightenHints');
+    assert.ok(warns.some(w => w.includes('skipped trackedOnly rule')));
+    const nextCfg = structuredClone(layoutCfg);
+    const changes = [];
+    reconcileLayoutBaseline(nextCfg, unavailMeas, { mode: 'tighten' }, changes);
+    assert.deepEqual(nextCfg.layout.baseline['clean-root'], ['root-file:legacy.txt'], 'skipped rule must preserve baseline');
+
+    // 3. sessions.mjs append-only NDJSON preserves all touches across rapid multi-writes + compaction
+    const sessRepo = path.join(tmp, 'sess-repo');
+    fs.mkdirSync(path.join(sessRepo, 'src'), { recursive: true });
+    initGitRepo(sessRepo);
+    recordSessionTouch(sessRepo, 'sess-a', [path.join(sessRepo, 'src', 'a.ts')], { ownerPid: process.pid });
+    recordSessionTouch(sessRepo, 'sess-a', [path.join(sessRepo, 'src', 'b.ts')], { ownerPid: process.pid });
+    recordSessionTouch(sessRepo, 'sess-b', [path.join(sessRepo, 'src', 'c.ts')], { ownerPid: process.pid });
+    const scopeA = resolveSessionHookScope(sessRepo, 'sess-a', new Set(['src/a.ts', 'src/b.ts', 'src/c.ts']));
+    assert.deepEqual([...scopeA.scopedChanged].sort(), ['src/a.ts', 'src/b.ts']);
+
+    // 4. Oversized >4 MiB hook stdin fails open immediately with exit 0 + valid allow output
+    const hugePayload = JSON.stringify({
+      cwd: walkRepo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'write_file', args: { Path: path.join(walkRepo, 'src', 'big.js'), Content: 'a'.repeat(4 * 1024 * 1024 + 4096) } },
+    });
+    const preBig = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'pre-edit-hook.mjs'), '--harness', 'antigravity'], {
+      input: hugePayload, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(preBig.status, 0);
+    assert.deepEqual(JSON.parse(preBig.stdout), { decision: 'allow' });
+
+    const stopBig = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'stop-hook.mjs'), '--harness', 'antigravity'], {
+      input: hugePayload, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(stopBig.status, 0);
+    assert.deepEqual(JSON.parse(stopBig.stdout), {});
   });
 });

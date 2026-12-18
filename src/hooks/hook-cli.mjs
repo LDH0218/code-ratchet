@@ -6,6 +6,7 @@ import {
   ALLOW_STDOUT_BY_HARNESS,
   RATCHET_CFG_FILE,
   collectCandidateDirs,
+  readStdinBounded,
   resolveRatchetTargetDirs,
 } from './hook-paths.mjs';
 
@@ -89,12 +90,12 @@ async function recordFastPathRetryBypass(targetDirs, reason, startMs) {
 }
 
 async function prepareHookFastPath(explicitHarness, startMs, ctx) {
-  let raw = '';
-  try {
-    raw = fs.readFileSync(0, 'utf8');
-  } catch {
-    raw = '';
+  const stdinRes = readStdinBounded();
+  if (stdinRes.oversized) {
+    writeAllowStdout(ctx.harness);
+    return null;
   }
+  const raw = stdinRes.text;
   const trimmed = (raw ?? '').trim();
   const payload = trimmed ? JSON.parse(trimmed) : {};
   const harness = detectHarnessFast(payload, explicitHarness);

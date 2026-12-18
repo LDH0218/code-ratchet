@@ -387,7 +387,7 @@ function collectP1BoundaryEdges(bCfg, ruleById, m, items) {
     for (const edgeKey of prevEdges) {
       const live = liveSet.has(edgeKey);
       const detail = detailByKey.get(edgeKey);
-      const file = detail?.file ?? edgeKey.split(' -> ')[0];
+      const file = detail?.file ?? edgeKey.split(/\s+(?:->|~~>)\s+/)[0];
       const msg = detail?.message || ruleById.get(ruleId)?.message;
       items.push({
         tier: 'P1', source: 'frozen', kind: 'boundaries-edge', ruleId: `boundaries:${ruleId}`,

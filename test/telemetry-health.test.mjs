@@ -1568,4 +1568,38 @@ test('Scorecard tracks commit:* sub-rules without fake precision and REPEATED_RU
     const healed = collectFleetDiagnostics({ repos: [repo], homeDir: fakeHome, fresh: true, now: threeDaysLater });
     assert.equal(healed.anomalies.some(a => a.kind === 'REPEATED_RULE_BLOCK'), false);
   });
+
+  // 3. tauri-ipc routes to its own built-in scorecard group (never leaks into patterns)
+  const tauriCard = buildFleetScorecard([{
+    name: 'tauri-app',
+    path: '/tmp/tauri-app',
+    patternIds: [],
+    statsSummary: { byRule: { 'tauri-ipc': 4 }, approvalsByRule: {} },
+    recent2d: { byRule: { 'tauri-ipc': 2 }, approvalsByRule: {} },
+  }]);
+  assert.equal(tauriCard.rulesById['tauri-ipc'].caught, 4);
+  assert.equal(tauriCard.rulesById['tauri-ipc'].recent2d.caught, 2);
+  assert.equal(tauriCard.rulesById['tauri-ipc'].precisionPct, null);
+  assert.equal(tauriCard.rulesById.patterns.details.some(d => d.id === 'tauri-ipc'), false, 'tauri-ipc must not leak into patterns');
+
+  // 4. Stale transitive boundary baseline edge (' ~~> ') extracts clean source file path in analyzeDebt
+  await withTempDir(tmp => {
+    const repo = path.join(tmp, 'trans-debt');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'a.ts'), 'export const a = 1;\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.boundaries = {
+      mode: 'error',
+      rules: [{ id: 'no-fs', from: 'src/core/**', denyTransitive: ['node:fs'] }],
+      baseline: { edges: { 'no-fs': ['src/core/a.ts ~~> node:fs'] }, cycles: [] },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const debt = analyzeDebt(repo);
+    const item = debt.tiers.P1.items.find(i => i.kind === 'boundaries-edge' && i.target === 'src/core/a.ts ~~> node:fs');
+    assert.ok(item, 'expected stale transitive boundary debt item');
+    assert.equal(item.file, 'src/core/a.ts', 'transitive edge file must strip ~~> suffix');
+  });
 });

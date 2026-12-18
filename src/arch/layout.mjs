@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveGitDir } from '../env-paths.mjs';
 import { isIgnoredRelPath } from '../repo-walk.mjs';
 import { matchesPathPattern } from '../rules.mjs';
 import { resolveLayoutConfig } from './layout-schema.mjs';
@@ -10,8 +11,18 @@ const SKIP_WALK_DIRS = new Set([
 ]);
 const IGNORED_OS_FILES = new Set(['.DS_Store', 'Thumbs.db']);
 
+function hasAncestorGitDir(root) {
+  let dir = path.resolve(root);
+  while (true) {
+    if (resolveGitDir(dir)) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
 function loadGitTrackedSet(root) {
-  if (!fs.existsSync(path.join(root, '.git'))) return null;
+  if (!hasAncestorGitDir(root)) return null;
   try {
     const out = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-files', '-z'], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024, timeout: 4000,
@@ -136,33 +147,45 @@ function evaluateSingleLayoutRule(root, rule, ctx) {
  * Measure CLI-only directory layout guardrails. Intentionally skipped on hooks & --changed runs.
  */
 export function measureLayout(root, config, options = {}) {
-  const empty = { currentLayout: {}, layoutDetails: {}, layoutSkipped: false };
+  const empty = { currentLayout: {}, layoutDetails: {}, layoutSkipped: false, layoutSkippedRules: [] };
   const lCfg = resolveLayoutConfig(config?.layout);
   if (!lCfg.enabled) return empty;
   if (options.isHook || options.filterRelSet) return { ...empty, layoutSkipped: true };
 
   const needTracked = lCfg.rules.some(r => r.mode !== 'off' && r.trackedOnly);
+  const trackedSet = needTracked
+    ? ('trackedSet' in options ? options.trackedSet : loadGitTrackedSet(root))
+    : null;
   const ctx = {
     ignorePaths: config.ignore ?? [],
-    trackedSet: needTracked ? (options.trackedSet ?? loadGitTrackedSet(root)) : null,
+    trackedSet,
   };
   const currentLayout = {};
   const layoutDetails = {};
+  const layoutSkippedRules = [];
   for (const rule of lCfg.rules) {
     if (rule.mode === 'off') continue;
+    if (rule.trackedOnly && !ctx.trackedSet) {
+      layoutSkippedRules.push(rule.id);
+      continue;
+    }
     const hits = evaluateSingleLayoutRule(root, rule, ctx);
     if (hits.length === 0) continue;
     hits.sort((a, b) => a.key.localeCompare(b.key));
     currentLayout[rule.id] = [...new Set(hits.map(h => h.key))].sort();
     layoutDetails[rule.id] = hits;
   }
-  return { currentLayout, layoutDetails, layoutSkipped: false };
+  return { currentLayout, layoutDetails, layoutSkipped: false, layoutSkippedRules };
 }
 
 export function evaluateLayout(m, config, errors, tightenHints, warnings = []) {
   const lCfg = resolveLayoutConfig(config?.layout);
   if (!lCfg.enabled || m.layoutSkipped) return;
   const ruleById = new Map(lCfg.rules.map(r => [r.id, r]));
+  const skippedRules = new Set(m.layoutSkippedRules ?? []);
+  for (const ruleId of skippedRules) {
+    warnings?.push(`[layout:${ruleId}] skipped trackedOnly rule (git tracked file list unavailable)`);
+  }
 
   for (const [ruleId, hits] of Object.entries(m.layoutDetails ?? {})) {
     const rule = ruleById.get(ruleId);
@@ -178,6 +201,7 @@ export function evaluateLayout(m, config, errors, tightenHints, warnings = []) {
     }
   }
   for (const [ruleId, prevKeys] of Object.entries(lCfg.baseline ?? {})) {
+    if (skippedRules.has(ruleId)) continue;
     const curSet = new Set(m.currentLayout?.[ruleId] ?? []);
     for (const key of prevKeys) {
       if (!curSet.has(key)) tightenHints.push(`layout:${ruleId} ${key} cleaned`);
@@ -185,14 +209,11 @@ export function evaluateLayout(m, config, errors, tightenHints, warnings = []) {
   }
 }
 
-export function reconcileLayoutBaseline(next, measurement, policy, changes) {
-  if (!next.layout || next.layout === 'off' || measurement.layoutSkipped) return;
-  if (typeof next.layout !== 'object' || next.layout.mode === 'off') return;
-  const prevBase = next.layout.baseline ?? {};
-  const curMap = measurement.currentLayout ?? {};
-  const acceptAll = policy.mode === 'update';
+function buildNextLayoutBaseline(prevBase, curMap, skippedRules, acceptAll, changes) {
   const nextBase = {};
-
+  for (const ruleId of skippedRules) {
+    if (prevBase[ruleId]?.length) nextBase[ruleId] = [...prevBase[ruleId]].sort();
+  }
   if (acceptAll) {
     for (const [ruleId, keys] of Object.entries(curMap)) {
       const sorted = [...new Set(keys)].sort();
@@ -202,13 +223,25 @@ export function reconcileLayoutBaseline(next, measurement, policy, changes) {
         if (!prevSet.has(k)) changes.push({ kind: 'layout', ruleId, key: `${ruleId}::${k}`, from: null, to: 'baseline' });
       }
     }
-  } else {
-    for (const [ruleId, prevKeys] of Object.entries(prevBase)) {
-      const curSet = new Set(curMap[ruleId] ?? []);
-      const kept = prevKeys.filter(k => curSet.has(k)).sort();
-      if (kept.length > 0) nextBase[ruleId] = kept;
-    }
+    return nextBase;
   }
+  for (const [ruleId, prevKeys] of Object.entries(prevBase)) {
+    if (skippedRules.has(ruleId)) continue;
+    const curSet = new Set(curMap[ruleId] ?? []);
+    const kept = prevKeys.filter(k => curSet.has(k)).sort();
+    if (kept.length > 0) nextBase[ruleId] = kept;
+  }
+  return nextBase;
+}
+
+export function reconcileLayoutBaseline(next, measurement, policy, changes) {
+  if (!next.layout || next.layout === 'off' || measurement.layoutSkipped) return;
+  if (typeof next.layout !== 'object' || next.layout.mode === 'off') return;
+  const prevBase = next.layout.baseline ?? {};
+  const skippedRules = new Set(measurement.layoutSkippedRules ?? []);
+  const nextBase = buildNextLayoutBaseline(
+    prevBase, measurement.currentLayout ?? {}, skippedRules, policy.mode === 'update', changes
+  );
   for (const [ruleId, prevKeys] of Object.entries(prevBase)) {
     const nextSet = new Set(nextBase[ruleId] ?? []);
     for (const k of prevKeys) {

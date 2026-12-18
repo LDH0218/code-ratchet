@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
+import { readStdinBounded } from '../src/hooks/hook-paths.mjs';
 
 const startMs = performance.now();
 
@@ -131,12 +132,12 @@ function extractTargetStartDirs(payload, toolName, shellCmd) {
   return [...new Set(dirs)];
 }
 
-let raw = '';
-try {
-  raw = fs.readFileSync(0, 'utf8');
-} catch {
-  raw = '';
+const stdinRes = readStdinBounded();
+if (stdinRes.oversized) {
+  emitAllow(explicit ?? 'antigravity');
+  process.exit(0);
 }
+const raw = stdinRes.text;
 
 const trimmed = raw.trim();
 if (!trimmed) {
