@@ -7,7 +7,7 @@ const BOY_SCOUT_PARENT_KEYS = [
   'boy-scout:function-size', 'pre-edit:boy-scout:function-size',
 ];
 
-export const SCORECARD_RULE_GROUPS = [
+const SCORECARD_RULE_GROUPS = [
   {
     id: 'file-size', label: 'file-size', analyzer: 'cheap-regex', isWatermarkCap: true,
     byRuleKeys: ['file-size', 'pre-edit:file-size'], canonicalKeys: ['file-size', 'fileSize'],
@@ -114,7 +114,7 @@ export const SCORECARD_RULE_GROUPS = [
   },
 ];
 
-export const KIND_TO_SCORECARD_GROUP = {
+const KIND_TO_SCORECARD_GROUP = {
   fileSize: 'file-size',
   functionSize: 'function-size',
   complexity: 'complexity',
@@ -352,7 +352,7 @@ function isLowPrecisionWindow(w) {
  * Classify a rule's ROI health status (`NOISY`, `ACTIVE`, `CLEANED`, or `SILENT`).
  * Uses the recent rolling window when present so iterated/fixed rules auto-heal out of `NOISY`.
  */
-export function classifyRuleRoiStatus(rule) {
+function classifyRuleRoiStatus(rule) {
   const win2d = rule?.recent2d;
   const hasRecentWindow = Boolean(win2d && typeof win2d === 'object');
   const recentNoisy = isLowPrecisionWindow(win2d);

@@ -11,11 +11,8 @@ import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
 import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
 import {
-  KIND_TO_SCORECARD_GROUP,
-  SCORECARD_RULE_GROUPS,
   buildFleetScorecard,
   classifyApproveChanges,
-  classifyRuleRoiStatus,
   collectPrecisionAnomalies,
   extractBaselineCountsFromConfig,
   extractPatternBaselineCountsFromConfig,
@@ -1196,22 +1193,36 @@ test('Track 1: canonical change-rule normalization & layout onboarding/override 
 });
 
 test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI statuses, dynamic patterns & anomalies', () => {
-  // 1. SCORECARD_RULE_GROUPS + KIND_TO_SCORECARD_GROUP completeness
-  const groupIds = new Set(SCORECARD_RULE_GROUPS.map(g => g.id));
+  // 1. Public scorecard boundary exposes all 21 rule groups with valid analyzer labels
+  const emptyCard = buildFleetScorecard([]);
+  const groupIds = new Set(emptyCard.rules.map(g => g.id));
   for (const expected of [
     'file-size', 'function-size', 'complexity', 'boy-scout', 'fragmentation', 'placeholder',
     'anti-gaming', 'layout', 'nested-button', 'sync-io', 'commit:*', 'hardcoding', 'test-integrity',
     'doc-sync', 'duplicate-code', 'thin-shim', 'no-undef', 'dead-exports', 'boundaries', 'extra:*', 'patterns',
   ]) {
-    assert.ok(groupIds.has(expected), `SCORECARD_RULE_GROUPS missing '${expected}'`);
+    assert.ok(groupIds.has(expected), `scorecard missing '${expected}'`);
   }
-  for (const g of SCORECARD_RULE_GROUPS) {
+  for (const g of emptyCard.rules) {
     assert.ok(g.analyzer === 'cheap-regex' || g.analyzer === 'heavy-graph', `group '${g.id}' missing valid analyzer`);
   }
-  for (const [kind, gid] of Object.entries(KIND_TO_SCORECARD_GROUP)) {
-    assert.ok(groupIds.has(gid), `KIND_TO_SCORECARD_GROUP['${kind}'] -> unknown group '${gid}'`);
+  const kindCard = buildFleetScorecard([{
+    name: 'kinds',
+    path: '/tmp/kinds',
+    statsSummary: {
+      byRule: {
+        'file-size': 1, 'function-size': 1, complexity: 1, 'boy-scout': 1, fragmentation: 1,
+        placeholder: 1, 'anti-gaming': 1, layout: 1, 'nested-button': 1, 'sync-io': 1,
+        hardcoding: 1, 'test-integrity': 1, 'doc-sync': 1, 'duplicate-code': 1, 'thin-shim': 1,
+        'no-undef': 1, 'dead-exports': 1, boundaries: 1, 'boundaries:scc': 1, 'commit:msg': 1,
+        'extra:check-meta': 1, 'tauri-ipc': 1,
+      },
+    },
+  }]);
+  for (const id of groupIds) {
+    if (id === 'patterns') continue;
+    assert.ok(kindCard.rulesById[id].caught >= 1, `canonical rule '${id}' failed to route into scorecard`);
   }
-  assert.equal(Object.keys(KIND_TO_SCORECARD_GROUP).length, 22);
 
   // 2. extractBaselineCountsFromConfig counts watermark-cap maps by entry count, NOT line/score sums
   const cfg = {
@@ -1289,20 +1300,56 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.equal(newlyCoveredOnboard.onboardingChanges.length, 7);
   assert.equal(newlyCoveredOnboard.overrideChanges.length, 0);
 
-  // 4. classifyRuleRoiStatus 4-tier boundary matrix (including recent2d auto-heal for stale lifetime noise)
-  const roiCases = [
-    [{ caught: 3, approvals: 3, overrideRate: 0.5, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'NOISY'],
-    [{ caught: 20, approvals: 3, overrideRate: 0.13, recent2d: { caught: 1, approvals: 3, overrideRate: 0.75 }, baseline: {} }, 'NOISY'],
-    [{ caught: 11, approvals: 19, overrideRate: 0.6333, recent2d: { caught: 2, approvals: 0, overrideRate: 0 }, baseline: {} }, 'ACTIVE'],
-    [{ caught: 11, approvals: 19, overrideRate: 0.6333, recent2d: { caught: 0, approvals: 0, overrideRate: null }, baseline: {} }, 'ACTIVE'],
-    [{ caught: 0, approvals: 2, overrideRate: 1, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'ACTIVE'],
-    [{ caught: 1, approvals: 0, overrideRate: 0, baseline: { current: 2, reduced: 3, tightened: 3 } }, 'ACTIVE'],
-    [{ caught: 0, approvals: 0, overrideRate: null, baseline: { current: 2, reduced: 3, tightened: 3 } }, 'CLEANED'],
-    [{ caught: 0, approvals: 0, overrideRate: null, baseline: { current: 4, reduced: 0, tightened: 0 } }, 'ACTIVE'],
-    [{ caught: 0, approvals: 0, overrideRate: null, baseline: { current: 0, reduced: 0, tightened: 0 } }, 'SILENT'],
+  // 4. ROI 4-tier boundary matrix via buildFleetScorecard (including recent2d auto-heal for stale lifetime noise)
+  const roiCard = buildFleetScorecard([{
+    name: 'roi-matrix',
+    path: '/tmp/roi-matrix',
+    baselineCounts: { 'dead-exports': 0, 'thin-shim': 4 },
+    statsSummary: {
+      byRule: {
+        complexity: 3,
+        'function-size': 20,
+        boundaries: 11,
+        'sync-io': 11,
+        'doc-sync': 1,
+      },
+      approvalsByRule: {
+        complexity: 3,
+        'function-size': 3,
+        boundaries: 19,
+        'sync-io': 19,
+        hardcoding: 2,
+      },
+      tightenedByRule: {
+        'dead-exports': 3,
+        'doc-sync': 3,
+      },
+    },
+    recent2d: {
+      byRule: { 'function-size': 1, boundaries: 2 },
+      approvalsByRule: { 'function-size': 3 },
+    },
+  }]);
+  // Without recent2d noise, stale lifetime overrides auto-heal to ACTIVE through buildFleetScorecard
+  const staleCard = buildFleetScorecard([{
+    name: 'healed-stale',
+    path: '/tmp/healed-stale',
+    statsSummary: { byRule: { complexity: 3 }, approvalsByRule: { complexity: 3 } },
+  }]);
+  assert.equal(staleCard.rulesById.complexity.status, 'ACTIVE');
+  const roiExpected = [
+    ['complexity', 'ACTIVE'],
+    ['function-size', 'NOISY'],
+    ['boundaries', 'ACTIVE'],
+    ['sync-io', 'ACTIVE'],
+    ['hardcoding', 'ACTIVE'],
+    ['doc-sync', 'ACTIVE'],
+    ['dead-exports', 'CLEANED'],
+    ['thin-shim', 'ACTIVE'],
+    ['placeholder', 'SILENT'],
   ];
-  for (const [rule, expected] of roiCases) {
-    assert.equal(classifyRuleRoiStatus(rule), expected);
+  for (const [ruleId, expected] of roiExpected) {
+    assert.equal(roiCard.rulesById[ruleId].status, expected, `ROI status mismatch for '${ruleId}'`);
   }
 
   // 5. buildFleetScorecard: boy-scout parent attribution without double-counting, watermark-cap units, Hard Cutover layout, dynamic patterns & anomalies
