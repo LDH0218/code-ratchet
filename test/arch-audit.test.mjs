@@ -1684,3 +1684,87 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     assert.equal(lookupPreEditImpactBrief(nonGitRepo, 'src/a.mjs', null), null);
   });
 });
+
+test('Arch Contract 14: REVIEW.md skips blockquotes/HTML comments/self-match & CLI check warms imports cache without boundaries', () => {
+  // 1. REVIEW.md noise filtering + real rule preservation (positive + negative)
+  withTempDir(repo => {
+    execSync('git init -q', { cwd: repo });
+    writeFiles(repo, {
+      'ops/setup-tokyo-arb.sh': '#!/bin/sh\necho ok\n',
+      'ops/real-guarded.sh': '#!/bin/sh\necho guarded\n',
+      'AGENTS.md': '# Agents\n',
+      'REVIEW.md': [
+        '# Semantic Review Rules',
+        '<!-- code-ratchet mine blind-test ops/setup-tokyo-arb.sh -->',
+        '<!-- multi-line',
+        'comment mentioning ops/setup-tokyo-arb.sh and AGENTS.md',
+        '-->',
+        '> 仅收录静态工具管不到的红线（`ops/*.sh` 已由 `.ratchet.json` 硬封，见 `AGENTS.md`）。',
+        '> 第二行引用也应被忽略 `ops/setup-tokyo-arb.sh`。',
+        '',
+        '1. **R1 · Real Rule**',
+        '   - 凡改 `ops/real-guarded.sh` 必须检查幂等性与权限。',
+        '   > 紧跟列表的引用说明 `ops/setup-tokyo-arb.sh` 不能混进上一条 bullet。',
+        '',
+        '普通段落提及 `ops/inline-note.sh` 仍应正常保留 <!-- inline ops/setup-tokyo-arb.sh -->。',
+      ].join('\n'),
+    });
+
+    // Positive: blockquote, single/multi-line HTML comments, and inline comment do NOT trigger false positives
+    assert.equal(lookupPreEditImpactBrief(repo, 'ops/setup-tokyo-arb.sh', null), null);
+    assert.equal(lookupPreEditImpactBrief(repo, 'AGENTS.md', null), null);
+    // Positive: editing REVIEW.md itself never echoes REVIEW.md rules back
+    assert.equal(lookupPreEditImpactBrief(repo, 'REVIEW.md', null), null);
+
+    // Negative (anti-false-positive): real bullet rule & normal paragraph outside quotes/comments STILL match
+    const realHit = lookupPreEditImpactBrief(repo, 'ops/real-guarded.sh', null);
+    assert.ok(realHit, 'real REVIEW.md rule must still trigger');
+    assert.ok(realHit.reviewHits.some(h => h.text.includes('幂等性与权限')));
+    assert.ok(realHit.reviewHits.every(h => !h.text.includes('setup-tokyo-arb.sh')));
+
+    const inlineHit = lookupPreEditImpactBrief(repo, 'ops/inline-note.sh', null);
+    assert.ok(inlineHit, 'plain paragraph outside HTML comment must still trigger');
+    assert.ok(inlineHit.reviewHits.some(h => h.text.includes('ops/inline-note.sh')));
+    assert.ok(inlineHit.reviewHits.every(h => !h.text.includes('setup-tokyo-arb.sh')));
+  });
+
+  // 2. CLI check warms code-ratchet.imports.cache.json even when boundaries is unconfigured (hooks/readonly stay clean)
+  withTempDir(repo => {
+    execSync('git init -q', { cwd: repo });
+    const files = {
+      'src/hub.mjs': 'export const hub = 1;\n',
+      'src/leaf.mjs': 'export const leaf = 1;\n',
+    };
+    for (let i = 0; i < 8; i++) {
+      files[`src/caller-${i}.mjs`] = `import { hub } from './hub.mjs';\nexport const c${i} = hub + ${i};\n`;
+    }
+    writeFiles(repo, files);
+    const cfg = {
+      version: 1,
+      roots: ['src'],
+      extensions: ['.mjs'],
+      fileSize: { defaultMaxLines: 1000, maxLines: {} },
+      functionSize: { enabled: true, defaultMaxLines: 150, maxLines: {} },
+    };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    const cachePath = path.join(repo, '.git', 'code-ratchet.imports.cache.json');
+
+    // Negative: readOnly and hook runs must NOT write imports cache
+    runCheck(repo, { readOnly: true });
+    assert.equal(fs.existsSync(cachePath), false, 'readOnly check must not write imports cache');
+    runCheck(repo, { isHook: true, changedOnly: true, changedRelSet: new Set(['src/hub.mjs']) });
+    assert.equal(fs.existsSync(cachePath), false, 'hook check must not write imports cache');
+
+    // Positive: normal non-readonly CLI check warms v=5 imports cache and enables O(1) fanIn brief
+    const res = runCheck(repo);
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(cachePath), true, 'full CLI check must warm imports cache even without boundaries');
+    const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    assert.equal(cached.v, 5);
+
+    const hubBrief = lookupPreEditImpactBrief(repo, 'src/hub.mjs', cfg);
+    assert.ok(hubBrief, 'high fan-in hub must now produce design-impact brief');
+    assert.equal(hubBrief.fanIn, 8);
+    assert.equal(lookupPreEditImpactBrief(repo, 'src/leaf.mjs', cfg), null, 'leaf file must stay silent');
+  });
+});

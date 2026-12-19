@@ -371,8 +371,6 @@ export function measureBoundaries(root, config, options = {}) {
     currentBoundaryCycles: [], boundaryCycleDetails: [], boundarySccs: [], boundaryConfigWarnings: [],
   };
   const bCfg = resolveBoundariesConfig(config?.boundaries);
-  if (!bCfg.enabled) return empty;
-
   const scanExts = resolveScanExts(config);
   if (scanExts.length === 0) return empty;
 
@@ -380,6 +378,18 @@ export function measureBoundaries(root, config, options = {}) {
   const relFn = options.relPath ?? relPath;
   const readFileFn = options.readFileSafe ?? readSourceSafe;
   const lexCache = options.lexCache ?? null;
+  const shouldWarmImportsCache = !options.readOnly && !options.isHook && !options.filterRelSet;
+
+  if (!bCfg.enabled) {
+    if (shouldWarmImportsCache) {
+      analyzeRepoGraph(root, config, bCfg, createProjectResolver(root, { aliases: bCfg.aliases }), {
+        walkFn, relFn, readFileFn, scanExts, lexCache, extractedByRel: new Map(),
+        readOnly: false, runCycles: false, transitiveRules: [],
+      });
+    }
+    return empty;
+  }
+
   const resolver = createProjectResolver(root, { aliases: bCfg.aliases });
   const extractedByRel = new Map();
   const edgeKeysByRule = new Map();
@@ -401,7 +411,7 @@ export function measureBoundaries(root, config, options = {}) {
     .map(r => r.id);
 
   let cycleRes = { currentBoundaryCycles: [], boundaryCycleDetails: [], boundarySccs: [], cyclesSkipped: bCfg.noCycles.enabled };
-  if (runCycles || transitiveRules.length > 0) {
+  if (runCycles || transitiveRules.length > 0 || shouldWarmImportsCache) {
     const graphRes = analyzeRepoGraph(root, config, bCfg, resolver, {
       walkFn, relFn, readFileFn, scanExts, lexCache, extractedByRel,
       readOnly: Boolean(options.readOnly), runCycles, transitiveRules,

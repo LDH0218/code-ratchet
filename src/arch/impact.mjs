@@ -554,6 +554,7 @@ function parseReviewEntries(reviewPath, maxBytes) {
   let heading = '';
   let curBullet = null;
   let inFence = false;
+  let inHtmlComment = false;
   const flushBullet = () => {
     if (curBullet) {
       entries.push({ heading, text: curBullet.replace(/\s+/g, ' ').trim() });
@@ -561,16 +562,30 @@ function parseReviewEntries(reviewPath, maxBytes) {
     }
   };
   for (const rawLine of read.text.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
+    let line = rawLine;
+    if (inHtmlComment) {
+      const endIdx = line.indexOf('-->');
+      if (endIdx === -1) continue;
+      line = line.slice(endIdx + 3);
+      inHtmlComment = false;
+    }
+    line = line.replace(/<!--[\s\S]*?-->/g, '');
+    const openIdx = line.indexOf('<!--');
+    if (openIdx !== -1) {
+      line = line.slice(0, openIdx);
+      inHtmlComment = true;
+    }
+    const trimmed = line.trim();
     if (/^(`{3,}|~{3,})/.test(trimmed)) { inFence = !inFence; continue; }
     if (inFence) continue;
+    if (trimmed.startsWith('>')) { flushBullet(); continue; }
     const hMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
     if (hMatch) {
       flushBullet();
       heading = hMatch[1].trim();
       continue;
     }
-    const bMatch = rawLine.match(/^\s*(?:[-*+]|\d+\.)\s+(.+)$/);
+    const bMatch = line.match(/^\s*(?:[-*+]|\d+\.)\s+(.+)$/);
     if (bMatch) {
       flushBullet();
       curBullet = bMatch[1].trim();
@@ -895,13 +910,16 @@ export function lookupPreEditImpactBrief(root, rel, config = null) {
   const mod = resolveCommitModuleForRel(normRel, config?.commit?.modules);
   const isSharedAnchor = Boolean(mod && (mod.risk === 'shared' || mod.allowCutover === true));
 
-  const reviewHits = findScopedReviewHazards(
-    root,
-    [normRel],
-    parityMatches.map(g => g.id),
-    MAX_REVIEW_PRE_EDIT_BYTES,
-    3
-  );
+  const isReviewDoc = path.posix.basename(normRel).toLowerCase() === 'review.md';
+  const reviewHits = isReviewDoc
+    ? []
+    : findScopedReviewHazards(
+        root,
+        [normRel],
+        parityMatches.map(g => g.id),
+        MAX_REVIEW_PRE_EDIT_BYTES,
+        3
+      );
 
   if (
     fanIn < PRE_EDIT_FAN_IN_THRESHOLD &&
