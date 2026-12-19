@@ -674,8 +674,9 @@ const JS_TS_SUPPRESSION_EXTS = new Set([
 const C_CPP_SUPPRESSION_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
 const JS_SUPPRESSION_QUICK_RE = /@ts-|eslint-disable|oxlint-disable|biome-ignore/;
 const JS_SUPPRESSION_RE =
-  /(?:@ts-nocheck|@ts-ignore)\b|\b(?:eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore(?:-all)?)\b/g;
-const JS_TS_EXPECT_ERROR_RE = /@ts-expect-error\b/g;
+  /(?:(?:^|\*\/)\s*(?:\/\/+|\/\*+)\s*|^\s*\*\s*)(@ts-nocheck|@ts-ignore|eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore(?:-all)?)\b/g;
+const JS_TS_EXPECT_ERROR_RE =
+  /(?:(?:^|\*\/)\s*(?:\/\/+|\/\*+)\s*|^\s*\*\s*)(@ts-expect-error)\b/g;
 const PY_SUPPRESSION_QUICK_RE =
   /(?:type:\s*ignore|noqa|pylint:\s*(?:disable|skip-file)|mypy:\s*ignore-errors|nosec|pyright:\s*ignore)/i;
 const PY_SUPPRESSION_RE =
@@ -812,7 +813,7 @@ function scanCommentToolSuppressions(lines, ext, regexList, fileWidePredicate) {
     if (!comment) continue;
     for (const re of regexList) {
       for (const m of comment.matchAll(re)) {
-        const kind = m[0].replace(/\s+/g, ' ').trim();
+        const kind = (m[1] ?? m[0]).replace(/\s+/g, ' ').trim();
         hits.push({ line: i + 1, kind });
         if (fileWidePredicate && fileWidePredicate(kind)) fileWide = true;
       }

@@ -1939,6 +1939,30 @@ test('red-team P0-3/P1-4: file-wide suppression escalation, Rust item-scoped cfg
   }
   assert.equal(parseToolSuppressions('s = "# ruff: noqa"\n', '.py').count, 0);
 
+  // JS/TS prose mentions inside comments must not trigger false positives; anchored pragmas still trigger
+  const jsProse = [
+    '// Positive 1: Net-new JS/TS inline suppression asks in PreToolUse & blocks in runCheck; file-wide @ts-nocheck also denies in Codex',
+    '// docs mention @ts-ignore and eslint-disable-next-line',
+    '// foo * @ts-nocheck',
+    '// foo; // @ts-nocheck',
+    '/* note about biome-ignore-all and oxlint-disable */',
+  ].join('\n');
+  assert.deepEqual(parseToolSuppressions(jsProse, '.ts'), { count: 0, fileWide: false, hits: [] });
+  const jsReal = parseToolSuppressions([
+    '/// @ts-nocheck',
+    '/* note */// @ts-ignore',
+    '/* eslint-disable-next-line *//* biome-ignore lint: ok */',
+    '/*\n * @ts-expect-error intentional\n */',
+  ].join('\n'), '.ts');
+  assert.equal(jsReal.fileWide, true);
+  assert.deepEqual(jsReal.hits.map(h => h.kind), [
+    '@ts-nocheck',
+    '@ts-ignore',
+    'eslint-disable-next-line',
+    'biome-ignore',
+    '@ts-expect-error',
+  ]);
+
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
