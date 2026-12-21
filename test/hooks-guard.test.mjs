@@ -20,7 +20,7 @@ import {
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { enqueuePreInvocationBrief, evaluatePreInvocationResult } from '../src/hooks/pre-invocation.mjs';
-import { recordSessionTouch } from '../src/hooks/sessions.mjs';
+import { hasSessionReminderKey, recordSessionReminderKey, recordSessionTouch } from '../src/hooks/sessions.mjs';
 import { readGlobalInternalErrors, readRepoStats } from '../src/telemetry/stats.mjs';
 import { parseErrorLocation } from '../src/telemetry/stats-outcomes.mjs';
 
@@ -4170,5 +4170,182 @@ test('commit-gate emits session-once [refactor-hint] only for near-cap churn hot
       false,
       'same session must deduplicate [refactor-hint]'
     );
+  });
+});
+
+test('commit-gate matches spaced yellow-zone paths, ignores non-file warnings, and bounds churn timeout', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'engine'), { recursive: true });
+    initGitRepo(repo);
+    const makeLocal = (prefix, count) => Array.from({ length: count }, (_, i) => `const ${prefix}_${i} = ${i};`).join('\n') + '\n';
+    const spacedRel = 'src/engine/my file.ts';
+    const spacedPath = path.join(repo, spacedRel);
+    fs.writeFileSync(spacedPath, makeLocal('spaced', 910));
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 10,
+      maxLines: 600,
+      requireBody: true,
+      modules: { engine: { paths: ['src/engine/**'], risk: 'business' } },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(engine): seed spaced path');
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (let i = 1; i <= 5; i++) {
+      const prefix = i <= 3 ? 'fix(engine)' : 'perf(engine)';
+      fs.writeFileSync(spacedPath, makeLocal('spaced', 910) + `// patch ${i}\n`);
+      execFileSync('git', ['add', spacedRel], { cwd: repo, stdio: 'ignore' });
+      const dateStr = new Date((nowSec - (6 - i) * 86400) * 1000).toISOString();
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', `${prefix}: spaced round ${i}`], {
+        cwd: repo,
+        stdio: 'ignore',
+        env: { ...process.env, GIT_AUTHOR_DATE: dateStr, GIT_COMMITTER_DATE: dateStr },
+      });
+    }
+
+    // 1. Spaced file path matches FILE_SIZE_YELLOW_RE and triggers [refactor-hint]
+    fs.writeFileSync(spacedPath, makeLocal('spaced', 920));
+    execFileSync('git', ['add', spacedRel], { cwd: repo, stdio: 'ignore' });
+    const spacedRes = runCommitGate('pre-commit', repo, undefined, {
+      runCheckFn: runCheck,
+      sessionId: 'sess-spaced',
+      churnOptions: { nowSec },
+    });
+    assert.equal(spacedRes.ok, true);
+    assert.ok(
+      spacedRes.warnings.some(w => w.includes(`[yellow-zone] ${spacedRel}: 921/1000 lines (92%)`)),
+      `expected yellow-zone warning for spaced path, got: ${spacedRes.warnings.join('; ')}`
+    );
+    assert.ok(
+      spacedRes.warnings.some(w => w.includes(`[refactor-hint] ${spacedRel}`)),
+      `expected [refactor-hint] for spaced hotspot path, got: ${spacedRes.warnings.join('; ')}`
+    );
+
+    // 2. Non-file-size [yellow-zone] warnings (boy-scout, test-only-export, fn cap) must NOT match or emit [refactor-hint]
+    const nonFileRes = runCommitGate('pre-commit', repo, undefined, {
+      sessionId: 'sess-non-file',
+      churnOptions: { nowSec },
+      runCheckFn: () => ({
+        ok: true,
+        errors: [],
+        warnings: [
+          '[yellow-zone] [boy-scout] complexity src/engine/my file.ts::run: score=45 vs default 40',
+          '[yellow-zone] [test-only-export] src/engine/my file.ts:1 \'helper\' has 0 non-test references',
+          '[yellow-zone] fn src/engine/my file.ts::run: 140/150 lines (93%) — approaching function-size ceiling',
+        ],
+      }),
+    });
+    assert.equal(nonFileRes.ok, true);
+    assert.deepEqual(nonFileRes.warnings, []);
+
+    // 3. Default commit-gate churn timeout cuts off slow git log well before 10s and stays non-blocking
+    const mockBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-cg-slowgit-'));
+    const doneMarker = path.join(mockBinDir, 'log-completed');
+    const prevPath = process.env.PATH ?? '';
+    try {
+      const fakeGit = path.join(mockBinDir, 'git');
+      fs.writeFileSync(
+        fakeGit,
+        [
+          '#!/usr/bin/env node',
+          'const { spawnSync } = require("node:child_process");',
+          'const fs = require("node:fs");',
+          'const args = process.argv.slice(2);',
+          'if (args[0] === "log") {',
+          `  setTimeout(() => { fs.writeFileSync(${JSON.stringify(doneMarker)}, "done"); process.exit(0); }, 3500);`,
+          '} else {',
+          `  const env = { ...process.env, PATH: ${JSON.stringify(prevPath)} };`,
+          '  const r = spawnSync("git", args, { stdio: "inherit", env });',
+          '  process.exit(r.status ?? 1);',
+          '}',
+        ].join('\n')
+      );
+      fs.chmodSync(fakeGit, 0o755);
+      process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+      const started = Date.now();
+      const timedOutRes = runCommitGate('pre-commit', repo, undefined, {
+        runCheckFn: runCheck,
+        sessionId: 'sess-timeout',
+        churnOptions: { nowSec },
+      });
+      const elapsedMs = Date.now() - started;
+      assert.equal(timedOutRes.ok, true);
+      assert.ok(timedOutRes.warnings.some(w => w.includes(`[yellow-zone] ${spacedRel}:`)));
+      assert.equal(timedOutRes.warnings.some(w => w.includes('[refactor-hint]')), false);
+      assert.equal(fs.existsSync(doneMarker), false, 'commit-gate timeout must abort slow git log before completion');
+      assert.ok(elapsedMs < 3300, `expected commit-gate churn timeout < 3300ms, got ${elapsedMs}ms`);
+    } finally {
+      process.env.PATH = prevPath;
+      fs.rmSync(mockBinDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('session reminder TTL rejects non-finite/far-future timestamps and refuses symlinks', () => {
+  withTempDir(repo => {
+    initGitRepo(repo);
+    const remindersPath = path.join(repo, '.git', 'code-ratchet-reminders.json');
+    const now = 1_700_000_000_000;
+    const ttlMs = 6 * 60 * 60 * 1000;
+
+    // Reverse: normal legal timestamps (exact now, mild NTP rollback, within TTL) hit; expired misses
+    recordSessionReminderKey(repo, 's-exact', 'k-exact', { now, ttlMs });
+    assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-exact', { now, ttlMs }), true);
+    assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-exact', { now: now + ttlMs, ttlMs }), true);
+    assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-exact', { now: now + ttlMs + 1, ttlMs }), false);
+    const [exactId] = Object.keys(JSON.parse(fs.readFileSync(remindersPath, 'utf8')));
+
+    recordSessionReminderKey(repo, 's-skew', 'k-skew', { now: now + 60_000, ttlMs });
+    assert.equal(hasSessionReminderKey(repo, 's-skew', 'k-skew', { now, ttlMs }), true);
+
+    // Positive 1: Infinity (1e309), non-number, and far-future updatedAt fail closed and are pruned on write
+    recordSessionReminderKey(repo, 's-inf', 'k-inf', { now, ttlMs });
+    recordSessionReminderKey(repo, 's-bad', 'k-bad', { now, ttlMs });
+    recordSessionReminderKey(repo, 's-fut', 'k-fut', { now, ttlMs });
+    const populated = JSON.parse(fs.readFileSync(remindersPath, 'utf8'));
+    const findIdForKey = key => Object.keys(populated).find(id => populated[id].keys.includes(key));
+    const infId = findIdForKey('k-inf');
+    const badId = findIdForKey('k-bad');
+    const futId = findIdForKey('k-fut');
+    const rawInjected =
+      `{"${infId}":{"updatedAt":1e309,"keys":["k-inf"]},` +
+      `"${badId}":{"updatedAt":"bad","keys":["k-bad"]},` +
+      `"${futId}":{"updatedAt":${now + 1e12},"keys":["k-fut"]},` +
+      `"${exactId}":{"updatedAt":${now},"keys":["k-exact"]}}`;
+    fs.writeFileSync(remindersPath, rawInjected);
+
+    assert.equal(hasSessionReminderKey(repo, 's-inf', 'k-inf', { now, ttlMs }), false);
+    assert.equal(hasSessionReminderKey(repo, 's-bad', 'k-bad', { now, ttlMs }), false);
+    assert.equal(hasSessionReminderKey(repo, 's-fut', 'k-fut', { now, ttlMs }), false);
+    assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-exact', { now, ttlMs }), true);
+    assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-exact', { now: Number.NaN, ttlMs }), false);
+    assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-exact', { now, ttlMs: Number.POSITIVE_INFINITY }), false);
+    assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-exact', { now, ttlMs: -1 }), false);
+
+    recordSessionReminderKey(repo, 's-fresh', 'k-fresh', { now, ttlMs });
+    const afterPrune = JSON.parse(fs.readFileSync(remindersPath, 'utf8'));
+    assert.equal(afterPrune[infId], undefined, 'Infinity entry must be pruned');
+    assert.equal(afterPrune[badId], undefined, 'non-number entry must be pruned');
+    assert.equal(afterPrune[futId], undefined, 'far-future entry must be pruned');
+    assert.ok(afterPrune[exactId], 'valid entry must survive prune');
+
+    // Positive 2: symlinked code-ratchet-reminders.json must never be followed or overwritten
+    withTempDir(extDir => {
+      const extFile = path.join(extDir, 'external-reminders.json');
+      const extContent = JSON.stringify({ [exactId]: { updatedAt: now, keys: ['k-ext'] } });
+      fs.writeFileSync(extFile, extContent);
+      fs.rmSync(remindersPath, { force: true });
+      fs.symlinkSync(extFile, remindersPath);
+
+      assert.equal(hasSessionReminderKey(repo, 's-exact', 'k-ext', { now, ttlMs }), false);
+      recordSessionReminderKey(repo, 's-exact', 'k-new', { now, ttlMs });
+      assert.equal(fs.lstatSync(remindersPath).isSymbolicLink(), true, 'symlink must not be replaced');
+      assert.equal(fs.readFileSync(extFile, 'utf8'), extContent, 'external target must not be modified');
+    });
   });
 });

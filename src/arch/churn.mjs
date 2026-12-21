@@ -144,7 +144,8 @@ function scoreHotspot(root, entry, config, minTouches, minFixes) {
 
 /**
  * Analyze recent git commit churn intersected with file-size ceiling pressure.
- * Read-only diagnostic for `code-ratchet audit` / `--brief` — never called in Stop Hook or commit-gate.
+ * Read-only diagnostic for `code-ratchet audit` / `--brief` and non-blocking
+ * `commit-gate` `[refactor-hint]` warnings — never called in Stop Hook.
  */
 export function analyzeChurnHotspots(root, options = {}) {
   const resolvedRoot = path.resolve(root);
@@ -157,7 +158,11 @@ export function analyzeChurnHotspots(root, options = {}) {
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const cutoffSec = windowDays > 0 ? nowSec - windowDays * SECONDS_PER_DAY : 0;
 
-  const { commits, skippedReason } = readChurnCommits(resolvedRoot, maxCommits, options.timeoutMs ?? GIT_LOG_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : GIT_LOG_TIMEOUT_MS;
+
+  const { commits, skippedReason } = readChurnCommits(resolvedRoot, maxCommits, timeoutMs);
   if (!commits) return { commitsScanned: 0, windowDays, hotspots: [], skippedReason };
   if (commits.length <= 2) return { commitsScanned: commits.length, windowDays, hotspots: [], skippedReason: 'too-few-commits' };
 

@@ -1821,6 +1821,42 @@ test('Arch Contract 15: git churn hotspots flag near-cap fix loops without alter
     assert.equal(res.hotspots.some(h => h.file === 'test/engine.test.ts'), false, 'test files must not flag churn hotspot');
     assert.equal(res.hotspots.some(h => h.file === 'src/stale.ts'), false, 'commits outside windowDays must not flag');
 
+    // Invalid timeoutMs values fall back to default finite timeout instead of disabling timeout
+    for (const badTimeout of [Number.NaN, 0, -5, Number.POSITIVE_INFINITY]) {
+      const fb = analyzeChurnHotspots(repo, { nowSec, timeoutMs: badTimeout });
+      assert.equal(fb.skippedReason, null, `invalid timeoutMs=${badTimeout} must fall back cleanly`);
+      assert.ok(fb.hotspots.some(h => h.file === 'src/engine.ts'));
+    }
+
+    // Valid tight timeoutMs enforces git log cutoff cleanly
+    const mockBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-slowgit-'));
+    const prevPath = process.env.PATH ?? '';
+    try {
+      const fakeGit = path.join(mockBinDir, 'git');
+      fs.writeFileSync(
+        fakeGit,
+        [
+          '#!/usr/bin/env node',
+          'const { spawnSync } = require("node:child_process");',
+          'const args = process.argv.slice(2);',
+          'if (args[0] === "log") { setTimeout(() => process.exit(0), 600); }',
+          'else {',
+          `  const env = { ...process.env, PATH: ${JSON.stringify(prevPath)} };`,
+          '  const r = spawnSync("git", args, { stdio: "inherit", env });',
+          '  process.exit(r.status ?? 1);',
+          '}',
+        ].join('\n')
+      );
+      fs.chmodSync(fakeGit, 0o755);
+      process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+      const timedOut = analyzeChurnHotspots(repo, { nowSec, timeoutMs: 50 });
+      assert.equal(timedOut.skippedReason, 'timeout');
+      assert.deepEqual(timedOut.hotspots, []);
+    } finally {
+      process.env.PATH = prevPath;
+      fs.rmSync(mockBinDir, { recursive: true, force: true });
+    }
+
     // Wired into analyzeArchitecture / report / brief without breaking CLEAN-SKELETON verdict
     const arch = analyzeArchitecture(repo, { churnOptions: { nowSec } });
     assert.equal(arch.verdict, 'CLEAN-SKELETON', 'churn hotspots must stay diagnostic and not escalate verdict');

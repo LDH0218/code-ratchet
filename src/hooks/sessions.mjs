@@ -13,6 +13,7 @@ export const PRE_INVOCATION_QUEUE_TTL_MS = DEFAULT_SESSION_TTL_MS;
 const PRE_INVOCATION_CLAIM_TTL_MS = 5 * 60 * 1000;
 const GIT_PRE_INVOCATION_FILE_RE = /^pre-invocation-[0-9a-f]+\.ndjson(?:\.\d+\.[0-9a-f]+\.claim)?$/;
 const DEFAULT_REMINDER_TTL_MS = 6 * 60 * 60 * 1000;
+const REMINDER_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const MAX_REMINDER_SESSIONS = 32;
 const MAX_KEYS_PER_SESSION = 16;
 const SESSION_COMPACT_BYTES = 32 * 1024;
@@ -287,6 +288,14 @@ export function resolveSessionHookScope(root, sessionId, gitChangedRelSet, optio
 }
 
 function readPrunedReminders(filePath, now, ttlMs) {
+  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs < 0) return {};
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch {
+    return {};
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return {};
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (!parsed || typeof parsed !== 'object') return {};
@@ -294,7 +303,8 @@ function readPrunedReminders(filePath, now, ttlMs) {
     for (const [id, entry] of Object.entries(parsed)) {
       if (
         entry &&
-        typeof entry.updatedAt === 'number' &&
+        Number.isFinite(entry.updatedAt) &&
+        entry.updatedAt <= now + REMINDER_CLOCK_SKEW_MS &&
         now - entry.updatedAt <= ttlMs &&
         Array.isArray(entry.keys)
       ) {
@@ -325,7 +335,14 @@ export function recordSessionReminderKey(root, sessionId, reminderKey, options =
   const filePath = path.join(gitDir, REMINDERS_FILENAME);
   const now = options.now ?? Date.now();
   const ttlMs = options.ttlMs ?? DEFAULT_REMINDER_TTL_MS;
+  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs < 0) return;
   try {
+    try {
+      const existing = fs.lstatSync(filePath);
+      if (!existing.isFile() || existing.isSymbolicLink()) return;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return;
+    }
     const map = readPrunedReminders(filePath, now, ttlMs);
     const id = hashSessionId(sessionId);
     const prev = map[id]?.keys ?? [];

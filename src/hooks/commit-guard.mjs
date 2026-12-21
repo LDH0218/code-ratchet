@@ -43,8 +43,9 @@ const BANNED_SUBJECT_RE =
   /^(?:wip|fix(?:\s+bugs?)?|update(?:\s+files?)?|cleanup|clean\s+up|misc|changes?|stuff|tmp|temp|test|\.+)$/i;
 const ALWAYS_BYPASS_MSG_RE = /^(?:Revert\s+"|fixup!\s+|squash!\s+|amend!\s+)/;
 const MAX_COMMIT_MSG_BYTES = 65536;
+const COMMIT_CHURN_TIMEOUT_MS = 2000;
 const OPS_LINE_RE = /^\s*OPS:\s*\S+/mi;
-const FILE_SIZE_YELLOW_RE = /^\[yellow-zone\]\s+(\S+):\s+\d+\/\d+\s+lines\s+\(\d+%\)/;
+const FILE_SIZE_YELLOW_RE = /^\[yellow-zone\]\s+(?!fn\s|\[[^\]]+\]\s)(.+?):\s+\d+\/\d+\s+lines\s+\(\d+%\)/;
 
 function realpathSafe(target) {
   if (!target) return null;
@@ -790,7 +791,7 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
 
 function collectCommitHotspotHints(root, yellowFiles, config, options = {}) {
   if (!yellowFiles || yellowFiles.size === 0) return [];
-  const churn = analyzeChurnHotspots(root, { config, ...options.churnOptions });
+  const churn = analyzeChurnHotspots(root, { config, timeoutMs: COMMIT_CHURN_TIMEOUT_MS, ...options.churnOptions });
   const hits = (churn?.hotspots ?? []).filter(h => yellowFiles.has(h.file));
   if (hits.length === 0) return [];
   const dedupScope = options.sessionId || 'commit-gate-default';
