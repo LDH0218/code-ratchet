@@ -4095,3 +4095,80 @@ test('commit-gate surfaces file-size yellow-zone warnings and offsets cross-file
     assert.ok(dmExcess.reasons.some(r => r.includes('[commit:too-large]')));
   });
 });
+
+test('commit-gate emits session-once [refactor-hint] only for near-cap churn hotspots', async () => {
+  await withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'engine'), { recursive: true });
+    initGitRepo(repo);
+    const makeLocal = (prefix, count) => Array.from({ length: count }, (_, i) => `const ${prefix}_${i} = ${i};`).join('\n') + '\n';
+    const hotPath = path.join(repo, 'src', 'engine', 'hot.ts');
+    const calmPath = path.join(repo, 'src', 'engine', 'calm.ts');
+    fs.writeFileSync(hotPath, makeLocal('hot', 910));
+    fs.writeFileSync(calmPath, makeLocal('calm', 910));
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 10,
+      maxLines: 600,
+      requireBody: true,
+      modules: { engine: { paths: ['src/engine/**'], risk: 'business' } },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(engine): seed');
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (let i = 1; i <= 5; i++) {
+      const prefix = i <= 3 ? 'fix(engine)' : 'perf(engine)';
+      fs.writeFileSync(hotPath, makeLocal('hot', 910) + `// patch ${i}\n`);
+      execFileSync('git', ['add', 'src/engine/hot.ts'], { cwd: repo, stdio: 'ignore' });
+      const dateStr = new Date((nowSec - (6 - i) * 86400) * 1000).toISOString();
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', `${prefix}: hot round ${i}`], {
+        cwd: repo,
+        stdio: 'ignore',
+        env: { ...process.env, GIT_AUTHOR_DATE: dateStr, GIT_COMMITTER_DATE: dateStr },
+      });
+    }
+
+    // 1. Calm near-cap file emits yellow-zone WITHOUT [refactor-hint]
+    fs.writeFileSync(calmPath, makeLocal('calm', 920));
+    execFileSync('git', ['add', 'src/engine/calm.ts'], { cwd: repo, stdio: 'ignore' });
+    const calmRes = runCommitGate('pre-commit', repo, undefined, {
+      runCheckFn: runCheck,
+      sessionId: 'sess-hint',
+      churnOptions: { nowSec },
+    });
+    assert.equal(calmRes.ok, true);
+    assert.ok(calmRes.warnings.some(w => w.includes('[yellow-zone] src/engine/calm.ts')));
+    assert.equal(calmRes.warnings.some(w => w.includes('[refactor-hint]')), false, 'calm near-cap file must not emit [refactor-hint]');
+
+    // 2. Near-cap churn hotspot emits [refactor-hint] once per session, then deduplicates
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(hotPath, makeLocal('hot', 920));
+    execFileSync('git', ['add', 'src/engine/hot.ts'], { cwd: repo, stdio: 'ignore' });
+    const firstHot = runCommitGate('pre-commit', repo, undefined, {
+      runCheckFn: runCheck,
+      sessionId: 'sess-hint',
+      churnOptions: { nowSec },
+    });
+    assert.equal(firstHot.ok, true);
+    assert.ok(
+      firstHot.warnings.some(w => w.includes('[refactor-hint] src/engine/hot.ts') && w.includes('churn hotspot')),
+      `expected [refactor-hint], got: ${firstHot.warnings.join('; ')}`
+    );
+
+    const secondHot = runCommitGate('pre-commit', repo, undefined, {
+      runCheckFn: runCheck,
+      sessionId: 'sess-hint',
+      churnOptions: { nowSec },
+    });
+    assert.equal(secondHot.ok, true);
+    assert.equal(
+      secondHot.warnings.some(w => w.includes('[refactor-hint]')),
+      false,
+      'same session must deduplicate [refactor-hint]'
+    );
+  });
+});

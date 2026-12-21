@@ -397,7 +397,7 @@ export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaul
         const density = m.fileLineDensity?.[file];
         const isCompact = density && (density.blankPct < 6 || density.avgLineLen >= 68);
         const hint = isCompact
-          ? `high density (${density.blankPct}% blank, avg ${density.avgLineLen} cols) — split cohesive module instead of compacting lines`
+          ? `high density (${density.blankPct}% blank, avg ${density.avgLineLen} cols) — split cohesive module via 'refactor:' (cross-file move offset avoids commit:too-large) instead of compacting lines`
           : 'extract new logic before hitting cap';
         warnings.push(`[yellow-zone] ${file}: ${lines}/${cap} lines (${pct}%) — ${hint}`);
       }

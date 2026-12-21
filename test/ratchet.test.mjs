@@ -828,7 +828,10 @@ test('file-size yellow-zone density warning surfaces in CLI check and commit-gat
     assert.equal(cliRes.ok, true);
     const denseWarn = cliRes.warnings.find(w => w.includes('[yellow-zone] src/dense.ts: 920/1000 lines (92%)'));
     const airyWarn = cliRes.warnings.find(w => w.includes('[yellow-zone] src/airy.ts: 920/1000 lines (92%)'));
-    assert.ok(denseWarn && denseWarn.includes('high density'), `expected high-density warning, got: ${denseWarn}`);
+    assert.ok(
+      denseWarn && denseWarn.includes('high density') && denseWarn.includes("'refactor:'"),
+      `expected high-density warning with refactor guidance, got: ${denseWarn}`
+    );
     assert.ok(airyWarn && !airyWarn.includes('high density'), `airy file must not flag high density, got: ${airyWarn}`);
     assert.equal(cliRes.warnings.some(w => w.includes('src/small.ts')), false, 'file <90% must not warn');
 

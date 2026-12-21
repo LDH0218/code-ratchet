@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
+import { analyzeChurnHotspots } from '../arch/churn.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.mjs';
 import { collectUnlinkedImportTargets } from './hook-proto.mjs';
@@ -43,7 +44,7 @@ const BANNED_SUBJECT_RE =
 const ALWAYS_BYPASS_MSG_RE = /^(?:Revert\s+"|fixup!\s+|squash!\s+|amend!\s+)/;
 const MAX_COMMIT_MSG_BYTES = 65536;
 const OPS_LINE_RE = /^\s*OPS:\s*\S+/mi;
-const FILE_SIZE_YELLOW_RE = /^\[yellow-zone\]\s+\S+:\s+\d+\/\d+\s+lines\s+\(\d+%\)/;
+const FILE_SIZE_YELLOW_RE = /^\[yellow-zone\]\s+(\S+):\s+\d+\/\d+\s+lines\s+\(\d+%\)/;
 
 function realpathSafe(target) {
   if (!target) return null;
@@ -787,6 +788,25 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   return { decision: 'allow', reasons: [], root: activeRepos[0].root, docSyncReminder: null, parityReminder: null };
 }
 
+function collectCommitHotspotHints(root, yellowFiles, config, options = {}) {
+  if (!yellowFiles || yellowFiles.size === 0) return [];
+  const churn = analyzeChurnHotspots(root, { config, ...options.churnOptions });
+  const hits = (churn?.hotspots ?? []).filter(h => yellowFiles.has(h.file));
+  if (hits.length === 0) return [];
+  const dedupScope = options.sessionId || 'commit-gate-default';
+  const hints = [];
+  for (const h of hits.slice(0, 2)) {
+    const key = `churn-hint:${crypto.createHash('sha1').update(`${h.file}|${h.touchCount}|${h.fixCount}|${h.linePct}`).digest('hex').slice(0, 12)}`;
+    if (hasSessionReminderKey(root, dedupScope, key)) continue;
+    recordSessionReminderKey(root, dedupScope, key);
+    hints.push(
+      `[refactor-hint] ${h.file} is a near-cap churn hotspot (${h.touchCount} commits, ${h.fixCount} fixes, ${h.lines}/${h.cap}L = ${h.linePct}%) ` +
+      "— consider offering a 'refactor:' split + .ratchet.json lock after this task (code-ratchet audit . --brief)"
+    );
+  }
+  return hints;
+}
+
 export function runCommitGate(stage, root, msgFile, deps = {}) {
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) return { ok: true, skipped: true, errors: [], warnings: [] };
@@ -808,6 +828,17 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
     });
     errors = res.errors;
     warnings = res.warnings ?? [];
+    if (errors.length === 0 && warnings.length > 0) {
+      const yellowFiles = new Set();
+      for (const w of warnings) {
+        const m = w.match(FILE_SIZE_YELLOW_RE);
+        if (m) yellowFiles.add(m[1]);
+      }
+      warnings.push(...collectCommitHotspotHints(root, yellowFiles, config, {
+        sessionId: deps.sessionId,
+        churnOptions: deps.churnOptions,
+      }));
+    }
   } else if (stage === 'commit-msg') {
     if (!msgFile || !fs.existsSync(msgFile)) {
       const missingErr = [`[commit:msg] Missing commit message file '${msgFile ?? ''}'`];

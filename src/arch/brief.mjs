@@ -27,7 +27,8 @@ const REVIEW_RUBRIC = [
     lens: 'Close the loop into deterministic .ratchet.json locks',
     prompt:
       'Every finding MUST cite exact files + edges/paths and end with a concrete Hard Cutover refactor and/or a deterministic .ratchet.json rule ' +
-      '(boundaries deny/denyPaths/denyTransitive/noCycles or CLI-only layout). Reject generic maintainability fluff.',
+      '(boundaries deny/denyPaths/denyTransitive/noCycles or CLI-only layout). After any split or back-edge cut, add the matching lock so drift cannot grow back. ' +
+      'Reject generic maintainability fluff.',
   },
   {
     id: 'recast-vs-patch',
