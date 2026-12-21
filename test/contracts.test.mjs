@@ -22,6 +22,7 @@ import {
   tightenConfig,
 } from '../src/core.mjs';
 import { scanFunctions } from '../src/scanner.mjs';
+import { measureHardcoding } from '../src/guards/hardcoding.mjs';
 import {
   HARNESS_NAMES,
   HARNESS_PROTOCOLS,
@@ -5950,6 +5951,121 @@ test('Contract 44: opt-in hardcoding.numericSpread detects cross-file magic numb
     );
     assert.equal(diffRelax.allow, false);
     assert.ok(diffRelax.relaxations.some(r => r.includes('hardcoding.numericSpread')));
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('Contract 44b: numericSpread handles underscore separators, sign separation, same-file constDef & Stop Hook skip', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c44b-'));
+  try {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    // P1 #2: underscore separator parity between full scan and changedOnly incremental scan
+    fs.writeFileSync(path.join(repo, 'src', 'num_a.ts'), 'export const na = (x: number) => (x > 100000 ? 1 : 0);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'num_b.ts'), 'export const nb = (x: number) => (x > 100_000 ? 1 : 0);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'num_c.ts'), 'export const nc = (x: number) => (x > 100_000 ? 1 : 0);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'num_d.ts'), 'export const nd = (x: number) => (x > 10500.5 ? 1 : 0);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'num_e.ts'), 'export const ne = (x: number) => (x > 10_500.5 ? 1 : 0);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'num_f.ts'), 'export const nf = (x: number) => (x > 10_500.50 ? 1 : 0);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'unrelated.ts'), 'export const ok = (x: number) => x + 1;\n');
+
+    // P1 #3a: sign separation (MIN_TEMP = -47 must NOT collide with +47; negative trivial numbers ignored)
+    fs.writeFileSync(path.join(repo, 'src', 'neg_def.ts'), 'export const MIN_TEMP = -47;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'neg_u1.ts'), 'export const nu1 = (x: number) => (x < -47 ? -1 : -100);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'neg_u2.ts'), 'export const nu2 = (x: number) => (x === -47 ? -0.5 : -0);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'triv_n.ts'), 'export const tn = (x: number) => (x < -1 || x < -100 ? -0.5 : -0);\n');
+
+    // P1 #3b: same-file constDef + raw usage retains constName (and binary minus does NOT negate)
+    fs.writeFileSync(path.join(repo, 'src', 'same1.ts'), [
+      'export const MAX_RETRIES_LIMIT = 47;',
+      'export const check1 = (x: number) => x > 47;',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'same2.ts'), 'export const check2 = (x: number) => x - 47 > 0;\n');
+
+    // Also keep an env/url file pair to verify non-numeric pre-filter and Stop Hook blocking stay intact
+    fs.writeFileSync(path.join(repo, 'src', 'env1.ts'), 'export const e1 = () => process.env.CUSTOM_FLAG_XYZ;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'env2.ts'), 'export const e2 = () => process.env.CUSTOM_FLAG_XYZ;\n');
+
+    const writeCfg = hc => {
+      fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify({
+        version: 1,
+        roots: ['src'],
+        extensions: ['.ts'],
+        patterns: [],
+        hardcoding: hc,
+      }, null, 2)}\n`);
+    };
+
+    writeCfg({ mode: 'error', numericSpread: 'error', minNumericFiles: 3 });
+
+    // Full scan checks
+    const full = runCheck(repo, { readOnly: true });
+    assert.equal(full.ok, false);
+    assert.ok(full.errors.some(e => e.includes("'100000'") && e.includes('3 files')));
+    assert.ok(full.errors.some(e => e.includes("'10500.5'") && e.includes('3 files')));
+    assert.ok(full.errors.some(e => e.includes("'-47'") && e.includes('MIN_TEMP')));
+    assert.ok(full.errors.some(e => e.includes("'47'") && e.includes('MAX_RETRIES_LIMIT')));
+    assert.ok(!full.errors.some(e => e.includes("'47'") && e.includes('MIN_TEMP')), 'negative constDef must not collide with +47');
+    assert.ok(!full.errors.some(e => e.includes("'-1'") || e.includes("'-100'") || e.includes("'-0.5'") || e.includes("'0'")));
+
+    // Incremental scan parity for underscore separators (changedOnly = src/num_a.ts, src/num_d.ts)
+    const inc = runCheck(repo, {
+      readOnly: true,
+      changedOnly: true,
+      changedRelSet: new Set(['src/num_a.ts', 'src/num_d.ts']),
+    });
+    assert.equal(inc.ok, false);
+    assert.ok(inc.errors.some(e => e.includes("'100000'") && e.includes('3 files')), `inc errors: ${inc.errors.join('; ')}`);
+    assert.ok(inc.errors.some(e => e.includes("'10500.5'") && e.includes('3 files')), `inc errors: ${inc.errors.join('; ')}`);
+    assert.equal(inc.errors.some(e => e.includes('unrelated.ts')), false);
+
+    // P1 #4a: mode='warn', numericSpread='error' + Stop Hook (skipWarnings) must NOT walk files or error
+    let walkCalls = 0;
+    const stopWalkRes = measureHardcoding(repo, {
+      roots: ['src'],
+      extensions: ['.ts'],
+      hardcoding: { mode: 'warn', numericSpread: 'error', minNumericFiles: 3 },
+    }, {
+      walkSourceFiles: () => { walkCalls++; return []; },
+      relPath: (_r, f) => f,
+      isStopHook: true,
+      skipWarnings: true,
+      lexCache: new Map(),
+    });
+    assert.equal(walkCalls, 0);
+    assert.deepEqual(stopWalkRes.currentHardcodingSpread, {});
+    assert.equal(stopWalkRes.skippedNumeric, true);
+
+    // P1 #4b: baseline.spread['num:999'] must NOT emit tightenHints in Stop Hook with scopeSet=null,
+    // while CLI DOES emit tightenHints and Stop Hook still blocks env-spread
+    writeCfg({
+      mode: 'error',
+      numericSpread: 'error',
+      minNumericFiles: 3,
+      baseline: { files: {}, spread: { 'num:999': 3 } },
+    });
+    const stopFull = runCheck(repo, {
+      readOnly: true,
+      changedOnly: false,
+      isHook: true,
+      isCommitGate: false,
+      isPreEdit: false,
+    });
+    assert.equal(stopFull.ok, false);
+    assert.ok(stopFull.errors.some(e => e.includes('[env-spread]') && e.includes('CUSTOM_FLAG_XYZ')));
+    assert.equal(stopFull.errors.some(e => e.includes('[numeric-spread]')), false);
+    assert.equal(stopFull.tightenHints.some(h => h.includes('num:999')), false);
+
+    const cliFull = runCheck(repo, { readOnly: true, changedOnly: false });
+    assert.ok(cliFull.tightenHints.some(h => h.includes('hardcoding-spread num:999 consolidated to single source (baseline 3)')));
+
+    // Verify MIN_TEMP (-47) does NOT collide with two +47 raw uses when same1 has no MAX_RETRIES_LIMIT
+    fs.writeFileSync(path.join(repo, 'src', 'same1.ts'), 'export const check1 = (x: number) => x > 47;\n');
+    const noCollision = runCheck(repo, { readOnly: true });
+    assert.equal(noCollision.errors.some(e => e.includes("'47'")), false);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

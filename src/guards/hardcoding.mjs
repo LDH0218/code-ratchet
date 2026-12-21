@@ -29,9 +29,10 @@ const VISUAL_PROP_RE = new RegExp(
 );
 const NAMED_CONST_DEF_RE = new RegExp(
   '^\\s*(?:export\\s+)?(?:const|let|final|static(?:\\s+final)?|public\\s+static\\s+final)\\s+' +
-    '([A-Z][A-Z0-9_]{2,})\\s*(?::[^=]+)?=\\s*-?(\\d[\\d_]*(?:\\.\\d+)?)\\b'
+    '([A-Z][A-Z0-9_]{2,})\\s*(?::[^=]+)?=\\s*(-?\\s*\\d[\\d_]*(?:\\.\\d+)?)\\b'
 );
 const BUSINESS_NUM_TOKEN_RE = /(?<![A-Za-z0-9_.$])(\d[\d_]*(?:\.\d+)?)(?![A-Za-z0-9_])/g;
+const UNARY_MINUS_PREV_KW = new Set(['return', 'throw', 'case', 'yield', 'await', 'of', 'in', 'else', 'do']);
 const BUSINESS_OP_BEFORE_RE = /(?:>=|<=|>|<|===|==|!==|!=|\?\?|\|\||[+\-*/%=,(])\s*$/;
 const BUSINESS_OP_AFTER_RE = /^\s*(?:>=|<=|>|<|===|==|!==|!=|[+\-*/%,);])/;
 const RUST_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
@@ -326,16 +327,32 @@ function inspectLineLiterals(line, lineNum, rel, hcCfg, singleHits, spreadRefs) 
 }
 
 function normalizeNumericValue(raw) {
-  const clean = String(raw).replace(/_/g, '');
+  const clean = String(raw).replace(/[_\s]+/g, '');
   const n = Number(clean);
   if (!Number.isFinite(n)) return null;
-  return String(n);
+  return n === 0 ? '0' : String(n);
 }
 
 function isBusinessMagicNumber(norm, ignoreNumSet) {
   if (!norm || ignoreNumSet.has(norm)) return false;
-  if (norm.includes('.')) return !TRIVIAL_FLOATS.has(norm);
-  return !TRIVIAL_INTEGERS.has(norm);
+  const absNorm = norm.startsWith('-') ? norm.slice(1) : norm;
+  if (absNorm.includes('.')) return !TRIVIAL_FLOATS.has(absNorm);
+  return !TRIVIAL_INTEGERS.has(absNorm);
+}
+
+function isUnaryMinusBefore(codeLine, idx) {
+  let p = idx - 1;
+  while (p >= 0 && /\s/.test(codeLine[p])) p--;
+  if (p < 0 || codeLine[p] !== '-') return false;
+  if (p > 0 && codeLine[p - 1] === '-') return false;
+  let q = p - 1;
+  while (q >= 0 && /\s/.test(codeLine[q])) q--;
+  if (q < 0) return true;
+  if (!/[A-Za-z0-9_$)\]]/.test(codeLine[q])) return true;
+  let wStart = q;
+  while (wStart > 0 && /[A-Za-z0-9_$]/.test(codeLine[wStart - 1])) wStart--;
+  if (wStart > 0 && codeLine[wStart - 1] === '.') return false;
+  return UNARY_MINUS_PREV_KW.has(codeLine.slice(wStart, q + 1));
 }
 
 function collectNumericSpreadOnLine(codeLine, lineNum, rel, hcCfg, ignoreNumSet, spreadRefs) {
@@ -346,20 +363,24 @@ function collectNumericSpreadOnLine(codeLine, lineNum, rel, hcCfg, ignoreNumSet,
     if (!isBusinessMagicNumber(norm, ignoreNumSet)) return;
     const key = `num:${norm}`;
     if (isIgnoredKey(key, rel, hcCfg.ignore)) return;
-    if (!spreadRefs.has(key)) {
+    const prev = spreadRefs.get(key);
+    if (!prev) {
       spreadRefs.set(key, { key, kind: 'numeric', value: norm, line: lineNum, isConstDef: true, constName: constDef[1] });
+    } else if (!prev.constName) {
+      spreadRefs.set(key, { ...prev, constName: constDef[1] });
     }
     return;
   }
   BUSINESS_NUM_TOKEN_RE.lastIndex = 0;
   for (const m of codeLine.matchAll(BUSINESS_NUM_TOKEN_RE)) {
     const raw = m[1];
-    const norm = normalizeNumericValue(raw);
-    if (!isBusinessMagicNumber(norm, ignoreNumSet)) continue;
     const idx = m.index ?? 0;
+    const isNeg = isUnaryMinusBefore(codeLine, idx);
+    const norm = normalizeNumericValue(isNeg ? `-${raw}` : raw);
+    if (!isBusinessMagicNumber(norm, ignoreNumSet)) continue;
     const prevCh = idx > 0 ? codeLine[idx - 1] : '';
     const nextCh = codeLine[idx + raw.length] ?? '';
-    if (prevCh === '[' && nextCh === ']') continue;
+    if (!isNeg && prevCh === '[' && nextCh === ']') continue;
     const before = codeLine.slice(Math.max(0, idx - 12), idx);
     const after = codeLine.slice(idx + raw.length, idx + raw.length + 12);
     if (!BUSINESS_OP_BEFORE_RE.test(before) && !BUSINESS_OP_AFTER_RE.test(after)) continue;
@@ -367,7 +388,10 @@ function collectNumericSpreadOnLine(codeLine, lineNum, rel, hcCfg, ignoreNumSet,
     if (isIgnoredKey(key, rel, hcCfg.ignore)) continue;
     const prev = spreadRefs.get(key);
     if (!prev || prev.isConstDef) {
-      spreadRefs.set(key, { key, kind: 'numeric', value: norm, line: lineNum, isConstDef: false });
+      spreadRefs.set(key, {
+        key, kind: 'numeric', value: norm, line: lineNum, isConstDef: false,
+        ...(prev?.constName ? { constName: prev.constName } : {}),
+      });
     }
   }
 }
@@ -480,8 +504,8 @@ function buildSpreadSummary(buckets, hcCfg) {
     for (const famMap of bucket.byFamily.values()) {
       let rawUseCount = 0;
       for (const meta of famMap.values()) {
-        if (meta.isConstDef) constDef ??= meta.constName;
-        else rawUseCount++;
+        if (meta.constName) constDef ??= meta.constName;
+        if (!meta.isConstDef) rawUseCount++;
       }
       const qualified = bucket.kind === 'numeric'
         ? (rawUseCount >= minFiles || (Boolean(constDef) && rawUseCount >= Math.max(2, minFiles - 1)))
@@ -505,9 +529,20 @@ function buildSpreadSummary(buckets, hcCfg) {
   return { currentHardcodingSpread, hardcodingSpreadDetails };
 }
 
+function buildNeedlePattern(ref) {
+  if (ref.kind !== 'numeric') return escapeRegExp(ref.value);
+  const neg = ref.value.startsWith('-');
+  const abs = neg ? ref.value.slice(1) : ref.value;
+  const digitPat = abs
+    .split('.')
+    .map(part => part.split('').join('_*'))
+    .join('\\.');
+  return neg ? `-\\s*${digitPat}` : digitPat;
+}
+
 function scanPeerSpreadFiles(state) {
   const { root, allEligible, scopeSet, targetKeys, targetFamilies, needles, hcCfg, relPath, lexCache, buckets, isStopHook } = state;
-  const needleRe = new RegExp(needles.map(escapeRegExp).join('|'));
+  const needleRe = new RegExp(needles.join('|'));
   for (const file of allEligible) {
     const rel = relPath(root, file);
     if (scopeSet.has(rel)) continue;
@@ -525,12 +560,15 @@ function scanPeerSpreadFiles(state) {
 
 export function measureHardcoding(root, config, options) {
   const hcCfg = resolveHardcodingConfig(config.hardcoding);
+  const isStopHook = Boolean(options.isStopHook);
   const empty = {
     currentHardcodingFiles: {}, hardcodingFileDetails: {},
-    currentHardcodingSpread: {}, hardcodingSpreadDetails: {}, measuredHardcodingSpreadKeys: null,
+    currentHardcodingSpread: {}, hardcodingSpreadDetails: {},
+    measuredHardcodingSpreadKeys: null, skippedNumeric: isStopHook,
   };
-  const isStopHook = Boolean(options.isStopHook);
-  if (hcCfg.mode === 'off' || (options.skipWarnings && hcCfg.mode === 'warn' && hcCfg.numericSpread !== 'error')) return empty;
+  if (hcCfg.mode === 'off' || (options.skipWarnings && hcCfg.mode === 'warn' && (isStopHook || hcCfg.numericSpread !== 'error'))) {
+    return empty;
+  }
 
   const { walkSourceFiles, relPath, filterRelSet, changedFilterSet, lexCache } = options;
   const scopeSet = filterRelSet ?? changedFilterSet;
@@ -560,7 +598,7 @@ export function measureHardcoding(root, config, options) {
     for (const ref of res.spreadRefs.values()) {
       addSpreadOccurrence(buckets, res.family, ref, rel);
       if (!targetKeys) continue;
-      if (!targetKeys.has(ref.key)) needles.push(ref.value);
+      if (!targetKeys.has(ref.key)) needles.push(buildNeedlePattern(ref));
       targetKeys.add(ref.key);
       targetFamilies.add(res.family);
     }
@@ -576,7 +614,8 @@ export function measureHardcoding(root, config, options) {
   const { currentHardcodingSpread, hardcodingSpreadDetails } = buildSpreadSummary(buckets, hcCfg);
   return {
     currentHardcodingFiles, hardcodingFileDetails,
-    currentHardcodingSpread, hardcodingSpreadDetails, measuredHardcodingSpreadKeys: targetKeys,
+    currentHardcodingSpread, hardcodingSpreadDetails,
+    measuredHardcodingSpreadKeys: targetKeys, skippedNumeric: isStopHook,
   };
 }
 
@@ -684,7 +723,7 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
   for (const [key, detail] of Object.entries(m.hardcodingSpreadDetails ?? {})) {
     const isNum = detail.kind === 'numeric';
     if (onlyNumeric && !isNum) continue;
-    if (isNum && hcCfg.numericSpread !== 'error') continue;
+    if (isNum && (step.skipNumeric || hcCfg.numericSpread !== 'error')) continue;
     const allowed = hcCfg.baseline.spread[key] ?? 0;
     const kindTag = spreadKindTag(detail.kind);
     const peerList = detail.files.slice(0, 4).join(', ');
@@ -730,6 +769,7 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
   const measuredKeys = m.measuredHardcodingSpreadKeys;
   for (const [key, allowed] of Object.entries(hcCfg.baseline.spread)) {
     if (onlyNumeric && !key.startsWith('num:')) continue;
+    if (step.skipNumeric && key.startsWith('num:')) continue;
     if (scopeSet && (!measuredKeys || !measuredKeys.has(key))) continue;
     if (allowed > 0 && !(key in (m.currentHardcodingSpread ?? {}))) {
       tightenHints.push(`hardcoding-spread ${key} consolidated to single source (baseline ${allowed})`);
@@ -740,12 +780,14 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
 export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints, stepCtx = {}) {
   const hcCfg = resolveHardcodingConfig(config.hardcoding);
   if (hcCfg.mode === 'off') return;
+  const skipNumeric = Boolean(stepCtx.skipNumeric || m.skippedNumeric);
   const runFull = hcCfg.mode === 'error';
-  const runNumericOnly = !runFull && hcCfg.numericSpread === 'error';
+  const runNumericOnly = !runFull && hcCfg.numericSpread === 'error' && !skipNumeric;
   if (!runFull && !runNumericOnly) return;
   const boyCfg = stepCtx.boyCfg ?? resolveBoyScoutConfig(config.boyScout);
   const step = {
     boyEnabled: Boolean(boyCfg.enabled),
+    skipNumeric,
     changedRelSet: stepCtx.changedRelSet ?? null,
     getHeadCfg: () => (stepCtx.root && stepCtx.headCache ? getHeadRatchetConfig(stepCtx.root, stepCtx.headCache) : null),
     getChangedLines: rel => (stepCtx.root && stepCtx.headCache ? getChangedLineSetForFile(stepCtx.root, rel, null, stepCtx.headCache) : null),

@@ -531,6 +531,7 @@ export function runCheck(root, options = {}) {
   const stepCtx = {
     root,
     boyCfg: isStopHook ? { ...resolvedBoyCfg, enabled: false } : resolvedBoyCfg,
+    skipNumeric: isStopHook,
     changedRelSet,
     scanFunctions,
     headCache: new Map(),
