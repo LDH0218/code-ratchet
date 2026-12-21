@@ -27,11 +27,8 @@ import {
   mineBugHistory,
 } from '../src/arch/index.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
-import {
-  collectParityReminder,
-  findMatchingParityGroups,
-  resolveParityConfig,
-} from '../src/guards/parity.mjs';
+import { collectParityReminder } from '../src/guards/parity.mjs';
+import { findMatchingParityGroups, resolveParityConfig } from '../src/parity-groups.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';

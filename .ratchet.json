@@ -495,11 +495,12 @@
         "id": "arch-no-telemetry-or-hooks",
         "from": "src/arch/**",
         "deny": [
+          "src/guards/**",
           "src/telemetry/**",
           "src/hooks/**",
           "bin/**"
         ],
-        "message": "Architecture analyzers must stay decoupled from telemetry and hook adapters"
+        "message": "Architecture analyzers must stay decoupled from guards, telemetry, and hook adapters"
       },
       {
         "id": "guards-no-telemetry-or-hooks",
