@@ -144,6 +144,22 @@ function createLexCacheEntry(content, directives, lex, fns) {
   return entry;
 }
 
+function measureFileLineDensity(lines) {
+  const total = lines.length;
+  if (total === 0) return null;
+  let blank = 0;
+  let nonBlankChars = 0;
+  for (const line of lines) {
+    if (!line.trim()) blank++;
+    else nonBlankChars += line.length;
+  }
+  const nonBlank = total - blank;
+  return {
+    blankPct: Math.round((blank / total) * 100),
+    avgLineLen: nonBlank > 0 ? Math.round(nonBlankChars / nonBlank) : 0,
+  };
+}
+
 function measureFileMetrics(file, root, config, state) {
   const key = relPath(root, file);
   const content = readSourceFileSafe(file, state.oversizeWarnings, key);
@@ -155,8 +171,12 @@ function measureFileMetrics(file, root, config, state) {
   const lines = content.split('\n');
   const lineCount = lines.length;
   state.allLineCounts[key] = lineCount;
-  if (lineCount > (directives.maxLines ?? defaultCapForFile(key, config.fileSize))) {
+  const effectiveCap = directives.maxLines ?? defaultCapForFile(key, config.fileSize);
+  if (lineCount > effectiveCap) {
     state.currentMaxLines[key] = lineCount;
+  } else if (!state.isStopHook && lineCount >= Math.ceil(effectiveCap * 0.9)) {
+    const density = measureFileLineDensity(lines);
+    if (density) state.fileLineDensity[key] = density;
   }
   if (!state.fnEnabled && !state.complexityEnabled && !state.fragEnabled) return;
   const lex = scanFileLex(lines, ext);
@@ -172,14 +192,15 @@ function measureFileMetrics(file, root, config, state) {
   for (const fn of fns) recordFnSizeAndComplexity(fn, fileCtx, state);
 }
 
-function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeWarnings) {
+function measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeWarnings, isStopHook = false) {
   const state = {
+    isStopHook,
     fnEnabled: config.functionSize?.enabled !== false,
     complexityEnabled: Boolean(config.complexity && config.complexity.enabled !== false),
     fragEnabled: resolveFragmentationConfig(config.fragmentation).mode !== 'off',
     lexCache,
     oversizeWarnings,
-    fnsByFile: {}, allLineCounts: {}, customLineCaps: {}, currentMaxLines: {},
+    fnsByFile: {}, allLineCounts: {}, fileLineDensity: {}, customLineCaps: {}, currentMaxLines: {},
     allFnLengths: {}, customFnCaps: {}, currentMaxFnLines: {},
     allComplexity: {}, complexityMeta: {}, customComplexityCaps: {}, currentMaxComplexity: {},
   };
@@ -268,7 +289,7 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
   );
 
   const lexCache = new Map();
-  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeWarnings);
+  const sizeMetrics = measureSizeAndFunctions(root, config, rawSizeFiles, lexCache, oversizeWarnings, isStopHook);
 
   const allRoots = config.roots ?? ['.'];
   const allExts = config.extensions ?? DEFAULT_SOURCE_EXTS;
@@ -317,7 +338,7 @@ export function measureConfig(root, config, filterRelSet = null, deadExportFilte
     ...(isStopHook ? { skipCompanion: true, skipWarnings: true } : {}),
   });
   const hardcodingMetrics = measureHardcoding(root, config, {
-    walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, ...measureOpts,
+    walkSourceFiles: walkFn, relPath, filterRelSet, changedFilterSet: deadExportFilterSet, lexCache, isStopHook, ...measureOpts,
   });
   const readFileSafe = file => readSourceFileSafe(file);
   const syncIoMetrics = measureSyncIo(root, config, {
@@ -541,7 +562,9 @@ export function runCheck(root, options = {}) {
   evaluateTestIntegrity(m, config, deadExportFilterSet, errors, tightenHints);
   evaluateFragmentation(m, config, filterRelSet, errors, tightenHints);
   evaluateHardcoding(m, config, deadExportFilterSet, errors, tightenHints, stepCtx);
-  const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet);
+  const warnings = computeYellowZoneWarnings(m, config, defaultCapForFile, defaultFnCapForFile, changedRelSet, {
+    skipFileSize: isStopHook,
+  });
   if (!options.skipWarnings && m.oversizedWarnings?.length) {
     warnings.push(...m.oversizedWarnings);
   }

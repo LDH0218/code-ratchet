@@ -421,10 +421,12 @@ export function inferWorkingTreeStatus(entry) {
   return 'M';
 }
 
-/** Count modified/edited-rename non-data files and track pure R100 renames & added code separately. */
-export function summarizeCommitSize(staged, commitCfg, root = null) {
+/** Count modified/edited-rename non-data files and track pure R100 renames, added code, and cross-file move offsets. */
+export function summarizeCommitSize(staged, commitCfg, root = null, options = {}) {
   let fileCount = 0;
   let totalLines = 0;
+  let netAddedLines = 0;
+  let netDeletedLines = 0;
   let pureRenameCount = 0;
   let addedCodeFiles = 0;
   let addedCodeLines = 0;
@@ -444,12 +446,33 @@ export function summarizeCommitSize(staged, commitCfg, root = null) {
     }
     if (s.status === 'D') continue;
     const lines = s.total ?? 0;
+    const hasAddDel = typeof s.add === 'number' && typeof s.del === 'number';
+    if (hasAddDel) {
+      const add = Math.max(0, s.add);
+      const del = Math.max(0, s.del);
+      // Only cross-file net transfer qualifies; in-place rewrites (add === del) contribute 0
+      netAddedLines += Math.max(0, add - del);
+      netDeletedLines += Math.max(0, del - add);
+    }
     fileCount++;
     totalLines += lines;
     countedEntries.push({ file: info.file, scope: info.scope, total: lines });
   }
+  const movedLines = Math.min(netAddedLines, netDeletedLines);
+  const refactorOffsetLines = options.headerMeta?.type === 'refactor' ? movedLines : 0;
+  const effectiveTotalLines = totalLines - refactorOffsetLines;
   countedEntries.sort((a, b) => b.total - a.total || a.file.localeCompare(b.file));
-  return { fileCount, totalLines, pureRenameCount, addedCodeFiles, addedCodeLines, countedEntries };
+  return {
+    fileCount,
+    totalLines,
+    effectiveTotalLines,
+    movedLines,
+    refactorOffsetLines,
+    pureRenameCount,
+    addedCodeFiles,
+    addedCodeLines,
+    countedEntries,
+  };
 }
 
 /** Resolve strictest effective commit.maxLines across all counted modified files (UI modules default to 2x). */
@@ -481,11 +504,16 @@ export function formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLi
       `${scopePart}${topPart} — FIX: split into smaller commits`
     );
   }
-  if (sizeSummary.totalLines > effectiveMaxLines) {
+  const countedLines = sizeSummary.effectiveTotalLines ?? sizeSummary.totalLines;
+  if (countedLines > effectiveMaxLines) {
     const multiTopPart = entries.length > 1 ? topPart : '';
+    const offsetPart = sizeSummary.refactorOffsetLines > 0
+      ? ` (raw ${sizeSummary.totalLines}L, -${sizeSummary.refactorOffsetLines}L cross-file move)`
+      : '';
     return (
-      `[commit:too-large] ${leadFile}Staged ${sizeSummary.totalLines} changed lines across ${sizeSummary.fileCount} file(s)` +
-      `${scopePart}${multiTopPart} > cap ${effectiveMaxLines} — FIX: separate pure refactors from behavior changes`
+      `[commit:too-large] ${leadFile}Staged ${countedLines} changed lines across ${sizeSummary.fileCount} file(s)` +
+      `${offsetPart}${scopePart}${multiTopPart} > cap ${effectiveMaxLines}` +
+      " — FIX: separate pure refactors from behavior changes (new files or 'refactor:' cross-file moves offset double-counting)"
     );
   }
   return null;
@@ -695,6 +723,8 @@ export function getWorkingTreeEntries(root, cachedStagedNumstat = null, cachedSt
       ...(oldFile ? { oldFile } : {}),
       ...(exactStatus ? { stagedStatus: exactStatus } : {}),
       xy,
+      add: (s1?.add ?? 0) + (s2?.add ?? 0),
+      del: (s1?.del ?? 0) + (s2?.del ?? 0),
       lines: (s1?.total ?? 0) + (s2?.total ?? 0),
       isUntracked: xy === '??',
     });

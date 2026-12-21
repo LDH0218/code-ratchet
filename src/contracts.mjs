@@ -348,8 +348,13 @@ function validateHardcodingSection(hc, prefix) {
   assertPlainObject(hc, label);
   if (hc.mode !== undefined) assertModeEnum(hc.mode, `${label}.mode`, validModes);
   for (const k of ['userPath', 'localhost', 'envFallback']) assertOptionalBool(hc[k], `${label}.${k}`);
+  if (hc.numericSpread !== undefined && hc.numericSpread !== false) {
+    assertModeEnum(hc.numericSpread, `${label}.numericSpread`, validModes);
+  }
   if (hc.minEnvFiles !== undefined) assertMinSpreadFiles(hc.minEnvFiles, `${label}.minEnvFiles`);
   if (hc.minLiteralFiles !== undefined) assertMinSpreadFiles(hc.minLiteralFiles, `${label}.minLiteralFiles`);
+  if (hc.minNumericFiles !== undefined) assertMinSpreadFiles(hc.minNumericFiles, `${label}.minNumericFiles`);
+  if (hc.ignoreNumbers !== undefined) assertStringArray(hc.ignoreNumbers, `${label}.ignoreNumbers`);
   if (hc.configEntry !== undefined) assertNonEmptyString(hc.configEntry, `${label}.configEntry`);
   if (hc.exclude !== undefined) assertStringArray(hc.exclude, `${label}.exclude`);
   if (hc.ignore !== undefined) assertStringArray(hc.ignore, `${label}.ignore`);

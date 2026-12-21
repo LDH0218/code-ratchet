@@ -5850,3 +5850,107 @@ test('Contract 43: testIntegrity warn PreToolUse, prev-line ignore for sync-io/n
     assert.ok(simulatedNoUndefFull.tightenHints.some(h => h.includes('noUndef · src/legacy.mjs cleaned')));
   });
 });
+
+test('Contract 44: opt-in hardcoding.numericSpread detects cross-file magic numbers with whitelist, const reuse hint & Stop Hook skip', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-c43-'));
+  try {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    // 3 business files repeating 10.5 (10.50 normalized) + 1 const def + 2 raw uses of 0.055
+    // Plus noise that must NOT trigger: trivial numbers (0/1/2/100/0.5), UI opacity/padding, strings/comments
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), [
+      'export const MIN_FEE = 0.055;',
+      'export function feeA(n: number) {',
+      '  if (n < 10.5 || n > 100 || n === 0 || n === 1) return 0.5;',
+      '  return n * 2;',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), [
+      'export function feeB(n: number) {',
+      '  // comment 17.75 should be ignored',
+      '  const label = "17.75";',
+      '  void label;',
+      '  if (n >= 10.50) return n - 0.055;',
+      '  if (n > 100) return 0.5;',
+      '  return 2;',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'c.ts'), [
+      'export function feeC(n: number) {',
+      '  const opacity = 0.37;',
+      '  const padding = 17;',
+      '  void opacity; void padding;',
+      '  if (n > 10.5 && n < 100) return Math.max(n, 0.055);',
+      '  return 0.5;',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'view.tsx'), [
+      'export function View(n: number) {',
+      '  const x = n > 17.75 ? 17.75 : 0;',
+      '  return x;',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'd.ts'), 'export const d = (n: number) => (n > 100 ? 0.5 : 17.75);\n');
+    fs.writeFileSync(path.join(repo, 'src', 'e.ts'), 'export const e = (n: number) => (n > 17 ? 17.75 : 0.37);\n');
+
+    const writeCfg = hc => {
+      const cfg = {
+        version: 1,
+        roots: ['src'],
+        extensions: ['.ts', '.tsx'],
+        patterns: [],
+        hardcoding: hc,
+      };
+      fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    };
+
+    // 1. Default (no numericSpread) stays completely off
+    writeCfg({ mode: 'error' });
+    const offRes = runCheck(repo, { readOnly: true });
+    assert.equal(offRes.ok, true);
+    assert.equal(offRes.warnings.some(w => w.includes('[numeric-spread]')), false);
+
+    // 2. mode='error' + numericSpread='warn' emits warnings for 10.5 (3f) & 0.055 (2 raw uses + MIN_FEE) without false positives
+    writeCfg({ mode: 'error', numericSpread: 'warn', minNumericFiles: 3 });
+    const warnRes = runCheck(repo, { readOnly: true });
+    assert.equal(warnRes.ok, true);
+    assert.ok(warnRes.warnings.some(w => w.includes('[numeric-spread]') && w.includes("'10.5'") && w.includes('3f:')));
+    assert.ok(warnRes.warnings.some(w => w.includes('[numeric-spread]') && w.includes("'0.055'") && w.includes('reuse MIN_FEE')));
+    assert.equal(warnRes.warnings.some(w => w.includes("'100'") || w.includes("'0.5'") || w.includes("'17'") || w.includes("'0.37'")), false);
+    assert.equal(warnRes.warnings.some(w => w.includes("'17.75'")), false, 'only 2 non-UI files use 17.75 (< minNumericFiles=3)');
+
+    // 3. numericSpread='error' blocks, respects ignoreNumbers whitelist, and skips in Stop Hook
+    writeCfg({ mode: 'error', numericSpread: 'error', minNumericFiles: 3 });
+    const errRes = runCheck(repo, { readOnly: true });
+    assert.equal(errRes.ok, false);
+    assert.ok(errRes.errors.some(e => e.includes('[numeric-spread]') && e.includes("'10.5'")));
+    assert.ok(errRes.errors.some(e => e.includes('[numeric-spread]') && e.includes("'0.055'") && e.includes('MIN_FEE')));
+
+    const stopRes = runCheck(repo, {
+      readOnly: true,
+      changedOnly: true,
+      changedRelSet: new Set(['src/a.ts']),
+      isHook: true,
+      isCommitGate: false,
+      isPreEdit: false,
+    });
+    assert.equal(stopRes.ok, true, `Stop Hook must skip numericSpread, got: ${stopRes.errors.join('; ')}`);
+
+    writeCfg({ mode: 'error', numericSpread: 'error', minNumericFiles: 3, ignoreNumbers: ['10.5', '0.055'] });
+    assert.equal(runCheck(repo, { readOnly: true }).ok, true);
+
+    // 4. Schema Crash Early & config-diff anti-relaxation
+    assert.throws(() => parseRatchetConfig({ version: 1, roots: ['src'], hardcoding: { numericSpread: 'invalid' } }), /numericSpread/);
+    assert.throws(() => parseRatchetConfig({ version: 1, roots: ['src'], hardcoding: { minNumericFiles: 1 } }), /minNumericFiles/);
+    const diffRelax = classifyRatchetConfigEdit(
+      JSON.stringify({ version: 1, hardcoding: { mode: 'error', numericSpread: 'error' } }),
+      JSON.stringify({ version: 1, hardcoding: { mode: 'error', numericSpread: 'warn' } })
+    );
+    assert.equal(diffRelax.allow, false);
+    assert.ok(diffRelax.relaxations.some(r => r.includes('hardcoding.numericSpread')));
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

@@ -800,3 +800,51 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     assert.equal(blessedHook.stdout, '');
   });
 });
+
+test('file-size yellow-zone density warning surfaces in CLI check and commit-gate but stays silent in Stop Hook', async () => {
+  await withTempDir(repo => {
+    execSync('git init', { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'dense.ts'), 'export const d = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'airy.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'small.ts'), 'export const s = 1;\n');
+    initConfig(repo);
+    execSync('git add .', { cwd: repo, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "baseline"', { cwd: repo, stdio: 'ignore' });
+
+    // 920L compact file (0% blank lines) -> triggers yellow-zone WITH high-density hint
+    const denseLines = Array.from({ length: 919 }, (_, i) => `const d${i} = ${i};`).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'dense.ts'), `${denseLines}\n`);
+    // 920L airy file (10% blank lines, short lines) -> triggers base yellow-zone WITHOUT high-density hint
+    const airyLines = Array.from({ length: 919 }, (_, i) => (i % 10 === 0 ? '' : `const a${i} = ${i};`)).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'airy.ts'), `${airyLines}\n`);
+    // 400L file (<90%) -> must NOT trigger yellow-zone warning
+    const smallLines = Array.from({ length: 399 }, (_, i) => `const s${i} = ${i};`).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'small.ts'), `${smallLines}\n`);
+
+    // 1. CLI check surfaces both yellow-zone warnings accurately
+    const cliRes = runCheck(repo);
+    assert.equal(cliRes.ok, true);
+    const denseWarn = cliRes.warnings.find(w => w.includes('[yellow-zone] src/dense.ts: 920/1000 lines (92%)'));
+    const airyWarn = cliRes.warnings.find(w => w.includes('[yellow-zone] src/airy.ts: 920/1000 lines (92%)'));
+    assert.ok(denseWarn && denseWarn.includes('high density'), `expected high-density warning, got: ${denseWarn}`);
+    assert.ok(airyWarn && !airyWarn.includes('high density'), `airy file must not flag high density, got: ${airyWarn}`);
+    assert.equal(cliRes.warnings.some(w => w.includes('src/small.ts')), false, 'file <90% must not warn');
+
+    // 2. Reverse: Stop Hook mode omits file-size yellow-zone warnings
+    const stopRes = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['src/dense.ts', 'src/airy.ts']),
+      isHook: true,
+      isCommitGate: false,
+      isPreEdit: false,
+    });
+    assert.equal(stopRes.ok, true);
+    assert.equal(
+      stopRes.warnings.some(w => w.includes('src/dense.ts') || w.includes('src/airy.ts')),
+      false,
+      `Stop Hook must skip file-size yellow-zone warnings, got: ${stopRes.warnings.join('; ')}`
+    );
+  });
+});

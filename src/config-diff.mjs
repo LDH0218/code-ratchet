@@ -1,6 +1,6 @@
 import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './guards/fragmentation.mjs';
-import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './guards/hardcoding.mjs';
+import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES, DEFAULT_MIN_NUMERIC_FILES } from './guards/hardcoding.mjs';
 import { DEFAULT_DUP_MIN_LINES, DEFAULT_DUP_MIN_TOKENS } from './guards/slop.mjs';
 import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
 import { DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES } from './rules.mjs';
@@ -713,9 +713,15 @@ const GUARD_SPECS = [
     boolGuards: [['noAssertWarn', true]], exemptSets: ['exclude'], baseline: 'numbers',
   }],
   ['hardcoding', {
-    hasMode: true, caps: [['minEnvFiles', DEFAULT_MIN_ENV_FILES], ['minLiteralFiles', DEFAULT_MIN_LITERAL_FILES]],
+    hasMode: true,
+    subModes: [['numericSpread', 'off']],
+    caps: [
+      ['minEnvFiles', DEFAULT_MIN_ENV_FILES],
+      ['minLiteralFiles', DEFAULT_MIN_LITERAL_FILES],
+      ['minNumericFiles', DEFAULT_MIN_NUMERIC_FILES],
+    ],
     boolGuards: [['userPath', true], ['localhost', true], ['envFallback', true]],
-    exemptSets: ['exclude', 'ignore'], baseline: 'hardcoding',
+    exemptSets: ['exclude', 'ignore', 'ignoreNumbers'], baseline: 'hardcoding',
   }],
   ['syncIo', { hasMode: true, exemptSets: ['exclude'], baseline: 'numbers' }],
   ['noUndef', {

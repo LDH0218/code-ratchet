@@ -9,8 +9,31 @@ import {
 
 export const DEFAULT_MIN_ENV_FILES = 2;
 export const DEFAULT_MIN_LITERAL_FILES = 2;
+export const DEFAULT_MIN_NUMERIC_FILES = 3;
 
 const JS_FAMILY_EXTS = new Set([...JS_TS_EXTS, '.vue', '.svelte']);
+const NUMERIC_UI_EXTS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.css', '.scss']);
+const TRIVIAL_INTEGERS = new Set([
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '12', '16', '24', '30', '32', '60', '64', '90', '100',
+  '120', '128', '180', '200', '201', '204', '256', '300', '301', '302', '360', '365', '400', '401', '403', '404',
+  '422', '429', '500', '502', '503', '504', '512', '1000', '1024', '1500', '2000', '2048', '3000', '3600', '4096',
+  '5000', '8080', '8192', '10000', '16384', '32768', '60000', '65536', '86400',
+]);
+const TRIVIAL_FLOATS = new Set([
+  '0.1', '0.2', '0.25', '0.3', '0.4', '0.5', '0.6', '0.7', '0.75', '0.8', '0.9', '1.5', '2.5', '3.14', '3.1415', '3.14159',
+]);
+const VISUAL_PROP_RE = new RegExp(
+  '\\b(?:rgba?|hsl|hsla)\\s*\\(|\\b(?:opacity|zIndex|z-index|strokeWidth|stroke-width|fontSize|font-size|' +
+    'lineHeight|line-height|letterSpacing|borderRadius|padding|margin|gap|scale|rotate|translate|duration|delay)\\b',
+  'i'
+);
+const NAMED_CONST_DEF_RE = new RegExp(
+  '^\\s*(?:export\\s+)?(?:const|let|final|static(?:\\s+final)?|public\\s+static\\s+final)\\s+' +
+    '([A-Z][A-Z0-9_]{2,})\\s*(?::[^=]+)?=\\s*-?(\\d[\\d_]*(?:\\.\\d+)?)\\b'
+);
+const BUSINESS_NUM_TOKEN_RE = /(?<![A-Za-z0-9_.$])(\d[\d_]*(?:\.\d+)?)(?![A-Za-z0-9_])/g;
+const BUSINESS_OP_BEFORE_RE = /(?:>=|<=|>|<|===|==|!==|!=|\?\?|\|\||[+\-*/%=,(])\s*$/;
+const BUSINESS_OP_AFTER_RE = /^\s*(?:>=|<=|>|<|===|==|!==|!=|[+\-*/%,);])/;
 const RUST_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
 const IMPORT_LINE_RE = /^\s*(?:import\b|export\s+.*?\s+from\b|from\s+['"]|require\s*\(|use\s+|package\s+)/;
 const XMLNS_ATTR_RE = /\bxmlns(?::[A-Za-z0-9_-]+)?\s*=\s*$/i;
@@ -74,15 +97,23 @@ function escapeRegExp(str) {
 export function resolveHardcodingConfig(raw) {
   const defaults = {
     mode: 'off', userPath: true, localhost: true, envFallback: true,
+    numericSpread: 'off',
     minEnvFiles: DEFAULT_MIN_ENV_FILES, minLiteralFiles: DEFAULT_MIN_LITERAL_FILES,
+    minNumericFiles: DEFAULT_MIN_NUMERIC_FILES,
+    ignoreNumbers: [],
     configEntry: null, exclude: [], ignore: [], baseline: { files: {}, spread: {} },
   };
   if (raw === undefined || raw === null) return defaults;
   if (typeof raw === 'string') return { ...defaults, mode: raw };
+  const rawNumSpread = raw.numericSpread === false ? 'off' : (raw.numericSpread ?? 'off');
   return {
     mode: raw.mode ?? 'error', userPath: raw.userPath !== false,
     localhost: raw.localhost !== false, envFallback: raw.envFallback !== false,
-    minEnvFiles: raw.minEnvFiles ?? DEFAULT_MIN_ENV_FILES, minLiteralFiles: raw.minLiteralFiles ?? DEFAULT_MIN_LITERAL_FILES,
+    numericSpread: rawNumSpread,
+    minEnvFiles: raw.minEnvFiles ?? DEFAULT_MIN_ENV_FILES,
+    minLiteralFiles: raw.minLiteralFiles ?? DEFAULT_MIN_LITERAL_FILES,
+    minNumericFiles: raw.minNumericFiles ?? DEFAULT_MIN_NUMERIC_FILES,
+    ignoreNumbers: Array.isArray(raw.ignoreNumbers) ? raw.ignoreNumbers.map(String) : [],
     configEntry: raw.configEntry ?? null, exclude: raw.exclude ?? [], ignore: raw.ignore ?? [],
     baseline: { files: raw.baseline?.files ?? {}, spread: raw.baseline?.spread ?? {} },
   };
@@ -294,6 +325,53 @@ function inspectLineLiterals(line, lineNum, rel, hcCfg, singleHits, spreadRefs) 
   }
 }
 
+function normalizeNumericValue(raw) {
+  const clean = String(raw).replace(/_/g, '');
+  const n = Number(clean);
+  if (!Number.isFinite(n)) return null;
+  return String(n);
+}
+
+function isBusinessMagicNumber(norm, ignoreNumSet) {
+  if (!norm || ignoreNumSet.has(norm)) return false;
+  if (norm.includes('.')) return !TRIVIAL_FLOATS.has(norm);
+  return !TRIVIAL_INTEGERS.has(norm);
+}
+
+function collectNumericSpreadOnLine(codeLine, lineNum, rel, hcCfg, ignoreNumSet, spreadRefs) {
+  if (VISUAL_PROP_RE.test(codeLine)) return;
+  const constDef = codeLine.match(NAMED_CONST_DEF_RE);
+  if (constDef) {
+    const norm = normalizeNumericValue(constDef[2]);
+    if (!isBusinessMagicNumber(norm, ignoreNumSet)) return;
+    const key = `num:${norm}`;
+    if (isIgnoredKey(key, rel, hcCfg.ignore)) return;
+    if (!spreadRefs.has(key)) {
+      spreadRefs.set(key, { key, kind: 'numeric', value: norm, line: lineNum, isConstDef: true, constName: constDef[1] });
+    }
+    return;
+  }
+  BUSINESS_NUM_TOKEN_RE.lastIndex = 0;
+  for (const m of codeLine.matchAll(BUSINESS_NUM_TOKEN_RE)) {
+    const raw = m[1];
+    const norm = normalizeNumericValue(raw);
+    if (!isBusinessMagicNumber(norm, ignoreNumSet)) continue;
+    const idx = m.index ?? 0;
+    const prevCh = idx > 0 ? codeLine[idx - 1] : '';
+    const nextCh = codeLine[idx + raw.length] ?? '';
+    if (prevCh === '[' && nextCh === ']') continue;
+    const before = codeLine.slice(Math.max(0, idx - 12), idx);
+    const after = codeLine.slice(idx + raw.length, idx + raw.length + 12);
+    if (!BUSINESS_OP_BEFORE_RE.test(before) && !BUSINESS_OP_AFTER_RE.test(after)) continue;
+    const key = `num:${norm}`;
+    if (isIgnoredKey(key, rel, hcCfg.ignore)) continue;
+    const prev = spreadRefs.get(key);
+    if (!prev || prev.isConstDef) {
+      spreadRefs.set(key, { key, kind: 'numeric', value: norm, line: lineNum, isConstDef: false });
+    }
+  }
+}
+
 function scanHardcodingInFile(content, ext, precomputedDirectives, options = {}) {
   const hcCfg = resolveHardcodingConfig(options.config);
   const rel = options.rel ?? '';
@@ -305,6 +383,11 @@ function scanHardcodingInFile(content, ext, precomputedDirectives, options = {})
 
   const rawLines = content.split('\n');
   const codeWithStrings = options.codeWithStringsLines ?? stripCommentsByLine(rawLines, ext);
+  const codeLines = options.codeLines ?? null;
+  const scanNumeric = !options.isStopHook && hcCfg.numericSpread !== 'off' && !NUMERIC_UI_EXTS.has(ext);
+  const ignoreNumSet = scanNumeric
+    ? new Set(hcCfg.ignoreNumbers.map(normalizeNumericValue).filter(Boolean))
+    : null;
   const singleHits = [];
   const spreadRefs = new Map();
 
@@ -322,6 +405,10 @@ function scanHardcodingInFile(content, ext, precomputedDirectives, options = {})
     if (line.includes("'") || line.includes('"') || line.includes('`')) {
       inspectLineLiterals(line, lineNum, rel, hcCfg, singleHits, spreadRefs);
     }
+    if (scanNumeric) {
+      const bareLine = codeLines?.[i] ?? line.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, ' ');
+      if (/\d/.test(bareLine)) collectNumericSpreadOnLine(bareLine, lineNum, rel, hcCfg, ignoreNumSet, spreadRefs);
+    }
   }
   return { singleHits, spreadRefs, family };
 }
@@ -334,7 +421,7 @@ function readFileOrNull(file) {
   }
 }
 
-function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache) {
+function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache, isStopHook = false) {
   let entry = lexCache?.get(rel);
   if (!entry) {
     const content = readFileOrNull(file);
@@ -354,7 +441,11 @@ function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache) {
   if (!entry.directives) entry.directives = parseFileDirectives(entry.content, ext);
   if (!entry.hardcoding) {
     entry.hardcoding = scanHardcodingInFile(entry.content, ext, entry.directives, {
-      config: hcCfg, rel, codeWithStringsLines: entry.codeWithStringsLines ?? entry.lex?.codeWithStringsLines,
+      config: hcCfg,
+      rel,
+      isStopHook,
+      codeLines: entry.strippedLines ?? entry.lex?.codeLines,
+      codeWithStringsLines: entry.codeWithStringsLines ?? entry.lex?.codeWithStringsLines,
     });
   }
   return entry.hardcoding;
@@ -365,24 +456,42 @@ function addSpreadOccurrence(buckets, family, ref, rel) {
   if (!keyBucket) buckets.set(ref.key, (keyBucket = { key: ref.key, kind: ref.kind, value: ref.value, byFamily: new Map() }));
   let famMap = keyBucket.byFamily.get(family);
   if (!famMap) keyBucket.byFamily.set(family, (famMap = new Map()));
-  if (!famMap.has(rel)) famMap.set(rel, ref.line);
+  if (!famMap.has(rel)) {
+    famMap.set(rel, { line: ref.line, isConstDef: Boolean(ref.isConstDef), constName: ref.constName ?? null });
+  }
+}
+
+function resolveSpreadMinFiles(kind, hcCfg) {
+  if (kind === 'env') return hcCfg.minEnvFiles;
+  if (kind === 'numeric') return hcCfg.minNumericFiles;
+  return hcCfg.minLiteralFiles;
 }
 
 function buildSpreadSummary(buckets, hcCfg) {
   const currentHardcodingSpread = {};
   const hardcodingSpreadDetails = {};
   for (const [key, bucket] of buckets) {
-    const minFiles = bucket.kind === 'env' ? hcCfg.minEnvFiles : hcCfg.minLiteralFiles;
+    const minFiles = resolveSpreadMinFiles(bucket.kind, hcCfg);
     const violatingFiles = [];
     const fileLines = {};
     let firstFile = null;
     let firstLine = null;
+    let constDef = null;
     for (const famMap of bucket.byFamily.values()) {
-      if (famMap.size < minFiles) continue;
-      for (const [file, line] of [...famMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      let rawUseCount = 0;
+      for (const meta of famMap.values()) {
+        if (meta.isConstDef) constDef ??= meta.constName;
+        else rawUseCount++;
+      }
+      const qualified = bucket.kind === 'numeric'
+        ? (rawUseCount >= minFiles || (Boolean(constDef) && rawUseCount >= Math.max(2, minFiles - 1)))
+        : famMap.size >= minFiles;
+      if (!qualified) continue;
+      for (const [file, meta] of [...famMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        if (bucket.kind === 'numeric' && meta.isConstDef) continue;
         violatingFiles.push(file);
-        fileLines[file] = line;
-        if (firstFile === null) { firstFile = file; firstLine = line; }
+        fileLines[file] = meta.line;
+        if (firstFile === null) { firstFile = file; firstLine = meta.line; }
       }
     }
     if (violatingFiles.length === 0) continue;
@@ -390,13 +499,14 @@ function buildSpreadSummary(buckets, hcCfg) {
     hardcodingSpreadDetails[key] = {
       key, kind: bucket.kind, value: bucket.value, count: violatingFiles.length,
       minFiles, files: violatingFiles, fileLines, firstFile, firstLine,
+      ...(constDef ? { constDef } : {}),
     };
   }
   return { currentHardcodingSpread, hardcodingSpreadDetails };
 }
 
 function scanPeerSpreadFiles(state) {
-  const { root, allEligible, scopeSet, targetKeys, targetFamilies, needles, hcCfg, relPath, lexCache, buckets } = state;
+  const { root, allEligible, scopeSet, targetKeys, targetFamilies, needles, hcCfg, relPath, lexCache, buckets, isStopHook } = state;
   const needleRe = new RegExp(needles.map(escapeRegExp).join('|'));
   for (const file of allEligible) {
     const rel = relPath(root, file);
@@ -406,7 +516,7 @@ function scanPeerSpreadFiles(state) {
     const raw = lexCache?.get(rel)?.content ?? readFileOrNull(file);
     if (raw === null || !needleRe.test(raw)) continue;
     if (lexCache && !lexCache.has(rel)) lexCache.set(rel, { content: raw });
-    const res = getOrScanFileEntry(file, rel, ext, hcCfg, lexCache);
+    const res = getOrScanFileEntry(file, rel, ext, hcCfg, lexCache, isStopHook);
     for (const ref of res.spreadRefs.values()) {
       if (targetKeys.has(ref.key)) addSpreadOccurrence(buckets, res.family, ref, rel);
     }
@@ -419,7 +529,8 @@ export function measureHardcoding(root, config, options) {
     currentHardcodingFiles: {}, hardcodingFileDetails: {},
     currentHardcodingSpread: {}, hardcodingSpreadDetails: {}, measuredHardcodingSpreadKeys: null,
   };
-  if (hcCfg.mode === 'off' || (options.skipWarnings && hcCfg.mode === 'warn')) return empty;
+  const isStopHook = Boolean(options.isStopHook);
+  if (hcCfg.mode === 'off' || (options.skipWarnings && hcCfg.mode === 'warn' && hcCfg.numericSpread !== 'error')) return empty;
 
   const { walkSourceFiles, relPath, filterRelSet, changedFilterSet, lexCache } = options;
   const scopeSet = filterRelSet ?? changedFilterSet;
@@ -441,7 +552,7 @@ export function measureHardcoding(root, config, options) {
 
   for (const file of targetFiles) {
     const rel = relPath(root, file);
-    const res = getOrScanFileEntry(file, rel, path.extname(rel), hcCfg, lexCache);
+    const res = getOrScanFileEntry(file, rel, path.extname(rel), hcCfg, lexCache, isStopHook);
     if (res.singleHits.length > 0) {
       currentHardcodingFiles[rel] = res.singleHits.length;
       hardcodingFileDetails[rel] = res.singleHits;
@@ -459,7 +570,7 @@ export function measureHardcoding(root, config, options) {
     const allEligible = filterTargets(
       walkSourceFiles(root, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? [])
     );
-    scanPeerSpreadFiles({ root, allEligible, scopeSet, targetKeys, targetFamilies, needles, hcCfg, relPath, lexCache, buckets });
+    scanPeerSpreadFiles({ root, allEligible, scopeSet, targetKeys, targetFamilies, needles, hcCfg, relPath, lexCache, buckets, isStopHook });
   }
 
   const { currentHardcodingSpread, hardcodingSpreadDetails } = buildSpreadSummary(buckets, hcCfg);
@@ -491,10 +602,15 @@ function formatSingleHitRemediation(hits, ext = '', configEntry = null) {
     "or ask user to approve '// ratchet-ignore:hardcoding' for an intentional fixed daemon default";
 }
 
-export function formatHardcodingSpreadGuidance(kind, configEntry = null) {
+export function formatHardcodingSpreadGuidance(kind, configEntry = null, constDef = null) {
   const target = configEntry ? `existing '${configEntry}'` : 'one shared env/config module';
   if (kind === 'env') {
     return `consolidate env reading & Crash-Early validation into ${target} and import parsed config (do NOT read env directly across business files)`;
+  }
+  if (kind === 'numeric') {
+    return constDef
+      ? `reuse existing named constant '${constDef}' instead of repeating the raw business threshold`
+      : `extract this shared business threshold into one named constant in a domain config module (or whitelist via hardcoding.ignoreNumbers)`;
   }
   if (kind === 'config-path') {
     return 'route shared data/file paths through one Data Gateway/store module (seal callers with boundaries.rules[].denyPaths) ' +
@@ -558,15 +674,24 @@ function evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints)
   }
 }
 
-function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints) {
+function spreadKindTag(kind) {
+  if (kind === 'env') return 'env-spread';
+  if (kind === 'numeric') return 'numeric-spread';
+  return 'literal-drift';
+}
+
+function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints, onlyNumeric = false) {
   for (const [key, detail] of Object.entries(m.hardcodingSpreadDetails ?? {})) {
+    const isNum = detail.kind === 'numeric';
+    if (onlyNumeric && !isNum) continue;
+    if (isNum && hcCfg.numericSpread !== 'error') continue;
     const allowed = hcCfg.baseline.spread[key] ?? 0;
-    const kindTag = detail.kind === 'env' ? 'env-spread' : 'literal-drift';
+    const kindTag = spreadKindTag(detail.kind);
     const peerList = detail.files.slice(0, 4).join(', ');
     if (detail.count > allowed) {
       errors.push(
         `[hardcoding] ${detail.firstFile}:${detail.firstLine} [${kindTag}] '${detail.value}' duplicated across ${detail.count} files ` +
-          `(${peerList}) > baseline ${allowed} — FIX: ${formatHardcodingSpreadGuidance(detail.kind, hcCfg.configEntry)}`
+          `(${peerList}) > baseline ${allowed} — FIX: ${formatHardcodingSpreadGuidance(detail.kind, hcCfg.configEntry, detail.constDef)}`
       );
       continue;
     }
@@ -590,7 +715,7 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
         errors.push(
           `[boy-scout:hardcoding] ${debtTouchedFile}:${line} [${kindTag}] touched file participating in legacy '${detail.value}' spread ` +
             `(${detail.count} files > step-down cap ${req.requiredCap}, baseline ${req.refBaseline}: ${peerList}) — ` +
-            formatHardcodingSpreadGuidance(detail.kind, hcCfg.configEntry)
+            formatHardcodingSpreadGuidance(detail.kind, hcCfg.configEntry, detail.constDef)
         );
       } else {
         const touchedFile = touchedFiles[0];
@@ -604,6 +729,7 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
   }
   const measuredKeys = m.measuredHardcodingSpreadKeys;
   for (const [key, allowed] of Object.entries(hcCfg.baseline.spread)) {
+    if (onlyNumeric && !key.startsWith('num:')) continue;
     if (scopeSet && (!measuredKeys || !measuredKeys.has(key))) continue;
     if (allowed > 0 && !(key in (m.currentHardcodingSpread ?? {}))) {
       tightenHints.push(`hardcoding-spread ${key} consolidated to single source (baseline ${allowed})`);
@@ -613,7 +739,10 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
 
 export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints, stepCtx = {}) {
   const hcCfg = resolveHardcodingConfig(config.hardcoding);
-  if (hcCfg.mode !== 'error') return;
+  if (hcCfg.mode === 'off') return;
+  const runFull = hcCfg.mode === 'error';
+  const runNumericOnly = !runFull && hcCfg.numericSpread === 'error';
+  if (!runFull && !runNumericOnly) return;
   const boyCfg = stepCtx.boyCfg ?? resolveBoyScoutConfig(config.boyScout);
   const step = {
     boyEnabled: Boolean(boyCfg.enabled),
@@ -621,26 +750,31 @@ export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints, st
     getHeadCfg: () => (stepCtx.root && stepCtx.headCache ? getHeadRatchetConfig(stepCtx.root, stepCtx.headCache) : null),
     getChangedLines: rel => (stepCtx.root && stepCtx.headCache ? getChangedLineSetForFile(stepCtx.root, rel, null, stepCtx.headCache) : null),
   };
-  evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints);
-  evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints);
+  if (runFull) evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints);
+  evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints, runNumericOnly);
 }
 
 export function formatHardcodingWarnings(m, config) {
   const warnings = [...(m.boyScoutWarnings ?? [])];
   const hcCfg = resolveHardcodingConfig(config.hardcoding);
-  if (hcCfg.mode !== 'warn') return warnings;
-  for (const [file, hits] of Object.entries(m.hardcodingFileDetails ?? {})) {
-    const allowed = hcCfg.baseline.files[file] ?? 0;
-    if (hits.length > allowed) {
-      warnings.push(`[yellow-zone] [hardcoding] ${file}:${hits[0].line} ${hits.length} > baseline ${allowed} (${formatHitsPreview(hits)})`);
+  if (hcCfg.mode === 'off') return warnings;
+  if (hcCfg.mode === 'warn') {
+    for (const [file, hits] of Object.entries(m.hardcodingFileDetails ?? {})) {
+      const allowed = hcCfg.baseline.files[file] ?? 0;
+      if (hits.length > allowed) {
+        warnings.push(`[yellow-zone] [hardcoding] ${file}:${hits[0].line} ${hits.length} > baseline ${allowed} (${formatHitsPreview(hits)})`);
+      }
     }
   }
   for (const [key, detail] of Object.entries(m.hardcodingSpreadDetails ?? {})) {
+    const isNum = detail.kind === 'numeric';
+    if (isNum ? hcCfg.numericSpread !== 'warn' : hcCfg.mode !== 'warn') continue;
     const allowed = hcCfg.baseline.spread[key] ?? 0;
     if (detail.count > allowed) {
-      const kindTag = detail.kind === 'env' ? 'env-spread' : 'literal-drift';
+      const kindTag = spreadKindTag(detail.kind);
       const peers = detail.files.slice(0, 4).join(', ');
-      warnings.push(`[yellow-zone] [hardcoding] ${detail.firstFile}:${detail.firstLine} [${kindTag}] '${detail.value}' (${detail.count}f: ${peers})`);
+      const defHint = detail.constDef ? ` (reuse ${detail.constDef})` : '';
+      warnings.push(`[yellow-zone] [hardcoding] ${detail.firstFile}:${detail.firstLine} [${kindTag}] '${detail.value}' (${detail.count}f: ${peers})${defHint}`);
     }
   }
   return warnings;

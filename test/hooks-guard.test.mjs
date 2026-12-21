@@ -3954,3 +3954,103 @@ test('Hook discovery: monorepo subdir Stop Hook, Windsurf cd/git -C, pre-edit CL
     assert.match(matcher, /\bapply_patch\b/);
   });
 });
+
+test('commit-gate surfaces file-size yellow-zone warnings and offsets cross-file refactor moves without weakening guards', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'engine'), { recursive: true });
+    const makeBlock = (prefix, count) => Array.from({ length: count }, (_, i) => `export const ${prefix}_${i} = ${i};`).join('\n') + '\n';
+    const movedChunk = makeBlock('moved', 350);
+    // src/engine/from.ts starts with 400 lines (350 to be moved + 50 kept)
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'from.ts'), movedChunk + makeBlock('kept', 50));
+    // src/engine/to.ts already exists with 50 lines
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'to.ts'), makeBlock('existing', 50));
+    // src/engine/rewrite.ts starts with 400 lines for single-file rewrite anti-gaming check
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'rewrite.ts'), makeBlock('old_rw', 400));
+    // src/engine/near.ts starts at 910L (non-exported) and grows by 10L to 920L (92% of 1000L cap)
+    const makeLocalBlock = (prefix, count) => Array.from({ length: count }, (_, i) => `const ${prefix}_${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'near.ts'), makeLocalBlock('near', 910));
+
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 10,
+      maxLines: 600,
+      requireBody: true,
+      blockNoVerify: true,
+      blockBulkAddCommit: true,
+      modules: {
+        engine: { paths: ['src/engine/**'], risk: 'business' },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(engine): baseline');
+
+    // 1. commit-gate pre-commit surfaces non-blocking file-size yellow-zone warning for 920L staged file
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'near.ts'), makeLocalBlock('near', 920));
+    execFileSync('git', ['add', 'src/engine/near.ts'], { cwd: repo, stdio: 'ignore' });
+    const nearGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck });
+    assert.equal(nearGate.ok, true, `920L staged file must remain non-blocking, got: ${nearGate.errors.join('; ')}`);
+    assert.ok(
+      nearGate.warnings.some(w => w.includes('[yellow-zone] src/engine/near.ts: 921/1000 lines (92%)') && w.includes('high density')),
+      `expected yellow-zone high-density warning from commit-gate, got: ${nearGate.warnings.join('; ')}`
+    );
+
+    // 2. Cross-file move: from.ts deletes 350L, to.ts adds 350L (raw 700L > cap 600L, net cross-file move 350L -> effective 350L)
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'from.ts'), makeBlock('kept', 50));
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'to.ts'), makeBlock('existing', 50) + movedChunk);
+    execFileSync('git', ['add', 'src/engine/from.ts', 'src/engine/to.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // 2a. PreToolUse allows refactor: with cross-file offset
+    const refactorCmd = evaluatePreCommitCommand(
+      'git commit -m "refactor(engine): move helpers to to.ts" -m "Why: split file\nChanges: move 350L\nVerified: ok"',
+      repo
+    );
+    assert.equal(refactorCmd.decision, 'allow', `refactor cross-file move should pass, got: ${refactorCmd.reasons.join('; ')}`);
+
+    // 2b. Reverse: feat: with identical diff is still blocked by commit:too-large
+    const featCmd = evaluatePreCommitCommand(
+      'git commit -m "feat(engine): move helpers to to.ts" -m "Why: feature\nChanges: move 350L\nVerified: ok"',
+      repo
+    );
+    assert.equal(featCmd.decision, 'deny');
+    assert.ok(featCmd.reasons.some(r => r.includes('[commit:too-large]') && r.includes('700')));
+
+    // 2c. Reverse: without managed commit-msg hook, pre-commit blocks conservatively
+    const noHookPre = runCommitGate('pre-commit', repo);
+    assert.equal(noHookPre.ok, false);
+    assert.ok(noHookPre.errors.some(e => e.includes('[commit:too-large]')));
+
+    // 2d. With managed commit-msg hook, pre-commit defers to commit-msg; commit-msg allows refactor: and blocks feat:
+    const hooksDir = path.join(repo, '.git', 'hooks');
+    fs.mkdirSync(hooksDir, { recursive: true });
+    fs.writeFileSync(path.join(hooksDir, 'commit-msg'), '#!/bin/sh\ncode-ratchet commit-gate commit-msg "$@"\n');
+    const deferredPre = runCommitGate('pre-commit', repo);
+    assert.equal(deferredPre.ok, true, `expected pre-commit deferral with managed commit-msg hook, got: ${deferredPre.errors.join('; ')}`);
+
+    const msgRefactor = path.join(repo, '.git', 'MSG_REFACTOR');
+    fs.writeFileSync(msgRefactor, 'refactor(engine): move helpers to to.ts\n\nWhy: split file\nChanges: move 350L\nVerified: ok\n');
+    assert.equal(runCommitGate('commit-msg', repo, msgRefactor).ok, true);
+
+    const msgFeat = path.join(repo, '.git', 'MSG_FEAT');
+    fs.writeFileSync(msgFeat, 'feat(engine): move helpers to to.ts\n\nWhy: feature\nChanges: move 350L\nVerified: ok\n');
+    const featMsgGate = runCommitGate('commit-msg', repo, msgFeat);
+    assert.equal(featMsgGate.ok, false);
+    assert.ok(featMsgGate.errors.some(e => e.includes('[commit:too-large]')));
+
+    // 3. Reverse anti-gaming: single-file rewrite (400L del + 400L add = 800L, net move 0) MUST remain blocked even with refactor:
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'engine', 'rewrite.ts'), makeBlock('new_rw', 400));
+    execFileSync('git', ['add', 'src/engine/rewrite.ts'], { cwd: repo, stdio: 'ignore' });
+    const rewriteCmd = evaluatePreCommitCommand(
+      'git commit -m "refactor(engine): rewrite module in place" -m "Why: rewrite\nChanges: 400L\nVerified: ok"',
+      repo
+    );
+    assert.equal(rewriteCmd.decision, 'deny', 'in-place single-file rewrite must NOT get cross-file move offset');
+    assert.ok(rewriteCmd.reasons.some(r => r.includes('[commit:too-large]') && r.includes('800')));
+  });
+});

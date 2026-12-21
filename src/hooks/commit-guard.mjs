@@ -41,6 +41,7 @@ const BANNED_SUBJECT_RE =
 const ALWAYS_BYPASS_MSG_RE = /^(?:Revert\s+"|fixup!\s+|squash!\s+|amend!\s+)/;
 const MAX_COMMIT_MSG_BYTES = 65536;
 const OPS_LINE_RE = /^\s*OPS:\s*\S+/mi;
+const FILE_SIZE_YELLOW_RE = /^\[yellow-zone\]\s+\S+:\s+\d+\/\d+\s+lines\s+\(\d+%\)/;
 
 function realpathSafe(target) {
   if (!target) return null;
@@ -242,7 +243,10 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
 
   const { isContractCutover } = checkScopeParity(parsed, stagedEntries, commitCfg, errors, root);
   if (!isGitInMergeOrRebase(root) && stagedEntries.length > 0) {
-    const sizeSummary = summarizeCommitSize(stagedEntries, commitCfg, root);
+    const sizeSummary = summarizeCommitSize(stagedEntries, commitCfg, root, { headerMeta: parsed });
+    const effectiveMaxLines = resolveEffectiveCommitMaxLines(stagedEntries, commitCfg, root);
+    const tooLargeErr = formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLines);
+    if (tooLargeErr) errors.push(tooLargeErr);
     errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, parsed));
   }
 
@@ -274,9 +278,10 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
 
 function evaluateStagedCommit(root, commitCfg, options = {}) {
   const staged = options.stagedEntries ?? getStagedFilesInfo(root);
-  if (staged.length === 0) return { ok: true, errors: [], stagedCount: 0 };
+  if (staged.length === 0) return { ok: true, errors: [], warnings: [], stagedCount: 0 };
 
   const errors = [];
+  const warnings = [];
   const inVcsOp = isGitInMergeOrRebase(root);
   if (!inVcsOp) {
     const { modules, cutoverAnchors, pureDirRename } = findContractCutoverAnchors(staged, commitCfg, root);
@@ -291,11 +296,18 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
       }
     }
 
-    const sizeSummary = summarizeCommitSize(staged, commitCfg, root);
+    const hdr = options.headerMeta ?? null;
+    const sizeSummary = summarizeCommitSize(staged, commitCfg, root, { headerMeta: hdr });
     const effectiveMaxLines = resolveEffectiveCommitMaxLines(staged, commitCfg, root);
     const tooLargeErr = formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLines);
-    if (tooLargeErr) errors.push(tooLargeErr);
-    errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, options.headerMeta ?? null));
+    const canDeferRefactorMove =
+      Boolean(tooLargeErr) &&
+      hdr === null &&
+      Boolean(options.deferCutoverToCommitMsg) &&
+      sizeSummary.fileCount <= commitCfg.maxFiles &&
+      sizeSummary.totalLines - sizeSummary.movedLines <= effectiveMaxLines;
+    if (tooLargeErr && !canDeferRefactorMove) errors.push(tooLargeErr);
+    errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, hdr));
     const parityErr = evaluateParityHardGate(staged, options.parity);
     if (parityErr) errors.push(parityErr);
   }
@@ -303,15 +315,16 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   if (typeof options.runCheckFn === 'function') {
     const relSet = new Set(staged.map(s => s.file));
     const deadExportFilterSet = collectUnlinkedImportTargets(root, relSet);
+    const isCommitGate = Boolean(options.isCommitGate);
     const chk = options.runCheckFn(root, {
       changedOnly: true,
       changedRelSet: relSet,
       deadExportFilterSet,
       isHook: true,
-      isCommitGate: Boolean(options.isCommitGate),
+      isCommitGate,
       isPreEdit: Boolean(options.isPreEdit),
       skipExternalBins: Boolean(options.skipExternalBins),
-      skipWarnings: true,
+      skipWarnings: !isCommitGate,
       skipExtraChecks: Boolean(options.skipExtraChecks),
       homeDir: options.homeDir,
       trustExtraChecks: options.trustExtraChecks,
@@ -321,9 +334,14 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
         errors.push(`[commit:quality] ${err}`);
       }
     }
+    if (isCommitGate && Array.isArray(chk?.warnings)) {
+      for (const w of chk.warnings) {
+        if (FILE_SIZE_YELLOW_RE.test(w)) warnings.push(w);
+      }
+    }
   }
 
-  return { ok: errors.length === 0, errors, stagedCount: staged.length };
+  return { ok: errors.length === 0, errors, warnings, stagedCount: staged.length };
 }
 
 function findRepoRoot(startDir) {
@@ -341,6 +359,8 @@ function toStagedFromWt(wtEntry) {
     file: wtEntry.file,
     ...(wtEntry.oldFile ? { oldFile: wtEntry.oldFile } : {}),
     status: inferWorkingTreeStatus(wtEntry),
+    ...(typeof wtEntry.add === 'number' ? { add: wtEntry.add } : {}),
+    ...(typeof wtEntry.del === 'number' ? { del: wtEntry.del } : {}),
     total: wtEntry.lines,
   };
 }
@@ -773,8 +793,9 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
   if (commitCfg.mode === 'off') return { ok: true, skipped: true, errors: [], warnings: [] };
 
   let errors = [];
+  let warnings = [];
   if (stage === 'pre-commit') {
-    errors = evaluateStagedCommit(root, commitCfg, {
+    const res = evaluateStagedCommit(root, commitCfg, {
       runCheckFn: deps.runCheckFn,
       parity: config.parity,
       isCommitGate: true,
@@ -782,7 +803,9 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
       skipExtraChecks: !commitCfg.runExtraChecks,
       homeDir: deps.homeDir,
       trustExtraChecks: deps.trustExtraChecks,
-    }).errors;
+    });
+    errors = res.errors;
+    warnings = res.warnings ?? [];
   } else if (stage === 'commit-msg') {
     if (!msgFile || !fs.existsSync(msgFile)) {
       const missingErr = [`[commit:msg] Missing commit message file '${msgFile ?? ''}'`];
@@ -797,11 +820,11 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
 
   if (commitCfg.mode === 'warn') {
     recordRunStats(root, { source: 'commit-gate', blocked: false });
-    return { ok: true, skipped: false, errors: [], warnings: errors };
+    return { ok: true, skipped: false, errors: [], warnings: [...errors, ...warnings] };
   }
   const ok = errors.length === 0;
   recordRunStats(root, { source: 'commit-gate', blocked: !ok, errors });
-  return { ok, skipped: false, errors, warnings: [] };
+  return { ok, skipped: false, errors, warnings };
 }
 
 export function buildCommitPlanForRepo(root) {

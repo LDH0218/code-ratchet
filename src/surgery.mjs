@@ -383,17 +383,24 @@ function collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, change
   }
 }
 
-export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaultFnCapForFileFn, changedRelSet) {
+export function computeYellowZoneWarnings(m, config, defaultCapForFileFn, defaultFnCapForFileFn, changedRelSet, options = {}) {
   const warnings = [];
   const boyCfg = resolveBoyScoutConfig(config.boyScout);
-  for (const [file, lines] of Object.entries(m.allLineCounts)) {
-    const isWatermarked = Boolean(config.fileSize?.maxLines?.[file] || m.customLineCaps?.[file]);
-    if (isWatermarked && !changedRelSet?.has(file)) continue;
-    const cap = m.customLineCaps?.[file] ?? config.fileSize?.maxLines?.[file] ?? defaultCapForFileFn(file, config.fileSize);
-    const threshold = isWatermarked ? Math.max(1, cap - 15) : Math.ceil(cap * 0.9);
-    if (lines >= threshold && lines <= cap) {
-      const pct = Math.round((lines / cap) * 100);
-      warnings.push(`[yellow-zone] ${file}: ${lines}/${cap} lines (${pct}%) — extract new logic before hitting cap`);
+  if (!options.skipFileSize) {
+    for (const [file, lines] of Object.entries(m.allLineCounts)) {
+      const isWatermarked = Boolean(config.fileSize?.maxLines?.[file] || m.customLineCaps?.[file]);
+      if (isWatermarked && !changedRelSet?.has(file)) continue;
+      const cap = m.customLineCaps?.[file] ?? config.fileSize?.maxLines?.[file] ?? defaultCapForFileFn(file, config.fileSize);
+      const threshold = isWatermarked ? Math.max(1, cap - 15) : Math.ceil(cap * 0.9);
+      if (lines >= threshold && lines <= cap) {
+        const pct = Math.round((lines / cap) * 100);
+        const density = m.fileLineDensity?.[file];
+        const isCompact = density && (density.blankPct < 6 || density.avgLineLen >= 68);
+        const hint = isCompact
+          ? `high density (${density.blankPct}% blank, avg ${density.avgLineLen} cols) — split cohesive module instead of compacting lines`
+          : 'extract new logic before hitting cap';
+        warnings.push(`[yellow-zone] ${file}: ${lines}/${cap} lines (${pct}%) — ${hint}`);
+      }
     }
   }
   collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, changedRelSet, boyCfg, warnings);
