@@ -6,9 +6,10 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_NAME, CURRENT_ENGINE_GEN, listGitChangedRelFilesDetailed, resolveContainedPath, runCheck } from '../core.mjs';
 import { analyzeDebt } from './debt.mjs';
+import { RADAR_WINDOW_DAYS, RADAR_WINDOW_MS, collectHealthAnomalies, summarizeRecentHealth } from './fleet-health.mjs';
 import {
-  RADAR_WINDOW_DAYS, RADAR_WINDOW_MS, buildFleetScorecard, collectHealthAnomalies, collectPrecisionAnomalies,
-  extractBaselineCountsFromConfig, extractPatternBaselineCountsFromConfig, summarizeRecentHealth,
+  buildFleetScorecard, collectPrecisionAnomalies,
+  extractBaselineCountsFromConfig, extractPatternBaselineCountsFromConfig,
 } from './fleet-scorecard.mjs';
 import { resolveNoUndefConfig } from '../guards/no-undef.mjs';
 import { hasExplicitCodeRatchetHome, resolveCodeRatchetHomeDir } from '../env-paths.mjs';
