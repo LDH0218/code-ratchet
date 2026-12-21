@@ -30,7 +30,7 @@ Locate the zero-dependency runner in order:
 
 - **Design-time (before editing hubs/shared contracts)**: `code-ratchet audit [dir] --impact [files...]` surfaces reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests (Claude auto-injects session-once non-blocking `additionalContext`, and Antigravity delivers it via `PreInvocation` `injectSteps` on high-signal edits).
 - **Real-time (`PreToolUse` + `Stop`)**: enforces single-file & immediate cross-file hard guardrails (including `fragmentation` `maxParams`/`maxProps` signature bloat) with zero mid-work false positives.
-- **Commit-time (`commit-gate`)**: enforces atomic commits, cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once anti-forgetting reminders (`doc-sync` + `parity`).
+- **Commit-time (`commit-gate`)**: enforces atomic commits, cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once non-blocking prompts (`doc-sync`, `parity`, and `[refactor-hint]` when a near-cap file is also a recent churn hotspot). Pure `R100` renames and `refactor:` cross-file moves (`M->M` and `D->M`) offset double-counting under `commit.maxLines`.
 
 ## Workflow Tracks
 
@@ -73,6 +73,7 @@ Locate the zero-dependency runner in order:
 - **Anti-fragmentation red line**: Never extract a single-caller helper/component passing `>= 5` params/props or create `*_helpers`/`*-parts`/`*-sections` files just to beat a line cap. Exempting a cohesive `COLD` file is good engineering; fragmenting cohesive code is not.
 - **SVG discipline (`[svg-inline-bloat]`)**: Keep static illustrations as standalone `.svg` files in `assets/` or `data/`; build dynamic SVG from data arrays + small primitives (`SvgFrame`, `Arrow`, `Label`) + `.map()` loops instead of bulky inline strings.
 - **Follow inline `FIX:` output** from `check` / `PreToolUse` for rule-specific fixes (for doc drift, fix stale refs or ask approval for `<!-- ratchet-ignore:doc-sync -->`).
+- **Opportunistic Simplification Menu (signal-gated, never silent scope creep)**: After finishing the user's primary task green, if `check`, `commit-gate`, or `audit . --brief` surfaced concrete tool data (`[yellow-zone]` high density, `[refactor-hint]` churn hotspot, sparse cross-folder back-edge, or `>= 2` repeated errors), append at most **3 numbered items** citing exact file(s), measured numbers, minimal split/cut scope, and the matching `.ratchet.json` lock to seal it permanently. Stay silent when no signal fired; do **not** refactor unprompted — execute selected numbers as separate `refactor:` Hard Cutover commits with locks attached.
 - **Human-approved directives** (never add silently; requires explicit approval + `code-ratchet approve`):
   - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`
   - Above function: `// ratchet-max-fn-lines: <N>` or `// ratchet-max-complexity: <N>`
