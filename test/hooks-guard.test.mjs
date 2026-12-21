@@ -3989,11 +3989,18 @@ test('commit-gate surfaces file-size yellow-zone warnings and offsets cross-file
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
     commitAll(repo, 'chore(engine): baseline');
 
-    // 1. commit-gate pre-commit surfaces non-blocking file-size yellow-zone warning for 920L staged file
+    // 1. commit-gate pre-commit keeps skipWarnings: true (no wasted warn scans) while still surfacing file-size yellow-zone warnings
     fs.writeFileSync(path.join(repo, 'src', 'engine', 'near.ts'), makeLocalBlock('near', 920));
     execFileSync('git', ['add', 'src/engine/near.ts'], { cwd: repo, stdio: 'ignore' });
-    const nearGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck });
+    let capturedRunCheckOpts = null;
+    const nearGate = runCommitGate('pre-commit', repo, undefined, {
+      runCheckFn: (r, opts) => {
+        capturedRunCheckOpts = opts;
+        return runCheck(r, opts);
+      },
+    });
     assert.equal(nearGate.ok, true, `920L staged file must remain non-blocking, got: ${nearGate.errors.join('; ')}`);
+    assert.equal(capturedRunCheckOpts?.skipWarnings, true, 'pre-commit must keep skipWarnings: true to avoid extra warn scans');
     assert.ok(
       nearGate.warnings.some(w => w.includes('[yellow-zone] src/engine/near.ts: 921/1000 lines (92%)') && w.includes('high density')),
       `expected yellow-zone high-density warning from commit-gate, got: ${nearGate.warnings.join('; ')}`
@@ -4052,5 +4059,39 @@ test('commit-gate surfaces file-size yellow-zone warnings and offsets cross-file
     );
     assert.equal(rewriteCmd.decision, 'deny', 'in-place single-file rewrite must NOT get cross-file move offset');
     assert.ok(rewriteCmd.reasons.some(r => r.includes('[commit:too-large]') && r.includes('800')));
+
+    // 4. D -> M cross-file move (delete old 650L file, merge into existing target M file): refactor: offsets, feat: & excess still block
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    const deletedChunk = makeBlock('del_moved', 650);
+    const targetFile = path.join(repo, 'src', 'engine', 'target.ts');
+    const oldFile = path.join(repo, 'src', 'engine', 'old_mod.ts');
+    fs.writeFileSync(oldFile, deletedChunk);
+    fs.writeFileSync(targetFile, makeBlock('tgt_keep', 20));
+    commitAll(repo, 'chore(engine): seed D->M files');
+
+    fs.rmSync(oldFile);
+    fs.writeFileSync(targetFile, makeBlock('tgt_keep', 20) + deletedChunk);
+    execFileSync('git', ['add', '-A', 'src/engine/old_mod.ts', 'src/engine/target.ts'], { cwd: repo, stdio: 'ignore' });
+    const dmRefactor = evaluatePreCommitCommand(
+      'git commit -m "refactor(engine): fold old_mod into target" -m "Why: consolidate\nChanges: move 650L\nVerified: ok"',
+      repo
+    );
+    assert.equal(dmRefactor.decision, 'allow', `D->M refactor move should pass, got: ${dmRefactor.reasons.join('; ')}`);
+    const dmFeat = evaluatePreCommitCommand(
+      'git commit -m "feat(engine): fold old_mod into target" -m "Why: feature\nChanges: move 650L\nVerified: ok"',
+      repo
+    );
+    assert.equal(dmFeat.decision, 'deny', 'D->M move must NOT offset non-refactor commits');
+    assert.ok(dmFeat.reasons.some(r => r.includes('[commit:too-large]')));
+
+    // Excess additions beyond deleted lines (650L del + 1300L add = net +650L > cap 600L) remain blocked even with refactor:
+    fs.writeFileSync(targetFile, makeBlock('tgt_keep', 20) + deletedChunk + makeBlock('extra_feat', 650));
+    execFileSync('git', ['add', 'src/engine/target.ts'], { cwd: repo, stdio: 'ignore' });
+    const dmExcess = evaluatePreCommitCommand(
+      'git commit -m "refactor(engine): fold and add 650L extra" -m "Why: mixed\nChanges: D+M+extra\nVerified: ok"',
+      repo
+    );
+    assert.equal(dmExcess.decision, 'deny', 'net excess beyond deleted lines must remain blocked');
+    assert.ok(dmExcess.reasons.some(r => r.includes('[commit:too-large]')));
   });
 });

@@ -11,6 +11,7 @@ const DEFAULT_MIN_TOUCHES = 5;
 const DEFAULT_MIN_FIXES = 3;
 const DEFAULT_MAX_ITEMS = 5;
 const DEFAULT_MAX_BUFFER = 16 * 1024 * 1024;
+const GIT_LOG_TIMEOUT_MS = 10_000;
 const SECONDS_PER_DAY = 86400;
 
 const FIX_SUBJECT_RE = /^(?:fix|bugfix|hotfix|harden)(?:\([^)]*\))?!?:\s+/i;
@@ -85,14 +86,25 @@ function countFileLinesSafe(root, rel) {
   }
 }
 
-function readChurnCommits(root, maxCommits) {
+function readChurnCommits(root, maxCommits, timeoutMs = GIT_LOG_TIMEOUT_MS) {
   const res = spawnSync(
     'git',
     ['log', '-n', String(maxCommits), '--no-merges', '--numstat', '-z', '--format=%x1e%H%x09%ct%x09%s'],
-    { cwd: root, encoding: 'utf8', maxBuffer: DEFAULT_MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] }
+    { cwd: root, encoding: 'utf8', maxBuffer: DEFAULT_MAX_BUFFER, timeout: timeoutMs, stdio: ['ignore', 'pipe', 'pipe'] }
   );
-  if (res.status !== 0 || !res.stdout) return null;
-  return parseChurnLog(res.stdout);
+  if (res.error) {
+    if (res.error.code === 'ETIMEDOUT') return { commits: null, skippedReason: 'timeout' };
+    if (res.error.code === 'ENOBUFS') return { commits: null, skippedReason: 'max-buffer' };
+    return { commits: null, skippedReason: 'not-git' };
+  }
+  if (res.status !== 0) {
+    const stderr = String(res.stderr ?? '');
+    if (/does not have any commits yet/i.test(stderr)) return { commits: null, skippedReason: 'empty-history' };
+    if (/not a git repository/i.test(stderr)) return { commits: null, skippedReason: 'not-git' };
+    return { commits: null, skippedReason: 'git-error' };
+  }
+  if (!res.stdout) return { commits: null, skippedReason: 'empty-history' };
+  return { commits: parseChurnLog(res.stdout), skippedReason: null };
 }
 
 function recordCommitFileHit(stats, commit, hit) {
@@ -145,8 +157,8 @@ export function analyzeChurnHotspots(root, options = {}) {
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const cutoffSec = windowDays > 0 ? nowSec - windowDays * SECONDS_PER_DAY : 0;
 
-  const commits = readChurnCommits(resolvedRoot, maxCommits);
-  if (!commits) return { commitsScanned: 0, windowDays, hotspots: [], skippedReason: 'not-git' };
+  const { commits, skippedReason } = readChurnCommits(resolvedRoot, maxCommits, options.timeoutMs ?? GIT_LOG_TIMEOUT_MS);
+  if (!commits) return { commitsScanned: 0, windowDays, hotspots: [], skippedReason };
   if (commits.length <= 2) return { commitsScanned: commits.length, windowDays, hotspots: [], skippedReason: 'too-few-commits' };
 
   const recentCommits = commits.filter((c, idx) => {

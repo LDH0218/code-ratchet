@@ -444,7 +444,10 @@ export function summarizeCommitSize(staged, commitCfg, root = null, options = {}
       addedCodeLines += s.total ?? 0;
       continue;
     }
-    if (s.status === 'D') continue;
+    if (s.status === 'D') {
+      if (typeof s.del === 'number') netDeletedLines += Math.max(0, s.del);
+      continue;
+    }
     const lines = s.total ?? 0;
     const hasAddDel = typeof s.add === 'number' && typeof s.del === 'number';
     if (hasAddDel) {

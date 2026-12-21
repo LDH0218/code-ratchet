@@ -1836,4 +1836,17 @@ test('Arch Contract 15: git churn hotspots flag near-cap fix loops without alter
     assert.ok(brief.focalFiles.some(f => f.file === 'src/engine.ts' && f.reasons.some(r => r.startsWith('churn-hotspot('))));
     assert.match(formatArchitectureBrief(arch).join('\n'), /Patch Hotspots \/ Churn/);
   });
+
+  // Distinguish non-git vs empty-history skipped reasons
+  withTempDir(nonGit => {
+    const res = analyzeChurnHotspots(nonGit);
+    assert.equal(res.skippedReason, 'not-git');
+    assert.deepEqual(res.hotspots, []);
+  });
+  withTempDir(emptyRepo => {
+    execFileSync('git', ['init'], { cwd: emptyRepo, stdio: 'ignore' });
+    const res = analyzeChurnHotspots(emptyRepo);
+    assert.equal(res.skippedReason, 'empty-history');
+    assert.deepEqual(res.hotspots, []);
+  });
 });

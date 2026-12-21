@@ -324,7 +324,7 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
       isCommitGate,
       isPreEdit: Boolean(options.isPreEdit),
       skipExternalBins: Boolean(options.skipExternalBins),
-      skipWarnings: !isCommitGate,
+      skipWarnings: true,
       skipExtraChecks: Boolean(options.skipExtraChecks),
       homeDir: options.homeDir,
       trustExtraChecks: options.trustExtraChecks,
