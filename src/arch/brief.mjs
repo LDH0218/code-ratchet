@@ -95,6 +95,10 @@ function collectFocalFiles(arch, maxFocal = DEFAULT_MAX_FOCAL_FILES) {
   for (const hub of (g.topFanIn ?? []).slice(0, 2)) {
     addFocalReason(map, hub.file, `top-hub(Ca=${hub.fanIn})`, 2);
   }
+  for (const h of (arch.churn?.hotspots ?? []).slice(0, 3)) {
+    const weight = h.fixCount >= 3 && h.linePct >= 85 ? 5 : 3;
+    addFocalReason(map, h.file, `churn-hotspot(${h.touchCount}t/${h.fixCount}f,${h.linePct}%cap)`, weight);
+  }
   for (const pair of (g.mutualFolders ?? []).slice(0, 2)) {
     const [src] = parseSampleEdgeEndpoints(pair.samplesAtoB?.[0]);
     const [revSrc] = parseSampleEdgeEndpoints(pair.samplesBtoA?.[0]);
@@ -140,6 +144,7 @@ export function buildArchitectureBrief(arch, options = {}) {
       byLayer: c.byLayer,
       samples: (c.samples ?? []).slice(0, 3),
     })),
+    churnHotspots: (arch.churn?.hotspots ?? []).slice(0, 5),
     focalFiles: collectFocalFiles(arch, maxFocal),
     rubric: REVIEW_RUBRIC,
   };
@@ -228,6 +233,14 @@ export function formatArchitectureBrief(arch, options = {}) {
       const layers = Object.entries(c.byLayer).sort((a, b) => b[1] - a[1]).map(([l, n]) => `${l}:${n}`).join(', ');
       return `- ${c.dir}/ <- ${c.totalFiles} files (${c.layerCount} layers: ${layers}) | ${c.samples.slice(0, 2).join('; ')}`;
     })
+  );
+
+  appendSection(
+    lines,
+    'Patch Hotspots / Churn (Recent Repeated Edits)',
+    (brief.churnHotspots ?? []).map(
+      h => `- ${h.file} (${h.touchCount} commits, ${h.fixCount} fixes, ${h.lineChurn}L churn, ${h.lines}/${h.cap}L = ${h.linePct}%)`
+    )
   );
 
   appendSection(

@@ -11,6 +11,7 @@ import {
 } from '../src/core.mjs';
 import {
   analyzeArchitecture,
+  analyzeChurnHotspots,
   analyzeImpact,
   assessRecastReadiness,
   buildArchitectureBrief,
@@ -1766,5 +1767,73 @@ test('Arch Contract 14: REVIEW.md skips blockquotes/HTML comments/self-match & C
     assert.ok(hubBrief, 'high fan-in hub must now produce design-impact brief');
     assert.equal(hubBrief.fanIn, 8);
     assert.equal(lookupPreEditImpactBrief(repo, 'src/leaf.mjs', cfg), null, 'leaf file must stay silent');
+  });
+});
+
+test('Arch Contract 15: git churn hotspots flag near-cap fix loops without altering verdict or flagging tests/small feats/stale history', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const padLines = n => Array.from({ length: n }, (_, i) => `const v_${i} = ${i};`).join('\n') + '\n';
+    const commitAt = (files, msg, ageDays = 1) => {
+      for (const [rel, body] of Object.entries(files)) {
+        const full = path.join(repo, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, body);
+      }
+      execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+      const dateStr = new Date((nowSec - ageDays * 86400) * 1000).toISOString();
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', msg], {
+        cwd: repo,
+        stdio: 'ignore',
+        env: { ...process.env, GIT_AUTHOR_DATE: dateStr, GIT_COMMITTER_DATE: dateStr },
+      });
+    };
+
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    // Seed commit (excluded as oldest initial commit)
+    commitAt({
+      'src/engine.ts': padLines(860),
+      'src/small.ts': padLines(20),
+      'src/stale.ts': padLines(860),
+      'test/engine.test.ts': 'export const t = 0;\n',
+    }, 'chore: initial seed', 20);
+
+    // Stale near-cap fixes older than 30d window -> must NOT appear
+    for (let i = 1; i <= 4; i++) {
+      commitAt({ 'src/stale.ts': padLines(860) + `// stale ${i}\n` }, `fix(stale): patch ${i}`, 45 - i);
+    }
+
+    // Recent churn on near-cap src/engine.ts (5 touches, 3 fixes, ~86% of 1000L cap) -> MUST flag
+    for (let i = 1; i <= 5; i++) {
+      const prefix = i <= 3 ? 'fix(engine)' : 'perf(engine)';
+      commitAt({
+        'src/engine.ts': padLines(860) + `// patch ${i}\n`,
+        'test/engine.test.ts': `export const t = ${i};\n`,
+      }, `${prefix}: round ${i}`, 6 - i);
+      commitAt({
+        'src/small.ts': padLines(20) + `// feat ${i}\n`,
+      }, `feat(small): tweak ${i}`, 6 - i);
+    }
+
+    const res = analyzeChurnHotspots(repo, { nowSec });
+    assert.equal(res.skippedReason, null);
+    assert.ok(res.hotspots.some(h => h.file === 'src/engine.ts' && h.touchCount === 5 && h.fixCount === 3 && h.linePct >= 85));
+    assert.equal(res.hotspots.some(h => h.file === 'src/small.ts'), false, 'small feat-only file must not flag churn hotspot');
+    assert.equal(res.hotspots.some(h => h.file === 'test/engine.test.ts'), false, 'test files must not flag churn hotspot');
+    assert.equal(res.hotspots.some(h => h.file === 'src/stale.ts'), false, 'commits outside windowDays must not flag');
+
+    // Wired into analyzeArchitecture / report / brief without breaking CLEAN-SKELETON verdict
+    const arch = analyzeArchitecture(repo, { churnOptions: { nowSec } });
+    assert.equal(arch.verdict, 'CLEAN-SKELETON', 'churn hotspots must stay diagnostic and not escalate verdict');
+    assert.ok(arch.churn.hotspots.some(h => h.file === 'src/engine.ts'));
+    const reportText = formatArchitectureReport(arch).join('\n');
+    assert.match(reportText, /Patch Hotspots \/ Churn/);
+    assert.match(reportText, /src\/engine\.ts/);
+    const brief = buildArchitectureBrief(arch);
+    assert.ok(brief.churnHotspots.some(h => h.file === 'src/engine.ts'));
+    assert.ok(brief.focalFiles.some(f => f.file === 'src/engine.ts' && f.reasons.some(r => r.startsWith('churn-hotspot('))));
+    assert.match(formatArchitectureBrief(arch).join('\n'), /Patch Hotspots \/ Churn/);
   });
 });

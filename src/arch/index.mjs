@@ -3,10 +3,12 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { readValidatedConfig } from '../config-io.mjs';
 import { CONFIG_NAME } from '../config-io.mjs';
+import { analyzeChurnHotspots } from './churn.mjs';
 import { analyzeGraphHealth, GOD_MODULE_FANOUT_THRESHOLD } from './graph-health.mjs';
 import { assessRecastReadiness } from './recast.mjs';
 import { analyzeTopology } from './topology.mjs';
 export { buildArchitectureBrief, formatArchitectureBrief } from './brief.mjs';
+export { analyzeChurnHotspots } from './churn.mjs';
 export { analyzeImpact, formatImpactReport, lookupPreEditImpactBrief } from './impact.mjs';
 export { formatMineReport, mineBugHistory } from './mine.mjs';
 export {
@@ -107,6 +109,7 @@ export function analyzeArchitecture(root, options = {}) {
   }
   const topology = analyzeTopology(resolvedRoot, { config, lexCache: options.lexCache ?? null });
   const graph = analyzeGraphHealth(resolvedRoot, { config, lexCache: options.lexCache ?? null });
+  const churn = options.skipChurn ? null : analyzeChurnHotspots(resolvedRoot, { config, ...options.churnOptions });
   const findings = [...topology.findings];
   appendGraphFindings(graph, findings);
   findings.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) || a.id.localeCompare(b.id));
@@ -143,6 +146,7 @@ export function analyzeArchitecture(root, options = {}) {
     dataCoupling: topology.dataCoupling,
     flatDirs: topology.flatDirs,
     graph,
+    churn,
   };
 }
 
@@ -231,6 +235,14 @@ export function formatArchitectureReport(arch, options = {}) {
     lines.push('\n  ── Folder Coupling & Instability (Ca / Ce / I) ──');
     for (const fm of arch.graph.folderMetrics.slice(0, options.verbose ? 15 : 6)) {
       lines.push(`    - ${fm.folder.padEnd(28)} Ca=${String(fm.ca).padEnd(4)} Ce=${String(fm.ce).padEnd(4)} I=${fm.instability}`);
+    }
+  }
+  if ((arch.churn?.hotspots?.length ?? 0) > 0) {
+    lines.push(`\n  ── Patch Hotspots / Churn (last ${arch.churn.windowDays}d) ──`);
+    for (const h of arch.churn.hotspots.slice(0, options.verbose ? 10 : 5)) {
+      lines.push(
+        `    - ${h.file} : ${h.touchCount} commits (${h.fixCount} fix), ${h.lineChurn}L churn, ${h.lines}/${h.cap}L (${h.linePct}%)`
+      );
     }
   }
   if (arch.graph.topFanIn.length > 0) {
