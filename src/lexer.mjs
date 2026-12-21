@@ -478,51 +478,57 @@ export function scanFileLex(linesOrContent, ext = '') {
   return { codeLines, commentLines, codeWithStringsLines, refCodeLines };
 }
 
-function skipSigQuotedLiteral(text, start, quote) {
-  let i = start + 1;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '\\') { i += 2; continue; }
-    if (quote === '`' && ch === '$' && text[i + 1] === '{') {
-      i += 2;
-      let depth = 1;
-      while (i < text.length && depth > 0) {
-        const ic = text[i];
-        if (ic === '"' || ic === "'" || ic === '`') { i = skipSigQuotedLiteral(text, i, ic); continue; }
-        if (ic === '{') depth++;
-        else if (ic === '}') depth--;
-        i++;
+function updateSigBraceScan(seg, active, braceOrdinal, scanState) {
+  if (!active) return null;
+  for (let k = 0; k < seg.length; k++) {
+    const ch = seg[k];
+    if (/\s/.test(ch)) continue;
+    if (ch === '{') {
+      if (scanState.seen === braceOrdinal) {
+        return scanState.prevNonWs === ':' || scanState.prevNonWs === '|' || scanState.prevNonWs === '&';
       }
-      continue;
+      scanState.seen++;
     }
-    if (ch === quote) return i + 1;
-    i++;
+    scanState.prevNonWs = ch;
   }
-  return text.length;
+  return null;
 }
 
 /**
- * Determine whether the N-th non-string '{' in a raw signature slice is directly
+ * Determine whether the N-th non-string, non-regex '{' in a raw signature slice is directly
  * preceded by a TS type operator (':', '|', '&') rather than a literal/identifier.
  */
-export function isSigTypeBrace(rawSlice, ext, braceOrdinal = 0) {
+export function isSigTypeBrace(rawSlice, ext, braceOrdinal = 0, options = {}) {
   if (!rawSlice) return false;
-  const text = stripCommentsByLine(rawSlice, ext).join('\n');
-  let seen = 0;
-  let prevNonWs = '';
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (/\s/.test(ch)) continue;
-    if (ch === '"' || ch === "'" || ch === '`') {
-      i = skipSigQuotedLiteral(text, i, ch) - 1;
-      prevNonWs = ch;
-      continue;
+  const lines = rawSlice.split('\n');
+  const keepInterp = Boolean(options.keepTemplateInterpolation);
+  const opts = createLexOptions(lines, { ext, includeHtml: true, keepTemplateInterpolation: true });
+  const state = createLexState();
+  const scanState = { seen: 0, prevNonWs: '' };
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
+    state.unclosedQuote["'"] = false;
+    state.unclosedQuote['"'] = false;
+    for (let i = 0; i < line.length;) {
+      const inExpr = state.tickExprDepths.length > 0;
+      const wasInTick = state.inTick;
+      const step =
+        consumeOpenState(line, i, state, opts) ??
+        consumeDelimitedOrComment(line, i, lineIdx, state, opts, inExpr) ??
+        consumePlainToken(line, i, state, opts, inExpr);
+      const seg = keepInterp ? step.ref : step.code;
+      if (seg.trim()) {
+        const hit = updateSigBraceScan(seg, !inExpr || keepInterp, braceOrdinal, scanState);
+        if (hit !== null) return hit;
+      } else if (step.str.trim() && !step.comment) {
+        const enteredInterp = wasInTick && !state.inTick && state.tickExprDepths.length > 0;
+        const exitedInterp = !wasInTick && state.inTick && inExpr;
+        if (!enteredInterp && !exitedInterp && (!inExpr || keepInterp)) {
+          scanState.prevNonWs = '_';
+        }
+      }
+      i = step.nextI;
     }
-    if (ch === '{') {
-      if (seen === braceOrdinal) return prevNonWs === ':' || prevNonWs === '|' || prevNonWs === '&';
-      seen++;
-    }
-    prevNonWs = ch;
   }
   return false;
 }

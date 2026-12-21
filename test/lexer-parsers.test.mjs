@@ -7,6 +7,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import {
+  isSigTypeBrace,
   scanCommentSlicesByLine,
   scanFileLex,
   scanLinesLex,
@@ -816,4 +817,68 @@ test('P0 #4: scanPattern and scanInlineSvgBlocks do not skip lines with leading 
   assert.equal(stickyMultiLine.length, 1, 'sticky y flag must still detect match on line 2');
   assert.equal(scanPattern('foo = 1;\n', stickyRule, null, null, '.ts').length, 1);
   assert.equal(scanPattern('foo = 2;\n', stickyRule, null, null, '.ts').length, 1, 'sticky y flag must not leak lastIndex to next file');
+});
+
+test('P1 #1: isSigTypeBrace aligns regex literals and template interpolation with lexer views', () => {
+  // Unit-level positive & negative boundary checks
+  assert.equal(isSigTypeBrace('function f(): "long" | "short" {', '.ts', 0), false);
+  assert.equal(isSigTypeBrace('function f(): { ok: boolean } {', '.ts', 0), true);
+  assert.equal(isSigTypeBrace('function f(): "a" | { ok: boolean } {', '.ts', 0), true);
+  assert.equal(isSigTypeBrace('function f(re = /\\{/, x = 1): { ok: boolean } {', '.ts', 0), true);
+  assert.equal(isSigTypeBrace('function f(re = /"/): { ok: boolean } {', '.ts', 0), true);
+  assert.equal(
+    isSigTypeBrace('async function badTpl(a = `${{x:1}}`): { ok: boolean } {', '.ts', 0, { keepTemplateInterpolation: true }),
+    false
+  );
+  assert.equal(
+    isSigTypeBrace('async function badTpl(a = `${{x:1}}`): { ok: boolean } {', '.ts', 1, { keepTemplateInterpolation: true }),
+    true
+  );
+  assert.equal(
+    isSigTypeBrace('function stub(a = `${{x:1}}`): { ok: boolean } {', '.ts', 0),
+    true
+  );
+
+  // Integration: sync-io catches all 3 refCodeLines counterexamples & does not misflag string-union return type
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'bad-regex.ts'), [
+      "import fs from 'node:fs';",
+      "export async function badRegex(re = /\\{/, x = 1): { ok: boolean } { fs.readFileSync('/tmp/a', 'utf8'); return { ok: Boolean(re && x) }; }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'bad-quote-re.ts'), [
+      "import fs from 'node:fs';",
+      "export async function badQuoteInRe(re = /\"/): { ok: boolean } { fs.readFileSync('/tmp/a', 'utf8'); return { ok: Boolean(re) }; }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'bad-tpl.ts'), [
+      "import fs from 'node:fs';",
+      "export async function badTpl(a = `${{x:1}}`): { ok: boolean } { fs.readFileSync('/tmp/a', 'utf8'); return { ok: Boolean(a) }; }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, 'src', 'union-ret.ts'), [
+      'export async function unionRet(): "long" | "short" { return "long"; }',
+    ].join('\n'));
+    const syncRes = measureSyncIo(repo, {
+      roots: ['src'],
+      extensions: ['.ts'],
+      syncIo: { mode: 'error', scope: 'async' },
+    }, {
+      walkSourceFiles,
+      relPath,
+      readFileSafe: f => fs.readFileSync(f, 'utf8'),
+      lexCache: new Map(),
+    });
+    assert.equal(syncRes.currentSyncIo['src/bad-regex.ts'], 1);
+    assert.equal(syncRes.currentSyncIo['src/bad-quote-re.ts'], 1);
+    assert.equal(syncRes.currentSyncIo['src/bad-tpl.ts'], 1);
+    assert.equal(syncRes.currentSyncIo['src/union-ret.ts'], undefined);
+  });
+
+  // Integration: slop catches empty stub with regex '{' & ignores non-empty arrow with template interpolation
+  const slopSrc = [
+    'export function stub(re = /\\{/): { ok: boolean } {}',
+    'export const okTplArrow = (a = `${{x:1}}`): { ok: boolean } => { return { ok: Boolean(a) }; };',
+    'export const okUnionRet = (): "long" | "short" => { return "long"; };',
+  ].join('\n');
+  const hits = scanPlaceholdersInFile(slopSrc, '.ts', scanFunctions(slopSrc, '.ts'));
+  assert.deepEqual(hits.map(h => h.detail), ["empty body in 'stub'"]);
 });

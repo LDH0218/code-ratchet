@@ -191,7 +191,7 @@ function isAsyncSigTypeBrace(state, top) {
   if (!state.rawLines || top.sigStartLine === undefined) return true;
   const slice = state.rawLines.slice(top.sigStartLine, state.lineIdx + 1);
   if (top.sigStartCol > 0 && slice.length > 0) slice[0] = slice[0].slice(top.sigStartCol);
-  return isSigTypeBrace(slice.join('\n'), state.ext, top.sigBraces);
+  return isSigTypeBrace(slice.join('\n'), state.ext, top.sigBraces, { keepTemplateInterpolation: true });
 }
 
 function handleSigOpenBrace(state, top) {
