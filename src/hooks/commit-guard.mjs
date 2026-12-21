@@ -13,23 +13,25 @@ import { parseGitTransactions } from './commit-shell.mjs';
 import { hasSessionReminderKey, recordSessionReminderKey } from './sessions.mjs';
 import { recordRunStats } from '../telemetry/stats.mjs';
 import {
-  buildCommitPlan,
-  evaluateBulkRenameIsolation,
   expandChainedMoves,
-  findContractCutoverAnchors,
-  findOpsTriggeredPaths,
-  formatCommitPlanText,
-  formatCommitTooLargeError,
   getHeadCommitFiles,
   getHeadCommitMessage,
   getStagedFilesInfo,
   getWorkingTreeEntries,
+  toPosix,
+} from './commit-git.mjs';
+import {
+  buildCommitPlan,
+  evaluateBulkRenameIsolation,
+  findContractCutoverAnchors,
+  findOpsTriggeredPaths,
+  formatCommitPlanText,
+  formatCommitTooLargeError,
   inferWorkingTreeStatus,
   resolveCommitConfig,
   resolveEffectiveCommitMaxLines,
   STRUCTURAL_COMMIT_TYPES,
   summarizeCommitSize,
-  toPosix,
 } from './commit-plan.mjs';
 
 const VALID_COMMIT_TYPES = new Set([
