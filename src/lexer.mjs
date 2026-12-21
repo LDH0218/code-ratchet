@@ -477,3 +477,52 @@ export function scanFileLex(linesOrContent, ext = '') {
   }
   return { codeLines, commentLines, codeWithStringsLines, refCodeLines };
 }
+
+function skipSigQuotedLiteral(text, start, quote) {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') { i += 2; continue; }
+    if (quote === '`' && ch === '$' && text[i + 1] === '{') {
+      i += 2;
+      let depth = 1;
+      while (i < text.length && depth > 0) {
+        const ic = text[i];
+        if (ic === '"' || ic === "'" || ic === '`') { i = skipSigQuotedLiteral(text, i, ic); continue; }
+        if (ic === '{') depth++;
+        else if (ic === '}') depth--;
+        i++;
+      }
+      continue;
+    }
+    if (ch === quote) return i + 1;
+    i++;
+  }
+  return text.length;
+}
+
+/**
+ * Determine whether the N-th non-string '{' in a raw signature slice is directly
+ * preceded by a TS type operator (':', '|', '&') rather than a literal/identifier.
+ */
+export function isSigTypeBrace(rawSlice, ext, braceOrdinal = 0) {
+  if (!rawSlice) return false;
+  const text = stripCommentsByLine(rawSlice, ext).join('\n');
+  let seen = 0;
+  let prevNonWs = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (/\s/.test(ch)) continue;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipSigQuotedLiteral(text, i, ch) - 1;
+      prevNonWs = ch;
+      continue;
+    }
+    if (ch === '{') {
+      if (seen === braceOrdinal) return prevNonWs === ':' || prevNonWs === '|' || prevNonWs === '&';
+      seen++;
+    }
+    prevNonWs = ch;
+  }
+  return false;
+}

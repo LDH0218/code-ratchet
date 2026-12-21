@@ -189,6 +189,131 @@ test('B-03 + B-07 + S-09 + S-11 + E-08: scanner & complexity boundaries', () => 
   assert.equal(noG.length, 2);
 });
 
+test('TS string/template literal union return types do not swallow following functions or trigger false duplicate-code', () => {
+  const tsSrc = [
+    'function resolveFillDirection(side: string, dir: string): "long" | "short" {',
+    '  const s = side.toUpperCase();',
+    '  if (s === "B") return "long";',
+    '  if (s === "A") return "short";',
+    '  const isBuy = (dir.includes("Long") && dir.startsWith("Open"))',
+    '    || (dir.includes("Short") && dir.startsWith("Close"));',
+    '  const res = isBuy ? "long" : "short";',
+    '  const checked = res.length > 0 ? res : "short";',
+    '  const finalDir = checked === "long" ? "long" : "short";',
+    '  return finalDir;',
+    '}',
+    '',
+    'function processFillRecord(px: number, sz: number): void {',
+    '  const notional = px * sz;',
+    '  const fee = notional * 0.001;',
+    '  const net = notional - fee;',
+    '  const ratio = net / Math.max(notional, 1);',
+    '  const capped = Math.min(Math.max(ratio, 0), 1);',
+    '  const scaled = capped * 100;',
+    '  const rounded = Math.round(scaled * 100) / 100;',
+    '  const label = rounded > 50 ? "high" : "low";',
+    '  if (label === "high" && px > 0 && sz > 0) {',
+    '    void (rounded + net);',
+    '  }',
+    '}',
+    '',
+    'function singleLiteral(): "ok" {',
+    '  return "ok";',
+    '}',
+    '',
+    'function templateLiteral(id: string): `item_${string}` {',
+    '  return `item_${id}`;',
+    '}',
+    '',
+    'function defaultBrace(x = "{"): "a" | "b" {',
+    '  return x ? "a" : "b";',
+    '}',
+    '',
+    'function objReturn(): {',
+    '  ok: boolean;',
+    '} {',
+    '  const v = true;',
+    '  return { ok: v };',
+    '}',
+    '',
+    'function unionObjReturn(flag: boolean): "long" | {',
+    '  ok: boolean;',
+    '} {',
+    '  return flag ? "long" : { ok: true };',
+    '}',
+    '',
+    'function intersectObjReturn(flag: boolean): { a: number } & {',
+    '  b: string;',
+    '} {',
+    '  return { a: flag ? 1 : 0, b: "x" };',
+    '}',
+  ].join('\n');
+
+  const lex = scanFileLex(tsSrc, '.ts');
+  const fns = scanFunctions(tsSrc, '.ts', null, lex.codeLines);
+  assert.deepEqual(
+    fns.map(f => [f.name, f.lines]),
+    [
+      ['resolveFillDirection', 11],
+      ['processFillRecord', 13],
+      ['singleLiteral', 3],
+      ['templateLiteral', 3],
+      ['defaultBrace', 3],
+      ['objReturn', 6],
+      ['unionObjReturn', 5],
+      ['intersectObjReturn', 5],
+    ]
+  );
+
+  // Verify duplicate-code guard does not collide adjacent functions on string-literal union return types
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-ts-union-dup-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'fills.ts'), tsSrc + '\n');
+    const res = measureSlopAndDuplicates(dir, {
+      roots: ['src'],
+      extensions: ['.ts'],
+      duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
+    }, {
+      walkSourceFiles: () => [path.join(dir, 'src', 'fills.ts')],
+      relPath: (root, file) => path.relative(root, file).replace(/\\/g, '/'),
+      isSizeExemptPath: () => false,
+      scanFunctions,
+      readOnly: true,
+    });
+    assert.deepEqual(res.duplicatePairs, [], `Expected 0 duplicate pairs, got: ${JSON.stringify(res.duplicatePairs)}`);
+
+    // Verify sync-io detects sync I/O inside async functions with string-literal union return types
+    const asyncSrc = [
+      'import fs from "node:fs";',
+      'export async function loadDirMode(flag: boolean): "long" | "short" {',
+      '  const raw = fs.readFileSync("/tmp/mode", "utf8");',
+      '  return flag && raw ? "long" : "short";',
+      '}',
+      'export async function loadObjMode(flag: boolean): { ok: boolean } {',
+      '  const raw = fs.readFileSync("/tmp/ok", "utf8");',
+      '  return { ok: flag && Boolean(raw) };',
+      '}',
+    ].join('\n');
+    const asyncFile = path.join(dir, 'src', 'async-mode.ts');
+    fs.writeFileSync(asyncFile, asyncSrc + '\n');
+    const syncRes = measureSyncIo(dir, {
+      roots: ['src'],
+      extensions: ['.ts'],
+      syncIo: { mode: 'error', scope: 'async', baseline: {} },
+    }, {
+      walkSourceFiles: () => [asyncFile],
+      relPath: (root, file) => path.relative(root, file).replace(/\\/g, '/'),
+      readFileSafe: f => fs.readFileSync(f, 'utf8'),
+      lexCache: new Map(),
+    });
+    const asyncHits = syncRes.syncIoDetails?.['src/async-mode.ts'] ?? [];
+    assert.deepEqual(asyncHits.map(h => h.line), [3, 7], `Expected async sync-io hits on lines [3, 7], got: ${JSON.stringify(asyncHits)}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('B-04: test-integrity extractBraceBodySpan handles destructured args, options {}, and expression arrows', () => {
   const testCode = [
     "test('playwright destructured', async ({ page }) => {",

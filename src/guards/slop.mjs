@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
-import { findMatchingDelim, scanFileLex, scanLinesLex } from '../lexer.mjs';
+import { findMatchingDelim, isSigTypeBrace, scanFileLex, scanLinesLex } from '../lexer.mjs';
 import { JS_TS_EXTS, isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from '../rules.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
 
@@ -10,7 +10,7 @@ const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
 export const DEFAULT_DUP_MIN_LINES = 10;
 const DEFAULT_DUP_MIN_BODY_LINES = 8;
 export const DEFAULT_DUP_MIN_TOKENS = 40;
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const CACHE_FILENAME = 'code-ratchet.cache.json';
 const MAX_CACHE_ENTRIES = 10000;
 
@@ -74,17 +74,32 @@ function findBraceSigStart(joined) {
   return 0;
 }
 
-function findBodyOpenBraceAfterSig(joined, startPos, isArrowFn) {
+function countBracesInRange(text, from, to) {
+  let n = 0;
+  for (let j = from; j < to; j++) {
+    if (text[j] === '{') n++;
+  }
+  return n;
+}
+
+function isBodyTypeBrace(prevNonWs, rawSlice, ext, braceOrdinal) {
+  if (prevNonWs !== ':' && prevNonWs !== '|' && prevNonWs !== '&') return false;
+  return !rawSlice || isSigTypeBrace(rawSlice, ext, braceOrdinal);
+}
+
+function findBodyOpenBraceAfterSig(joined, startPos, isArrowFn, rawSlice = null, ext = '') {
   let prevNonWs = '';
   let sawArrow = false;
   let paren = 0;
   let angle = 0;
+  let braceOrdinal = rawSlice ? countBracesInRange(joined, 0, startPos) : 0;
   for (let i = startPos; i < joined.length; i++) {
     const ch = joined[i];
     if (/\s/.test(ch)) continue;
     if (paren > 0) {
       if (ch === '(') paren++;
       else if (ch === ')') paren--;
+      else if (ch === '{') braceOrdinal++;
       prevNonWs = ch;
       continue;
     }
@@ -94,24 +109,27 @@ function findBodyOpenBraceAfterSig(joined, startPos, isArrowFn) {
     if (ch === '=' && joined[i + 1] === '>') { sawArrow = true; i++; prevNonWs = '>'; continue; }
     if (ch === ';') return -1;
     if (ch === '{' && angle === 0) {
-      if (prevNonWs === ':' || prevNonWs === '|' || prevNonWs === '&' || (isArrowFn && !sawArrow)) {
+      if (isBodyTypeBrace(prevNonWs, rawSlice, ext, braceOrdinal) || (isArrowFn && !sawArrow)) {
         const end = findMatchingDelim(joined, i, '{', '}');
         if (end === -1) return -1;
+        if (rawSlice) braceOrdinal += countBracesInRange(joined, i, end + 1);
         i = end;
         prevNonWs = '}';
         continue;
       }
       return i;
     }
+    if (ch === '{') braceOrdinal++;
     if (sawArrow) return -1;
     prevNonWs = ch;
   }
   return -1;
 }
 
-function extractBraceFunctionBody(bodyLines, ext) {
+function extractBraceFunctionBody(bodyLines, ext, rawBodyLines = null) {
   if (ext === '.py') return bodyLines.slice(1).join('\n');
   const joined = bodyLines.join('\n');
+  const rawSlice = rawBodyLines ? rawBodyLines.join('\n') : null;
   const isConstArrow = /^(?:export\s+)?const\s+/.test(joined.trimStart());
   const sigStart = findBraceSigStart(joined);
   let scanPos = sigStart;
@@ -123,7 +141,7 @@ function extractBraceFunctionBody(bodyLines, ext) {
     if (closeParen === -1) return null;
     scanPos = closeParen + 1;
   }
-  const openBrace = findBodyOpenBraceAfterSig(joined, scanPos, isConstArrow);
+  const openBrace = findBodyOpenBraceAfterSig(joined, scanPos, isConstArrow, rawSlice, ext);
   if (openBrace === -1) return null;
   const closeBrace = findMatchingDelim(joined, openBrace, '{', '}');
   return closeBrace === -1 ? null : joined.slice(openBrace + 1, closeBrace);
@@ -146,14 +164,16 @@ function detectCodePlaceholderOnLine(raw, code, ext, isTestFile = false) {
   return null;
 }
 
-function isEmptyExportedStub(codeLines, fn, ext, directives) {
+function isEmptyExportedStub(codeLines, fn, ext, directives, rawLines = null) {
   if (!JS_TS_EXT_SET.has(ext) || NOOP_NAME_RE.test(fn.name)) return false;
   if (isLineIgnoredByDirective(directives, fn.startLine, 'placeholder')) return false;
   if (isLineIgnoredByDirective(directives, fn.startLine - 1, 'placeholder')) return false;
   const firstTrim = (codeLines[fn.startLine - 1] ?? '').trim();
   if (!firstTrim.startsWith('export ')) return false;
-  const body = codeLines.slice(fn.startLine - 1, fn.startLine - 1 + Math.max(fn.lines, 12));
-  const inner = extractBraceFunctionBody(body, ext);
+  const endIdx = fn.startLine - 1 + Math.max(fn.lines, 12);
+  const body = codeLines.slice(fn.startLine - 1, endIdx);
+  const rawBody = rawLines ? rawLines.slice(fn.startLine - 1, endIdx) : null;
+  const inner = extractBraceFunctionBody(body, ext, rawBody);
   return inner !== null && inner.trim() === '';
 }
 
@@ -181,15 +201,15 @@ export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives,
   }
 
   for (const fn of fns ?? []) {
-    if (isEmptyExportedStub(lex.codeLines, fn, ext, directives)) {
+    if (isEmptyExportedStub(lex.codeLines, fn, ext, directives, rawLines)) {
       hits.push({ line: fn.startLine, kind: 'empty-exported-fn', detail: `empty body in '${fn.name}'` });
     }
   }
   return hits;
 }
 
-function canonicalFunctionHash(bodyLines, ext, minBodyLines, minTokens) {
-  const inner = extractBraceFunctionBody(bodyLines, ext);
+function canonicalFunctionHash(bodyLines, ext, minBodyLines, minTokens, rawBodyLines = null) {
+  const inner = extractBraceFunctionBody(bodyLines, ext, rawBodyLines);
   if (inner === null) return null;
   const nonEmptyLines = inner.split('\n').map(l => l.trim()).filter(Boolean);
   if (nonEmptyLines.length < minBodyLines) return null;
@@ -342,6 +362,7 @@ function getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn) {
 function fingerprintFileFunctions(file, rel, ext, dupCfg, cache, scanFunctionsFn) {
   const entry = getOrBuildFullEntry(file, rel, ext, cache, scanFunctionsFn);
   if (!entry || entry.directives.ignoreFile) return [];
+  const rawLines = entry.content.split('\n');
   const minBodyLines = Math.min(DEFAULT_DUP_MIN_BODY_LINES, Math.max(4, dupCfg.minLines - 2));
   const out = [];
   for (const fn of entry.fns) {
@@ -349,7 +370,8 @@ function fingerprintFileFunctions(file, rel, ext, dupCfg, cache, scanFunctionsFn
     if (isLineIgnoredByDirective(entry.directives, fn.startLine, 'duplicate-code')) continue;
     if (isLineIgnoredByDirective(entry.directives, fn.startLine - 1, 'duplicate-code')) continue;
     const body = entry.strippedLines.slice(fn.startLine - 1, fn.startLine - 1 + fn.lines);
-    const fp = canonicalFunctionHash(body, ext, minBodyLines, dupCfg.minTokens);
+    const rawBody = rawLines.slice(fn.startLine - 1, fn.startLine - 1 + fn.lines);
+    const fp = canonicalFunctionHash(body, ext, minBodyLines, dupCfg.minTokens, rawBody);
     if (fp) out.push({ file: rel, name: fn.name, line: fn.startLine, lines: fn.lines, ...fp });
   }
   return out;

@@ -1,7 +1,7 @@
 import { getFnDirectiveCap, isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { findEqualsAtDepthZero } from './languages/builtin-web.mjs';
 import { getCodeOnlyPatternIds, getLanguageByExt } from './languages/registry.mjs';
-import { stripCodeByLine } from './lexer.mjs';
+import { isSigTypeBrace, stripCodeByLine } from './lexer.mjs';
 
 const LONG_LINE_RE = /^\^\.\{(\d+),\}\$$/;
 const SVG_PRIMITIVE_TAG_RE = /<(?:path|rect|circle|ellipse|polygon|polyline|line|text)\b/g;
@@ -95,7 +95,15 @@ function findArrowExprEndLine(stripped, arrowLine, arrowCol, maxEnd, isJsxExt) {
   return -1;
 }
 
-function stepOpenBraceState(st, ch, next, fnOpts) {
+function isCandidateTypeBrace(st, fnOpts, rawCtx, lineIdx, braceOrdinal) {
+  if (!(st.sawParamClose && (st.prevNonWs === ':' || st.prevNonWs === '|' || st.prevNonWs === '&'))) return false;
+  if (!rawCtx) return true;
+  const slice = rawCtx.lines.slice(rawCtx.startIdx, lineIdx + 1);
+  if (rawCtx.startCol > 0 && slice.length > 0) slice[0] = slice[0].slice(rawCtx.startCol);
+  return isSigTypeBrace(slice.join('\n'), rawCtx.ext, braceOrdinal);
+}
+
+function stepOpenBraceState(st, ch, next, fnOpts, braceCtx = null, lineIdx = 0, braceOrdinal = 0) {
   if (st.skipBraceDepth > 0) {
     if (ch === '{') st.skipBraceDepth++;
     else if (ch === '}') { st.skipBraceDepth--; st.prevNonWs = '}'; }
@@ -120,7 +128,7 @@ function stepOpenBraceState(st, ch, next, fnOpts) {
   if (ch === '=' && next === '>') { st.afterArrow = true; st.prevNonWs = '>'; return 'skip2'; }
   if (ch === ';' || ch === '}') return 'abort';
   if (ch === '{') {
-    const isTypeBrace = st.sawParamClose && (st.prevNonWs === ':' || st.prevNonWs === '|' || st.prevNonWs === '&');
+    const isTypeBrace = isCandidateTypeBrace(st, fnOpts, braceCtx, lineIdx, braceOrdinal);
     if (isTypeBrace || (fnOpts.isConstArrow && !st.afterArrow)) {
       st.skipBraceDepth = 1;
       return 'continue';
@@ -132,7 +140,7 @@ function stepOpenBraceState(st, ch, next, fnOpts) {
   return 'continue';
 }
 
-function findFnOpenBraceLoc(stripped, startIdx, maxEnd, fnOpts) {
+function findFnOpenBraceLoc(stripped, startIdx, maxEnd, fnOpts, rawCtx = null) {
   const st = {
     startedSig: false,
     parenDepth: 0,
@@ -143,14 +151,18 @@ function findFnOpenBraceLoc(stripped, startIdx, maxEnd, fnOpts) {
   };
   const startLineText = stripped[startIdx] ?? '';
   const eqPos = fnOpts.isConstArrow ? findEqualsAtDepthZero(startLineText, 0) : -1;
+  const startCol = eqPos !== -1 ? eqPos + 1 : 0;
+  const braceCtx = rawCtx ? { ...rawCtx, startIdx, startCol } : null;
+  let braceOrdinal = 0;
 
   for (let k = startIdx; k < maxEnd; k++) {
     const seg = stripped[k] ?? '';
-    let c = k === startIdx && eqPos !== -1 ? eqPos + 1 : 0;
+    let c = k === startIdx ? startCol : 0;
     for (; c < seg.length; c++) {
       const ch = seg[c];
       if (/\s/.test(ch)) continue;
-      const action = stepOpenBraceState(st, ch, seg[c + 1], fnOpts);
+      const action = stepOpenBraceState(st, ch, seg[c + 1], fnOpts, braceCtx, k, braceOrdinal);
+      if (ch === '{') braceOrdinal++;
       if (action === 'abort') return null;
       if (action === 'skip2') { c++; continue; }
       if (action === 'brace') return { kind: 'brace', line: k, col: c };
@@ -164,7 +176,9 @@ function findFnOpenBraceLoc(stripped, startIdx, maxEnd, fnOpts) {
 }
 
 function findBraceFnEndLine(lines, stripped, startIdx, fnOpts) {
-  const openLoc = findFnOpenBraceLoc(stripped, startIdx, Math.min(lines.length, startIdx + 30), fnOpts);
+  const openLoc = findFnOpenBraceLoc(stripped, startIdx, Math.min(lines.length, startIdx + 30), fnOpts, {
+    lines, ext: fnOpts.ext ?? '',
+  });
   if (!openLoc) return -1;
   if (openLoc.kind === 'expr') return openLoc.line;
   const testStop = fnOpts.testStop ?? null;
@@ -222,6 +236,7 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
         testStop,
         isConstArrow,
         isJsxExt,
+        ext,
       });
       if (endLine !== -1) {
         const customCap = getFnDirectiveCap(directives, lineNum);

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
 import { isIgnoredRelPath } from '../repo-walk.mjs';
-import { findRegexLiteralEnd, scanFileLex } from '../lexer.mjs';
+import { findRegexLiteralEnd, isSigTypeBrace, scanFileLex } from '../lexer.mjs';
 import { isInRoots, isTestFilePath, JS_TS_EXTS, matchesPathPattern, TS_DECL_EXCLUDES } from '../rules.mjs';
 
 const JS_TS_SET = new Set(JS_TS_EXTS);
@@ -152,6 +152,9 @@ function maybePushAsyncCandidate(state, line, wordStart, wordEnd) {
       inReturnType: false,
       exprParen: state.parenDepth,
       exprBrace: state.braceDepth,
+      sigStartLine: state.lineIdx,
+      sigStartCol: wordStart,
+      sigBraces: 0,
     });
   }
 }
@@ -183,16 +186,25 @@ function handlePendingOnBraceClose(state) {
   }
 }
 
+function isAsyncSigTypeBrace(state, top) {
+  if (state.prevNonWs !== ':' && state.prevNonWs !== '|' && state.prevNonWs !== '&') return false;
+  if (!state.rawLines || top.sigStartLine === undefined) return true;
+  const slice = state.rawLines.slice(top.sigStartLine, state.lineIdx + 1);
+  if (top.sigStartCol > 0 && slice.length > 0) slice[0] = slice[0].slice(top.sigStartCol);
+  return isSigTypeBrace(slice.join('\n'), state.ext, top.sigBraces);
+}
+
 function handleSigOpenBrace(state, top) {
-  if (
+  const isCandidate =
     top && top.state === 'sig' && top.inReturnType && !top.sawArrow &&
-    state.parenDepth === top.baseParen && top.angleDepth === 0 &&
-    (state.prevNonWs === ':' || state.prevNonWs === '|' || state.prevNonWs === '&')
-  ) {
+    state.parenDepth === top.baseParen && top.angleDepth === 0;
+  if (isCandidate && isAsyncSigTypeBrace(state, top)) {
     top.typeBraceDepth++;
+    top.sigBraces++;
     state.prevNonWs = '{';
     return { step: 1, enteredAsync: false };
   }
+  if (top?.state === 'sig') top.sigBraces++;
   state.braceDepth++;
   if (top && top.state === 'sig' && state.parenDepth === top.baseParen && top.angleDepth === 0) {
     state.asyncDepths.push(state.braceDepth);
@@ -259,7 +271,7 @@ function stepAsyncScannerChar(state, line, j) {
   if (/\s/.test(ch)) return { step: 1, enteredAsync: false };
   const top = state.pending[state.pending.length - 1];
   if (top && top.state === 'sig' && top.typeBraceDepth > 0) {
-    if (ch === '{') top.typeBraceDepth++;
+    if (ch === '{') { top.typeBraceDepth++; top.sigBraces++; }
     else if (ch === '}') top.typeBraceDepth--;
     state.prevNonWs = ch;
     return { step: 1, enteredAsync: false };
@@ -285,10 +297,12 @@ function scanSyncIoInFile(content, ext, directives = null, lexed = null, opts = 
   const refLines = lexed?.lex?.refCodeLines ?? lexed?.refCodeLines ?? scanFileLex(content, ext).refCodeLines;
   const checkHelpers = opts.scope === 'runtime' || (opts.syncHelperMode && opts.syncHelperMode !== 'off');
   const hits = [];
-  const state = { braceDepth: 0, parenDepth: 0, asyncDepths: [], pending: [], prevNonWs: '' };
+  const rawLines = content.split('\n');
+  const state = { braceDepth: 0, parenDepth: 0, asyncDepths: [], pending: [], prevNonWs: '', rawLines, lineIdx: 0, ext };
   let prevLineStr = '';
 
   for (let i = 0; i < refLines.length; i++) {
+    state.lineIdx = i;
     const rawLine = refLines[i] ?? '';
     if (!rawLine.trim()) continue;
     const line = stripJsRegexLiterals(rawLine);
