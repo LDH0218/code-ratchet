@@ -124,7 +124,7 @@ function sanitizeErrorText(raw) {
   if (home && home.length > 1) s = s.split(home).join('~');
   s = s.replace(/(?:\/(?:Users|home)\/[^/\\\s:'")]+|[A-Za-z]:\\Users\\[^/\\\s:'")]+)/gi, '~');
   s = s.replace(/file:\/\/[^\s:'")]+[/\\]([^/\\\s:'")]+)/g, '$1');
-  s = s.replace(/(?:~|[A-Za-z]:)?(?:[/\\][^/\\\s:'")]+)+[/\\]([^/\\\s:'")]+)/g, '$1');
+  s = s.replace(/(?<=^|[\s:'"(=,;])(?:~|[A-Za-z]:)?(?:[/\\][^/\\\s:'")]+)+[/\\]([^/\\\s:'")]+)/g, '$1');
   return s || 'unknown error';
 }
 

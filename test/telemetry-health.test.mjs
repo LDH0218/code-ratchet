@@ -90,6 +90,19 @@ test('internalErrors: sanitizes paths/payloads <= 160 chars, routes repo vs glob
     assert.ok(esmRec?.detail.includes('@ node:internal/modules/esm/utils:346'), `got ${esmRec?.detail}`);
     assert.equal(esmRec?.detail.endsWith('@ utils:346'), false);
 
+    // 1c. Relative module specifiers must not be mangled (e.g. '../guards/parity.mjs' -> '..parity.mjs'),
+    //     while absolute/home paths and Windows drive paths must still collapse to basename.
+    const relErr = new SyntaxError(
+      "The requested module '../guards/parity.mjs' and './sub/commit-plan.mjs' (path=/opt/app/src/index.mjs, C:\\Users\\alice\\proj\\src\\win.ts)"
+    );
+    const relRec = recordInternalError(repo, { source: 'pre-edit', harness: 'claude', error: relErr, homeDir: fakeHome });
+    assert.ok(relRec?.detail.includes("'../guards/parity.mjs'"), `relative specifier mangled: ${relRec?.detail}`);
+    assert.ok(relRec?.detail.includes("'./sub/commit-plan.mjs'"), `dot-slash specifier mangled: ${relRec?.detail}`);
+    assert.ok(relRec?.detail.includes('path=index.mjs'), `absolute path should collapse: ${relRec?.detail}`);
+    assert.ok(relRec?.detail.includes('win.ts'), `windows path should collapse: ${relRec?.detail}`);
+    assert.ok(!relRec?.detail.includes('/opt/app'), `absolute prefix leaked: ${relRec?.detail}`);
+    assert.ok(!relRec?.detail.includes('alice'), `windows user leaked: ${relRec?.detail}`);
+
     // 2. Global fallback when root is null or lacks .git -> ring buffer max 20 entries, 0o700 dir / 0o600 file
     const notGit = path.join(tmp, 'no-git');
     fs.mkdirSync(notGit, { recursive: true });
