@@ -122,9 +122,9 @@ function sanitizeErrorText(raw) {
   let s = String(raw ?? '').split(/[\r\n]/)[0].replace(/\s+/g, ' ').trim();
   const home = os.homedir();
   if (home && home.length > 1) s = s.split(home).join('~');
-  s = s.replace(/(?:\/(?:Users|home)\/[^/\\\s:'")]+|[A-Za-z]:\\Users\\[^/\\\s:'")]+)/gi, '~');
-  s = s.replace(/file:\/\/[^\s:'")]+[/\\]([^/\\\s:'")]+)/g, '$1');
-  s = s.replace(/(?<=^|[\s:'"(=,;])(?:~|[A-Za-z]:)?(?:[/\\][^/\\\s:'")]+)+[/\\]([^/\\\s:'")]+)/g, '$1');
+  s = s.replace(/(?:\/(?:Users|home)\/[^/\\\s:'")`\]>}]+|[A-Za-z]:[/\\]Users[/\\][^/\\\s:'")`\]>}]+)/gi, '~');
+  s = s.replace(/file:\/\/[^\s:'")`\]>}]+[/\\]([^/\\\s:'")`\]>}]+)/g, '$1');
+  s = s.replace(/(?<=^|[\s:'"(=,;`\[<{])(?:~|[A-Za-z]:)?(?:[/\\][^/\\\s:'")`\]>}]+)+[/\\]([^/\\\s:'")`\]>}]+)/g, '$1');
   return s || 'unknown error';
 }
 

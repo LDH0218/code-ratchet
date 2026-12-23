@@ -103,6 +103,43 @@ test('internalErrors: sanitizes paths/payloads <= 160 chars, routes repo vs glob
     assert.ok(!relRec?.detail.includes('/opt/app'), `absolute prefix leaked: ${relRec?.detail}`);
     assert.ok(!relRec?.detail.includes('alice'), `windows user leaked: ${relRec?.detail}`);
 
+    // Paired delimiter boundaries & Windows forward-slash / non-Users drive paths (positive + negative)
+    const wrappedErr = new Error(
+      'read `/opt/secret/prod/config.json` [/opt/secret/prod/config.json] </opt/secret/prod/config.json> {/opt/secret/prod/config.json}'
+    );
+    const wrappedRec = recordInternalError(repo, { source: 'hook', harness: 'claude', error: wrappedErr, homeDir: fakeHome });
+    assert.ok(wrappedRec?.detail.includes('`config.json`'), `backtick path not collapsed: ${wrappedRec?.detail}`);
+    assert.ok(wrappedRec?.detail.includes('[config.json]'), `bracket path not collapsed: ${wrappedRec?.detail}`);
+    assert.ok(wrappedRec?.detail.includes('<config.json>'), `angle path not collapsed: ${wrappedRec?.detail}`);
+    assert.ok(wrappedRec?.detail.includes('{config.json}'), `brace path not collapsed: ${wrappedRec?.detail}`);
+    assert.ok(!wrappedRec?.detail.includes('/opt/secret'), `wrapped secret prefix leaked: ${wrappedRec?.detail}`);
+
+    const winAndUriErr = new Error(
+      'uri `file:///Users/alice/app/boot.mjs` nonUser D:\\work\\proj\\src\\win.ts home C:/Users/alice'
+    );
+    const winAndUriRec = recordInternalError(repo, { source: 'hook', harness: 'claude', error: winAndUriErr, homeDir: fakeHome });
+    assert.ok(winAndUriRec?.detail.includes('`boot.mjs`'), `file URI in backticks not collapsed: ${winAndUriRec?.detail}`);
+    assert.ok(winAndUriRec?.detail.includes('nonUser win.ts'), `non-Users Windows path not collapsed: ${winAndUriRec?.detail}`);
+    assert.ok(winAndUriRec?.detail.includes('home ~'), `forward-slash Windows home not masked: ${winAndUriRec?.detail}`);
+    assert.ok(!winAndUriRec?.detail.includes('alice'), `username leaked: ${winAndUriRec?.detail}`);
+    assert.ok(!winAndUriRec?.detail.includes('D:\\work'), `Windows drive prefix leaked: ${winAndUriRec?.detail}`);
+
+    const keepRelErr = new Error(
+      "ok `../guards/parity.mjs` [./sub/commit-plan.mjs] '../../guards/parity.mjs'"
+    );
+    const keepRelRec = recordInternalError(repo, { source: 'hook', harness: 'claude', error: keepRelErr, homeDir: fakeHome });
+    assert.ok(keepRelRec?.detail.includes('`../guards/parity.mjs`'), `backtick relative mangled: ${keepRelRec?.detail}`);
+    assert.ok(keepRelRec?.detail.includes('[./sub/commit-plan.mjs]'), `bracket relative mangled: ${keepRelRec?.detail}`);
+    assert.ok(keepRelRec?.detail.includes("'../../guards/parity.mjs'"), `parent relative mangled: ${keepRelRec?.detail}`);
+
+    const keepRefErr = new Error(
+      'ref @scope/pkg/sub.mjs node:internal/modules/esm/utils:346 https://example.com/a/b'
+    );
+    const keepRefRec = recordInternalError(repo, { source: 'hook', harness: 'claude', error: keepRefErr, homeDir: fakeHome });
+    assert.ok(keepRefRec?.detail.includes('@scope/pkg/sub.mjs'), `scoped pkg mangled: ${keepRefRec?.detail}`);
+    assert.ok(keepRefRec?.detail.includes('node:internal/modules/esm/utils:346'), `node:internal mangled: ${keepRefRec?.detail}`);
+    assert.ok(keepRefRec?.detail.includes('https://example.com/a/b'), `https url mangled: ${keepRefRec?.detail}`);
+
     // 2. Global fallback when root is null or lacks .git -> ring buffer max 20 entries, 0o700 dir / 0o600 file
     const notGit = path.join(tmp, 'no-git');
     fs.mkdirSync(notGit, { recursive: true });
