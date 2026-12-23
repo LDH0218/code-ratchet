@@ -127,10 +127,14 @@ function collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairS
     const { file } = parseErrorLocation(raw);
     sampleRecords.push({ rule, file, raw });
   }
-  for (const r of ev.rules ?? []) {
+  const rules = ev.rules ?? [];
+  const pickRuleSample = rule =>
+    sampleRecords.find(s => s.rule === rule || s.raw.startsWith(`[${rule}]`))?.raw ??
+    (rules.length === 1 ? (ev.samples?.[0] ?? null) : null);
+  for (const r of rules) {
     ruleCounts.set(r, (ruleCounts.get(r) ?? 0) + 1);
     if (!ruleSamples.has(r)) {
-      const hit = sampleRecords.find(s => s.rule === r)?.raw ?? ev.samples?.[0] ?? null;
+      const hit = pickRuleSample(r);
       if (hit) ruleSamples.set(r, hit);
     }
   }
@@ -146,14 +150,14 @@ function collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairS
     }
     return;
   }
-  const rules = ev.rules ?? [];
   const files = ev.files ?? [];
   if (rules.length !== 1 && files.length !== 1) return;
   for (const r of rules) {
+    const sample = pickRuleSample(r);
     for (const f of files) {
       const key = `${r} @ ${f}`;
       pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
-      if (!pairSamples.has(key) && ev.samples?.length) pairSamples.set(key, ev.samples[0]);
+      if (!pairSamples.has(key) && sample) pairSamples.set(key, sample);
     }
   }
 }

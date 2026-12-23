@@ -3476,6 +3476,47 @@ test('Contract 23: fleet REPEATED_RULE_BLOCK avoids Cartesian pairs, matches exa
     const compEv = repeated.evidence.find(e => e.target === 'pre-edit:complexity @ src/b.ts');
     assert.ok(compEv, 'expected exact pair pre-edit:complexity @ src/b.ts');
     assert.match(compEv.sample ?? '', /^\[pre-edit:complexity\] src\/b\.ts::fnB/);
+
+    // 3. Multi-rule block where samples (capped at 3) omit a later rule must NOT attach samples[0] to unrelated rules,
+    //    while single-rule / wrapped [commit:quality] events must still keep their sample.
+    const iso = new Date().toISOString();
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(repo, {
+        source: 'hook',
+        blocked: true,
+        now: iso,
+        errors: [
+          '[function-size] src/b.ts::fn1: 300 lines > cap 250',
+          '[function-size] src/b.ts::fn2: 290 lines > cap 250',
+          '[function-size] src/b.ts::fn3: 280 lines > cap 250',
+          '[dead-exports] src/a.ts:1 unused export',
+        ],
+        homeDir: tmpHome,
+      });
+    }
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(repo, {
+        source: 'hook',
+        blocked: true,
+        now: iso,
+        errors: [
+          '[commit:quality] [complexity] src/a.ts::fnA: score=45 > cap 40',
+          '[commit:msg] Missing scope',
+        ],
+        homeDir: tmpHome,
+      });
+    }
+    const fleetAfter = collectFleetDiagnostics({ repos: [repo], homeDir: tmpHome, fresh: true });
+    const repAfter = fleetAfter.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
+    assert.ok(repAfter, 'expected REPEATED_RULE_BLOCK after multi-rule blocks');
+    const deadRuleEv = repAfter.evidence.find(e => e.target === 'dead-exports');
+    const deadPairEv = repAfter.evidence.find(e => e.target === 'dead-exports @ src/b.ts');
+    assert.ok(deadRuleEv || deadPairEv, 'expected dead-exports entry in REPEATED_RULE_BLOCK');
+    if (deadRuleEv) assert.equal(deadRuleEv.sample, null, `unrelated sample leaked to dead-exports: ${deadRuleEv.sample}`);
+    if (deadPairEv) assert.equal(deadPairEv.sample, null, `unrelated sample leaked to dead-exports @ src/b.ts: ${deadPairEv.sample}`);
+    const commitQualEv = repAfter.evidence.find(e => e.target === 'commit:quality');
+    assert.ok(commitQualEv, 'expected commit:quality entry in REPEATED_RULE_BLOCK');
+    assert.match(commitQualEv.sample ?? '', /^\[commit:quality\] \[complexity\]/);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
