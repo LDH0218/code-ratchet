@@ -3510,13 +3510,55 @@ test('Contract 23: fleet REPEATED_RULE_BLOCK avoids Cartesian pairs, matches exa
     const repAfter = fleetAfter.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
     assert.ok(repAfter, 'expected REPEATED_RULE_BLOCK after multi-rule blocks');
     const deadRuleEv = repAfter.evidence.find(e => e.target === 'dead-exports');
-    const deadPairEv = repAfter.evidence.find(e => e.target === 'dead-exports @ src/b.ts');
-    assert.ok(deadRuleEv || deadPairEv, 'expected dead-exports entry in REPEATED_RULE_BLOCK');
-    if (deadRuleEv) assert.equal(deadRuleEv.sample, null, `unrelated sample leaked to dead-exports: ${deadRuleEv.sample}`);
-    if (deadPairEv) assert.equal(deadPairEv.sample, null, `unrelated sample leaked to dead-exports @ src/b.ts: ${deadPairEv.sample}`);
+    assert.ok(deadRuleEv, 'expected dead-exports entry in REPEATED_RULE_BLOCK');
+    assert.equal(deadRuleEv.sample, null, `unrelated sample leaked to dead-exports: ${deadRuleEv.sample}`);
     const commitQualEv = repAfter.evidence.find(e => e.target === 'commit:quality');
     assert.ok(commitQualEv, 'expected commit:quality entry in REPEATED_RULE_BLOCK');
     assert.match(commitQualEv.sample ?? '', /^\[commit:quality\] \[complexity\]/);
+
+    // 4. Fallback pairSamples path (exactPairs.length === 0 && files.length === 1 && rules.length > 1):
+    //    when samples only hold fileless [commit:msg] lines, unrelated rule@file must stay sample=null
+    //    while matching [commit:msg] rule@file keeps its sample.
+    const pairRepo = path.join(sandbox, 'pair-fallback-repo');
+    const pairGit = (...args) => execFileSync('git', args, { cwd: pairRepo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(pairRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(pairRepo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(pairRepo, 'src', 'a.ts'), 'export function fnA() { return 1; }\n');
+    pairGit('init');
+    pairGit('config', 'user.email', 't@t.local');
+    pairGit('config', 'user.name', 'T');
+    initConfig(pairRepo);
+    pairGit('add', '.');
+    pairGit('commit', '-m', 'init');
+
+    for (let i = 0; i < 2; i++) {
+      recordRunStats(pairRepo, {
+        source: 'hook',
+        blocked: true,
+        now: iso,
+        errors: [
+          '[commit:msg] missing required scope',
+          '[commit:msg] missing body explanation',
+          '[commit:msg] subject exceeds limit',
+          '[dead-exports] src/a.ts:1 unused export',
+        ],
+        homeDir: tmpHome,
+      });
+    }
+    const pairStats = readRepoStats(pairRepo);
+    assert.deepEqual(pairStats.recent[0].rules, ['commit:msg', 'dead-exports']);
+    assert.deepEqual(pairStats.recent[0].files, ['src/a.ts']);
+    assert.equal(pairStats.recent[0].samples.length, 3);
+
+    const pairFleet = collectFleetDiagnostics({ repos: [pairRepo], homeDir: tmpHome, fresh: true });
+    const pairRep = pairFleet.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
+    assert.ok(pairRep, 'expected REPEATED_RULE_BLOCK for fallback pairSamples repo');
+    const deadPairEv = pairRep.evidence.find(e => e.target === 'dead-exports @ src/a.ts');
+    assert.ok(deadPairEv, 'expected dead-exports @ src/a.ts entry in REPEATED_RULE_BLOCK');
+    assert.equal(deadPairEv.sample, null, `unrelated sample leaked to dead-exports @ src/a.ts: ${deadPairEv.sample}`);
+    const commitMsgPairEv = pairRep.evidence.find(e => e.target === 'commit:msg @ src/a.ts');
+    assert.ok(commitMsgPairEv, 'expected commit:msg @ src/a.ts entry in REPEATED_RULE_BLOCK');
+    assert.equal(commitMsgPairEv.sample, '[commit:msg] missing required scope');
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
