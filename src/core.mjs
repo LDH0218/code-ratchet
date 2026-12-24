@@ -38,7 +38,8 @@ import { evaluateSyncIo, measureSyncIo } from './guards/sync-io.mjs';
 import { checkTauriIpcWithHelpers } from './guards/tauri-ipc.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
 import {
-  checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget, recordApprovedConfig,
+  checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget,
+  recordApprovedConfig, removeApprovedMarker, syncApprovedConfigOnTighten,
 } from './surgery.mjs';
 import { evaluateTestIntegrity, measureTestIntegrity } from './guards/test-integrity.mjs';
 
@@ -460,6 +461,7 @@ function applyReconcileForProject(root, policy, options = {}) {
     if (!dryRun) {
       writeConfigAtomic(cfgPath, nextConfig);
       if (policy.mode === 'update') recordApprovedConfig(root, nextConfig);
+      else if (policy.mode === 'tighten') syncApprovedConfigOnTighten(root, nextConfig);
     }
     return { cfgPath, config: nextConfig, dryRun, changes };
   };
@@ -536,6 +538,9 @@ function resolveCheckContext(root, options) {
   let gitStatus = null;
   if (!baseDiff && (options.changedOnly || options.measurement === undefined) && precomputedChanged === undefined) {
     gitStatus = listGitChangedRelFilesDetailed(root);
+    if (gitStatus?.status === 'ok' && !gitStatus.files.has(CONFIG_NAME) && !options.isHook) {
+      removeApprovedMarker(root);
+    }
   }
   if (!baseDiff && options.changedOnly && precomputedChanged === undefined && gitStatus?.status === 'error' && options.isHook) {
     return {
@@ -568,9 +573,10 @@ export function runCheck(root, options = {}) {
     resolvedChanged, filterRelSet, deadExportFilterSet,
   } = ctx;
   const isStopHook = Boolean(options.isHook && !options.isCommitGate && !options.isPreEdit);
+  const effectiveReadOnly = Boolean(options.readOnly || hasBaseRef);
   const m = options.measurement ?? measureConfig(root, config, filterRelSet, deadExportFilterSet, {
     skipWarnings: Boolean(options.skipWarnings),
-    readOnly: Boolean(options.readOnly || hasBaseRef),
+    readOnly: effectiveReadOnly,
     skipExternalBins: Boolean(options.skipExternalBins),
     isHook: Boolean(options.isHook), isCommitGate: Boolean(options.isCommitGate),
     isPreEdit: Boolean(options.isPreEdit), isStopHook,
@@ -653,14 +659,14 @@ export function runCheck(root, options = {}) {
   }
 
   // 7. Optional custom fast project checks
-  if (options.trustExtraChecks === 'persist') {
+  if (!effectiveReadOnly && options.trustExtraChecks === 'persist') {
     for (const extra of config.extraChecks ?? []) {
       if (extra?.command && !isExtraCheckTrusted(root, extra.command, options)) {
         trustExtraCheck(root, extra.command, options);
       }
     }
   }
-  runProjectExtraChecks(root, config, options, changedRelSet, errors, warnings);
+  runProjectExtraChecks(root, config, { ...options, readOnly: effectiveReadOnly }, changedRelSet, errors, warnings);
 
   const defaultMaxLines = config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES;
   const summary = `files=${m.sizeFiles.length}, rules=${(config.patterns ?? []).length}${ipcCount ? `, ipc=${ipcCount}` : ''}`;

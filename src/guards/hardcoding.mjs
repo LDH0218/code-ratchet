@@ -785,12 +785,15 @@ export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints, st
   const runNumericOnly = !runFull && hcCfg.numericSpread === 'error' && !skipNumeric;
   if (!runFull && !runNumericOnly) return;
   const boyCfg = stepCtx.boyCfg ?? resolveBoyScoutConfig(config.boyScout);
+  const baseRef = stepCtx.baseRef ?? 'HEAD';
   const step = {
     boyEnabled: Boolean(boyCfg.enabled),
     skipNumeric,
     changedRelSet: stepCtx.changedRelSet ?? null,
-    getHeadCfg: () => (stepCtx.root && stepCtx.headCache ? getHeadRatchetConfig(stepCtx.root, stepCtx.headCache) : null),
-    getChangedLines: rel => (stepCtx.root && stepCtx.headCache ? getChangedLineSetForFile(stepCtx.root, rel, null, stepCtx.headCache) : null),
+    getHeadCfg: () => (stepCtx.root && stepCtx.headCache ? getHeadRatchetConfig(stepCtx.root, stepCtx.headCache, baseRef) : null),
+    getChangedLines: rel => (
+      stepCtx.root && stepCtx.headCache ? getChangedLineSetForFile(stepCtx.root, rel, null, stepCtx.headCache, baseRef) : null
+    ),
   };
   if (runFull) evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints);
   evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints, runNumericOnly);

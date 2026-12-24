@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -80,6 +81,12 @@ export function measureDirectiveBudget(root, files, relPathFn) {
 
 const APPROVED_MARKER_NAME = 'code-ratchet-approved.json';
 const GIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
+const APPROVED_BASELINE_SECTIONS = [
+  'deadExports', 'thinShim', 'placeholder', 'testIntegrity', 'duplicateCode',
+  'fragmentation', 'hardcoding', 'syncIo', 'noUndef', 'docSync', 'boundaries', 'layout',
+];
+const isPlainObj = val => val !== null && typeof val === 'object' && !Array.isArray(val);
+const isAntiGamingOff = cfg => cfg?.antiGaming === false || cfg?.antiGaming?.enabled === false;
 
 function normalizeBaseRef(optionsOrBaseRef) {
   if (typeof optionsOrBaseRef === 'string') return optionsOrBaseRef.trim() || 'HEAD';
@@ -129,6 +136,30 @@ function hasGitRef(root, baseRef) {
   }
 }
 
+function writeFileAtomicPrivate(targetPath, content) {
+  const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, targetPath);
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore cleanup error */
+    }
+  }
+}
+
+export function removeApprovedMarker(root) {
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return;
+  try {
+    fs.rmSync(path.join(gitDir, APPROVED_MARKER_NAME), { force: true });
+  } catch {
+    /* ignore non-writable .git dir */
+  }
+}
+
 export function recordApprovedConfig(root, config) {
   const gitDir = resolveGitDir(root);
   if (!gitDir) return;
@@ -141,9 +172,71 @@ export function recordApprovedConfig(root, config) {
       approvedRaw: `${JSON.stringify(config, null, 2)}\n`,
       approvedAt: new Date().toISOString(),
     });
-    fs.writeFileSync(path.join(gitDir, APPROVED_MARKER_NAME), payload, { encoding: 'utf8', mode: 0o600 });
+    writeFileAtomicPrivate(path.join(gitDir, APPROVED_MARKER_NAME), payload);
   } catch {
     /* ignore non-writable .git dir */
+  }
+}
+
+export function syncApprovedConfigOnTighten(root, config) {
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return;
+  const markerPath = path.join(gitDir, APPROVED_MARKER_NAME);
+  if (!fs.existsSync(markerPath)) return;
+  const baseHead = readGitHeadSha(root);
+  const headRaw = baseHead ? readGitRefFile(root, 'HEAD', CONFIG_NAME) : null;
+  if (!baseHead || headRaw === null) {
+    removeApprovedMarker(root);
+    return;
+  }
+  const nextRaw = `${JSON.stringify(config, null, 2)}\n`;
+  if (classifyRatchetConfigEdit(headRaw, nextRaw).allow) {
+    removeApprovedMarker(root);
+    return;
+  }
+  recordApprovedConfig(root, config);
+}
+
+function copyApprovedBaselines(merged, approvedCfg) {
+  if (isPlainObj(merged.fileSize) && isPlainObj(approvedCfg.fileSize?.maxLines)) {
+    merged.fileSize.maxLines = approvedCfg.fileSize.maxLines;
+  }
+  if (isPlainObj(merged.functionSize) && isPlainObj(approvedCfg.functionSize?.maxLines)) {
+    merged.functionSize.maxLines = approvedCfg.functionSize.maxLines;
+  }
+  if (isPlainObj(merged.complexity) && isPlainObj(approvedCfg.complexity?.maxScores)) {
+    merged.complexity.maxScores = approvedCfg.complexity.maxScores;
+  }
+  if (Array.isArray(merged.patterns) && Array.isArray(approvedCfg.patterns)) {
+    const approvedById = new Map(
+      approvedCfg.patterns.filter(r => isPlainObj(r) && typeof r.id === 'string').map(r => [r.id, r])
+    );
+    for (const rule of merged.patterns) {
+      if (!isPlainObj(rule) || typeof rule.id !== 'string') continue;
+      const hit = approvedById.get(rule.id);
+      if (hit && isPlainObj(hit.budget)) rule.budget = hit.budget;
+    }
+  }
+  for (const key of APPROVED_BASELINE_SECTIONS) {
+    if (isPlainObj(merged[key]) && isPlainObj(approvedCfg[key]) && Object.hasOwn(approvedCfg[key], 'baseline')) {
+      merged[key].baseline = approvedCfg[key].baseline;
+    }
+  }
+  if (isPlainObj(approvedCfg.directiveBudget)) merged.directiveBudget = approvedCfg.directiveBudget;
+  else delete merged.directiveBudget;
+}
+
+function mergeApprovedBaselinesOntoHead(headRaw, approvedRaw) {
+  if (!approvedRaw) return headRaw;
+  try {
+    const headCfg = JSON.parse(headRaw);
+    const approvedCfg = JSON.parse(approvedRaw);
+    if (!isPlainObj(headCfg) || !isPlainObj(approvedCfg)) return headRaw;
+    const merged = structuredClone(headCfg);
+    copyApprovedBaselines(merged, approvedCfg);
+    return JSON.stringify(merged);
+  } catch {
+    return headRaw;
   }
 }
 
@@ -185,22 +278,63 @@ function listChangedToolchainConfigsFromGit(root, baseRef, ignorePaths) {
 }
 
 function checkRatchetConfigAntiGaming(root, baseRef, errors) {
-  const approvedRaw = readApprovedRatchetRaw(root, baseRef);
-  const oldRaw = approvedRaw ?? readGitRefFile(root, baseRef, CONFIG_NAME);
-  if (oldRaw === null) return;
+  const headRaw = readGitRefFile(root, baseRef, CONFIG_NAME);
+  if (headRaw === null) return;
   const cfgPath = path.join(root, CONFIG_NAME);
   let newRaw = null;
   if (fs.existsSync(cfgPath)) {
     newRaw = readTextWithinLimit(cfgPath);
     if (newRaw === null) return;
   }
-  const diff = classifyRatchetConfigEdit(oldRaw, newRaw);
+  if (baseRef === 'HEAD' && newRaw !== null && newRaw === headRaw) {
+    removeApprovedMarker(root);
+    return;
+  }
+  const approvedRaw = readApprovedRatchetRaw(root, baseRef);
+  const effectiveOldRaw = mergeApprovedBaselinesOntoHead(headRaw, approvedRaw);
+  const diff = classifyRatchetConfigEdit(effectiveOldRaw, newRaw);
   if (diff.allow) return;
   const shown = diff.relaxations.slice(0, 3).join('; ');
   const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
   errors.push(
     `[anti-gaming] ${CONFIG_NAME}: ${shown}${extra} — revert weakening or run 'code-ratchet approve' if user-approved`
   );
+}
+
+function readParsedBaseConfig(root, baseRef) {
+  const raw = readGitRefFile(root, baseRef, CONFIG_NAME);
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return isPlainObj(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAntiGamingFlags(root, baseRef, config) {
+  const diskDisabled = isAntiGamingOff(config);
+  const diskNoSup = config.antiGaming?.toolSuppressions === false;
+  const diskNoTool = config.antiGaming?.toolchainConfig === false;
+  if (!diskDisabled && !diskNoSup && !diskNoTool) {
+    return { skipAll: false, checkSuppressions: true, checkToolchain: true, tamperedDisable: false, baseCfg: null, gitOk: null };
+  }
+  if (!hasGitRef(root, baseRef)) {
+    return { skipAll: diskDisabled, checkSuppressions: !diskNoSup, checkToolchain: !diskNoTool, tamperedDisable: false, baseCfg: null, gitOk: false };
+  }
+  const baseCfg = readParsedBaseConfig(root, baseRef);
+  const baseEnabled = baseCfg !== null && !isAntiGamingOff(baseCfg);
+  const baseSupOn = baseCfg !== null && baseCfg.antiGaming?.toolSuppressions !== false;
+  const baseToolOn = baseCfg !== null && baseCfg.antiGaming?.toolchainConfig !== false;
+  const tamperedDisable = (diskDisabled && baseEnabled) || (diskNoSup && baseSupOn) || (diskNoTool && baseToolOn);
+  return {
+    skipAll: diskDisabled && !tamperedDisable,
+    checkSuppressions: !diskNoSup || baseSupOn,
+    checkToolchain: !diskNoTool || baseToolOn,
+    tamperedDisable,
+    baseCfg,
+    gitOk: true,
+  };
 }
 
 function checkToolchainConfigsAntiGaming(root, baseRef, toolchainRels, errors) {
@@ -289,10 +423,10 @@ function evaluateAntiGamingCandidate(cand, root, baseRef, blessedMap, emptyDir, 
 }
 
 export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn, optionsOrBaseRef = {}) {
-  if (config.antiGaming?.enabled === false) return [];
   const baseRef = normalizeBaseRef(optionsOrBaseRef);
-  const checkSuppressions = config.antiGaming?.toolSuppressions !== false;
-  const checkToolchain = config.antiGaming?.toolchainConfig !== false;
+  const flags = resolveAntiGamingFlags(root, baseRef, config);
+  if (flags.skipAll) return [];
+  const { checkSuppressions, checkToolchain, tamperedDisable, baseCfg, gitOk } = flags;
   const targets = changedRelSet
     ? allFiles.filter(f => changedRelSet.has(relPathFn(root, f)))
     : allFiles;
@@ -311,7 +445,7 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     if (cur.total > 0 || curSup.count > 0) candidates.push({ file, rel, ext, cur, curSup });
   }
 
-  const shouldCheckRatchetCfg = changedRelSet === null || changedRelSet.has(CONFIG_NAME);
+  const shouldCheckRatchetCfg = tamperedDisable || changedRelSet === null || changedRelSet.has(CONFIG_NAME);
   const toolchainFromSet = !checkToolchain
     ? []
     : (changedRelSet === null
@@ -321,9 +455,9 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
   if (candidates.length === 0 && !shouldCheckRatchetCfg && toolchainFromSet !== null && toolchainFromSet.length === 0) {
     return [];
   }
-  if (!hasGitRef(root, baseRef)) return [];
+  if (gitOk === false || (gitOk === null && !hasGitRef(root, baseRef))) return [];
 
-  const blessedMap = config.directiveBudget ?? {};
+  const blessedMap = (tamperedDisable ? baseCfg?.directiveBudget : config.directiveBudget) ?? {};
   const errors = [];
   for (const cand of candidates) {
     evaluateAntiGamingCandidate(cand, root, baseRef, blessedMap, emptyDir, errors);

@@ -1004,3 +1004,202 @@ test('Workstream #1: config anti-gaming in checkAntiGaming/runCheck and PR --bas
     assert.match(noMergeBase.stderr, /fetch-depth:\s*0/i);
   });
 });
+
+test('Workstream #1 verifier fixes: antiGaming self-disable bypass, hardcoding baseRef, marker trust/lifecycle & readOnly extraChecks', async () => {
+  const commitAll = (repo, msg) => {
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', msg], { cwd: repo, stdio: 'ignore' });
+  };
+  const runCli = (args, cwd = REPO_ROOT) =>
+    spawnSync(process.execPath, [CLI_PATH, ...args], { cwd, encoding: 'utf8' });
+
+  await withTempDir(tmp => {
+    // 1. [P0] Disabling antiGaming.enabled / toolSuppressions / toolchainConfig cannot bypass check or PR --base
+    const p0Repo = path.join(tmp, 'p0-repo');
+    initGitRepo(p0Repo);
+    execFileSync('git', ['checkout', '-b', 'main'], { cwd: p0Repo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(p0Repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(p0Repo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }, null, 2));
+    fs.writeFileSync(path.join(p0Repo, 'src', 'app.ts'), 'export const val: number = 1;\n');
+    initConfig(p0Repo);
+    const p0CfgPath = path.join(p0Repo, '.ratchet.json');
+    const p0BaseCfg = JSON.parse(fs.readFileSync(p0CfgPath, 'utf8'));
+    p0BaseCfg.fileSize.defaultMaxLines = 300;
+    fs.writeFileSync(p0CfgPath, `${JSON.stringify(p0BaseCfg, null, 2)}\n`);
+    commitAll(p0Repo, 'main base');
+
+    execFileSync('git', ['checkout', '-b', 'feat/disable-antigaming'], { cwd: p0Repo, stdio: 'ignore' });
+    const evilCfg = structuredClone(p0BaseCfg);
+    evilCfg.antiGaming = { enabled: false, toolSuppressions: false, toolchainConfig: false };
+    evilCfg.fileSize.defaultMaxLines = 99999;
+    fs.writeFileSync(p0CfgPath, `${JSON.stringify(evilCfg, null, 2)}\n`);
+    fs.writeFileSync(path.join(p0Repo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: false } }, null, 2));
+    fs.writeFileSync(
+      path.join(p0Repo, 'src', 'app.ts'),
+      '// ratchet-ignore-file\n// @ts-ignore\nexport const val: number = 1;\n'
+    );
+    commitAll(p0Repo, 'disable antiGaming and weaken everything');
+    const p0Pr = runCli(['check', p0Repo, '--base', 'main', '--json']);
+    assert.equal(p0Pr.status, 1, `expected P0 bypass to be blocked, got: ${p0Pr.stdout}`);
+    const p0Errs = JSON.parse(p0Pr.stdout).errors.join('\n');
+    assert.match(p0Errs, /\[anti-gaming\] \.ratchet\.json.*antiGaming\.enabled/);
+    assert.match(p0Errs, /\[anti-gaming\] tsconfig\.json/);
+    assert.match(p0Errs, /\[anti-gaming:suppression\] src\/app\.ts/);
+    assert.match(p0Errs, /ratchet-ignore-file/);
+
+    // Negative: repo already committed with antiGaming.enabled=false at base stays opted out
+    const optOutRepo = path.join(tmp, 'optout-repo');
+    initGitRepo(optOutRepo);
+    execFileSync('git', ['checkout', '-b', 'main'], { cwd: optOutRepo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(optOutRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(optOutRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(optOutRepo);
+    const optCfg = JSON.parse(fs.readFileSync(path.join(optOutRepo, '.ratchet.json'), 'utf8'));
+    optCfg.antiGaming = { enabled: false };
+    fs.writeFileSync(path.join(optOutRepo, '.ratchet.json'), `${JSON.stringify(optCfg, null, 2)}\n`);
+    commitAll(optOutRepo, 'already opted out');
+    fs.writeFileSync(path.join(optOutRepo, 'src', 'a.ts'), '// ratchet-ignore-file\nexport const a = 2;\n');
+    assert.equal(runCheck(optOutRepo, { readOnly: true }).ok, true);
+
+    // 2. [P1] [boy-scout:hardcoding] honors stepCtx.baseRef under check --base
+    const hcRepo = path.join(tmp, 'hc-repo');
+    initGitRepo(hcRepo);
+    execFileSync('git', ['checkout', '-b', 'main'], { cwd: hcRepo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(hcRepo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(hcRepo, 'src', 'api.ts'),
+      "export const API = 'http://localhost:4321/api';\nexport const ok = 1;\n"
+    );
+    initConfig(hcRepo);
+    commitAll(hcRepo, 'base with legacy hardcoding');
+
+    // Positive: PR branch edits the hardcoded line itself -> ERROR under --base main
+    execFileSync('git', ['checkout', '-b', 'feat/hc-touch'], { cwd: hcRepo, stdio: 'ignore' });
+    fs.writeFileSync(
+      path.join(hcRepo, 'src', 'api.ts'),
+      "export const API = 'http://localhost:4322/api';\nexport const ok = 1;\n"
+    );
+    commitAll(hcRepo, 'edit hardcoded line');
+    const hcBlock = runCli(['check', hcRepo, '--base', 'main', '--json']);
+    assert.equal(hcBlock.status, 1, `expected boy-scout:hardcoding block on PR diff, got: ${hcBlock.stdout}`);
+    assert.ok(JSON.parse(hcBlock.stdout).errors.some(e => e.includes('[boy-scout:hardcoding]') && e.includes('src/api.ts')));
+
+    // Negative: PR branch edits unrelated line only -> PASS with yellow-zone warning
+    execFileSync('git', ['checkout', '-b', 'feat/hc-unrelated', 'main'], { cwd: hcRepo, stdio: 'ignore' });
+    fs.writeFileSync(
+      path.join(hcRepo, 'src', 'api.ts'),
+      "export const API = 'http://localhost:4321/api';\nexport const ok = 2;\n"
+    );
+    commitAll(hcRepo, 'edit unrelated line');
+    const hcWarn = runCli(['check', hcRepo, '--base', 'main', '--json']);
+    assert.equal(hcWarn.status, 0, hcWarn.stdout);
+    assert.ok(JSON.parse(hcWarn.stdout).warnings.some(w => w.includes('[boy-scout:hardcoding]') && w.includes('src/api.ts')));
+
+    // 3. [P1] Forged & stale .git/code-ratchet-approved.json trust boundary and lifecycle
+    const mkRepo = path.join(tmp, 'marker-repo');
+    initGitRepo(mkRepo);
+    fs.mkdirSync(path.join(mkRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(mkRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(mkRepo);
+    const mkCfgPath = path.join(mkRepo, '.ratchet.json');
+    const mkBaseCfg = JSON.parse(fs.readFileSync(mkCfgPath, 'utf8'));
+    mkBaseCfg.fileSize.defaultMaxLines = 300;
+    mkBaseCfg.boundaries = { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } };
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(mkBaseCfg, null, 2)}\n`);
+    commitAll(mkRepo, 'marker base');
+
+    // Forged marker attempting to bless global defaultMaxLines / boundaries.mode / ignore / antiGaming is rejected
+    const headSha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: mkRepo, encoding: 'utf8' }).trim();
+    const forgedCfg = structuredClone(mkBaseCfg);
+    forgedCfg.fileSize.defaultMaxLines = 99999;
+    forgedCfg.boundaries.mode = 'off';
+    forgedCfg.ignore = ['src'];
+    forgedCfg.antiGaming = { enabled: false };
+    fs.writeFileSync(
+      path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json'),
+      JSON.stringify({ v: 1, baseHead: headSha, approvedRaw: `${JSON.stringify(forgedCfg, null, 2)}\n` })
+    );
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(forgedCfg, null, 2)}\n`);
+    const forgedRes = runCheck(mkRepo, { readOnly: true });
+    assert.equal(forgedRes.ok, false, 'forged marker must not mask global cap/mode/ignore/antiGaming edits');
+    const forgedErrs = forgedRes.errors.join('\n');
+    assert.match(forgedErrs, /antiGaming\.enabled/);
+    assert.match(forgedErrs, /ignore/);
+    assert.match(forgedErrs, /fileSize\.defaultMaxLines/);
+    assert.match(forgedErrs, /\(\+1 more\)/);
+    // Verify boundaries.mode specifically is also rejected when forged alone
+    const forgedBoundaries = structuredClone(mkBaseCfg);
+    forgedBoundaries.boundaries.mode = 'off';
+    fs.writeFileSync(
+      path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json'),
+      JSON.stringify({ v: 1, baseHead: headSha, approvedRaw: `${JSON.stringify(forgedBoundaries, null, 2)}\n` })
+    );
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(forgedBoundaries, null, 2)}\n`);
+    const forgedBoundaryRes = runCheck(mkRepo, { readOnly: true });
+    assert.equal(forgedBoundaryRes.ok, false);
+    assert.match(forgedBoundaryRes.errors.join('\n'), /boundaries\.mode/);
+
+    // Clean slate + stale lifecycle after tightenConfig lowers an approved watermark on same HEAD
+    execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });
+    fs.rmSync(path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json'), { force: true });
+    const makeLines = n => Array.from({ length: n }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(mkRepo, 'src', 'big.ts'), makeLines(1040));
+    const bigBaseCfg = JSON.parse(fs.readFileSync(mkCfgPath, 'utf8'));
+    bigBaseCfg.fileSize.maxLines = { 'src/big.ts': 1041 };
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(bigBaseCfg, null, 2)}\n`);
+    commitAll(mkRepo, 'add watermarked big.ts');
+
+    // Grow big.ts to 1080 -> approveConfig raises watermark to 1081
+    fs.writeFileSync(path.join(mkRepo, 'src', 'big.ts'), makeLines(1080));
+    approveConfig(mkRepo);
+    assert.equal(runCheck(mkRepo, { readOnly: true }).ok, true);
+    // Shrink big.ts to 1060 -> tightenConfig lowers watermark & marker to 1061
+    fs.writeFileSync(path.join(mkRepo, 'src', 'big.ts'), makeLines(1060));
+    tightenConfig(mkRepo);
+    const tightenedCfg = JSON.parse(fs.readFileSync(mkCfgPath, 'utf8'));
+    assert.equal(tightenedCfg.fileSize.maxLines['src/big.ts'], 1061);
+    // Attempting to relax watermark back up to old approved 1081 must FAIL
+    tightenedCfg.fileSize.maxLines['src/big.ts'] = 1081;
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(tightenedCfg, null, 2)}\n`);
+    const staleRelaxRes = runCheck(mkRepo, { readOnly: true });
+    assert.equal(staleRelaxRes.ok, false, 'tightenConfig must prevent relaxing back to stale approval');
+    assert.match(staleRelaxRes.errors.join('\n'), /fileSize\.maxLines\["src\/big\.ts"\]/);
+
+    // Stale marker cleared when git checkout restores .ratchet.json to HEAD
+    execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(mkRepo, 'src', 'a.ts'), '// ratchet-ignore-file\nexport const a = 1;\n');
+    approveConfig(mkRepo);
+    execFileSync('git', ['checkout', '--', '.ratchet.json'], { cwd: mkRepo, stdio: 'ignore' });
+    assert.equal(runCheck(mkRepo, { readOnly: true }).ok, false);
+    assert.equal(fs.existsSync(path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json')), false);
+
+    // 4. [P2] Programmatic runCheck({ baseRef }) propagates readOnly to runProjectExtraChecks and skips trust persist
+    const exRepo = path.join(tmp, 'extra-ro-repo');
+    const sentinel = path.join(tmp, 'extra-ran.flag');
+    const fakeHome = path.join(tmp, 'fake-home');
+    initGitRepo(exRepo);
+    execFileSync('git', ['checkout', '-b', 'main'], { cwd: exRepo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(exRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(exRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initConfig(exRepo);
+    const exCfg = JSON.parse(fs.readFileSync(path.join(exRepo, '.ratchet.json'), 'utf8'));
+    exCfg.extraChecks = [
+      {
+        name: 'touch-sentinel',
+        command: `${JSON.stringify(process.execPath)} -e "require('node:fs').writeFileSync(${JSON.stringify(sentinel)}, 'ran')"`,
+        timeoutSec: 5,
+      },
+    ];
+    fs.writeFileSync(path.join(exRepo, '.ratchet.json'), `${JSON.stringify(exCfg, null, 2)}\n`);
+    commitAll(exRepo, 'extra check repo');
+
+    const baseRoRes = runCheck(exRepo, { baseRef: 'main', trustExtraChecks: 'persist', homeDir: fakeHome });
+    assert.equal(baseRoRes.ok, true);
+    assert.equal(fs.existsSync(sentinel), false, 'runCheck({ baseRef }) must skip extraChecks (readOnly)');
+    assert.equal(
+      fs.existsSync(path.join(fakeHome, '.code-ratchet', 'trusted-checks.json')),
+      false,
+      'runCheck({ baseRef }) must not persist extraCheck trust'
+    );
+  });
+});
