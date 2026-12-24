@@ -1883,3 +1883,70 @@ test('Arch Contract 15: git churn hotspots flag near-cap fix loops without alter
     assert.deepEqual(res.hotspots, []);
   });
 });
+
+test('Workstream #1: audit --impact --base <ref> & CLI flag validation matrix', () => {
+  const repoRoot = path.resolve(path.dirname(CLI), '..');
+  const runCli = (args, cwd = repoRoot) => {
+    try {
+      const stdout = execFileSync(process.execPath, [CLI, ...args], {
+        cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { status: 0, stdout, stderr: '' };
+    } catch (err) {
+      return { status: err.status ?? 1, stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? '') };
+    }
+  };
+
+  withTempDir(repo => {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'tester@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+
+    fs.mkdirSync(path.join(repo, 'src', 'shared'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'shared', 'core.mjs'), 'export const val = 1;\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'consumer.mjs'),
+      "import { val } from './shared/core.mjs';\nexport const out = val + 1;\n"
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: repo, stdio: 'ignore' });
+
+    // Clean diff against main -> exit 2 INVALID_ARGUMENT
+    const emptyDiff = runCli(['audit', repo, '--impact', '--base', 'main', '--json']);
+    assert.equal(emptyDiff.status, 2);
+    assert.equal(JSON.parse(emptyDiff.stdout).error?.code, 'INVALID_ARGUMENT');
+
+    // PR branch with committed change (clean working tree) -> reports PR blast radius
+    execFileSync('git', ['checkout', '-b', 'feat/impact'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'shared', 'core.mjs'), 'export const val = 2;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'update core'], { cwd: repo, stdio: 'ignore' });
+
+    const impactJsonRes = runCli(['audit', repo, '--impact', '--base', 'main', '--json']);
+    assert.equal(impactJsonRes.status, 0, impactJsonRes.stderr || impactJsonRes.stdout);
+    const impactJson = JSON.parse(impactJsonRes.stdout);
+    assert.deepEqual(impactJson.targets, ['src/shared/core.mjs']);
+    assert.ok(impactJson.blastRadius.totalDirectDependents >= 1);
+
+    const impactBrief = runCli(['audit', repo, '--impact', '--base', 'main']);
+    assert.equal(impactBrief.status, 0, impactBrief.stderr || impactBrief.stdout);
+    assert.ok(Buffer.byteLength(impactBrief.stdout, 'utf8') <= 4096);
+    assert.match(impactBrief.stdout, /src\/shared\/core\.mjs/);
+
+    // Invalid flag combinations -> exit 2 INVALID_ARGUMENT
+    const badCombos = [
+      ['check', repo, '--changed', '--base', 'main'],
+      ['audit', repo, '--base', 'main'],
+      ['audit', repo, '--brief', '--base', 'main'],
+      ['audit', repo, '--recast', '--base', 'main'],
+      ['audit', repo, '--mine', '--base', 'main'],
+      ['audit', repo, '--impact', 'src/shared/core.mjs', '--base', 'main'],
+      ['check', repo, '--base', 'nonexistent-ref-xyz'],
+    ];
+    for (const args of badCombos) {
+      const res = runCli(args);
+      assert.equal(res.status, 2, `expected exit 2 for ${args.join(' ')}, got ${res.status}: ${res.stdout}`);
+    }
+  });
+});

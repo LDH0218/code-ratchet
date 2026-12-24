@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LOCK_NAME, withConfigLock, writeConfigAtomic } from '../src/config-io.mjs';
-import { approveConfig, initConfig, relPath, runCheck } from '../src/core.mjs';
+import { approveConfig, initConfig, relPath, runCheck, tightenConfig } from '../src/core.mjs';
 import { classifyToolchainConfigEdit } from '../src/guards/toolchain-config.mjs';
 import { checkAntiGaming, measureDirectiveBudget } from '../src/surgery.mjs';
 import {
@@ -811,5 +811,196 @@ test('P2 hardening: walkSourceFiles filter normalization, layout trackedOnly sub
     });
     assert.equal(stopBig.status, 0);
     assert.deepEqual(JSON.parse(stopBig.stdout), {});
+  });
+});
+
+test('Workstream #1: config anti-gaming in checkAntiGaming/runCheck and PR --base validation', async () => {
+  const commitAll = (repo, msg) => {
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', msg], { cwd: repo, stdio: 'ignore' });
+  };
+  const runCli = (args, cwd = REPO_ROOT) =>
+    spawnSync(process.execPath, [CLI_PATH, ...args], { cwd, encoding: 'utf8' });
+
+  await withTempDir(tmp => {
+    // 1. Direct disk/Bash config relaxations (bypassing PreToolUse) + negative guards
+    const repo = path.join(tmp, 'disk-repo');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fixtures'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\n');
+    fs.writeFileSync(
+      path.join(repo, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { strict: true } }, null, 2)
+    );
+    fs.writeFileSync(
+      path.join(repo, 'fixtures', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { strict: true } }, null, 2)
+    );
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const origCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    origCfg.ignore = ['fixtures'];
+    origCfg.fileSize.defaultMaxLines = 300;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(origCfg, null, 2)}\n`);
+    commitAll(repo, 'init');
+
+    // Negative: tightening .ratchet.json & strengthening tsconfig.json & ignored fixture pass cleanly
+    const tightCfg = structuredClone(origCfg);
+    tightCfg.fileSize.defaultMaxLines = 250;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(tightCfg, null, 2)}\n`);
+    fs.writeFileSync(
+      path.join(repo, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true } }, null, 2)
+    );
+    fs.writeFileSync(
+      path.join(repo, 'fixtures', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { strict: false } }, null, 2)
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tsconfig.extra.json'),
+      JSON.stringify({ compilerOptions: { strict: true } }, null, 2)
+    );
+    const tightRes = runCheck(repo, { readOnly: true });
+    assert.equal(tightRes.ok, true, `expected tightening/strengthening to pass: ${tightRes.errors.join('; ')}`);
+
+    // Positive: weakening .ratchet.json via disk/Bash is caught in full & changedOnly check
+    const looseCfg = structuredClone(origCfg);
+    looseCfg.fileSize.defaultMaxLines = 900;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(looseCfg, null, 2)}\n`);
+    const looseRes = runCheck(repo, { readOnly: true });
+    assert.equal(looseRes.ok, false);
+    assert.ok(looseRes.errors.some(e => e.includes('[anti-gaming] .ratchet.json') && e.includes('fileSize.defaultMaxLines')));
+    const looseChanged = runCheck(repo, { changedOnly: true, readOnly: true });
+    assert.equal(looseChanged.ok, false);
+    assert.ok(looseChanged.errors.some(e => e.includes('[anti-gaming] .ratchet.json')));
+
+    // Restore .ratchet.json and test tsconfig.json weakening + deletion
+    fs.writeFileSync(cfgPath, `${JSON.stringify(origCfg, null, 2)}\n`);
+    fs.rmSync(path.join(repo, 'tsconfig.extra.json'), { force: true });
+    fs.writeFileSync(
+      path.join(repo, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { strict: false } }, null, 2)
+    );
+    const tsWeak = runCheck(repo, { readOnly: true });
+    assert.equal(tsWeak.ok, false);
+    assert.ok(tsWeak.errors.some(e => e.includes('[anti-gaming] tsconfig.json') && e.includes('strict')));
+
+    fs.rmSync(path.join(repo, 'tsconfig.json'));
+    const tsDeleted = checkAntiGaming(repo, [], origCfg, null, relPath);
+    assert.ok(tsDeleted.some(e => e.includes('[anti-gaming] tsconfig.json') && e.includes('deleting')));
+
+    // Restore tsconfig.json and verify approveConfig -> runCheck & tightenConfig pass, further tamper fails
+    fs.writeFileSync(
+      path.join(repo, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { strict: true } }, null, 2)
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.ts'),
+      '// ratchet-ignore-file\nexport const add = (a: number, b: number): number => a + b;\n'
+    );
+    approveConfig(repo);
+    assert.equal(runCheck(repo, { readOnly: true }).ok, true, 'approved config must pass anti-gaming');
+    const postApproveCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    postApproveCfg.fileSize.defaultMaxLines = 240;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(postApproveCfg, null, 2)}\n`);
+    assert.equal(runCheck(repo, { readOnly: true }).ok, true, 'tightening after approve must pass');
+    postApproveCfg.fileSize.defaultMaxLines = 999;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(postApproveCfg, null, 2)}\n`);
+    const postTamper = runCheck(repo, { readOnly: true });
+    assert.equal(postTamper.ok, false, 'hand-tampering after approve must fail');
+    assert.ok(postTamper.errors.some(e => e.includes('[anti-gaming] .ratchet.json')));
+    // Restore clean HEAD
+    execFileSync('git', ['checkout', '--', '.'], { cwd: repo, stdio: 'ignore' });
+    tightenConfig(repo);
+    execFileSync('git', ['checkout', '--', '.'], { cwd: repo, stdio: 'ignore' });
+
+    // 2. Non-git repo: checkAntiGaming returns [] cleanly; --base fails loudly (exit 2)
+    const nonGit = path.join(tmp, 'non-git');
+    fs.mkdirSync(nonGit, { recursive: true });
+    assert.deepEqual(checkAntiGaming(nonGit, [], { antiGaming: { enabled: true } }, null, relPath), []);
+    const nonGitBase = runCli(['check', nonGit, '--base', 'main']);
+    assert.equal(nonGitBase.status, 2);
+    assert.match(nonGitBase.stderr, /fetch-depth:\s*0/i);
+
+    // 3. PR branch scenarios with code-ratchet check --base main
+    const prRepo = path.join(tmp, 'pr-repo');
+    initGitRepo(prRepo);
+    execFileSync('git', ['checkout', '-b', 'main'], { cwd: prRepo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(prRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(prRepo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }, null, 2));
+    // Create a legacy oversized function so boy-scout step-down against baseRef is also exercised
+    const legacyBody = Array.from({ length: 160 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const legacyFn = `export function legacyBig(): number {\n${legacyBody}\n  return v0;\n}\n`;
+    fs.writeFileSync(path.join(prRepo, 'src', 'legacy.ts'), legacyFn);
+    fs.writeFileSync(path.join(prRepo, 'src', 'feat.ts'), 'export const greet = (name: string): string => `hi ${name}`;\n');
+    initConfig(prRepo);
+    commitAll(prRepo, 'base main');
+    const mainCfgRaw = fs.readFileSync(path.join(prRepo, '.ratchet.json'), 'utf8');
+
+    // 3a. Clean PR branch passes read-only with --json and --debt without mutating .ratchet.json
+    execFileSync('git', ['checkout', '-b', 'feat/clean'], { cwd: prRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(prRepo, 'src', 'feat.ts'), 'export const greet = (n: string): string => `hello ${n}`;\n');
+    commitAll(prRepo, 'clean feature update');
+    const cleanPr = runCli(['check', prRepo, '--base', 'main', '--json', '--debt']);
+    assert.equal(cleanPr.status, 0, cleanPr.stderr || cleanPr.stdout);
+    const cleanPayload = JSON.parse(cleanPr.stdout);
+    assert.equal(cleanPayload.ok, true);
+    assert.equal(cleanPayload.baseRef, 'main');
+    assert.ok(cleanPayload.mergeBase);
+    assert.ok(cleanPayload.debt);
+    assert.equal(fs.readFileSync(path.join(prRepo, '.ratchet.json'), 'utf8'), mainCfgRaw);
+
+    // 3b. PR branch with committed .ratchet.json + tsconfig.json relaxation + suppression is caught
+    execFileSync('git', ['checkout', '-b', 'feat/relax', 'main'], { cwd: prRepo, stdio: 'ignore' });
+    const prCfg = JSON.parse(mainCfgRaw);
+    prCfg.fileSize.defaultMaxLines = 2000;
+    fs.writeFileSync(path.join(prRepo, '.ratchet.json'), `${JSON.stringify(prCfg, null, 2)}\n`);
+    fs.writeFileSync(path.join(prRepo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: false } }, null, 2));
+    fs.writeFileSync(
+      path.join(prRepo, 'src', 'feat.ts'),
+      '// eslint-disable-next-line no-console\nexport const greet = (n: string): string => n;\n'
+    );
+    commitAll(prRepo, 'sneaky relaxations');
+    const relaxPr = runCli(['check', prRepo, '--base', 'main', '--json']);
+    assert.equal(relaxPr.status, 1, `expected exit 1, got ${relaxPr.status}: ${relaxPr.stdout}`);
+    const relaxPayload = JSON.parse(relaxPr.stdout);
+    assert.ok(relaxPayload.errors.some(e => e.includes('[anti-gaming] .ratchet.json')));
+    assert.ok(relaxPayload.errors.some(e => e.includes('[anti-gaming] tsconfig.json')));
+    assert.ok(relaxPayload.errors.some(e => e.includes('[anti-gaming:suppression]') && e.includes('src/feat.ts')));
+
+    // 3c. PR branch deleting .ratchet.json is caught
+    execFileSync('git', ['checkout', '-b', 'feat/del-cfg', 'main'], { cwd: prRepo, stdio: 'ignore' });
+    fs.rmSync(path.join(prRepo, '.ratchet.json'));
+    commitAll(prRepo, 'delete ratchet config');
+    const delCfgPr = runCli(['check', prRepo, '--base', 'main', '--json']);
+    assert.equal(delCfgPr.status, 1);
+    assert.ok(JSON.parse(delCfgPr.stdout).errors.some(e => e.includes('.ratchet.json: deleted')));
+
+    // 3d. PR branch touching legacy oversized function triggers boy-scout step-down against baseRef
+    execFileSync('git', ['checkout', '-b', 'feat/boyscout', 'main'], { cwd: prRepo, stdio: 'ignore' });
+    const touchedBody = Array.from({ length: 160 }, (_, i) => `  const v${i} = ${i < 20 ? i + 100 : i};`).join('\n');
+    fs.writeFileSync(
+      path.join(prRepo, 'src', 'legacy.ts'),
+      `export function legacyBig(): number {\n${touchedBody}\n  return v0;\n}\n`
+    );
+    commitAll(prRepo, 'touch legacy fn');
+    const boyPr = runCli(['check', prRepo, '--base', 'main', '--json']);
+    assert.equal(boyPr.status, 1);
+    assert.ok(
+      JSON.parse(boyPr.stdout).errors.some(e => e.includes('[boy-scout:function-size]') && e.includes('legacyBig')),
+      `expected boy-scout step-down on PR diff, got: ${boyPr.stdout}`
+    );
+
+    // 3e. Unknown ref & unrelated orphan (simulating shallow clone missing merge-base) exit 2 with fetch-depth hint
+    const badRef = runCli(['check', prRepo, '--base', 'refs/heads/does-not-exist']);
+    assert.equal(badRef.status, 2);
+    assert.match(badRef.stderr, /fetch-depth:\s*0/i);
+
+    execFileSync('git', ['checkout', '--orphan', 'shallow-orphan'], { cwd: prRepo, stdio: 'ignore' });
+    commitAll(prRepo, 'unrelated root');
+    const noMergeBase = runCli(['check', prRepo, '--base', 'main']);
+    assert.equal(noMergeBase.status, 2);
+    assert.match(noMergeBase.stderr, /fetch-depth:\s*0/i);
   });
 });

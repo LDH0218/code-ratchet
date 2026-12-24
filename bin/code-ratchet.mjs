@@ -25,7 +25,7 @@ import {
   formatRecastReport,
   mineBugHistory,
 } from '../src/arch/index.mjs';
-import { listGitChangedRelFiles } from '../src/repo-walk.mjs';
+import { listGitChangedFilesSinceRef, listGitChangedRelFiles } from '../src/repo-walk.mjs';
 import { buildCommitPlanForRepo, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { formatCommitPlanText } from '../src/hooks/commit-plan.mjs';
 import { makeContractError } from '../src/contracts.mjs';
@@ -38,7 +38,7 @@ import { HARNESS_NAMES } from '../src/hooks/hook-proto.mjs';
 import { formatRepoStatsLines, readRepoStats, recordRunStats, registerKnownRepo } from '../src/telemetry/stats.mjs';
 import { toCanonicalChangeRule } from '../src/telemetry/stats-outcomes.mjs';
 
-const VALUE_FLAGS = new Set(['harness', 'out', 'event', 'limit', 'since', 'split']);
+const VALUE_FLAGS = new Set(['harness', 'out', 'event', 'limit', 'since', 'split', 'base']);
 const DEFAULT_CLI_LIMIT = 15;
 const GLOBAL_HARNESS_FLAGS = [
   'claude',
@@ -53,11 +53,11 @@ const GLOBAL_HARNESS_FLAGS = [
 ];
 const COMMAND_FLAGS = {
   help: new Set(['help']),
-  check: new Set(['help', 'changed', 'readonly', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
+  check: new Set(['help', 'changed', 'base', 'readonly', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   init: new Set(['help', 'json', 'out']),
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
-  audit: new Set(['help', 'brief', 'recast', 'mine', 'impact', 'limit', 'since', 'split', 'verbose', 'json', 'out']),
+  audit: new Set(['help', 'brief', 'recast', 'mine', 'impact', 'base', 'limit', 'since', 'split', 'verbose', 'json', 'out']),
   install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
   'commit-plan': new Set(['help', 'json', 'out']),
@@ -126,10 +126,16 @@ export function validateCommandArgs(cmd, flags) {
       );
     }
   }
+  if (cmd === 'check' && flags.base !== undefined && flags.changed) {
+    throw makeContractError('INVALID_ARGUMENT', 'Cannot combine --base and --changed');
+  }
   if (cmd === 'audit') {
     const activeModes = [flags.brief, flags.recast, flags.mine, flags.impact].filter(Boolean).length;
     if (activeModes > 1) {
       throw makeContractError('INVALID_ARGUMENT', 'Cannot combine --brief, --recast, --mine, and --impact');
+    }
+    if (flags.base !== undefined && !flags.impact) {
+      throw makeContractError('INVALID_ARGUMENT', 'Flag --base requires --impact');
     }
     if ((flags.limit !== undefined || flags.since !== undefined || flags.split !== undefined) && !flags.mine) {
       throw makeContractError('INVALID_ARGUMENT', 'Flags --limit, --since, and --split require --mine');
@@ -161,14 +167,15 @@ function printHelp() {
   console.log(`code-ratchet — Zero-dependency architecture boundaries & quality ratchet (JS/TS, Python, Go, Rust, C/C++)
 
 Usage:
-  code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
+  code-ratchet [check] [dir] [--changed | --base <ref>] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
                              Check for regressions (auto-initializes empty repos, auto-upgrades rules,
-                             and auto-tightens improved baselines unless --readonly or CI=true)
+                             and auto-tightens improved baselines unless --readonly, --base, or CI=true;
+                             --base <ref> checks PR diffs vs merge-base <ref> HEAD in read-only mode)
   code-ratchet approve [dir] [--dry-run] [--verbose] [--json] [--out <file>]
                              Human sign-off: bless added ratchet-* directives & re-sample baselines
   code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
                              Show repo ratchet status, cross-repo fleet audit (--all), ROI debt tiers (--debt), & harnesses
-  code-ratchet audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]]
+  code-ratchet audit [dir] [--brief | --recast | --impact [files... | --base <ref>] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]]
                              [--verbose] [--json] [--out <file>]
                              Read-only architecture & impact triage: full report (default), --brief X-Ray packet,
                              --impact design-time blast radius & parity brief, --recast Kernel Recast dossier,
@@ -308,10 +315,11 @@ function isEnvTruthy(val) {
 }
 
 function handleCheck(root, flags) {
-  const isReadOnly = Boolean(flags.readonly || isEnvTruthy(process.env.CI));
+  const hasBase = flags.base !== undefined;
+  const isReadOnly = Boolean(flags.readonly || hasBase || isEnvTruthy(process.env.CI));
   const changedOnly = Boolean(flags.changed);
   const canMutate = !isReadOnly && !changedOnly;
-  if (!fs.existsSync(path.join(root, CONFIG_NAME))) {
+  if (!fs.existsSync(path.join(root, CONFIG_NAME)) && !hasBase) {
     return handleMissingConfigCheck(root, flags, isReadOnly);
   }
 
@@ -325,6 +333,7 @@ function handleCheck(root, flags) {
   const t0 = performance.now();
   const res = runCheck(root, {
     changedOnly,
+    baseRef: hasBase ? String(flags.base) : undefined,
     skipExtraChecks: Boolean(flags['skip-extra']),
     readOnly: isReadOnly,
     trustExtraChecks: !isReadOnly && !flags['skip-extra'] ? 'persist' : undefined,
@@ -361,6 +370,10 @@ function handleCheck(root, flags) {
   }
   if (emitJsonOrOut(flags, payload, extra)) {
     if (!res.ok) process.exit(1);
+    return;
+  }
+  if (res.skipped && res.ok) {
+    console.log(`[code-ratchet] No ${CONFIG_NAME} found, skipping (read-only).`);
     return;
   }
   renderCheckOutcome(res, evolve, autoTightened, isReadOnly, debt, flags);
@@ -415,7 +428,19 @@ function handleAuditImpact(positional, flags) {
     root = path.resolve(process.cwd());
     targetFiles = args;
   }
-  if (targetFiles.length === 0) {
+  if (flags.base !== undefined && targetFiles.length > 0) {
+    throw makeContractError('INVALID_ARGUMENT', 'Cannot combine explicit target files with --base');
+  }
+  if (flags.base !== undefined) {
+    const { mergeBase, files } = listGitChangedFilesSinceRef(root, String(flags.base));
+    targetFiles = [...files].sort();
+    if (targetFiles.length === 0) {
+      throw makeContractError(
+        'INVALID_ARGUMENT',
+        `No changed files found between merge-base of '${flags.base}' (${mergeBase.slice(0, 7)}) and working tree`
+      );
+    }
+  } else if (targetFiles.length === 0) {
     const changed = listGitChangedRelFiles(root);
     targetFiles = changed ? [...changed].sort() : [];
     if (targetFiles.length === 0) {

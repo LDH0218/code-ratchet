@@ -5,7 +5,9 @@ import { makeContractError } from './contracts.mjs';
 import { matchesPathPattern } from './rules.mjs';
 
 const GIT_STATUS_TIMEOUT_MS = 3000;
+const GIT_DIFF_TIMEOUT_MS = 5000;
 const GIT_STATUS_MAX_BUFFER = 16 * 1024 * 1024;
+const GIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 
 const PYTHON_VENDOR_DIRS = new Set(['site-packages', 'dist-packages']);
 const PYTHON_VENV_DIR_RE = /(?:^|[-_.])venv$/i;
@@ -86,6 +88,75 @@ export function listGitChangedRelFiles(root) {
   const fallback = new Set();
   fallback.gitError = res.error;
   return fallback;
+}
+
+function assertValidGitRef(baseRef) {
+  if (typeof baseRef !== 'string' || baseRef.trim().length === 0) {
+    throw makeContractError('INVALID_ARGUMENT', 'Flag --base requires a non-empty git ref');
+  }
+  const ref = baseRef.trim();
+  if (ref.startsWith('-') || ref.includes('\0')) {
+    throw makeContractError('INVALID_ARGUMENT', `Invalid git ref for --base: '${baseRef}'`);
+  }
+  return ref;
+}
+
+function formatGitBaseHint(ref, detail) {
+  const suffix = detail ? `: ${detail}` : '';
+  return (
+    `Cannot resolve git merge-base for '${ref}' vs HEAD${suffix}. ` +
+    `Ensure this is a git repository with '${ref}' fetched and full history (e.g. fetch-depth: 0 in CI).`
+  );
+}
+
+export function resolveGitMergeBase(root, baseRef) {
+  const ref = assertValidGitRef(baseRef);
+  let out;
+  try {
+    out = execFileSync('git', ['-c', 'core.quotepath=false', 'merge-base', ref, 'HEAD'], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_STATUS_MAX_BUFFER, timeout: GIT_DIFF_TIMEOUT_MS,
+    }).toString('utf8').trim();
+  } catch (err) {
+    const stderr = String(err?.stderr ?? '').trim().split('\n')[0];
+    const detail = stderr || err?.message || 'git merge-base failed';
+    throw makeContractError('VALIDATION_ERROR', formatGitBaseHint(ref, detail));
+  }
+  if (!GIT_SHA_RE.test(out)) {
+    throw makeContractError('VALIDATION_ERROR', formatGitBaseHint(ref, `unexpected output '${out}'`));
+  }
+  return out;
+}
+
+export function listGitChangedFilesSinceRef(root, baseRef) {
+  const ref = assertValidGitRef(baseRef);
+  const mergeBase = resolveGitMergeBase(root, ref);
+  const files = new Set();
+  try {
+    const diffOut = execFileSync(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', '-z', mergeBase],
+      { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_STATUS_MAX_BUFFER, timeout: GIT_DIFF_TIMEOUT_MS }
+    ).toString('utf8');
+    for (const raw of diffOut.split('\0')) {
+      if (raw) files.add(toPosix(raw));
+    }
+    const untrackedOut = execFileSync(
+      'git',
+      ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'],
+      { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_STATUS_MAX_BUFFER, timeout: GIT_DIFF_TIMEOUT_MS }
+    ).toString('utf8');
+    for (const raw of untrackedOut.split('\0')) {
+      if (raw) files.add(toPosix(raw));
+    }
+  } catch (err) {
+    const stderr = String(err?.stderr ?? '').trim().split('\n')[0];
+    const detail = stderr || err?.message || 'git diff failed';
+    throw makeContractError(
+      'VALIDATION_ERROR',
+      `Failed to list changed files since merge-base ${mergeBase.slice(0, 7)} ('${ref}'): ${detail}`
+    );
+  }
+  return { mergeBase, files };
 }
 
 export function isIgnoredRelPath(rel, ignorePaths) {

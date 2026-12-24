@@ -139,24 +139,29 @@ export function getFnTouchEntry(touchedMap, fnObj, fallbackName) {
   return touchedMap.get(fnObj?.name ?? fallbackName) ?? null;
 }
 
-function readGitHeadText(root, relFile, headCache) {
-  const key = `__raw__:${relFile}`;
+function readGitHeadText(root, relFile, headCache, baseRef = 'HEAD') {
+  const ref = typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : 'HEAD';
+  const key = ref === 'HEAD' ? `__raw__:${relFile}` : `__raw__:${ref}:${relFile}`;
   if (headCache?.has(key)) return headCache.get(key);
   let headText = null;
-  try {
-    headText = execFileSync('git', ['-c', 'core.quotepath=false', 'show', `HEAD:${relFile}`], {
-      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
-    });
-  } catch {
-    headText = null;
+  if (!ref.startsWith('-')) {
+    try {
+      headText = execFileSync('git', ['-c', 'core.quotepath=false', 'show', `${ref}:${relFile}`], {
+        cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
+      });
+    } catch {
+      headText = null;
+    }
   }
   headCache?.set(key, headText);
   return headText;
 }
 
-function parseGitDiffAddedLines(root, relFile) {
+function parseGitDiffAddedLines(root, relFile, baseRef = 'HEAD') {
+  const ref = typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : 'HEAD';
+  if (ref.startsWith('-')) return null;
   try {
-    const diff = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color', 'HEAD', '--', relFile], {
+    const diff = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color', ref, '--', relFile], {
       cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
     });
     const changed = new Set();
@@ -171,10 +176,11 @@ function parseGitDiffAddedLines(root, relFile) {
   }
 }
 
-export function getChangedLineSetForFile(root, relFile, curContent, headCache) {
-  const cacheKey = `__changedLines__:${relFile}`;
+export function getChangedLineSetForFile(root, relFile, curContent, headCache, baseRef = 'HEAD') {
+  const ref = typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : 'HEAD';
+  const cacheKey = ref === 'HEAD' ? `__changedLines__:${relFile}` : `__changedLines__:${ref}:${relFile}`;
   if (headCache?.has(cacheKey)) return headCache.get(cacheKey);
-  const headText = readGitHeadText(root, relFile, headCache);
+  const headText = readGitHeadText(root, relFile, headCache, ref);
   if (headText === null) {
     headCache?.set(cacheKey, null);
     return null;
@@ -208,7 +214,7 @@ export function getChangedLineSetForFile(root, relFile, curContent, headCache) {
     return changed;
   }
   if (m * n > 160000) {
-    const viaGit = parseGitDiffAddedLines(root, relFile);
+    const viaGit = parseGitDiffAddedLines(root, relFile, ref);
     headCache?.set(cacheKey, viaGit);
     return viaGit;
   }
@@ -241,18 +247,22 @@ export function getChangedLineSetForFile(root, relFile, curContent, headCache) {
   return changed;
 }
 
-export function getHeadRatchetConfig(root, headCache) {
-  if (headCache.has('__headConfig__')) return headCache.get('__headConfig__');
+export function getHeadRatchetConfig(root, headCache, baseRef = 'HEAD') {
+  const ref = typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : 'HEAD';
+  const cacheKey = ref === 'HEAD' ? '__headConfig__' : `__headConfig__:${ref}`;
+  if (headCache.has(cacheKey)) return headCache.get(cacheKey);
   let parsed = null;
-  try {
-    const raw = execFileSync('git', ['-c', 'core.quotepath=false', 'show', 'HEAD:.ratchet.json'], {
-      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
-    });
-    parsed = JSON.parse(raw);
-  } catch {
-    parsed = null;
+  if (!ref.startsWith('-')) {
+    try {
+      const raw = execFileSync('git', ['-c', 'core.quotepath=false', 'show', `${ref}:.ratchet.json`], {
+        cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
+      });
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
   }
-  headCache.set('__headConfig__', parsed);
+  headCache.set(cacheKey, parsed);
   return parsed;
 }
 
@@ -269,11 +279,13 @@ export function getHeadFnMetric(touchedMap, entry, kind) {
   return null;
 }
 
-export function getTouchedFnMapForFile(root, relFile, scanFunctionsFn, curContent, curFns, headCache) {
-  if (headCache.has(relFile)) return headCache.get(relFile);
-  const headText = readGitHeadText(root, relFile, headCache);
+export function getTouchedFnMapForFile(root, relFile, scanFunctionsFn, curContent, curFns, headCache, baseRef = 'HEAD') {
+  const ref = typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : 'HEAD';
+  const cacheKey = ref === 'HEAD' ? relFile : `${ref}:${relFile}`;
+  if (headCache.has(cacheKey)) return headCache.get(cacheKey);
+  const headText = readGitHeadText(root, relFile, headCache, ref);
   if (headText === null) {
-    headCache.set(relFile, null);
+    headCache.set(cacheKey, null);
     return null;
   }
   const ext = path.extname(relFile);
@@ -285,13 +297,13 @@ export function getTouchedFnMapForFile(root, relFile, scanFunctionsFn, curConten
     try {
       content = fs.readFileSync(path.join(root, relFile), 'utf8');
     } catch {
-      headCache.set(relFile, null);
+      headCache.set(cacheKey, null);
       return null;
     }
   }
   const map = findEditedLegacyFns(headText, headFns, content, curFns);
   map.__headMeta = { ext, headStripped };
-  headCache.set(relFile, map);
+  headCache.set(cacheKey, map);
   return map;
 }
 

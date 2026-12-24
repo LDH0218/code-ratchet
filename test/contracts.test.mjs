@@ -1133,7 +1133,7 @@ test('Contract 8: placeholder stub blocking & Type-2 duplicateCode clone detecti
     // Warn mode emits yellow-zone warning without failing check
     cfg.duplicateCode = 'warn';
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-    const warnRes = runCheck(repo, { skipExtraChecks: true });
+    const warnRes = runCheck(repo, { skipExtraChecks: true, antiGaming: false });
     assert.equal(warnRes.ok, true);
     assert.ok(
       warnRes.warnings.some(w => w.includes('[yellow-zone] [duplicate-code]') && w.includes('summarizeCartLedger')),
@@ -4062,6 +4062,8 @@ test('Contract 26: boyScout intrusive step-down forces clearing legacy hardcodin
     const cfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
     cfg.boyScout = false;
     fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    git(repo, ['add', '.ratchet.json']);
+    git(repo, ['commit', '-m', 'disable boyScout for opt-out test']);
     fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), "export const m = process.env.LEGACY_MODEL || 'gpt-4o';\nexport const v = 4;\n");
     assert.equal(runCheck(repo, { changedOnly: true }).ok, true);
   } finally {

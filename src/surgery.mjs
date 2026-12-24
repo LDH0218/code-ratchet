@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { CONFIG_NAME } from './config-io.mjs';
+import { classifyRatchetConfigEdit } from './config-diff.mjs';
+import { resolveGitDir } from './env-paths.mjs';
 import { resolveBoyScoutConfig } from './guards/boy-scout.mjs';
 import { parseFileDirectives, parseToolSuppressions } from './contracts.mjs';
 import { formatDeadExportAndShimWarnings } from './guards/dead-exports.mjs';
 import { formatFragmentationWarnings } from './guards/fragmentation.mjs';
 import { formatHardcodingWarnings } from './guards/hardcoding.mjs';
+import { classifyToolchainConfigEdit, isToolchainConfigFile } from './guards/toolchain-config.mjs';
 import { stripCodeByLine } from './lexer.mjs';
+import { isIgnoredRelPath } from './repo-walk.mjs';
 import { defaultComplexityCapForFile, isTestFilePath } from './rules.mjs';
 import { formatDuplicateWarnings } from './guards/slop.mjs';
 import { formatTestIntegrityWarnings } from './guards/test-integrity.mjs';
@@ -73,9 +78,19 @@ export function measureDirectiveBudget(root, files, relPathFn) {
   return budget;
 }
 
-function readGitHeadFile(root, rel) {
+const APPROVED_MARKER_NAME = 'code-ratchet-approved.json';
+const GIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
+
+function normalizeBaseRef(optionsOrBaseRef) {
+  if (typeof optionsOrBaseRef === 'string') return optionsOrBaseRef.trim() || 'HEAD';
+  const raw = optionsOrBaseRef?.baseRef;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'HEAD';
+}
+
+function readGitRefFile(root, baseRef, rel) {
+  if (!baseRef || baseRef.startsWith('-')) return null;
   try {
-    return execFileSync('git', ['show', `HEAD:${rel}`], {
+    return execFileSync('git', ['-c', 'core.quotepath=false', 'show', `${baseRef}:${rel}`], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -86,10 +101,24 @@ function readGitHeadFile(root, rel) {
   }
 }
 
-function hasGitHead(root) {
-  if (!fs.existsSync(path.join(root, '.git'))) return false;
+function readGitHeadSha(root) {
   try {
-    execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+    const sha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    return GIT_SHA_RE.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasGitRef(root, baseRef) {
+  if (!baseRef || baseRef.startsWith('-') || !fs.existsSync(path.join(root, '.git'))) return false;
+  try {
+    execFileSync('git', ['rev-parse', '--verify', baseRef], {
       cwd: root,
       stdio: ['ignore', 'ignore', 'ignore'],
       timeout: 2000,
@@ -100,9 +129,103 @@ function hasGitHead(root) {
   }
 }
 
-function evaluateAntiGamingCandidate(cand, root, blessedMap, emptyDir, errors) {
+export function recordApprovedConfig(root, config) {
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return;
+  const baseHead = readGitHeadSha(root);
+  if (!baseHead) return;
+  try {
+    const payload = JSON.stringify({
+      v: 1,
+      baseHead,
+      approvedRaw: `${JSON.stringify(config, null, 2)}\n`,
+      approvedAt: new Date().toISOString(),
+    });
+    fs.writeFileSync(path.join(gitDir, APPROVED_MARKER_NAME), payload, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    /* ignore non-writable .git dir */
+  }
+}
+
+function readApprovedRatchetRaw(root, baseRef) {
+  if (baseRef !== 'HEAD') return null;
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return null;
+  const markerPath = path.join(gitDir, APPROVED_MARKER_NAME);
+  if (!fs.existsSync(markerPath)) return null;
+  try {
+    const data = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    if (data?.v !== 1 || typeof data.approvedRaw !== 'string' || typeof data.baseHead !== 'string') return null;
+    const headSha = readGitHeadSha(root);
+    return headSha && headSha === data.baseHead ? data.approvedRaw : null;
+  } catch {
+    return null;
+  }
+}
+
+function isIgnoredToolchainFixture(rel, ignorePaths) {
+  if (!rel.includes('/')) return false;
+  return Array.isArray(ignorePaths) && ignorePaths.length > 0 && isIgnoredRelPath(rel, ignorePaths);
+}
+
+function listChangedToolchainConfigsFromGit(root, baseRef, ignorePaths) {
+  if (!baseRef || baseRef.startsWith('-')) return [];
+  try {
+    const out = execFileSync(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', '-z', baseRef],
+      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }
+    );
+    return out
+      .split('\0')
+      .filter(rel => rel && isToolchainConfigFile(rel) && !isIgnoredToolchainFixture(rel, ignorePaths));
+  } catch {
+    return [];
+  }
+}
+
+function checkRatchetConfigAntiGaming(root, baseRef, errors) {
+  const approvedRaw = readApprovedRatchetRaw(root, baseRef);
+  const oldRaw = approvedRaw ?? readGitRefFile(root, baseRef, CONFIG_NAME);
+  if (oldRaw === null) return;
+  const cfgPath = path.join(root, CONFIG_NAME);
+  let newRaw = null;
+  if (fs.existsSync(cfgPath)) {
+    newRaw = readTextWithinLimit(cfgPath);
+    if (newRaw === null) return;
+  }
+  const diff = classifyRatchetConfigEdit(oldRaw, newRaw);
+  if (diff.allow) return;
+  const shown = diff.relaxations.slice(0, 3).join('; ');
+  const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
+  errors.push(
+    `[anti-gaming] ${CONFIG_NAME}: ${shown}${extra} — revert weakening or run 'code-ratchet approve' if user-approved`
+  );
+}
+
+function checkToolchainConfigsAntiGaming(root, baseRef, toolchainRels, errors) {
+  for (const rel of new Set(toolchainRels)) {
+    const oldRaw = readGitRefFile(root, baseRef, rel);
+    if (oldRaw === null) continue;
+    const fullPath = path.join(root, rel);
+    let newRaw = null;
+    if (fs.existsSync(fullPath)) {
+      newRaw = readTextWithinLimit(fullPath);
+      if (newRaw === null) continue;
+    }
+    const diff = classifyToolchainConfigEdit(rel, oldRaw, newRaw);
+    if (diff.allow) continue;
+    const shown = diff.relaxations.slice(0, 3).join('; ');
+    const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
+    errors.push(
+      `[anti-gaming] ${rel}: ${shown}${extra} — revert weakening of static checker strictness`
+    );
+  }
+}
+
+function evaluateAntiGamingCandidate(cand, root, baseRef, blessedMap, emptyDir, errors) {
   const { rel, ext, cur, curSup } = cand;
-  const headRaw = readGitHeadFile(root, rel);
+  const headRaw = readGitRefFile(root, baseRef, rel);
   const base = headRaw !== null ? extractDirectives(headRaw, ext) : emptyDir;
   const blessed = blessedMap[rel] ?? {};
 
@@ -165,13 +288,14 @@ function evaluateAntiGamingCandidate(cand, root, blessedMap, emptyDir, errors) {
   }
 }
 
-export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn) {
+export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn, optionsOrBaseRef = {}) {
   if (config.antiGaming?.enabled === false) return [];
+  const baseRef = normalizeBaseRef(optionsOrBaseRef);
   const checkSuppressions = config.antiGaming?.toolSuppressions !== false;
+  const checkToolchain = config.antiGaming?.toolchainConfig !== false;
   const targets = changedRelSet
     ? allFiles.filter(f => changedRelSet.has(relPathFn(root, f)))
     : allFiles;
-  if (targets.length === 0) return [];
 
   const emptyDir = { ignoreFile: false, maxLines: null, maxFnLines: [], maxComplexity: [], inlineIgnores: 0, total: 0 };
   const candidates = [];
@@ -186,12 +310,28 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
       : { count: 0, fileWide: false, hits: [] };
     if (cur.total > 0 || curSup.count > 0) candidates.push({ file, rel, ext, cur, curSup });
   }
-  if (candidates.length === 0 || !hasGitHead(root)) return [];
+
+  const shouldCheckRatchetCfg = changedRelSet === null || changedRelSet.has(CONFIG_NAME);
+  const toolchainFromSet = !checkToolchain
+    ? []
+    : (changedRelSet === null
+        ? null
+        : [...changedRelSet].filter(rel => isToolchainConfigFile(rel) && !isIgnoredToolchainFixture(rel, config.ignore)));
+
+  if (candidates.length === 0 && !shouldCheckRatchetCfg && toolchainFromSet !== null && toolchainFromSet.length === 0) {
+    return [];
+  }
+  if (!hasGitRef(root, baseRef)) return [];
 
   const blessedMap = config.directiveBudget ?? {};
   const errors = [];
   for (const cand of candidates) {
-    evaluateAntiGamingCandidate(cand, root, blessedMap, emptyDir, errors);
+    evaluateAntiGamingCandidate(cand, root, baseRef, blessedMap, emptyDir, errors);
+  }
+  if (shouldCheckRatchetCfg) checkRatchetConfigAntiGaming(root, baseRef, errors);
+  if (checkToolchain) {
+    const toolchainRels = toolchainFromSet ?? listChangedToolchainConfigsFromGit(root, baseRef, config.ignore);
+    if (toolchainRels.length > 0) checkToolchainConfigsAntiGaming(root, baseRef, toolchainRels, errors);
   }
   return errors;
 }

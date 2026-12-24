@@ -106,14 +106,14 @@ export function fileMatchesRule(rel, rule) {
 }
 
 function checkLegacyFnStepDown(item, stepCtx) {
-  const { root, boyCfg, changedRelSet, scanFunctions, headCache } = stepCtx;
+  const { root, boyCfg, changedRelSet, scanFunctions, headCache, baseRef = 'HEAD' } = stepCtx;
   if (!boyCfg?.enabled || !changedRelSet?.has(item.relFile) || !item.watermark || item.customCap) return null;
   if (!scanFunctions || !headCache) return null;
-  const touchedMap = getTouchedFnMapForFile(root, item.relFile, scanFunctions, null, item.fnsInFile, headCache);
+  const touchedMap = getTouchedFnMapForFile(root, item.relFile, scanFunctions, null, item.fnsInFile, headCache, baseRef);
   if (!touchedMap) return null;
   const entry = getFnTouchEntry(touchedMap, item.fnObj, item.fnName);
   if (!entry?.touched) return null;
-  const headCfg = getHeadRatchetConfig(root, headCache);
+  const headCfg = getHeadRatchetConfig(root, headCache, baseRef);
   const headWatermark = item.metricKind === 'complexity'
     ? headCfg?.complexity?.maxScores?.[item.fnKey]
     : headCfg?.functionSize?.maxLines?.[item.fnKey];

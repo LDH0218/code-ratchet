@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,8 +25,8 @@ import { evaluateNoUndef, measureNoUndef } from './guards/no-undef.mjs';
 import { detectProjectProfileWithDeps } from './profiles.mjs';
 import { reconcileBudgets } from './reconcile.mjs';
 import {
-  isIgnoredRelPath, listGitChangedRelFiles, listGitChangedRelFilesDetailed,
-  relPath, resolveContainedPath, walkSourceFiles,
+  isIgnoredRelPath, listGitChangedFilesSinceRef, listGitChangedRelFiles, listGitChangedRelFilesDetailed,
+  relPath, resolveContainedPath, resolveGitMergeBase, walkSourceFiles,
 } from './repo-walk.mjs';
 import {
   DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
@@ -36,15 +37,17 @@ import { evaluateSlopAndDuplicates, measureSlopAndDuplicates } from './guards/sl
 import { evaluateSyncIo, measureSyncIo } from './guards/sync-io.mjs';
 import { checkTauriIpcWithHelpers } from './guards/tauri-ipc.mjs';
 import { scanFunctions, scanNestedButton, scanPattern } from './scanner.mjs';
-import { checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget } from './surgery.mjs';
+import {
+  checkAntiGaming, computeYellowZoneWarnings, measureDirectiveBudget, recordApprovedConfig,
+} from './surgery.mjs';
 import { evaluateTestIntegrity, measureTestIntegrity } from './guards/test-integrity.mjs';
 
 export {
   CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
   LOCK_NAME, defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, isIgnoredRelPath,
-  isSizeExemptPath, listGitChangedRelFiles, listGitChangedRelFilesDetailed, matchesPathPattern,
-  measureFunctionComplexity, parseFileDirectives, parseRatchetConfig, reconcileBudgets, relPath,
-  resolveContainedPath, walkSourceFiles, withConfigLock, writeConfigAtomic,
+  isSizeExemptPath, listGitChangedFilesSinceRef, listGitChangedRelFiles, listGitChangedRelFilesDetailed,
+  matchesPathPattern, measureFunctionComplexity, parseFileDirectives, parseRatchetConfig, reconcileBudgets,
+  relPath, resolveContainedPath, resolveGitMergeBase, walkSourceFiles, withConfigLock, writeConfigAtomic,
 };
 
 export const CURRENT_ENGINE_GEN = 24;
@@ -454,7 +457,10 @@ function applyReconcileForProject(root, policy, options = {}) {
       ? measureDirectiveBudget(root, m.antiGamingFiles ?? [...m.allScannedFiles, ...(m.docScannedFiles ?? [])], relPath)
       : undefined;
     const { config: nextConfig, changes } = reconcileBudgets(config, m, policy, dirBudget);
-    if (!dryRun) writeConfigAtomic(cfgPath, nextConfig);
+    if (!dryRun) {
+      writeConfigAtomic(cfgPath, nextConfig);
+      if (policy.mode === 'update') recordApprovedConfig(root, nextConfig);
+    }
     return { cfgPath, config: nextConfig, dryRun, changes };
   };
   return dryRun ? execute() : withConfigLock(root, execute);
@@ -485,39 +491,86 @@ export function computeConfigFingerprint(config) {
   return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
 }
 
-export function runCheck(root, options = {}) {
+function hasConfigAtGitRef(root, baseRef) {
+  try {
+    execFileSync('git', ['-c', 'core.quotepath=false', 'show', `${baseRef}:${CONFIG_NAME}`], {
+      cwd: root,
+      stdio: ['ignore', 'ignore', 'ignore'],
+      timeout: 2000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildMissingConfigResult(root, options, baseDiff, effectiveBaseRef) {
+  if (baseDiff && hasConfigAtGitRef(root, effectiveBaseRef)) {
+    const msg = `[anti-gaming] ${CONFIG_NAME}: deleted relative to ${options.baseRef} (${effectiveBaseRef.slice(0, 7)})`;
+    return {
+      enabled: true, skipped: false, ok: false, configFingerprint: null, defaultMaxLines: DEFAULT_MAX_LINES,
+      scannedFiles: 0, ruleCount: 0, ipcCount: 0, oversizedFiles: 0,
+      errors: [msg], warnings: [], tightenHints: [], activeRules: [], summary: 'config deleted',
+      baseRef: options.baseRef, mergeBase: effectiveBaseRef,
+    };
+  }
+  return {
+    enabled: false, skipped: true, ok: true, configFingerprint: null, defaultMaxLines: DEFAULT_MAX_LINES,
+    scannedFiles: 0, ruleCount: 0, ipcCount: 0, oversizedFiles: 0,
+    errors: [], tightenHints: [], activeRules: [], summary: 'no .ratchet.json',
+    ...(baseDiff ? { baseRef: options.baseRef, mergeBase: effectiveBaseRef } : {}),
+  };
+}
+
+function resolveCheckContext(root, options) {
+  const hasBaseRef = options.baseRef !== undefined && options.baseRef !== null;
+  const baseDiff = hasBaseRef ? listGitChangedFilesSinceRef(root, options.baseRef) : null;
+  const effectiveBaseRef = baseDiff?.mergeBase ?? 'HEAD';
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
-    return {
-      enabled: false, skipped: true, ok: true, configFingerprint: null, defaultMaxLines: DEFAULT_MAX_LINES,
-      scannedFiles: 0, ruleCount: 0, ipcCount: 0, oversizedFiles: 0,
-      errors: [], tightenHints: [], activeRules: [], summary: 'no .ratchet.json',
-    };
+    return { earlyResult: buildMissingConfigResult(root, options, baseDiff, effectiveBaseRef) };
   }
   const config = readValidatedConfig(cfgPath);
   const configFingerprint = computeConfigFingerprint(config);
   const precomputedChanged = options.changedRelSet !== undefined ? options.changedRelSet : undefined;
   let gitStatus = null;
-  if ((options.changedOnly || options.measurement === undefined) && precomputedChanged === undefined) {
+  if (!baseDiff && (options.changedOnly || options.measurement === undefined) && precomputedChanged === undefined) {
     gitStatus = listGitChangedRelFilesDetailed(root);
   }
-  if (options.changedOnly && precomputedChanged === undefined && gitStatus?.status === 'error' && options.isHook) {
+  if (!baseDiff && options.changedOnly && precomputedChanged === undefined && gitStatus?.status === 'error' && options.isHook) {
     return {
-      enabled: true, skipped: true, ok: true, configFingerprint, defaultMaxLines: config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES,
-      scannedFiles: 0, ruleCount: (config.patterns ?? []).length, ipcCount: 0, oversizedFiles: 0,
-      errors: [], warnings: [], tightenHints: [], activeRules: (config.patterns ?? []).map(r => r.id),
-      summary: 'git status failed (fail-open)', noUndefSkippedReason: null,
+      earlyResult: {
+        enabled: true, skipped: true, ok: true, configFingerprint, defaultMaxLines: config.fileSize?.defaultMaxLines || DEFAULT_MAX_LINES,
+        scannedFiles: 0, ruleCount: (config.patterns ?? []).length, ipcCount: 0, oversizedFiles: 0,
+        errors: [], warnings: [], tightenHints: [], activeRules: (config.patterns ?? []).map(r => r.id),
+        summary: 'git status failed (fail-open)', noUndefSkippedReason: null,
+      },
     };
   }
-  const resolvedChanged = precomputedChanged !== undefined
-    ? precomputedChanged
-    : (gitStatus?.status === 'ok' ? gitStatus.files : null);
+  const resolvedChanged = baseDiff
+    ? baseDiff.files
+    : (precomputedChanged !== undefined
+        ? precomputedChanged
+        : (gitStatus?.status === 'ok' ? gitStatus.files : null));
   const filterRelSet = options.changedOnly ? resolvedChanged : null;
   const deadExportFilterSet = options.deadExportFilterSet ?? filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : null);
+  return {
+    earlyResult: null, hasBaseRef, baseDiff, effectiveBaseRef, config, configFingerprint,
+    resolvedChanged, filterRelSet, deadExportFilterSet,
+  };
+}
+
+export function runCheck(root, options = {}) {
+  const ctx = resolveCheckContext(root, options);
+  if (ctx.earlyResult) return ctx.earlyResult;
+  const {
+    hasBaseRef, baseDiff, effectiveBaseRef, config, configFingerprint,
+    resolvedChanged, filterRelSet, deadExportFilterSet,
+  } = ctx;
   const isStopHook = Boolean(options.isHook && !options.isCommitGate && !options.isPreEdit);
   const m = options.measurement ?? measureConfig(root, config, filterRelSet, deadExportFilterSet, {
     skipWarnings: Boolean(options.skipWarnings),
-    readOnly: Boolean(options.readOnly),
+    readOnly: Boolean(options.readOnly || hasBaseRef),
     skipExternalBins: Boolean(options.skipExternalBins),
     isHook: Boolean(options.isHook), isCommitGate: Boolean(options.isCommitGate),
     isPreEdit: Boolean(options.isPreEdit), isStopHook,
@@ -533,6 +586,7 @@ export function runCheck(root, options = {}) {
     boyCfg: isStopHook ? { ...resolvedBoyCfg, enabled: false } : resolvedBoyCfg,
     skipNumeric: isStopHook,
     changedRelSet,
+    baseRef: effectiveBaseRef,
     scanFunctions,
     headCache: new Map(),
   };
@@ -551,10 +605,10 @@ export function runCheck(root, options = {}) {
     errors.push(`[nested-button] ${issue.file}:${issue.line} ${issue.message}`);
   }
 
-  // 5. Anti-gaming guard (blocks unauthorized new escape hatches vs HEAD) & yellow-zone warnings
+  // 5. Anti-gaming guard (blocks unauthorized new escape hatches & config relaxations vs baseRef) & yellow-zone warnings
   if (options.antiGaming !== false) {
     const antiGamingTargets = m.antiGamingFiles ?? [...m.allScannedFiles, ...(m.docScannedFiles ?? [])];
-    errors.push(...checkAntiGaming(root, antiGamingTargets, config, changedRelSet, relPath));
+    errors.push(...checkAntiGaming(root, antiGamingTargets, config, changedRelSet, relPath, { baseRef: effectiveBaseRef }));
   }
   // 5b. Closure-stage checks (dead exports, thin shims, duplicates, fragmentation:companionWarn, doc-sync) run in commit-gate & CLI check;
   //     Stop Hook stays fast & focused on real-time guardrails (placeholders, test integrity, signature bloat, hardcoding, boundaries, sync-io, no-undef)
@@ -616,6 +670,7 @@ export function runCheck(root, options = {}) {
     oversizedFiles: Object.keys(config.fileSize?.maxLines ?? {}).length,
     errors, warnings, tightenHints, activeRules: (config.patterns ?? []).map(r => r.id), summary,
     noUndefSkippedReason: m.noUndefSkippedReason ?? null,
+    ...(baseDiff ? { baseRef: options.baseRef, mergeBase: effectiveBaseRef } : {}),
     ...(options.includeMeasurement ? { measurement: m } : {}),
   };
 }
