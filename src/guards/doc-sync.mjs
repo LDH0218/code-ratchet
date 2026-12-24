@@ -732,7 +732,7 @@ function evaluateDocBloat(m, docCfg, filterRelSet, errors, tightenHints, warning
       const limitLabel = base !== undefined ? `baseline ${base} (cap ${item.cap})` : `max ${item.cap} lines`;
       const msg =
         `[doc-sync:bloat] ${item.file}: ${item.lines} lines > ${limitLabel} — ` +
-        'FIX: slim root agent context <= 1 screen and move procedures to lazy skills/';
+        'FIX: slim root agent context <= 1 screen and move procedures to lazy skills/ or docs/';
       if (docCfg.mode === 'warn') warnings?.push(msg);
       else errors.push(msg);
     } else {
@@ -742,7 +742,7 @@ function evaluateDocBloat(m, docCfg, filterRelSet, errors, tightenHints, warning
       const frozenNote = base !== undefined ? ` (frozen at ${base})` : '';
       warnings?.push(
         `[yellow-zone] [doc-bloat] ${item.file}: ${item.lines} lines > ${item.cap} lines${frozenNote} — ` +
-          'keep root agent context <= 1 screen and move details to lazy skills/'
+          'keep root agent context <= 1 screen and move details to lazy skills/ or docs/'
       );
     }
   }

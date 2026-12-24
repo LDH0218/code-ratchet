@@ -6,7 +6,7 @@ import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { analyzeChurnHotspots } from '../arch/churn.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.mjs';
-import { collectUnlinkedImportTargets } from './hook-proto.mjs';
+import { collectUnlinkedImportTargets, isNonInteractiveEnv } from './hook-proto.mjs';
 import { detectCommitModules } from '../profiles.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
 import { matchesPathPattern } from '../rules.mjs';
@@ -587,9 +587,8 @@ function buildCommitDocSyncKey(root, reminder) {
 }
 
 function shouldDowngradeReminder(env, envKey) {
+  if (isNonInteractiveEnv(env)) return true;
   const src = env && typeof env === 'object' ? env : process.env;
-  const nonInteractive = String(src?.CODE_RATCHET_NON_INTERACTIVE ?? '').trim().toLowerCase();
-  if (nonInteractive === '1' || nonInteractive === 'true') return true;
   return String(src?.[envKey] ?? '').trim().toLowerCase() === 'warn';
 }
 

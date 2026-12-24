@@ -4349,3 +4349,211 @@ test('session reminder TTL rejects non-finite/far-future timestamps and refuses 
     });
   });
 });
+
+test('pre-edit auto/non-interactive mode fails closed on ask reasons without regressing interactive or tightening edits', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(repo, 'test', 'sample.test.ts'), 'test("works", () => { assert.equal(1, 1); });\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.fileSize.defaultMaxLines = 1000;
+    cfg.docSync = { ...cfg.docSync, mode: 'error', maxAgentDocLines: 10 };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(core): seed auto-mode fixture');
+
+    const cfgRaw = fs.readFileSync(cfgPath, 'utf8');
+    const relaxedCfgRaw = cfgRaw.replace('"defaultMaxLines": 1000', '"defaultMaxLines": 2000');
+    const tightenedCfgRaw = cfgRaw.replace('"defaultMaxLines": 1000', '"defaultMaxLines": 500');
+
+    const makeClaudeWrite = (filePath, content, extraPayload = {}) => JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Write',
+      tool_input: { file_path: filePath, content },
+      ...extraPayload,
+    });
+    const makeAgWrite = (filePath, content, extraPayload = {}) => JSON.stringify({
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'write_file', args: { Path: filePath, Content: content } },
+      ...extraPayload,
+    });
+
+    const cases = [
+      {
+        label: 'ratchet-config relaxation (highRisk)',
+        file: cfgPath,
+        content: relaxedCfgRaw,
+        match: /\[pre-edit:anti-gaming\].*\.ratchet\.json/,
+      },
+      {
+        label: 'inline ratchet-ignore directive (ask)',
+        file: path.join(repo, 'src', 'clean.ts'),
+        content: '// ratchet-ignore:long-line\nexport const ok = 1;\n',
+        match: /\[pre-edit:anti-gaming\].*ratchet-\*/,
+      },
+      {
+        label: 'tool suppression @ts-expect-error (ask)',
+        file: path.join(repo, 'src', 'clean.ts'),
+        content: '// @ts-expect-error temporary\nexport const ok = 1;\n',
+        match: /\[pre-edit:anti-gaming\].*tool suppression/,
+      },
+      {
+        label: 'skipped test .skip (ask)',
+        file: path.join(repo, 'test', 'sample.test.ts'),
+        content: 'test.skip("works", () => { assert.equal(1, 1); });\n',
+        match: /\[pre-edit:test-integrity\].*skipped\/disabled/,
+      },
+    ];
+
+    // Positive 1: Claude permission_mode / permissionMode variants upgrade all ask & high-risk ask to deny
+    const autoPayloads = [
+      { permission_mode: 'auto' },
+      { permission_mode: 'dontAsk' },
+      { permission_mode: 'bypassPermissions' },
+      { permissionMode: 'auto' },
+      { permission_mode: ' DontAsk ' },
+    ];
+    for (const extra of autoPayloads) {
+      for (const c of cases) {
+        const res = evaluatePreEditResult(
+          makeClaudeWrite(c.file, c.content, extra),
+          { harness: 'claude', env: {} }
+        );
+        const out = JSON.parse(res.stdout);
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny', `${JSON.stringify(extra)} ${c.label}`);
+        assert.match(out.hookSpecificOutput.permissionDecisionReason, /auto\/non-interactive mode/i);
+        assert.match(out.hookSpecificOutput.permissionDecisionReason, /code-ratchet approve/);
+        assert.match(out.hookSpecificOutput.permissionDecisionReason, c.match);
+      }
+    }
+
+    // Positive 2: CODE_RATCHET_NON_INTERACTIVE truthy values ('1', 'true', 'yes') upgrade ask to deny on Claude & Antigravity
+    for (const val of ['1', 'true', 'yes', ' YES ']) {
+      const claudeRes = JSON.parse(
+        evaluatePreEditResult(
+          makeClaudeWrite(cases[1].file, cases[1].content),
+          { harness: 'claude', env: { CODE_RATCHET_NON_INTERACTIVE: val } }
+        ).stdout
+      );
+      assert.equal(claudeRes.hookSpecificOutput.permissionDecision, 'deny', `claude env=${val}`);
+      assert.match(claudeRes.hookSpecificOutput.permissionDecisionReason, /auto\/non-interactive mode/i);
+
+      const agRes = JSON.parse(
+        evaluatePreEditResult(
+          makeAgWrite(cases[0].file, cases[0].content),
+          { harness: 'antigravity', env: { CODE_RATCHET_NON_INTERACTIVE: val } }
+        ).stdout
+      );
+      assert.equal(agRes.decision, 'deny', `antigravity env=${val}`);
+      assert.match(agRes.reason, /auto\/non-interactive mode/i);
+    }
+
+    // Positive 3: Codex in auto/non-interactive mode also denies low-risk askReasons without recording session touch
+    const sessionsDir = path.join(repo, '.git', 'code-ratchet-sessions');
+    const codexAutoRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          thread_id: 'codex-auto-1',
+          hook_event_name: 'PreToolUse',
+          permission_mode: 'auto',
+          tool_name: 'Edit',
+          tool_input: {
+            file_path: path.join(repo, 'src', 'clean.ts'),
+            old_string: 'export const ok = 1;',
+            new_string: '// ratchet-ignore:long-line\nexport const ok = 1;',
+          },
+        }),
+        { harness: 'codex', env: {} }
+      ).stdout
+    );
+    assert.equal(codexAutoRes.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(codexAutoRes.hookSpecificOutput.permissionDecisionReason, /auto\/non-interactive mode/i);
+    assert.equal(fs.existsSync(sessionsDir), false, 'denied auto-mode Codex edit must not record session touch');
+
+    // Negative 1: interactive Claude & Antigravity (including bare CI=true and non-string mode) still emit ask
+    const interactiveCases = [
+      { label: 'no permission_mode', extra: {}, env: {} },
+      { label: 'default', extra: { permission_mode: 'default' }, env: {} },
+      { label: 'plan', extra: { permission_mode: 'plan' }, env: {} },
+      { label: 'acceptEdits', extra: { permission_mode: 'acceptEdits' }, env: {} },
+      { label: 'non-string mode', extra: { permission_mode: 123 }, env: {} },
+      { label: 'bare CI=true', extra: {}, env: { CI: 'true' } },
+      { label: 'false env', extra: {}, env: { CODE_RATCHET_NON_INTERACTIVE: '0' } },
+    ];
+    for (const ic of interactiveCases) {
+      const claudeAsk = JSON.parse(
+        evaluatePreEditResult(
+          makeClaudeWrite(cases[1].file, cases[1].content, ic.extra),
+          { harness: 'claude', env: ic.env }
+        ).stdout
+      );
+      assert.equal(claudeAsk.hookSpecificOutput.permissionDecision, 'ask', `interactive claude: ${ic.label}`);
+
+      const agAsk = JSON.parse(
+        evaluatePreEditResult(
+          makeAgWrite(cases[0].file, cases[0].content, ic.extra),
+          { harness: 'antigravity', env: ic.env }
+        ).stdout
+      );
+      assert.equal(agAsk.decision, 'ask', `interactive antigravity: ${ic.label}`);
+    }
+
+    // Negative 2: benign .ratchet.json tightening still allows in auto mode and CODE_RATCHET_NON_INTERACTIVE=1
+    const claudeTighten = evaluatePreEditResult(
+      makeClaudeWrite(cfgPath, tightenedCfgRaw, { permission_mode: 'auto' }),
+      { harness: 'claude', env: { CODE_RATCHET_NON_INTERACTIVE: '1' } }
+    );
+    assert.equal(claudeTighten.stdout, '');
+
+    const agTighten = JSON.parse(
+      evaluatePreEditResult(
+        makeAgWrite(cfgPath, tightenedCfgRaw, { permission_mode: 'bypassPermissions' }),
+        { harness: 'antigravity', env: { CODE_RATCHET_NON_INTERACTIVE: 'yes' } }
+      ).stdout
+    );
+    assert.equal(agTighten.decision, 'allow');
+
+    // Positive 4: commit-guard accepts CODE_RATCHET_NON_INTERACTIVE=yes consistently with pre-edit
+    fs.writeFileSync(path.join(repo, 'src', 'sibling.ts'), 'export const sib = 1;\n');
+    const cfgParity = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgParity.commit = { mode: 'strict', calibrated: true, modules: { src: { paths: ['src/**'], risk: 'business' } } };
+    cfgParity.parity = {
+      mode: 'warn',
+      groups: [{ id: 'pair', files: ['src/clean.ts', 'src/sibling.ts'], reason: 'keep in sync' }],
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfgParity, null, 2)}\n`);
+    commitAll(repo, 'chore(core): add parity group');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 2;\n');
+    execFileSync('git', ['add', 'src/clean.ts'], { cwd: repo, stdio: 'ignore' });
+    const cgYes = evaluatePreCommitCommand(
+      'git commit -m "fix(src): bump ok" -m "Why: test\nChanges: clean.ts\nVerified: ok"',
+      repo,
+      { sessionId: 'sess-cg-yes', env: { CODE_RATCHET_NON_INTERACTIVE: 'yes' } }
+    );
+    assert.equal(cgYes.decision, 'allow');
+    assert.equal(cgYes.parityReminder?.downgraded, true);
+
+    const cgInteractive = evaluatePreCommitCommand(
+      'git commit -m "fix(src): bump ok" -m "Why: test\nChanges: clean.ts\nVerified: ok"',
+      repo,
+      { sessionId: 'sess-cg-int', env: {} }
+    );
+    assert.equal(cgInteractive.decision, 'deny');
+    assert.equal(cgInteractive.parityReminder?.downgraded, false);
+
+    // Positive 5: doc-sync bloat hint directs oversized agent docs to skills/ or docs/
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), `${Array.from({ length: 14 }, (_, i) => `line ${i}`).join('\n')}\n`);
+    const bloatRes = runCheck(repo, { readonly: true });
+    assert.equal(bloatRes.ok, false);
+    const bloatErr = bloatRes.errors.find(e => e.includes('[doc-sync:bloat]'));
+    assert.ok(bloatErr, `expected doc-sync:bloat error, got ${bloatRes.errors.join('; ')}`);
+    assert.match(bloatErr, /skills\/ or docs\//);
+  });
+});

@@ -12,6 +12,7 @@ import { getDefaultSourceExts } from '../languages/registry.mjs';
 import { scanFunctions } from '../scanner.mjs';
 import { checkAddedTextHygiene, checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import { readStdinBounded } from './hook-paths.mjs';
+import { isNonInteractivePreEdit } from './hook-proto.mjs';
 import { enqueuePreInvocationBrief, MAX_IMPACT_CONTEXT_CHARS } from './pre-invocation.mjs';
 import { extractPreEditOperations, resolveRealPathWithFallback } from './pre-edit-ops.mjs';
 import {
@@ -436,6 +437,36 @@ function recordAllowedOpTouch(op, root, config, harness, touchedByRoot, impactCa
   }
 }
 
+function classifyOperationEscalations(opState, harness, nonInteractive) {
+  const { denyErrors, askReasons, highRiskAskReasons, prevAsk, prevHigh } = opState;
+  let upgraded = false;
+  const newHigh = highRiskAskReasons.slice(prevHigh);
+  if (newHigh.length > 0) {
+    if (harness === 'codex' || nonInteractive) {
+      denyErrors.push(...newHigh);
+      if (nonInteractive) upgraded = true;
+    } else {
+      askReasons.push(...newHigh);
+    }
+  }
+  if (nonInteractive && askReasons.length > prevAsk) {
+    denyErrors.push(...askReasons.splice(prevAsk));
+    upgraded = true;
+  }
+  return upgraded;
+}
+
+function formatPreEditDenyReason(denyErrors, upgradedAskToDeny) {
+  const header = upgradedAskToDeny
+    ? `[code-ratchet] Pre-edit gate blocked ${denyErrors.length} issue(s) (auto/non-interactive mode fail-closed):`
+    : `[code-ratchet] Pre-edit gate blocked ${denyErrors.length} issue(s):`;
+  const footer = upgradedAskToDeny
+    ? '\nBypassing guardrails, relaxing configs, or skipping tests is blocked in auto/non-interactive mode. ' +
+      "Fix the root cause instead, or have a human review and run 'code-ratchet approve'."
+    : '';
+  return `${header}\n${denyErrors.map(e => `- ${e}`).join('\n')}${footer}`;
+}
+
 export function evaluatePreEditResult(rawStdin, options = {}) {
   const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
   const elapsedMs = () => Math.max(0, Math.round(performance.now() - startMs));
@@ -454,6 +485,8 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const ops = extractPreEditOperations(payload, options.cwd ?? process.cwd());
   if (ops.length === 0) return formatPreEditResponse(harness, 'allow');
 
+  const nonInteractive = isNonInteractivePreEdit(payload, options.env);
+  let upgradedAskToDeny = false;
   const cfgCache = new Map();
   const denyErrors = [];
   const askReasons = [];
@@ -463,6 +496,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const touchedByRoot = new Map();
   const invalidConfigRoots = new Map();
   const impactCandidates = [];
+  const askFallsThroughToAllow = harness !== 'antigravity' && harness !== 'claude';
   for (const op of ops) {
     const root = findRatchetRootForFile(op.absPath);
     if (!root) continue;
@@ -475,15 +509,11 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     const prevAsk = askReasons.length;
     const prevHigh = highRiskAskReasons.length;
     checkSingleOperation(op, root, config, { denyErrors, askReasons, highRiskAskReasons });
-    const newHigh = highRiskAskReasons.slice(prevHigh);
-    if (harness === 'codex' && newHigh.length > 0) {
-      denyErrors.push(...newHigh);
-    } else if (newHigh.length > 0) {
-      askReasons.push(...newHigh);
+    if (classifyOperationEscalations({ denyErrors, askReasons, highRiskAskReasons, prevAsk, prevHigh }, harness, nonInteractive)) {
+      upgradedAskToDeny = true;
     }
     appendRootItems(denyByRoot, root, denyErrors.slice(prevDeny));
     appendRootItems(askByRoot, root, askReasons.slice(prevAsk));
-    const askFallsThroughToAllow = harness !== 'antigravity' && harness !== 'claude';
     if (denyErrors.length === prevDeny && (askReasons.length === prevAsk || askFallsThroughToAllow)) {
       recordAllowedOpTouch(op, root, config, harness, touchedByRoot, impactCandidates);
     }
@@ -491,8 +521,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
 
   if (denyErrors.length > 0) {
     recordPreEditStatsByRoot(denyByRoot, 'deny', elapsedMs());
-    const reason = `[code-ratchet] Pre-edit gate blocked ${denyErrors.length} issue(s):\n${denyErrors.map(e => `- ${e}`).join('\n')}`;
-    return formatPreEditResponse(harness, 'deny', reason);
+    return formatPreEditResponse(harness, 'deny', formatPreEditDenyReason(denyErrors, upgradedAskToDeny));
   }
   if (askReasons.length > 0) {
     if (harness === 'antigravity' || harness === 'claude') {

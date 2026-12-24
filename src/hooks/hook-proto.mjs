@@ -15,6 +15,20 @@ export { collectCandidateDirs, resolveRatchetTargetDirs };
 
 const CLINE_RETRY_TTL_MS = 15 * 60 * 1000;
 const CLINE_RETRY_CAP = 2;
+const AUTO_PERMISSION_MODES = new Set(['auto', 'dontask', 'bypasspermissions']);
+
+export function isNonInteractiveEnv(env) {
+  const src = env && typeof env === 'object' ? env : process.env;
+  const raw = String(src?.CODE_RATCHET_NON_INTERACTIVE ?? '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+export function isNonInteractivePreEdit(payload, env) {
+  if (isNonInteractiveEnv(env)) return true;
+  const rawMode = payload?.permission_mode ?? payload?.permissionMode ?? '';
+  if (typeof rawMode !== 'string') return false;
+  return AUTO_PERMISSION_MODES.has(rawMode.trim().toLowerCase());
+}
 
 function makeInvalidHarnessError(harness) {
   const err = new Error(`Unsupported harness '${harness}' (expected one of: ${HARNESS_NAMES.join(', ')})`);
