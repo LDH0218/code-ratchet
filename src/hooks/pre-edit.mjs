@@ -13,6 +13,7 @@ import { scanFunctions } from '../scanner.mjs';
 import { checkAddedTextHygiene, checkProjectedFileGuardrails } from './pre-edit-checks.mjs';
 import { readStdinBounded } from './hook-paths.mjs';
 import { isNonInteractivePreEdit } from './hook-proto.mjs';
+import { resolveGitDir } from '../env-paths.mjs';
 import { enqueuePreInvocationBrief, MAX_IMPACT_CONTEXT_CHARS } from './pre-invocation.mjs';
 import { extractPreEditOperations, resolveRealPathWithFallback } from './pre-edit-ops.mjs';
 import {
@@ -29,6 +30,8 @@ import { suggestFileSplit } from '../surgery.mjs';
 
 const DEFAULT_SOURCE_EXTS = getDefaultSourceExts();
 const IS_CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
+const APPROVED_MARKER_NAME = 'code-ratchet-approved.json';
+const GIT_DIR_SEGMENT_RE = /(?:^|\/)\.git(?:\/|$)/i;
 const SHELL_TOOLS = new Set(['run_command', 'Bash', 'shell', 'exec_command']);
 const MAX_IMPACT_BRIEF_FILES = 2;
 
@@ -58,8 +61,73 @@ function isIgnoredByConfig(rel, ignorePaths = []) {
   return ignorePaths.some(p => (p.includes('*') ? matchesPathPattern(rel, p) : rel === p.replace(/\/$/, '') || rel.startsWith(`${p.replace(/\/$/, '')}/`)));
 }
 
+function isSameName(a, b) {
+  return IS_CASE_INSENSITIVE_FS ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isApprovedMarkerCandidate(filePath) {
+  return typeof filePath === 'string' && filePath.length > 0 && isSameName(path.basename(filePath), APPROVED_MARKER_NAME);
+}
+
+function isApprovedMarkerPath(filePath, rootHints = []) {
+  if (typeof filePath !== 'string' || !filePath) return false;
+  const realPath = resolveRealPathWithFallback(filePath);
+  const absMatch = isApprovedMarkerCandidate(filePath);
+  const realMatch = realPath !== filePath && isApprovedMarkerCandidate(realPath);
+  if (!absMatch && !realMatch) return false;
+  const normAbs = filePath.split(path.sep).join('/');
+  const normReal = realPath.split(path.sep).join('/');
+  if (GIT_DIR_SEGMENT_RE.test(normAbs) || GIT_DIR_SEGMENT_RE.test(normReal)) return true;
+  const parentReal = path.dirname(realPath);
+  const seen = new Set();
+  for (const hint of rootHints) {
+    if (!hint || seen.has(hint)) continue;
+    seen.add(hint);
+    const gitDir = resolveGitDir(hint);
+    if (!gitDir) continue;
+    if (isSameName(parentReal, resolveRealPathWithFallback(gitDir))) return true;
+  }
+  return false;
+}
+
+function formatApprovedMarkerDeny(targetLabel) {
+  return (
+    `[pre-edit:anti-gaming] ${targetLabel}: direct edits to ${APPROVED_MARKER_NAME} inside gitdir are forbidden — ` +
+    "only 'code-ratchet approve' may record approved baselines"
+  );
+}
+
+function resolveWithDanglingSymlink(filePath) {
+  let cur = path.resolve(filePath);
+  for (let i = 0; i < 8; i++) {
+    try {
+      if (!fs.lstatSync(cur).isSymbolicLink()) return cur;
+      const linkTarget = fs.readlinkSync(cur);
+      cur = path.resolve(path.dirname(cur), linkTarget);
+    } catch {
+      return cur;
+    }
+  }
+  return cur;
+}
+
+function blockDirectApprovedMarkerOp(op, payloadCwd, fallbackCwd, denyErrors, denyByRoot) {
+  const followed = resolveWithDanglingSymlink(op.absPath);
+  const candidate = isApprovedMarkerCandidate(op.absPath)
+    ? op.absPath
+    : (isApprovedMarkerCandidate(followed) ? followed : null);
+  if (!candidate) return false;
+  const hintRoot = findRatchetRootFromDir(payloadCwd);
+  if (!isApprovedMarkerPath(candidate, [payloadCwd, hintRoot, fallbackCwd])) return false;
+  const markerRoot = findRatchetRootForFile(candidate) ?? findRatchetRootForFile(op.absPath) ?? hintRoot;
+  const msg = formatApprovedMarkerDeny(op.absPath);
+  denyErrors.push(msg);
+  if (markerRoot) appendRootItems(denyByRoot, markerRoot, [msg]);
+  return true;
+}
+
 function isConfigPathRel(rel) {
-  return IS_CASE_INSENSITIVE_FS ? rel.toLowerCase() === CONFIG_NAME.toLowerCase() : rel === CONFIG_NAME;
+  return isSameName(rel, CONFIG_NAME);
 }
 
 function matchesProtectedPath(rel, patterns) {
@@ -131,6 +199,10 @@ function checkSingleOperation(op, root, config, state) {
   if (!resolved) return;
   const { effectiveLexicalRel, realTarget, realRel } = resolved;
 
+  if (isApprovedMarkerCandidate(realTarget) && isApprovedMarkerPath(realTarget, [root])) {
+    denyErrors.push(formatApprovedMarkerDeny(effectiveLexicalRel));
+    return;
+  }
   if (isConfigPathRel(effectiveLexicalRel) || isConfigPathRel(realRel)) {
     checkRatchetConfigEdit(root, op, config, highRiskAskReasons);
     return;
@@ -480,9 +552,11 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     }
   }
   const harness = detectPreEditHarness(payload, options.harness);
-  const shellCall = extractShellCommitCall(payload, options.cwd ?? process.cwd());
+  const fallbackCwd = options.cwd ?? process.cwd();
+  const payloadCwd = resolvePayloadCwd(payload, fallbackCwd);
+  const shellCall = extractShellCommitCall(payload, fallbackCwd);
   if (shellCall) return handleShellCommitGate(shellCall, harness, payload, options, elapsedMs);
-  const ops = extractPreEditOperations(payload, options.cwd ?? process.cwd());
+  const ops = extractPreEditOperations(payload, fallbackCwd);
   if (ops.length === 0) return formatPreEditResponse(harness, 'allow');
 
   const nonInteractive = isNonInteractivePreEdit(payload, options.env);
@@ -498,6 +572,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const impactCandidates = [];
   const askFallsThroughToAllow = harness !== 'antigravity' && harness !== 'claude';
   for (const op of ops) {
+    if (blockDirectApprovedMarkerOp(op, payloadCwd, fallbackCwd, denyErrors, denyByRoot)) continue;
     const root = findRatchetRootForFile(op.absPath);
     if (!root) continue;
     const { config, error: cfgErr } = loadCachedConfig(root, cfgCache);

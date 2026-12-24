@@ -4557,3 +4557,137 @@ test('pre-edit auto/non-interactive mode fails closed on ask reasons without reg
     assert.match(bloatErr, /skills\/ or docs\//);
   });
 });
+
+test('pre-edit blocks direct forgery of code-ratchet-approved.json across harnesses, modes, symlinks, and worktree gitdirs', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    commitAll(repo, 'chore(core): seed marker guard repo');
+
+    const markerPath = path.join(repo, '.git', 'code-ratchet-approved.json');
+    const forgedContent = JSON.stringify({ v: 1, baseHead: 'deadbeef', approvedRaw: '{}' });
+
+    // Positive 1: direct Write to .git/code-ratchet-approved.json denied in interactive AND auto modes across Claude, Antigravity, Codex
+    for (const extra of [{}, { permission_mode: 'auto' }]) {
+      const claudeRes = JSON.parse(
+        evaluatePreEditResult(
+          JSON.stringify({
+            cwd: repo,
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Write',
+            tool_input: { file_path: markerPath, content: forgedContent },
+            ...extra,
+          }),
+          { harness: 'claude', env: {} }
+        ).stdout
+      );
+      assert.equal(claudeRes.hookSpecificOutput.permissionDecision, 'deny', `claude ${JSON.stringify(extra)}`);
+      assert.match(claudeRes.hookSpecificOutput.permissionDecisionReason, /code-ratchet-approved\.json/);
+
+      const agRes = JSON.parse(
+        evaluatePreEditResult(
+          JSON.stringify({
+            cwd: repo,
+            hookEventName: 'PreToolUse',
+            toolCall: { name: 'write_file', args: { Path: markerPath, Content: forgedContent } },
+            ...extra,
+          }),
+          { harness: 'antigravity', env: {} }
+        ).stdout
+      );
+      assert.equal(agRes.decision, 'deny', `antigravity ${JSON.stringify(extra)}`);
+      assert.match(agRes.reason, /code-ratchet-approved\.json/);
+    }
+
+    const codexPatchRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'apply_patch',
+          tool_input: {
+            patch: [
+              '*** Begin Patch',
+              '*** Add File: .git/code-ratchet-approved.json',
+              `+${forgedContent}`,
+              '*** End Patch',
+            ].join('\n'),
+          },
+        }),
+        { harness: 'codex', env: {} }
+      ).stdout
+    );
+    assert.equal(codexPatchRes.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(codexPatchRes.hookSpecificOutput.permissionDecisionReason, /code-ratchet-approved\.json/);
+
+    // Positive 2: symlink inside repo pointing to .git/code-ratchet-approved.json is denied
+    const linkPath = path.join(repo, 'src', 'innocent.json');
+    fs.symlinkSync(markerPath, linkPath);
+    const symRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'write_file', args: { Path: linkPath, Content: forgedContent } },
+        }),
+        { harness: 'antigravity', env: {} }
+      ).stdout
+    );
+    assert.equal(symRes.decision, 'deny');
+    assert.match(symRes.reason, /code-ratchet-approved\.json/);
+    fs.rmSync(linkPath, { force: true });
+
+    // Positive 3: linked worktree with external custom gitdir (no '.git' path segment) is denied
+    const wt = path.join(sandbox, 'wt');
+    const customGitDir = path.join(sandbox, 'custom-gitdir');
+    fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
+    fs.mkdirSync(customGitDir, { recursive: true });
+    fs.writeFileSync(path.join(customGitDir, 'HEAD'), 'ref: refs/heads/main\n');
+    fs.writeFileSync(path.join(customGitDir, 'commondir'), `${path.join(repo, '.git')}\n`);
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${customGitDir}\n`);
+    fs.writeFileSync(path.join(wt, '.ratchet.json'), fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    const wtMarker = path.join(customGitDir, 'code-ratchet-approved.json');
+    const wtRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: wt,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Write',
+          tool_input: { file_path: wtMarker, content: forgedContent },
+        }),
+        { harness: 'claude', env: {} }
+      ).stdout
+    );
+    assert.equal(wtRes.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(wtRes.hookSpecificOutput.permissionDecisionReason, /code-ratchet-approved\.json/);
+
+    // Negative: normal source edits and non-gitdir file sharing the basename remain allowed
+    const normalRes = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'write_file', args: { Path: path.join(repo, 'src', 'clean.ts'), Content: 'export const ok = 2;\n' } },
+        }),
+        { harness: 'antigravity', env: {} }
+      ).stdout
+    );
+    assert.equal(normalRes.decision, 'allow');
+
+    const nonGitMarker = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'write_file', args: { Path: path.join(repo, 'src', 'code-ratchet-approved.json'), Content: '{}' } },
+        }),
+        { harness: 'antigravity', env: {} }
+      ).stdout
+    );
+    assert.equal(nonGitMarker.decision, 'allow');
+  });
+});
