@@ -73,6 +73,45 @@ codex plugin add ratchet@code-ratchet
 
 > **零打扰**：没有 `.ratchet.json` 的其他仓库纯引擎跳过仅 **0.01 ms**（相对裸 Node 启动净开销 **< 6 ms**），绝不擅自写入任何文件。
 
+### 3. 云端项目与 GitHub Actions PR 门禁（零本机全局安装）
+
+在云端容器或未提前执行本机 `code-ratchet install` 的团队仓库中，只需提交一份极简 `.claude/settings.json`，Claude Code 会自动从插件市场加载 `hooks/hooks.json`（`PreToolUse` + `Stop`）：
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "code-ratchet": {
+      "source": {
+        "source": "github",
+        "repo": "LDH0218/code-ratchet"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "ratchet@code-ratchet": true
+  }
+}
+```
+
+在无头或自动放行会话中（`permission_mode` 为 `auto`/`dontAsk`/`bypassPermissions`，或设置 `CODE_RATCHET_NON_INTERACTIVE=1`），`PreToolUse` 会自动**失败闭合（fail-closed）**：反作弊 `ask` 确认直接升级为 `deny`。
+
+再配上一段只读 GitHub Actions PR 门禁（需 `fetch-depth: 0` 以计算 `merge-base`，同步拦截新增回归以及已提交的配置放宽与抑制注释）：
+
+```yaml
+name: code-ratchet
+on: [pull_request]
+jobs:
+  ratchet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: npx --yes github:LDH0218/code-ratchet check --base ${{ github.event.pull_request.base.sha }}
+      # 可选：为 AI 代码审查提供 < 4 KB PR 爆炸半径简报
+      # - run: npx --yes github:LDH0218/code-ratchet audit --impact --base ${{ github.event.pull_request.base.sha }}
+```
+
 ---
 
 ## 拦什么垃圾？
@@ -85,7 +124,7 @@ codex plugin add ratchet@code-ratchet
 
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
-| **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex（`Edit\|Write\|MultiEdit\|apply_patch`）落盘**之前**：拦截 `protectedPaths`（如 `migrations/**`）、净增 `> 5L` 突破文件上限（附 `surgical split hint`）、单文件新增 `boundaries` / `encapsulate` / 直连 1 跳 `denyTransitive` 越界（即便目标文件尚未创建，同时放行已有基线边）、新增 `fragmentation` 形参/Props 膨胀（`maxParams`/`maxProps`）、`placeholder`、`test-integrity` 永真/空测试/`.only`、单文件 `hardcoding`、非样式 `patterns`、`nested-button`、`*ForTest(s)` 后门与 `git commit` 越界；对 `.ratchet.json` 做**语义 JSON diff**（收紧上限/加 `boundaries` 或 `parity`/收基线/校准 `commit.modules` 静默放行，仅在放宽门禁、新增 `ratchet-*` 豁免或跳过测试时弹 `ask` / Codex `deny` 并点明放宽字段） | 自动冻结 | 边界预检 `< 1 ms`；删代码缩行数（`delta <= 0`）与 `<= 5L` 小幅过渡立即放行（Delete-First）；Claude Code 放行高信号文件时自动注入每会话一次非阻断 `additionalContext` 影响面简报；支持多会话隔离 |
+| **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex（`Edit\|Write\|MultiEdit\|apply_patch`）落盘**之前**：拦截 `protectedPaths`（如 `migrations/**`）、净增 `> 5L` 突破文件上限（附 `surgical split hint`）、单文件新增 `boundaries` / `encapsulate` / 直连 1 跳 `denyTransitive` 越界（即便目标文件尚未创建，同时放行已有基线边）、新增 `fragmentation` 形参/Props 膨胀（`maxParams`/`maxProps`）、`placeholder`、`test-integrity` 永真/空测试/`.only`、单文件 `hardcoding`、非样式 `patterns`、`nested-button`、`*ForTest(s)` 后门与 `git commit` 越界；对 `.ratchet.json` 做**语义 JSON diff**（收紧上限/加 `boundaries` 或 `parity`/收基线/校准 `commit.modules` 静默放行，仅在放宽门禁、新增 `ratchet-*` 豁免或跳过测试时弹 `ask` / Codex `deny` 并点明放宽字段） | 自动冻结 | 边界预检 `< 1 ms`；删代码缩行数（`delta <= 0`）与 `<= 5L` 小幅过渡立即放行（Delete-First）；在 Auto / 无头模式（`permission_mode` 为 `auto`/`dontAsk`/`bypassPermissions` 或 `CODE_RATCHET_NON_INTERACTIVE=1`）下，反作弊 `ask` 自动升级为 `deny`（fail-closed）；Claude Code 放行高信号文件时自动注入每会话一次非阻断 `additionalContext` 影响面简报；支持多会话隔离 |
 | **`boundaries`** | 架构依赖边界与循环依赖棘轮（覆盖 JS/TS 含 `.jsx`/`.tsx`/`.mjs`/`.cjs`、Python、Go、Rust、C/C++）：支持 `from`/`fromNot` → `deny`/`allow`/`denyTransitive`（多跳传递污点追踪）、`encapsulate` 模块门面锁、`(*)`/`$1` 同级隔离、`re:`（同时匹配目标路径与原始导入）、标准库/IO 禁用及防九头蛇假回归的 Tarjan SCC `noCycles`（`>= 3` 节点大环通过 `baseline.sccs` 包络单调收紧，默认 `ignoreTypeImports: true`，Go 按包目录聚合） | 自动冻结（`baseline`） | `PreToolUse`（`< 1 ms`）+ v5 缓存 `Stop Hook`（热跑 `~2.4 ms`）；拆环收敛自动锁紧零打地鼠误报；`status --debt` **P1** 自动聚簇提示大环与 Top 枢纽；`init` 自动识别分层目录并生成预设 |
 | **`deadExports`** | **Gen-21 轻量导入图** JS/TS 死导出检测（精准捕获死桶文件再导出与同名符号碰撞，同时尊重 `package.json` 入口、`import * as ns` 与 `export *`）+ 保守模式 Python（`.py`）、Rust（`.rs`，支持 `format!("{IDENT}")` 捕获识别）与 Go（`.go`） | 自动冻结 | 区分生产调用与测试调用（`[test-only-export]`）；自动豁免 Next.js 路由、`components/ui/`、`index.*`、配置文件、`.d.ts`、`bin/*`，以及 Python 装饰器/`scripts/`/`__main__`、Rust FFI/过程宏/`#[cfg(test)]`/`lib.rs`、Go 方法接收器/`cmd/**` |
 | **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳，覆盖 JS/TS 及保守模式 Python、Rust、Go | 自动冻结 | 仅追踪仓内导入 + 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）、DI 注入、装饰器处理器、FFI 导出或 Go 接收器方法 |
@@ -95,7 +134,7 @@ codex plugin add ratchet@code-ratchet
 | **`fragmentation`** | 反强行拆碎门禁：拦截形参/Props 膨胀（`> 7` 参数 / `> 12` 解构 Props）与单调用方 `*_helpers` / `*-parts` / `*-sections` 伴生文件 | 自动冻结 | `maxParams`/`maxProps` 在实时期（`PreToolUse` + `Stop`）即时拦截，`companionWarn` 延后至 `commit-gate`/CLI；自动豁免 `self`/`this`、构造器与 `next/dynamic` / `React.lazy` 懒加载拆包 |
 | **`hardcoding`** | 个人目录路径（`/Users/...`）、固定 `localhost:PORT`、分级静默环境变量兜底（拦截密钥/端点/URL/模型字面量，放行 `PORT`/`TIMEOUT_MS`/`LOG_LEVEL` 等运行调参默认值）与跨文件 env/URL/模型名/配置路径漂移 | 自动冻结 | 倒逼静态常量归拢单一模块、环境配置收口到单一 Crash-Early 入口；自动跳过 `node:test`/`vitest`/`pytest` 测试脚本 |
 | **`docSync`** | 失效的仓库路径引用、失效 `package.json` 脚本名、静态 `HANDOFF.md` 文件以及臃肿的根目录 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（`> 150L`） | 自动冻结 | 确定性尊重 `config.ignore`、`.gitignore`（含 `!` 取反）及 `dist/`/`build/` 等构建产物目录 |
-| **`anti-gaming`** | 对比 Git `HEAD` 拦截 AI 偷加 `ratchet-*` 豁免及净新增语言/Linter 抑制注释（`@ts-ignore`、`@ts-nocheck`、生产 `@ts-expect-error`、`eslint-disable`、`oxlint-disable`、`biome-ignore`、`# type: ignore`、`# noqa`、`# nosec`、`//nolint`、Rust `#[allow(warnings\|clippy::*\|dead_code\|unused*)]`、`NOLINT`），并对 `.ratchet.json` 与静态检查配置（`tsconfig*.json`、`.eslintrc.json`、`oxlintrc.json`、`biome.json(c)`、`ruff.toml`、`pyproject.toml`）做语义防暗降检查 | Git `HEAD` + `approve` | 杜绝 AI 暗中松绑门禁或静音静态检查，同时自动冻结存量、不误伤 `package.json` 装依赖、坏配置修复及测试 `@ts-expect-error` |
+| **`anti-gaming`** | 对比 Git `HEAD`（传入 `--base <ref>` 时对比 `merge-base`）拦截 AI 偷加 `ratchet-*` 豁免及净新增语言/Linter 抑制注释（`@ts-ignore`、`@ts-nocheck`、生产 `@ts-expect-error`、`eslint-disable`、`oxlint-disable`、`biome-ignore`、`# type: ignore`、`# noqa`、`# nosec`、`//nolint`、Rust `#[allow(warnings\|clippy::*\|dead_code\|unused*)]`、`NOLINT`），并对 `.ratchet.json` 与静态检查配置（`tsconfig*.json`、`.eslintrc.json`、`oxlintrc.json`、`biome.json(c)`、`ruff.toml`、`pyproject.toml`）做语义防暗降检查 | Git `HEAD` / `--base` + `approve` | 杜绝 AI 暗中松绑门禁或静音静态检查，同时自动冻结存量、不误伤 `package.json` 装依赖、坏配置修复及测试 `@ts-expect-error` |
 | **体积、复杂度 & `boyScout`** | 深模块上限（`.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts/.vue/.svelte/.css/.scss/.c/.cpp/.h` **1000 行**、`.rs/.go/.py` **1100 行**）、函数 **150 行**（JSX **250 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 净增回退、大幅改写（`> 5L` 或 `>= 10%` 函数体）或触及历史硬编码行硬拦截；零增量小改与无关行清理降级为 `[yellow-zone]` 温和提醒（`"boyScout": false` 可关闭） |
 | **`syncIo` & `noUndef`** | 拦截 JS/TS `async` 函数体内同步阻塞调用（`syncIo`）；无 TS `checkJs` 的 JS/ESM 仓库零配置调用 `oxlint` 查 `no-undef`（`noUndef`） | 自动冻结 | 均支持存量基线冻结与逐行豁免；未安装 `oxlint` 时优雅跳过 |
 | **`parity`** | `.ratchet.json` 中声明的同源联动文件组（如双语 README、镜像模板、多端清单） | 配置（`mode`） | 设计期由 `audit --impact` 与 Claude `additionalContext` 提前提示；提交期 `commit-gate` 在仅暂存部分成员时按模式执行：`warn` 触发每会话一次防遗忘提醒（`CODE_RATCHET_NON_INTERACTIVE=1` 降级为警告），`error` 在 PreToolUse 与 git `pre-commit` 硬拦截（`[commit:parity]`；删减或放宽联动组受 `config-diff` 保护） |
@@ -242,14 +281,15 @@ codex plugin add ratchet@code-ratchet
 ## 常用命令 & 特批豁免
 
 ```bash
-code-ratchet [check] [dir] [--changed] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
+code-ratchet [check] [dir] [--changed | --base <ref>] [--readonly] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet approve [dir] [--dry-run] [--json]
 code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
-code-ratchet audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
+code-ratchet audit [dir] [--brief | --recast | --impact [files...] [--base <ref>] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
 code-ratchet install [--link] [--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
 
+> `--base <ref>` 会基于 `git merge-base <ref> HEAD` 运行只读 PR 校验或爆炸半径分析（CI 中需开启 `fetch-depth: 0`）。
 > Agent / Hook 内部管道命令（由 `/ratchet` 或钩子自动调用）：`code-ratchet commit-plan [dir] [--json]`、`commit-gate`、`hook`。
 
 确属人工认可的合理特例，在代码里加上豁免注释并运行 `code-ratchet approve` 即可登记放行：
