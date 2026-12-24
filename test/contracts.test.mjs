@@ -3512,9 +3512,73 @@ test('Contract 23: fleet REPEATED_RULE_BLOCK avoids Cartesian pairs, matches exa
     const deadRuleEv = repAfter.evidence.find(e => e.target === 'dead-exports');
     assert.ok(deadRuleEv, 'expected dead-exports entry in REPEATED_RULE_BLOCK');
     assert.equal(deadRuleEv.sample, null, `unrelated sample leaked to dead-exports: ${deadRuleEv.sample}`);
-    const commitQualEv = repAfter.evidence.find(e => e.target === 'commit:quality');
-    assert.ok(commitQualEv, 'expected commit:quality entry in REPEATED_RULE_BLOCK');
-    assert.match(commitQualEv.sample ?? '', /^\[commit:quality\] \[complexity\]/);
+    const compPairEv = repAfter.evidence.find(e => e.target === 'complexity @ src/a.ts');
+    assert.ok(compPairEv, 'expected unwrapped complexity @ src/a.ts entry in REPEATED_RULE_BLOCK');
+    assert.match(compPairEv.sample ?? '', /^\[commit:quality\] \[complexity\]/);
+    assert.equal(
+      repAfter.evidence.some(e => e.target === 'commit:quality'),
+      false,
+      'commit:quality wrapper must not duplicate alongside its already-surfaced inner rule'
+    );
+
+    // 3b. Reverse check: unwrapped [commit:quality] errors (no inner [rule]) must stay surfaced in REPEATED_RULE_BLOCK.
+    const unwrapRepo = path.join(sandbox, 'unwrap-commit-quality-repo');
+    const unwrapGit = (...args) => execFileSync('git', args, { cwd: unwrapRepo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(unwrapRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(unwrapRepo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(unwrapRepo, 'src', 'a.ts'), 'export function fnA() { return 1; }\n');
+    unwrapGit('init');
+    unwrapGit('config', 'user.email', 't@t.local');
+    unwrapGit('config', 'user.name', 'T');
+    initConfig(unwrapRepo);
+    unwrapGit('add', '.');
+    unwrapGit('commit', '-m', 'init');
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(unwrapRepo, {
+        source: 'hook',
+        blocked: true,
+        now: iso,
+        errors: ['[commit:quality] (Commit #1) custom commit gate failure'],
+        homeDir: tmpHome,
+      });
+    }
+    const unwrapStats = readRepoStats(unwrapRepo);
+    assert.deepEqual(unwrapStats.recent[0].rules, ['commit:quality']);
+    const unwrapFleet = collectFleetDiagnostics({ repos: [unwrapRepo], homeDir: tmpHome, fresh: true });
+    const unwrapRep = unwrapFleet.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
+    assert.ok(unwrapRep, 'expected REPEATED_RULE_BLOCK for unwrapped commit:quality repo');
+    const unwrapCommitQualEv = unwrapRep.evidence.find(e => e.target === 'commit:quality');
+    assert.ok(unwrapCommitQualEv, 'expected unwrapped commit:quality entry to remain visible');
+    assert.equal(unwrapCommitQualEv.sample, '[commit:quality] (Commit #1) custom commit gate failure');
+
+    // 3c. Multi-commit wrapped [commit:quality] (Commit #1) [dead-exports] must unwrap inner rule & hide wrapper duplicate.
+    const multiWrapRepo = path.join(sandbox, 'multi-wrap-commit-quality-repo');
+    const multiWrapGit = (...args) => execFileSync('git', args, { cwd: multiWrapRepo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(multiWrapRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(multiWrapRepo, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(multiWrapRepo, 'src', 'a.ts'), 'export function fnA() { return 1; }\n');
+    multiWrapGit('init');
+    multiWrapGit('config', 'user.email', 't@t.local');
+    multiWrapGit('config', 'user.name', 'T');
+    initConfig(multiWrapRepo);
+    multiWrapGit('add', '.');
+    multiWrapGit('commit', '-m', 'init');
+    for (let i = 0; i < 3; i++) {
+      recordRunStats(multiWrapRepo, {
+        source: 'hook',
+        blocked: true,
+        now: iso,
+        errors: ['[commit:quality] (Commit #1) [dead-exports] src/a.ts:1 unused export'],
+        homeDir: tmpHome,
+      });
+    }
+    const multiWrapStats = readRepoStats(multiWrapRepo);
+    assert.deepEqual(multiWrapStats.recent[0].rules, ['commit:quality', 'dead-exports']);
+    const multiWrapFleet = collectFleetDiagnostics({ repos: [multiWrapRepo], homeDir: tmpHome, fresh: true });
+    const multiWrapRep = multiWrapFleet.anomalies.find(a => a.kind === 'REPEATED_RULE_BLOCK');
+    assert.ok(multiWrapRep, 'expected REPEATED_RULE_BLOCK for multi-commit wrapped repo');
+    assert.equal(multiWrapRep.evidence.some(e => e.target === 'commit:quality'), false);
+    assert.ok(multiWrapRep.evidence.some(e => e.target === 'dead-exports @ src/a.ts' && e.count === 3));
 
     // 4. Fallback pairSamples path (exactPairs.length === 0 && files.length === 1 && rules.length > 1):
     //    when samples only hold fileless [commit:msg] lines, unrelated rule@file must stay sample=null

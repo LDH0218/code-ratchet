@@ -29,12 +29,17 @@ const KIND_TO_CANONICAL_RULE = {
   layout: 'layout',
 };
 
-function extractRuleTags(errLine) {
+/**
+ * Extract primary and optional nested rule tags from a ratchet error line
+ * (including multi-commit `[commit:quality] (Commit #N) [rule]` wrappers).
+ */
+export function extractRuleTags(errLine) {
   const text = String(errLine ?? '');
   const primary = text.match(/^\[([^\]]+)\]/);
   if (!primary) return ['other'];
   if (primary[1] === 'commit:quality') {
-    const nested = text.slice(primary[0].length).trimStart().match(/^\[([^\]]+)\]/);
+    const rest = text.slice(primary[0].length).replace(/^\s*(?:\(Commit #\d+\)\s*)?/, '');
+    const nested = rest.match(/^\[([^\]]+)\]/);
     if (nested) return [primary[1], nested[1]];
   }
   return [primary[1]];

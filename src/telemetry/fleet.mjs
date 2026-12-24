@@ -18,7 +18,7 @@ import {
   readGlobalInternalErrors, readKnownRepos, readRepoStats,
   writeKnownRepos,
 } from './stats.mjs';
-import { parseErrorLocation } from './stats-outcomes.mjs';
+import { extractRuleTags, parseErrorLocation } from './stats-outcomes.mjs';
 
 const SLOW_SCAN_MS = 5000;
 const DORMANT_REPO_DAYS = 7;
@@ -31,14 +31,8 @@ const MAX_HASHED_FILE_BYTES = 512 * 1024;
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function extractErrorRuleTag(errLine) {
-  const text = String(errLine ?? '');
-  const m = text.match(/^\[([^\]]+)\]/);
-  if (!m) return 'other';
-  if (m[1] === 'commit:quality') {
-    const inner = text.slice(m[0].length).trimStart().match(/^\[([^\]]+)\]/);
-    if (inner) return inner[1];
-  }
-  return m[1];
+  const tags = extractRuleTags(errLine);
+  return tags[1] ?? tags[0];
 }
 
 function readCachedFileLines(repoPath, relFile, fileCache) {
@@ -120,12 +114,17 @@ function formatBypassDetail(latest, totalBypassed) {
   return `${latest.detail}${rulesNote}${filesNote}`;
 }
 
-function collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairSamples) {
+function collectEventBlockedStats(ev, acc) {
+  const { ruleCounts, ruleSamples, pairCounts, pairSamples, commitQuality } = acc;
   const sampleRecords = [];
   for (const raw of ev.samples ?? []) {
     const rule = extractErrorRuleTag(raw);
     const { file } = parseErrorLocation(raw);
     sampleRecords.push({ rule, file, raw });
+    if (raw.startsWith('[commit:quality]')) {
+      if (rule === 'commit:quality') commitQuality.hasUnwrapped = true;
+      else commitQuality.wrappedRules.add(rule);
+    }
   }
   const rules = ev.rules ?? [];
   const pickRuleSample = rule =>
@@ -167,7 +166,16 @@ function isInRadarWindow(entry, nowMs) {
   return Number.isFinite(ts) && (nowMs - ts) <= RADAR_WINDOW_MS;
 }
 
-function buildRepeatedRuleEntries(pairCounts, ruleCounts, pairSamples, ruleSamples, byRule2d, askedByRule2d) {
+function shouldHideWrappedCommitQuality(commitQuality, surfacedRules) {
+  if (commitQuality.hasUnwrapped) return false;
+  for (const inner of commitQuality.wrappedRules) {
+    if (surfacedRules.has(inner)) return true;
+  }
+  return false;
+}
+
+function buildRepeatedRuleEntries(acc, byRule2d, askedByRule2d) {
+  const { pairCounts, ruleCounts, pairSamples, ruleSamples, commitQuality } = acc;
   for (const [rule, count] of Object.entries(byRule2d ?? {})) {
     if (typeof count !== 'number') continue;
     const askedCount = typeof askedByRule2d?.[rule] === 'number' ? askedByRule2d[rule] : 0;
@@ -181,7 +189,14 @@ function buildRepeatedRuleEntries(pairCounts, ruleCounts, pairSamples, ruleSampl
     const r = k.split(' @ ')[0];
     pairSumByRule.set(r, (pairSumByRule.get(r) ?? 0) + n);
   }
-  const extraHotRules = hotRules.filter(([r, n]) => !pairSumByRule.has(r) || (n - pairSumByRule.get(r)) >= 3);
+  let extraHotRules = hotRules.filter(([r, n]) => !pairSumByRule.has(r) || (n - pairSumByRule.get(r)) >= 3);
+  const surfacedInnerRules = new Set([
+    ...pairSumByRule.keys(),
+    ...extraHotRules.map(([r]) => r),
+  ].filter(r => r !== 'commit:quality'));
+  if (shouldHideWrappedCommitQuality(commitQuality, surfacedInnerRules)) {
+    extraHotRules = extraHotRules.filter(([r]) => r !== 'commit:quality');
+  }
   return [
     ...hotPairs.map(([k, n]) => ({ target: k, count: n, sample: pairSamples.get(k) ?? null })),
     ...extraHotRules.map(([k, n]) => ({ target: k, count: n, sample: ruleSamples.get(k) ?? null })),
@@ -205,16 +220,19 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, opts = 
     });
   }
 
-  const pairCounts = new Map();
-  const ruleCounts = new Map();
-  const pairSamples = new Map();
-  const ruleSamples = new Map();
+  const blockAcc = {
+    pairCounts: new Map(),
+    ruleCounts: new Map(),
+    pairSamples: new Map(),
+    ruleSamples: new Map(),
+    commitQuality: { hasUnwrapped: false, wrappedRules: new Set() },
+  };
   for (const ev of recent) {
     if (ev.kind === 'blocked') {
-      collectEventBlockedStats(ev, ruleCounts, ruleSamples, pairCounts, pairSamples);
+      collectEventBlockedStats(ev, blockAcc);
     }
   }
-  const combined = buildRepeatedRuleEntries(pairCounts, ruleCounts, pairSamples, ruleSamples, byRule2d, askedByRule2d);
+  const combined = buildRepeatedRuleEntries(blockAcc, byRule2d, askedByRule2d);
   if (combined.length > 0) {
     const shown = combined.slice(0, 6);
     const items = shown.map(e => `${e.target} (${e.count}x)`);
@@ -425,6 +443,10 @@ function collectCapCeilingAnomalies(repoName, repoPath, debt, cfg, scannedModule
     line: i.line ?? null,
   }));
 
+  const defaultMaxLines = filePressure
+    ? (cfg?.fileSize?.defaultMaxLines ?? null)
+    : (cfg?.functionSize?.defaultMaxLines ?? null);
+
   anomalies.push({
     kind: 'CAP_CEILING_PRESSURE',
     severity,
@@ -433,7 +455,7 @@ function collectCapCeilingAnomalies(repoName, repoPath, debt, cfg, scannedModule
     yellowZoneFiles: yzFiles.length,
     yellowZoneFns: yzFns.length,
     fileRatio: Number(fileRatio.toFixed(3)),
-    defaultMaxLines: cfg?.fileSize?.defaultMaxLines ?? null,
+    defaultMaxLines,
     detail: `${parts.join('; ')} — cap may be too tight and forcing artificial splitting`,
     evidence,
   });

@@ -959,6 +959,36 @@ test('Fleet radar CAP_CEILING_PRESSURE: alerts on >=8 near-cap prod files, exclu
     assert.match(capAlert.evidence[0].target, /\(19\/20, 95%\)/);
 
     assert.equal(fleet.anomalies.some(a => a.kind === 'CAP_CEILING_PRESSURE' && a.repo === 'healthy-cap-repo'), false);
+
+    // 3. Function-only pressure: top-level defaultMaxLines must report functionSize cap (150), not fileSize cap (1000).
+    const fnRepo = path.join(tmp, 'fn-cap-repo');
+    initGitRepo(fnRepo);
+    fs.mkdirSync(path.join(fnRepo, 'src'), { recursive: true });
+    const fnBody = Array.from({ length: 138 }, (_, k) => `  const v${k} = ${k};`).join('\n');
+    for (let i = 0; i < 15; i++) {
+      fs.writeFileSync(
+        path.join(fnRepo, 'src', `f${i}.ts`),
+        `export function fn${i}() {\n${fnBody}\n  return v0;\n}\n`
+      );
+    }
+    fs.writeFileSync(path.join(fnRepo, '.ratchet.json'), JSON.stringify({
+      version: 1, engineGen: 23, roots: ['src'], extensions: ['.ts'], ignore: [],
+      fileSize: { defaultMaxLines: 1000, tierMaxLines: {}, maxLines: {} },
+      functionSize: { enabled: true, defaultMaxLines: 150, maxLines: {} },
+      complexity: { enabled: false },
+      patterns: [], thinShim: 'off', testIntegrity: false, antiGaming: { enabled: false },
+      deadExports: { enabled: false },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: fnRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init fn'], { cwd: fnRepo, stdio: 'ignore' });
+
+    const fnFleet = collectFleetDiagnostics({ repos: [fnRepo], homeDir: fakeHome, fresh: true });
+    const fnAlert = fnFleet.anomalies.find(a => a.kind === 'CAP_CEILING_PRESSURE' && a.repo === 'fn-cap-repo');
+    assert.ok(fnAlert, 'expected CAP_CEILING_PRESSURE on fn-cap-repo');
+    assert.equal(fnAlert.yellowZoneFiles, 0);
+    assert.equal(fnAlert.yellowZoneFns, 15);
+    assert.equal(fnAlert.defaultMaxLines, 150, 'fn-only pressure must report functionSize.defaultMaxLines');
+    assert.match(fnAlert.detail, /defaultMaxLines=150/);
   });
 });
 
