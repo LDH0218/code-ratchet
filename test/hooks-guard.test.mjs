@@ -4691,3 +4691,127 @@ test('pre-edit blocks direct forgery of code-ratchet-approved.json across harnes
     assert.equal(nonGitMarker.decision, 'allow');
   });
 });
+
+test('commit-gate generalized [hard-cutover] reminder: additive-only / compat markers warn once, retries & clean cutovers allow', () => {
+  withTempDir(repo => {
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'engine.mjs'),
+      [
+        'export function evaluate(input) {',
+        '  if (!input) return 0;',
+        '  return input.value;',
+        '}',
+        '',
+      ].join('\n')
+    );
+    fs.writeFileSync(
+      path.join(repo, 'test', 'engine.test.mjs'),
+      'import { evaluate } from "../src/engine.mjs";\nexport const ok = evaluate({ value: 1 });\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        roots: ['src'],
+        extensions: ['.mjs'],
+        commit: {
+          mode: 'strict',
+          calibrated: true,
+          modules: { src: { paths: ['src/**'] }, test: { paths: ['test/**'] } },
+        },
+      }, null, 2)
+    );
+    const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+    git('add', '.');
+    git('commit', '-qm', 'chore(src): init');
+
+    const commitCmd = 'git commit -m "refactor(src): update evaluate flow" -m "Why: clean\nChanges: engine\nVerified: ok"';
+    const makePayload = (cmd, convId) => JSON.stringify({
+      conversationId: convId,
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+    });
+
+    // Negative 1: brand-new source file (status A) must NOT trigger [hard-cutover]
+    fs.writeFileSync(
+      path.join(repo, 'src', 'fresh.mjs'),
+      Array.from({ length: 28 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n'
+    );
+    git('add', 'src/fresh.mjs');
+    const freshRes = JSON.parse(evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-1'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(freshRes.decision, 'allow', 'new file creation should not trigger hard-cutover reminder');
+    git('reset');
+    fs.rmSync(path.join(repo, 'src', 'fresh.mjs'), { force: true });
+
+    // Negative 2: small normal edit (<20 added lines, no compat markers) must NOT trigger
+    fs.writeFileSync(
+      path.join(repo, 'src', 'engine.mjs'),
+      'export function evaluate(input) {\n  if (!input) return 0;\n  return input.value + 1;\n}\n'
+    );
+    git('add', 'src/engine.mjs');
+    const smallRes = JSON.parse(evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-1'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(smallRes.decision, 'allow', 'small bugfix edit should not trigger hard-cutover reminder');
+    git('reset');
+    git('checkout', '--', 'src/engine.mjs');
+
+    // Positive 1: additive-only growth (>=20 added, 0 deleted, 0 test deletions) fires one-shot reminder, then retry allows
+    const expanded = [
+      'export function evaluate(input) {',
+      '  if (!input) return 0;',
+      ...Array.from({ length: 22 }, (_, i) => `  if (input.kind === 'k${i}') return input.value + ${i};`),
+      '  return input.value;',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'engine.mjs'), expanded);
+    git('add', 'src/engine.mjs');
+
+    const firstAdditive = JSON.parse(evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-2'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(firstAdditive.decision, 'deny');
+    assert.match(firstAdditive.reason, /\[hard-cutover\]/);
+
+    // Reverse zero-deadlock check: immediate retry in same session allows
+    const retryAdditive = JSON.parse(evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-2'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(retryAdditive.decision, 'allow', 'retry in same session must allow without deadlocking');
+
+    // Negative 3: non-interactive / warn env downgrades to warning & allows immediately
+    const warnOut = evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-warn'), {
+      cwd: repo,
+      harness: 'antigravity',
+      env: { CODE_RATCHET_HARD_CUTOVER_REMINDER: 'warn' },
+    });
+    assert.equal(JSON.parse(warnOut.stdout).decision, 'allow');
+    assert.match(warnOut.stderr ?? '', /\[hard-cutover\]/);
+
+    // Negative 4: explicit off env suppresses reminder completely
+    const offOut = evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-off'), {
+      cwd: repo,
+      harness: 'antigravity',
+      env: { CODE_RATCHET_HARD_CUTOVER_REMINDER: 'off' },
+    });
+    assert.equal(JSON.parse(offOut.stdout).decision, 'allow');
+    assert.doesNotMatch(offOut.stderr ?? '', /\[hard-cutover\]/);
+
+    // Negative 5: migrating/deleting old test lines suppresses additive-only trigger
+    fs.writeFileSync(path.join(repo, 'test', 'engine.test.mjs'), 'export const migrated = true;\n');
+    git('add', 'test/engine.test.mjs');
+    const withMigratedTest = evaluatePreCommitCommand(commitCmd, repo, { sessionId: 'hc-conv-test-del', env: {} });
+    assert.equal(withMigratedTest.hardCutoverReminder, null, 'deleting old test lines should clear additive-only heuristic');
+    git('reset');
+    git('checkout', '--', 'src/engine.mjs', 'test/engine.test.mjs');
+
+    // Positive 2: explicit compat marker added in small diff triggers [hard-cutover] regardless of file name or size
+    fs.writeFileSync(
+      path.join(repo, 'src', 'engine.mjs'),
+      'export function evaluate(input) {\n  if (input?.legacy_format) return input.old;\n  if (!input) return 0;\n  return input.value;\n}\n'
+    );
+    git('add', 'src/engine.mjs');
+    const compatHit = JSON.parse(evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-compat'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(compatHit.decision, 'deny');
+    assert.match(compatHit.reason, /\[hard-cutover\].*added compat marker/);
+  });
+});

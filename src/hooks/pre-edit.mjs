@@ -457,7 +457,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
     const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
     return formatPreEditResponse(harness, 'deny', reason);
   }
-  if (commitGate.decision === 'deny' && (commitGate.docSyncReminder || commitGate.parityReminder)) {
+  if (commitGate.decision === 'deny' && (commitGate.docSyncReminder || commitGate.parityReminder || commitGate.hardCutoverReminder)) {
     if (commitGate.root) {
       recordRunStats(commitGate.root, {
         source: 'pre-edit',
@@ -470,7 +470,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
     }
     const denyParts = [];
     const warnParts = [];
-    for (const rem of [commitGate.docSyncReminder, commitGate.parityReminder]) {
+    for (const rem of [commitGate.docSyncReminder, commitGate.parityReminder, commitGate.hardCutoverReminder]) {
       if (!rem) continue;
       if (rem.downgraded) warnParts.push(rem.message);
       else denyParts.push(rem.message);
@@ -495,6 +495,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   }
   if (commitGate.docSyncReminder) warnParts.push(commitGate.docSyncReminder.message);
   if (commitGate.parityReminder) warnParts.push(commitGate.parityReminder.message);
+  if (commitGate.hardCutoverReminder) warnParts.push(commitGate.hardCutoverReminder.message);
   return warnParts.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${warnParts.join('\n')}\n` } : allow;
 }
 

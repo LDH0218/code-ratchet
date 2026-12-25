@@ -582,10 +582,12 @@ function buildCompactPreEditBriefText(normRel, data) {
       (data.parityUntouched.length > 4 ? ` +${data.parityUntouched.length - 4}` : '');
     lines.push(`Parity siblings: ${sample}`);
   }
-  for (const hit of data.reviewHits.slice(0, 2)) {
-    const snippet = hit.text.length > 110 ? `${hit.text.slice(0, 107)}...` : hit.text;
+  const reviewCap = lines.length >= 4 ? 1 : 2;
+  for (const hit of data.reviewHits.slice(0, reviewCap)) {
+    const snippet = hit.text.length > 96 ? `${hit.text.slice(0, 93)}...` : hit.text;
     lines.push(`REVIEW.md: ${snippet}`);
   }
+  lines.push('Hard Cutover: delete replaced branches/fields & update old tests (no compat fallbacks).');
   lines.push(`Run 'code-ratchet audit . --impact ${normRel}' for full blast radius & tests.`);
   const capped = lines.slice(0, PRE_EDIT_MAX_LINES).join('\n');
   return capped.length <= PRE_EDIT_MAX_CHARS ? capped : `${capped.slice(0, PRE_EDIT_MAX_CHARS - 3)}...`;

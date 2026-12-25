@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { analyzeChurnHotspots } from '../arch/churn.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
+import { collectHardCutoverReminder } from '../guards/hard-cutover.mjs';
 import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.mjs';
 import { collectUnlinkedImportTargets, isNonInteractiveEnv } from './hook-proto.mjs';
 import { detectCommitModules } from '../profiles.mjs';
@@ -621,6 +622,38 @@ function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, dow
   };
 }
 
+function shouldDisableReminder(env, envKey) {
+  const src = env && typeof env === 'object' ? env : process.env;
+  const val = String(src?.[envKey] ?? '').trim().toLowerCase();
+  return val === 'off' || val === 'false' || val === '0';
+}
+
+function buildCommitHardCutoverKey(root, reminder) {
+  const parts = ['commit-hard-cutover', ...(reminder.signals ?? [])];
+  for (const f of reminder.files ?? []) parts.push(`${f}@${statFileStamp(root, f)}`);
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+}
+
+function resolveCommitHardCutoverReminder(root, stagedEntries, config, sessionId, downgraded = false) {
+  if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return null;
+  const reminder = collectHardCutoverReminder(stagedEntries, config, root);
+  if (!reminder) return null;
+  const dedupScope = sessionId || 'commit-gate-default';
+  const key = buildCommitHardCutoverKey(root, reminder);
+  if (hasSessionReminderKey(root, dedupScope, key)) return null;
+  recordSessionReminderKey(root, dedupScope, key);
+  const suffix = downgraded
+    ? '(Non-interactive warning: commit allowed; verify no legacy branches/fields remain.)'
+    : '(Delete replaced code & migrate old tests if this is a contract change, or re-run git commit as-is if intentional.)';
+  return {
+    kind: reminder.kind,
+    downgraded,
+    files: reminder.files,
+    signals: reminder.signals,
+    message: `${reminder.message} ${suffix}`,
+  };
+}
+
 function resolveCommitParityReminder(root, stagedRelSet, config, sessionId, downgraded = false) {
   if (stagedRelSet.size === 0) return null;
   const reminder = collectParityReminder(stagedRelSet, config, root);
@@ -675,6 +708,7 @@ function loadRepoTxState(root, repoStates) {
     wtEntries,
     committedInChain: new Set(),
     stagedForReminders: new Set(),
+    stagedEntriesForReminders: new Map(),
     lastCommittedEntries: null,
     lastCommittedMessage: null,
   };
@@ -689,23 +723,34 @@ function prefixTxReasons(txReasons, txCount, idx) {
 
 function resolveRemindersAcrossRepos(activeRepos, deps) {
   for (const repoState of activeRepos) {
-    const { root, config, commitCfg, stagedForReminders } = repoState;
+    const { root, config, commitCfg, stagedForReminders, stagedEntriesForReminders } = repoState;
     const downgradeDocSync = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
     const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_PARITY_REMINDER');
+    const disableHardCutover = shouldDisableReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
+    const downgradeHardCutover = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
     const docSyncReminder = resolveCommitDocSyncReminder(
       root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync
     );
     const parityReminder = resolveCommitParityReminder(
       root, stagedForReminders, config, deps.sessionId ?? null, downgradeParity
     );
-    if (docSyncReminder || parityReminder) {
-      const shouldDeny = (Boolean(docSyncReminder) && !downgradeDocSync) || (Boolean(parityReminder) && !downgradeParity);
+    const hardCutoverReminder = disableHardCutover
+      ? null
+      : resolveCommitHardCutoverReminder(
+          root, [...stagedEntriesForReminders.values()], config, deps.sessionId ?? null, downgradeHardCutover
+        );
+    if (docSyncReminder || parityReminder || hardCutoverReminder) {
+      const shouldDeny =
+        (Boolean(docSyncReminder) && !downgradeDocSync) ||
+        (Boolean(parityReminder) && !downgradeParity) ||
+        (Boolean(hardCutoverReminder) && !downgradeHardCutover);
       return {
         decision: shouldDeny ? 'deny' : 'allow',
         reasons: [],
         root,
         docSyncReminder,
         parityReminder,
+        hardCutoverReminder,
       };
     }
   }
@@ -714,7 +759,7 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
 
 export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const txs = parseGitTransactions(commandLine, cwd);
-  if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
+  if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null, hardCutoverReminder: null };
 
   const repoStates = new Map();
   const activeRepos = [];
@@ -751,6 +796,9 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
     repoState.lastCommittedMessage = txOut.committedMessage;
     repoState.pendingStaged = txOut.remainingPending;
     for (const f of txOut.stagedFiles) repoState.stagedForReminders.add(f);
+    if (txOut.stagedFiles.length > 0) {
+      for (const entry of txOut.committedEntries) repoState.stagedEntriesForReminders.set(entry.file, entry);
+    }
 
     const formatted = prefixTxReasons(txOut.reasons, txs.length, idx);
     if (formatted.length > 0) {
@@ -765,7 +813,7 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   }
 
   if (strictReasons.length > 0) {
-    return { decision: 'deny', reasons: strictReasons, root: denyRoot, docSyncReminder: null, parityReminder: null };
+    return { decision: 'deny', reasons: strictReasons, root: denyRoot, docSyncReminder: null, parityReminder: null, hardCutoverReminder: null };
   }
   if (activeRepos.length === 0) {
     if (firstInvalid) {
@@ -775,17 +823,18 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
         root: firstInvalid.root,
         docSyncReminder: null,
         parityReminder: null,
+        hardCutoverReminder: null,
         invalidConfig: firstInvalid.invalidConfig,
       };
     }
-    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null };
+    return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null, hardCutoverReminder: null };
   }
   if (warnReasons.length > 0) {
-    return { decision: 'allow', reasons: warnReasons, root: warnRoot, docSyncReminder: null, parityReminder: null };
+    return { decision: 'allow', reasons: warnReasons, root: warnRoot, docSyncReminder: null, parityReminder: null, hardCutoverReminder: null };
   }
   const reminderRes = resolveRemindersAcrossRepos(activeRepos, deps);
   if (reminderRes) return reminderRes;
-  return { decision: 'allow', reasons: [], root: activeRepos[0].root, docSyncReminder: null, parityReminder: null };
+  return { decision: 'allow', reasons: [], root: activeRepos[0].root, docSyncReminder: null, parityReminder: null, hardCutoverReminder: null };
 }
 
 function collectCommitHotspotHints(root, yellowFiles, config, options = {}) {

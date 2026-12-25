@@ -1556,6 +1556,7 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     assert.ok(hubBrief.reviewHits.length > 0);
     assert.ok(hubBrief.briefText.split('\n').length <= 8, 'briefText must stay <= 8 lines');
     assert.ok(hubBrief.briefText.length <= 600, 'briefText must stay <= 600 chars');
+    assert.match(hubBrief.briefText, /Hard Cutover:/, 'hub pre-edit brief must include Hard Cutover reminder');
 
     const leafBrief = lookupPreEditImpactBrief(repo, 'src/leaf/helper.mjs', cfg);
     assert.equal(leafBrief, null, 'ordinary leaf file must return null immediately');
