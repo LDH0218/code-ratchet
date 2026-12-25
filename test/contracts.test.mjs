@@ -4324,12 +4324,16 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     // commit-gate skips slow/failing extraChecks by default, requires trust in hook mode, and honors runExtraChecks: true once trusted
     const extraCmd = 'node -e "process.exit(1)"';
     const extraHome = path.join(path.dirname(repo), '.isolated-home');
+    const commitRatchetCfg = msg => {
+      fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+      execSync(`git add .ratchet.json && git commit --only -qm "${msg}" -- .ratchet.json`, { cwd: repo, stdio: 'ignore' });
+    };
     cfgObj.extraChecks = [{ name: 'slow-fail', command: extraCmd, timeoutSec: 5 }];
-    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+    commitRatchetCfg('chore(ratchet): add extraCheck fixture');
     execSync('git add src/platform/config.mjs', { cwd: repo, stdio: 'ignore' });
     assert.equal(runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck, homeDir: extraHome }).ok, true);
     cfgObj.commit.runExtraChecks = true;
-    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+    commitRatchetCfg('chore(ratchet): enable runExtraChecks fixture');
     const untrustedExtraGate = runCommitGate('pre-commit', repo, undefined, { runCheckFn: runCheck, homeDir: extraHome });
     assert.equal(untrustedExtraGate.ok, true, 'untrusted extraChecks must be skipped in commit-gate');
     trustExtraCheck(repo, extraCmd, { homeDir: extraHome });
@@ -4338,7 +4342,7 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     assert.ok(withExtraGate.errors.some(e => e.includes('[extra:slow-fail]')));
     delete cfgObj.extraChecks;
     delete cfgObj.commit.runExtraChecks;
-    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
+    commitRatchetCfg('chore(ratchet): restore fixture config');
     execSync('git reset', { cwd: repo, stdio: 'ignore' });
 
     // Import-aware companion test binding binds unrelated test filenames to dominant business domain (without testPaths),
@@ -6217,5 +6221,48 @@ test('Contract 44b: numericSpread handles underscore separators, sign separation
     assert.equal(noCollision.errors.some(e => e.includes("'47'")), false);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('commit.hardCutoverReminder enforces boolean schema and anti-gaming config-diff', () => {
+  // Positive: non-boolean values rejected by parseRatchetConfig
+  for (const badVal of ['off', 0, 1, null]) {
+    assert.throws(
+      () => parseRatchetConfig({ version: 1, commit: { hardCutoverReminder: badVal } }),
+      err => err?.code === 'VALIDATION_ERROR' && /hardCutoverReminder/.test(err.message),
+      `expected VALIDATION_ERROR for ${JSON.stringify(badVal)}`
+    );
+  }
+
+  // Negative: boolean true/false accepted
+  assert.equal(parseRatchetConfig({ version: 1, commit: { hardCutoverReminder: true } }).commit.hardCutoverReminder, true);
+  assert.equal(parseRatchetConfig({ version: 1, commit: { hardCutoverReminder: false } }).commit.hardCutoverReminder, false);
+
+  // Positive: disabling from default/true -> false or non-boolean blocked by classifyRatchetConfigEdit
+  for (const [oldCommit, newCommit] of [
+    [{ mode: 'strict' }, { mode: 'strict', hardCutoverReminder: false }],
+    [{ mode: 'strict', hardCutoverReminder: true }, { mode: 'strict', hardCutoverReminder: false }],
+    [{ mode: 'strict', hardCutoverReminder: true }, { mode: 'strict', hardCutoverReminder: 'off' }],
+  ]) {
+    const res = classifyRatchetConfigEdit(
+      JSON.stringify({ version: 1, commit: oldCommit }),
+      JSON.stringify({ version: 1, commit: newCommit })
+    );
+    assert.equal(res.allow, false);
+    assert.ok(res.relaxations.some(r => r.includes('commit.hardCutoverReminder')));
+  }
+
+  // Negative: keeping false unchanged, tightening false -> true / default, or explicitly setting default -> true allowed
+  for (const [oldCommit, newCommit] of [
+    [{ mode: 'strict', hardCutoverReminder: false }, { mode: 'strict', hardCutoverReminder: false }],
+    [{ mode: 'strict', hardCutoverReminder: false }, { mode: 'strict', hardCutoverReminder: true }],
+    [{ mode: 'strict', hardCutoverReminder: false }, { mode: 'strict' }],
+    [{ mode: 'strict' }, { mode: 'strict', hardCutoverReminder: true }],
+  ]) {
+    const res = classifyRatchetConfigEdit(
+      JSON.stringify({ version: 1, commit: oldCommit }),
+      JSON.stringify({ version: 1, commit: newCommit })
+    );
+    assert.equal(res.allow, true, `expected allow for ${JSON.stringify(oldCommit)} -> ${JSON.stringify(newCommit)}: ${res.relaxations.join('; ')}`);
   }
 });

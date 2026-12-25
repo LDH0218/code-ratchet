@@ -44,24 +44,22 @@ function isPathIgnored(rel, ignorePaths) {
   });
 }
 
-function isModifiedSourceEntry(entry, extSet, ignorePaths) {
+function isSourceEntry(entry, extSet, ignorePaths) {
   if (!entry || typeof entry.file !== 'string') return false;
-  const st = String(entry.status ?? '').toUpperCase();
-  if (st !== 'M' && !st.startsWith('R')) return false;
   if (isTestFilePath(entry.file)) return false;
   if (ignorePaths.length > 0 && isPathIgnored(entry.file, ignorePaths)) return false;
   const ext = path.extname(entry.file).toLowerCase();
   return extSet.has(ext);
 }
 
-function scanStagedAddedCompatLines(root, relFiles) {
+function scanDiffAddedCompatLines(root, relFiles, isWorkingTree) {
   if (!root || relFiles.length === 0) return [];
-  const targets = relFiles.slice(0, MAX_DIFF_FILES);
+  const diffMode = isWorkingTree ? 'HEAD' : '--cached';
   let diffText = '';
   try {
     diffText = execFileSync(
       'git',
-      ['diff', '--cached', '-U0', '--no-color', '--', ...targets],
+      ['-c', 'core.quotepath=false', 'diff', diffMode, '-U0', '--no-color', '--', ...relFiles],
       { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: DIFF_TIMEOUT_MS, maxBuffer: 512 * 1024 }
     );
   } catch {
@@ -72,6 +70,10 @@ function scanStagedAddedCompatLines(root, relFiles) {
   let curFile = null;
   const seenFiles = new Set();
   for (const line of diffText.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      curFile = null;
+      continue;
+    }
     if (line.startsWith('+++ b/')) {
       curFile = line.slice(6).trim();
       continue;
@@ -86,13 +88,28 @@ function scanStagedAddedCompatLines(root, relFiles) {
   return hits;
 }
 
+function scanAddedCompatLines(root, entries) {
+  if (!root || entries.length === 0) return [];
+  const cachedFiles = [];
+  const wtFiles = [];
+  for (const entry of entries) {
+    if (cachedFiles.length + wtFiles.length >= MAX_DIFF_FILES) break;
+    if (entry.fromWorkingTree) wtFiles.push(entry.file);
+    else cachedFiles.push(entry.file);
+  }
+  return [
+    ...scanDiffAddedCompatLines(root, cachedFiles, false),
+    ...scanDiffAddedCompatLines(root, wtFiles, true),
+  ];
+}
+
 /**
  * Generalized commit-time Hard Cutover reminder (agnostic to file names or syntax shape).
  * Fires when modified existing source files show either:
- *   1. Explicit backwards-compat / legacy markers added in staged diff lines, OR
- *   2. Additive-only growth on existing source files while deleting 0 lines of tests.
+ *   1. Explicit backwards-compat / legacy markers added in staged/simulated diff lines (any commit type), OR
+ *   2. Additive-only growth on refactor/breaking commits with low aggregate deletions and 0 test deletions.
  */
-export function collectHardCutoverReminder(stagedEntries, config, root) {
+export function collectHardCutoverReminder(stagedEntries, config, root, options = {}) {
   if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return null;
   if (config?.commit?.hardCutoverReminder === false) return null;
 
@@ -101,36 +118,44 @@ export function collectHardCutoverReminder(stagedEntries, config, root) {
 
   const modifiedSources = [];
   let testDeletedTotal = 0;
+  let sourceDeletedTotal = 0;
   for (const entry of stagedEntries) {
     if (!entry || typeof entry.file !== 'string') continue;
     if (isTestFilePath(entry.file)) {
       testDeletedTotal += Number(entry.del ?? 0);
       continue;
     }
-    if (isModifiedSourceEntry(entry, extSet, ignorePaths)) {
+    if (!isSourceEntry(entry, extSet, ignorePaths)) continue;
+    sourceDeletedTotal += Number(entry.del ?? 0);
+    const st = String(entry.status ?? '').toUpperCase();
+    if (st === 'M' || st.startsWith('R')) {
       modifiedSources.push(entry);
     }
   }
   if (modifiedSources.length === 0) return null;
 
-  const compatHits = scanStagedAddedCompatLines(root, modifiedSources.map(e => e.file));
+  const compatHits = scanAddedCompatLines(root, modifiedSources);
   const additiveFiles = [];
   let totalAdded = 0;
-  let totalDeleted = 0;
 
   for (const entry of modifiedSources) {
     const added = Number(entry.add ?? 0);
     const deleted = Number(entry.del ?? 0);
     totalAdded += added;
-    totalDeleted += deleted;
     if (added >= SINGLE_FILE_MIN_ADDED && deleted <= Math.floor(added * SINGLE_FILE_MAX_DEL_RATIO)) {
       additiveFiles.push(entry.file);
     }
   }
 
+  const checkAdditive = options?.commitType === 'refactor' || Boolean(options?.isBreaking);
+  const aggregateLowDelete = sourceDeletedTotal <= Math.floor(totalAdded * SINGLE_FILE_MAX_DEL_RATIO);
   const aggregateAdditive =
-    totalAdded >= AGGREGATE_MIN_ADDED && totalDeleted <= Math.floor(totalAdded * AGGREGATE_MAX_DEL_RATIO);
-  const additiveWithoutTestMigration = testDeletedTotal === 0 && (additiveFiles.length > 0 || aggregateAdditive);
+    totalAdded >= AGGREGATE_MIN_ADDED && sourceDeletedTotal <= Math.floor(totalAdded * AGGREGATE_MAX_DEL_RATIO);
+  const additiveWithoutTestMigration =
+    checkAdditive &&
+    testDeletedTotal === 0 &&
+    aggregateLowDelete &&
+    (additiveFiles.length > 0 || aggregateAdditive);
 
   if (compatHits.length === 0 && !additiveWithoutTestMigration) return null;
 
@@ -142,7 +167,7 @@ export function collectHardCutoverReminder(stagedEntries, config, root) {
     for (const h of compatHits) flaggedFiles.add(h.file);
   }
   if (additiveWithoutTestMigration) {
-    signals.push(`+${totalAdded}/-${totalDeleted}L on existing source with 0 test deletions`);
+    signals.push(`+${totalAdded}/-${sourceDeletedTotal}L on existing source with 0 test deletions`);
     const list = additiveFiles.length > 0 ? additiveFiles : modifiedSources.map(e => e.file);
     for (const f of list) flaggedFiles.add(f);
   }

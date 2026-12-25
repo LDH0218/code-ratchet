@@ -602,6 +602,7 @@ function diffCommitSection(oldRaw, newRaw, relaxations, newHasExtraChecks = fals
     relaxations.push('enabling commit.runExtraChecks');
   }
   diffBoolGuard(o.requireOpsOnBreaking, n.requireOpsOnBreaking, false, 'commit.requireOpsOnBreaking', relaxations);
+  diffBoolGuard(o.hardCutoverReminder, n.hardCutoverReminder, true, 'commit.hardCutoverReminder', relaxations);
   diffExemptSet(o.allowMixedPaths, n.allowMixedPaths, 'commit.allowMixedPaths', relaxations);
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
   diffRequiredSet(o.opsPaths, n.opsPaths, 'commit.opsPaths', relaxations);

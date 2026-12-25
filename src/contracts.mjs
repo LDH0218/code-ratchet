@@ -300,7 +300,10 @@ function validateCommitSection(commit, prefix) {
   if (typeof commit === 'string') return assertModeEnum(commit, label, VALID_COMMIT_MODES);
   assertPlainObject(commit, label);
   if (commit.mode !== undefined) assertModeEnum(commit.mode, `${label}.mode`, VALID_COMMIT_MODES);
-  for (const k of ['calibrated', 'requireBody', 'blockNoVerify', 'blockBulkAddCommit', 'runExtraChecks', 'requireOpsOnBreaking']) {
+  for (const k of [
+    'calibrated', 'requireBody', 'blockNoVerify', 'blockBulkAddCommit',
+    'runExtraChecks', 'requireOpsOnBreaking', 'hardCutoverReminder',
+  ]) {
     assertOptionalBool(commit[k], `${label}.${k}`);
   }
   if (commit.maxFiles !== undefined) assertPositiveInt(commit.maxFiles, `${label}.maxFiles`);

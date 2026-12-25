@@ -4550,7 +4550,7 @@ test('pre-edit auto/non-interactive mode fails closed on ask reasons without reg
 
     // Positive 5: doc-sync bloat hint directs oversized agent docs to skills/ or docs/
     fs.writeFileSync(path.join(repo, 'AGENTS.md'), `${Array.from({ length: 14 }, (_, i) => `line ${i}`).join('\n')}\n`);
-    const bloatRes = runCheck(repo, { readonly: true });
+    const bloatRes = runCheck(repo, { readOnly: true });
     assert.equal(bloatRes.ok, false);
     const bloatErr = bloatRes.errors.find(e => e.includes('[doc-sync:bloat]'));
     assert.ok(bloatErr, `expected doc-sync:bloat error, got ${bloatRes.errors.join('; ')}`);
@@ -4813,5 +4813,83 @@ test('commit-gate generalized [hard-cutover] reminder: additive-only / compat ma
     const compatHit = JSON.parse(evaluatePreEditResult(makePayload(commitCmd, 'hc-conv-compat'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
     assert.equal(compatHit.decision, 'deny');
     assert.match(compatHit.reason, /\[hard-cutover\].*added compat marker/);
+
+    // Positive 3: feat(src)!: breaking additive-only commit still triggers [hard-cutover]
+    git('reset');
+    git('checkout', '--', 'src/engine.mjs');
+    fs.writeFileSync(path.join(repo, 'src', 'engine.mjs'), expanded);
+    git('add', 'src/engine.mjs');
+    const breakingCmd = 'git commit -m "feat(src)!: change evaluate contract" -m "Why: cutover\nChanges: engine\nVerified: ok"';
+    const breakingHit = JSON.parse(evaluatePreEditResult(makePayload(breakingCmd, 'hc-conv-breaking'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(breakingHit.decision, 'deny');
+    assert.match(breakingHit.reason, /\[hard-cutover\]/);
+
+    // Negative 6: ordinary feat(src): +22L with no compat markers must NOT trigger additive-only hard-cutover deny
+    const featCmd = 'git commit -m "feat(src): add evaluate variants" -m "Why: feature\nChanges: engine\nVerified: ok"';
+    const featAllow = JSON.parse(evaluatePreEditResult(makePayload(featCmd, 'hc-conv-feat-add'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(featAllow.decision, 'allow', 'ordinary feat additive growth without compat marker must not trigger hard-cutover');
+
+    // Negative 7: cross-file refactor move (-40/+40L, 0 test deletions) must NOT trigger additive-only heuristic
+    git('reset');
+    git('checkout', '--', 'src/engine.mjs');
+    const movedHelpers = Array.from({ length: 40 }, (_, i) => `export const helper_${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'from.mjs'), 'export const keepFrom = 1;\n' + movedHelpers);
+    fs.writeFileSync(path.join(repo, 'src', 'to.mjs'), 'export const keepTo = 1;\n');
+    git('add', 'src/from.mjs', 'src/to.mjs');
+    git('commit', '-qm', 'chore(src): seed move files');
+
+    fs.writeFileSync(path.join(repo, 'src', 'from.mjs'), 'export const keepFrom = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'to.mjs'), 'export const keepTo = 1;\n' + movedHelpers);
+    git('add', 'src/from.mjs', 'src/to.mjs');
+    const moveRes = evaluatePreCommitCommand(commitCmd, repo, { sessionId: 'hc-conv-move', env: {} });
+    assert.equal(moveRes.decision, 'allow');
+    assert.equal(moveRes.hardCutoverReminder, null, 'cross-file refactor move with equal deletions must not trigger additive-only');
+
+    // Positive 4: feat: with explicit legacy_format compat marker STILL triggers [hard-cutover]
+    git('reset');
+    git('checkout', '--', 'src/from.mjs', 'src/to.mjs');
+    const legacySrc =
+      'export function evaluate(input) {\n  if (input?.legacy_format) return input.old;\n  if (!input) return 0;\n  return input.value;\n}\n';
+    fs.writeFileSync(path.join(repo, 'src', 'engine.mjs'), legacySrc);
+    git('add', 'src/engine.mjs');
+    const featCompatHit = JSON.parse(evaluatePreEditResult(makePayload(featCmd, 'hc-conv-feat-compat'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(featCompatHit.decision, 'deny');
+    assert.match(featCompatHit.reason, /\[hard-cutover\].*added compat marker/);
+
+    // Positive 5: chained `git add src/engine.mjs && git commit` & `git commit -am` scan working tree compat markers
+    git('reset');
+    const chainedAddCmd = 'git add src/engine.mjs && git commit -m "feat(src): keep old mode" -m "Why: x\nChanges: y\nVerified: z"';
+    const chainedHit = JSON.parse(evaluatePreEditResult(makePayload(chainedAddCmd, 'hc-conv-chain-add'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(chainedHit.decision, 'deny');
+    assert.match(chainedHit.reason, /\[hard-cutover\].*added compat marker/);
+
+    const commitAllCmd = 'git commit -am "feat(src): keep old mode" -m "Why: x\nChanges: y\nVerified: z"';
+    const commitAllHit = JSON.parse(evaluatePreEditResult(makePayload(commitAllCmd, 'hc-conv-commit-a'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(commitAllHit.decision, 'deny');
+    assert.match(commitAllHit.reason, /\[hard-cutover\].*added compat marker/);
+
+    // Positive 6: non-ASCII path (src/模块.mjs) detects compat marker with core.quotepath=false
+    git('checkout', '--', 'src/engine.mjs');
+    const nonAsciiRel = 'src/模块.mjs';
+    fs.writeFileSync(path.join(repo, nonAsciiRel), 'export function calc(x) {\n  return x;\n}\n');
+    git('add', nonAsciiRel);
+    git('commit', '-qm', 'chore(src): seed non-ascii file');
+    fs.writeFileSync(path.join(repo, nonAsciiRel), 'export function calc(x) {\n  if (x?.legacy_format) return 0;\n  return x;\n}\n');
+    const nonAsciiChained = `git add ${nonAsciiRel} && git commit -m "feat(src): update module" -m "Why: x\nChanges: y\nVerified: z"`;
+    const nonAsciiHit = JSON.parse(evaluatePreEditResult(makePayload(nonAsciiChained, 'hc-conv-nonascii'), { cwd: repo, harness: 'antigravity', env: {} }).stdout);
+    assert.equal(nonAsciiHit.decision, 'deny');
+    assert.match(nonAsciiHit.reason, /\[hard-cutover\].*模块\.mjs.*added compat marker/);
+
+    // Negative 8: clean staged change + unstaged legacy_format residue must NOT false-positive on plain `git commit`
+    git('checkout', '--', nonAsciiRel);
+    fs.writeFileSync(path.join(repo, 'src', 'engine.mjs'), 'export function evaluate(input) {\n  if (!input) return 0;\n  return input.value + 2;\n}\n');
+    git('add', 'src/engine.mjs');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'engine.mjs'),
+      'export function evaluate(input) {\n  if (input?.legacy_format) return 0;\n  if (!input) return 0;\n  return input.value + 2;\n}\n'
+    );
+    const plainCommitRes = evaluatePreCommitCommand(featCmd, repo, { sessionId: 'hc-conv-staged-clean', env: {} });
+    assert.equal(plainCommitRes.decision, 'allow');
+    assert.equal(plainCommitRes.hardCutoverReminder, null, 'unstaged legacy_format must not leak into plain git commit scan');
   });
 });

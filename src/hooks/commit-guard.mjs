@@ -367,6 +367,7 @@ function toStagedFromWt(wtEntry) {
     ...(typeof wtEntry.add === 'number' ? { add: wtEntry.add } : {}),
     ...(typeof wtEntry.del === 'number' ? { del: wtEntry.del } : {}),
     total: wtEntry.lines,
+    fromWorkingTree: true,
   };
 }
 
@@ -634,9 +635,9 @@ function buildCommitHardCutoverKey(root, reminder) {
   return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
 }
 
-function resolveCommitHardCutoverReminder(root, stagedEntries, config, sessionId, downgraded = false) {
+function resolveCommitHardCutoverReminder(root, stagedEntries, config, sessionId, downgraded = false, cutoverMeta = {}) {
   if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return null;
-  const reminder = collectHardCutoverReminder(stagedEntries, config, root);
+  const reminder = collectHardCutoverReminder(stagedEntries, config, root, cutoverMeta);
   if (!reminder) return null;
   const dedupScope = sessionId || 'commit-gate-default';
   const key = buildCommitHardCutoverKey(root, reminder);
@@ -709,6 +710,7 @@ function loadRepoTxState(root, repoStates) {
     committedInChain: new Set(),
     stagedForReminders: new Set(),
     stagedEntriesForReminders: new Map(),
+    cutoverReminderMeta: { commitType: null, isBreaking: false },
     lastCommittedEntries: null,
     lastCommittedMessage: null,
   };
@@ -737,7 +739,12 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
     const hardCutoverReminder = disableHardCutover
       ? null
       : resolveCommitHardCutoverReminder(
-          root, [...stagedEntriesForReminders.values()], config, deps.sessionId ?? null, downgradeHardCutover
+          root,
+          [...stagedEntriesForReminders.values()],
+          config,
+          deps.sessionId ?? null,
+          downgradeHardCutover,
+          repoState.cutoverReminderMeta
         );
     if (docSyncReminder || parityReminder || hardCutoverReminder) {
       const shouldDeny =
@@ -798,6 +805,10 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
     for (const f of txOut.stagedFiles) repoState.stagedForReminders.add(f);
     if (txOut.stagedFiles.length > 0) {
       for (const entry of txOut.committedEntries) repoState.stagedEntriesForReminders.set(entry.file, entry);
+      const hdr = extractHeaderMetaFromMessage(txOut.committedMessage);
+      if (hdr?.type === 'refactor') repoState.cutoverReminderMeta.commitType = 'refactor';
+      else if (hdr?.type && !repoState.cutoverReminderMeta.commitType) repoState.cutoverReminderMeta.commitType = hdr.type;
+      if (hdr?.isBreaking) repoState.cutoverReminderMeta.isBreaking = true;
     }
 
     const formatted = prefixTxReasons(txOut.reasons, txs.length, idx);
