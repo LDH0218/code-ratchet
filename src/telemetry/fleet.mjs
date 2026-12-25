@@ -28,6 +28,7 @@ const FLEET_HISTORY_FILENAME = 'fleet-history.json';
 const FLEET_HISTORY_VERSION = 1;
 const MAX_FLEET_HISTORY_DAYS = 14;
 const MAX_HASHED_FILE_BYTES = 512 * 1024;
+const BYPASS_CORRELATION_WINDOW_MS = 15 * 60_000;
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function extractErrorRuleTag(errLine) {
@@ -107,11 +108,61 @@ function summarizeRecentDaily(stats, todayIso, health) {
   };
 }
 
-function formatBypassDetail(latest, totalBypassed) {
+function formatBypassDetail(latest, totalBypassed, relatedRules = null) {
   if (!latest) return `${totalBypassed} total bypass(es)`;
-  const rulesNote = latest.rules?.length ? ` (${latest.rules.join(', ')})` : '';
+  const rulesNote = latest.rules?.length
+    ? ` (${latest.rules.join(', ')})`
+    : relatedRules?.length
+      ? ` (related: ${relatedRules.join(', ')})`
+      : '';
   const filesNote = latest.files?.length ? ` on [${latest.files.join(', ')}]` : '';
   return `${latest.detail}${rulesNote}${filesNote}`;
+}
+
+function correlateBypassEvidence(ev, blockedEvents) {
+  const files = Array.isArray(ev.files) ? ev.files : [];
+  if (Array.isArray(ev.samples) && ev.samples.length > 0) {
+    return { at: ev.at, files, samples: ev.samples };
+  }
+  const bypassTs = Date.parse(ev.at);
+  if (files.length === 0 || !Number.isFinite(bypassTs)) {
+    return { at: ev.at, files, samples: [] };
+  }
+  const fileSet = new Set(files);
+  const matched = blockedEvents
+    .filter(b => {
+      const bTs = Date.parse(b?.at);
+      return Number.isFinite(bTs) &&
+        bTs <= bypassTs &&
+        (bypassTs - bTs) <= BYPASS_CORRELATION_WINDOW_MS &&
+        Array.isArray(b.samples) && b.samples.length > 0 &&
+        Array.isArray(b.files) && b.files.some(f => fileSet.has(f));
+    })
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const samples = [];
+  const seenSamples = new Set();
+  const relatedRules = [];
+  const seenRules = new Set();
+  for (const b of matched) {
+    for (const r of b.rules ?? []) {
+      if (!seenRules.has(r)) { seenRules.add(r); relatedRules.push(r); }
+    }
+    for (const s of b.samples) {
+      if (seenSamples.has(s)) continue;
+      seenSamples.add(s);
+      samples.push(s);
+      if (samples.length >= 3) break;
+    }
+    if (samples.length >= 3) break;
+  }
+  if (samples.length === 0) return { at: ev.at, files, samples: [] };
+  return {
+    at: ev.at,
+    files,
+    samples,
+    inferredFromBlocked: true,
+    ...(relatedRules.length > 0 ? { relatedRules } : {}),
+  };
 }
 
 function collectEventBlockedStats(ev, acc) {
@@ -207,16 +258,18 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, opts = 
   const { nowMs = Date.now(), byRule2d = null, askedByRule2d = null } = opts;
   if (!stats) return;
   const recent = (Array.isArray(stats.recent) ? stats.recent : []).filter(e => isInRadarWindow(e, nowMs));
+  const recentBlocked = recent.filter(e => e?.kind === 'blocked');
   const bypasses = recent.filter(e => e?.kind === 'bypassed');
   if (bypasses.length > 0) {
+    const evidence = bypasses.slice(0, 3).map(e => correlateBypassEvidence(e, recentBlocked));
     anomalies.push({
       kind: 'HOOK_BYPASS_FRICTION',
       severity: 'high',
       repo: repoName,
       path: repoPath,
       count: bypasses.length,
-      detail: formatBypassDetail(bypasses[0], bypasses.length),
-      evidence: bypasses.slice(0, 3).map(e => ({ at: e.at, files: e.files ?? [], samples: e.samples ?? [] })),
+      detail: formatBypassDetail(bypasses[0], bypasses.length, evidence[0]?.relatedRules),
+      evidence,
     });
   }
 

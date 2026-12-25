@@ -28,7 +28,7 @@ function formatEvidencePreviewLines(ev) {
     const testNote = ev.testFile ? ` (test: ${ev.testFile})` : '';
     const detailNote = ev.detail ? ` — ${ev.detail}` : '';
     lines.push(`        [${ev.tier ?? 'sample'}] ${ev.target}${loc}${testNote}${detailNote}`);
-  } else if (ev.samples?.length) lines.push(`        ${ev.samples[0]}`);
+  } else if (ev.samples?.length) lines.push(`        ${ev.samples[0]}${ev.inferredFromBlocked ? ' [prior block]' : ''}`);
   else if (ev.sample) lines.push(`        ${ev.sample}`);
   else if (ev.detail) lines.push(`        ${ev.detail}`);
   if (ev.snippet) {

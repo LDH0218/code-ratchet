@@ -20,6 +20,7 @@ import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { isExtraCheckTrusted, runProjectExtraChecks, trustExtraCheck } from '../src/evaluate.mjs';
 import { maybeAutoTightenAfterPassWithDeps, upgradeConfigWithDeps } from '../src/evolve.mjs';
 import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
+import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
 import { measureNoUndef } from '../src/guards/no-undef.mjs';
 import { parseRatchetConfig } from '../src/contracts.mjs';
 import { recordRunStats } from '../src/telemetry/stats.mjs';
@@ -689,4 +690,93 @@ test('P0 #1/#2/#3: extraChecks commit-gate trust/onCommit and config-diff bypass
     ).allow,
     true
   );
+});
+
+test('HOOK_BYPASS_FRICTION correlates prior same-file blocked samples without misattributing', () => {
+  withTempDir(sandbox => {
+    const tmpHome = path.join(sandbox, 'home');
+    const repoA = path.join(sandbox, 'repo-correlate');
+    const repoB = path.join(sandbox, 'repo-guards');
+    fs.mkdirSync(tmpHome, { recursive: true });
+    for (const r of [repoA, repoB]) {
+      fs.mkdirSync(path.join(r, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(r, 'tsconfig.json'), '{}');
+      fs.writeFileSync(path.join(r, 'src', 'a.ts'), 'export function a() { return 1; }\n');
+      fs.writeFileSync(path.join(r, 'src', 'b.ts'), 'export function b() { return 2; }\n');
+      initGitRepo(r);
+      initConfig(r);
+      execFileSync('git', ['add', '.'], { cwd: r, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: r, stdio: 'ignore' });
+    }
+
+    const now = Date.now();
+    const iso = offsetMs => new Date(now + offsetMs).toISOString();
+    recordRunStats(repoA, { source: 'hook', blocked: false, homeDir: tmpHome });
+    recordRunStats(repoB, { source: 'hook', blocked: false, homeDir: tmpHome });
+    const writeRecent = (repo, recent) => {
+      const p = path.join(repo, '.git', 'code-ratchet.stats.json');
+      const json = JSON.parse(fs.readFileSync(p, 'utf8'));
+      json.recent = recent;
+      fs.writeFileSync(p, JSON.stringify(json, null, 2));
+    };
+    writeRecent(repoA, [
+      {
+        at: iso(-2000), source: 'hook', kind: 'bypassed', bypassed: true,
+        detail: 'executionNum >= 2', files: ['src/a.ts', 'src/b.ts'],
+      },
+      {
+        at: iso(-4000), source: 'hook', kind: 'blocked', detail: '1 violation(s): complexity',
+        rules: ['complexity'], files: ['src/a.ts'],
+        samples: ['[complexity] src/a.ts::a: score=43 > cap 40'],
+      },
+      {
+        at: iso(-6000), source: 'hook', kind: 'blocked', detail: '1 violation(s): complexity',
+        rules: ['complexity'], files: ['src/a.ts'],
+        samples: ['[complexity] src/a.ts::a: score=43 > cap 40'],
+      },
+    ]);
+    writeRecent(repoB, [
+      {
+        at: iso(-2000), source: 'hook', kind: 'bypassed', bypassed: true,
+        detail: 'explicit bypass', files: ['src/a.ts'],
+        rules: ['hardcoding'], samples: ['[hardcoding] src/a.ts:1: literal'],
+      },
+      {
+        at: iso(-10000), source: 'hook', kind: 'bypassed', bypassed: true,
+        detail: 'executionNum >= 2', files: ['src/a.ts'],
+      },
+      // Future relative to -10000ms bypass, unrelated file, and stale (>15m) blocked events must NOT correlate
+      {
+        at: iso(-8000), source: 'hook', kind: 'blocked', detail: 'future block',
+        rules: ['complexity'], files: ['src/a.ts'],
+        samples: ['[complexity] src/a.ts::a: future sample'],
+      },
+      {
+        at: iso(-12000), source: 'hook', kind: 'blocked', detail: 'other file block',
+        rules: ['dead-exports'], files: ['src/other.ts'],
+        samples: ['[dead-exports] src/other.ts:1: unused'],
+      },
+      {
+        at: iso(-10000 - 16 * 60_000), source: 'hook', kind: 'blocked', detail: 'stale block',
+        rules: ['sync-io'], files: ['src/a.ts'],
+        samples: ['[sync-io] src/a.ts:1: stale'],
+      },
+    ]);
+
+    const fleet = collectFleetDiagnostics({ repos: [repoA, repoB], homeDir: tmpHome, fresh: true });
+    const sigA = fleet.anomalies.find(a => a.kind === 'HOOK_BYPASS_FRICTION' && a.repo === 'repo-correlate');
+    const sigB = fleet.anomalies.find(a => a.kind === 'HOOK_BYPASS_FRICTION' && a.repo === 'repo-guards');
+    assert.ok(sigA);
+    assert.deepEqual(sigA.evidence[0].samples, ['[complexity] src/a.ts::a: score=43 > cap 40']);
+    assert.deepEqual(sigA.evidence[0].relatedRules, ['complexity']);
+    assert.equal(sigA.evidence[0].inferredFromBlocked, true);
+    assert.match(sigA.detail, /related: complexity/);
+    assert.match(formatFleetDiagnosticsReport(fleet).join('\n'), /\[prior block\]/);
+
+    assert.ok(sigB);
+    assert.deepEqual(sigB.evidence[0].samples, ['[hardcoding] src/a.ts:1: literal']);
+    assert.equal(sigB.evidence[0].inferredFromBlocked, undefined);
+    assert.deepEqual(sigB.evidence[1].samples, []);
+    assert.equal(sigB.evidence[1].inferredFromBlocked, undefined);
+  });
 });
