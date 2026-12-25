@@ -245,8 +245,9 @@ function readApprovedRatchetRaw(root, baseRef) {
   const gitDir = resolveGitDir(root);
   if (!gitDir) return null;
   const markerPath = path.join(gitDir, APPROVED_MARKER_NAME);
-  if (!fs.existsSync(markerPath)) return null;
   try {
+    const lst = fs.lstatSync(markerPath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_DIRECTIVE_FILE_BYTES) return null;
     const data = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
     if (data?.v !== 1 || typeof data.approvedRaw !== 'string' || typeof data.baseHead !== 'string') return null;
     const headSha = readGitHeadSha(root);
@@ -277,32 +278,7 @@ function listChangedToolchainConfigsFromGit(root, baseRef, ignorePaths) {
   }
 }
 
-function checkRatchetConfigAntiGaming(root, baseRef, errors) {
-  const headRaw = readGitRefFile(root, baseRef, CONFIG_NAME);
-  if (headRaw === null) return;
-  const cfgPath = path.join(root, CONFIG_NAME);
-  let newRaw = null;
-  if (fs.existsSync(cfgPath)) {
-    newRaw = readTextWithinLimit(cfgPath);
-    if (newRaw === null) return;
-  }
-  if (baseRef === 'HEAD' && newRaw !== null && newRaw === headRaw) {
-    removeApprovedMarker(root);
-    return;
-  }
-  const approvedRaw = readApprovedRatchetRaw(root, baseRef);
-  const effectiveOldRaw = mergeApprovedBaselinesOntoHead(headRaw, approvedRaw);
-  const diff = classifyRatchetConfigEdit(effectiveOldRaw, newRaw);
-  if (diff.allow) return;
-  const shown = diff.relaxations.slice(0, 3).join('; ');
-  const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
-  errors.push(
-    `[anti-gaming] ${CONFIG_NAME}: ${shown}${extra} — revert weakening or run 'code-ratchet approve' if user-approved`
-  );
-}
-
-function readParsedBaseConfig(root, baseRef) {
-  const raw = readGitRefFile(root, baseRef, CONFIG_NAME);
+function parsePlainJsonObject(raw) {
   if (raw === null) return null;
   try {
     const parsed = JSON.parse(raw);
@@ -312,17 +288,57 @@ function readParsedBaseConfig(root, baseRef) {
   }
 }
 
+function resolveTrustedRatchetState(root, baseRef, preloadedBaseRaw, opts) {
+  const baseRaw = preloadedBaseRaw !== undefined ? preloadedBaseRaw : readGitRefFile(root, baseRef, CONFIG_NAME);
+  if (baseRaw === null) {
+    return { baseRaw: null, diskExists: false, diskRaw: null, effectiveOldRaw: null, trustedCfg: null, isStale: false };
+  }
+  const cfgPath = path.join(root, CONFIG_NAME);
+  const diskExists = fs.existsSync(cfgPath);
+  const diskRaw = diskExists ? readTextWithinLimit(cfgPath) : null;
+  const isStale = baseRef === 'HEAD' && diskRaw !== null && diskRaw === baseRaw;
+  if (isStale && !opts.readOnly && !opts.isHook) {
+    removeApprovedMarker(root);
+  }
+  const canUseMarker = baseRef === 'HEAD' && diskRaw !== null && !isStale;
+  const approvedRaw = canUseMarker ? readApprovedRatchetRaw(root, baseRef) : null;
+  const effectiveOldRaw = mergeApprovedBaselinesOntoHead(baseRaw, approvedRaw);
+  return {
+    baseRaw,
+    diskExists,
+    diskRaw,
+    effectiveOldRaw,
+    trustedCfg: parsePlainJsonObject(effectiveOldRaw),
+    isStale,
+  };
+}
+
+function checkRatchetConfigAntiGaming(ratchetState, errors) {
+  const { baseRaw, diskExists, diskRaw, effectiveOldRaw, isStale } = ratchetState;
+  if (baseRaw === null) return;
+  if (diskExists && diskRaw === null) return;
+  if (isStale) return;
+  const diff = classifyRatchetConfigEdit(effectiveOldRaw, diskRaw);
+  if (diff.allow) return;
+  const shown = diff.relaxations.slice(0, 3).join('; ');
+  const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
+  errors.push(
+    `[anti-gaming] ${CONFIG_NAME}: ${shown}${extra} — revert weakening or run 'code-ratchet approve' if user-approved`
+  );
+}
+
 function resolveAntiGamingFlags(root, baseRef, config) {
   const diskDisabled = isAntiGamingOff(config);
   const diskNoSup = config.antiGaming?.toolSuppressions === false;
   const diskNoTool = config.antiGaming?.toolchainConfig === false;
   if (!diskDisabled && !diskNoSup && !diskNoTool) {
-    return { skipAll: false, checkSuppressions: true, checkToolchain: true, tamperedDisable: false, baseCfg: null, gitOk: null };
+    return { skipAll: false, checkSuppressions: true, checkToolchain: true, tamperedDisable: false, baseRaw: undefined, gitOk: null };
   }
   if (!hasGitRef(root, baseRef)) {
-    return { skipAll: diskDisabled, checkSuppressions: !diskNoSup, checkToolchain: !diskNoTool, tamperedDisable: false, baseCfg: null, gitOk: false };
+    return { skipAll: diskDisabled, checkSuppressions: !diskNoSup, checkToolchain: !diskNoTool, tamperedDisable: false, baseRaw: undefined, gitOk: false };
   }
-  const baseCfg = readParsedBaseConfig(root, baseRef);
+  const baseRaw = readGitRefFile(root, baseRef, CONFIG_NAME);
+  const baseCfg = parsePlainJsonObject(baseRaw);
   const baseEnabled = baseCfg !== null && !isAntiGamingOff(baseCfg);
   const baseSupOn = baseCfg !== null && baseCfg.antiGaming?.toolSuppressions !== false;
   const baseToolOn = baseCfg !== null && baseCfg.antiGaming?.toolchainConfig !== false;
@@ -332,7 +348,7 @@ function resolveAntiGamingFlags(root, baseRef, config) {
     checkSuppressions: !diskNoSup || baseSupOn,
     checkToolchain: !diskNoTool || baseToolOn,
     tamperedDisable,
-    baseCfg,
+    baseRaw,
     gitOk: true,
   };
 }
@@ -423,10 +439,11 @@ function evaluateAntiGamingCandidate(cand, root, baseRef, blessedMap, emptyDir, 
 }
 
 export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn, optionsOrBaseRef = {}) {
+  const opts = isPlainObj(optionsOrBaseRef) ? optionsOrBaseRef : {};
   const baseRef = normalizeBaseRef(optionsOrBaseRef);
   const flags = resolveAntiGamingFlags(root, baseRef, config);
   if (flags.skipAll) return [];
-  const { checkSuppressions, checkToolchain, tamperedDisable, baseCfg, gitOk } = flags;
+  const { checkSuppressions, checkToolchain, tamperedDisable, baseRaw, gitOk } = flags;
   const targets = changedRelSet
     ? allFiles.filter(f => changedRelSet.has(relPathFn(root, f)))
     : allFiles;
@@ -445,7 +462,8 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
     if (cur.total > 0 || curSup.count > 0) candidates.push({ file, rel, ext, cur, curSup });
   }
 
-  const shouldCheckRatchetCfg = tamperedDisable || changedRelSet === null || changedRelSet.has(CONFIG_NAME);
+  const shouldCheckRatchetCfg =
+    Boolean(opts.alwaysCheckConfig) || tamperedDisable || changedRelSet === null || changedRelSet.has(CONFIG_NAME);
   const toolchainFromSet = !checkToolchain
     ? []
     : (changedRelSet === null
@@ -457,12 +475,16 @@ export function checkAntiGaming(root, allFiles, config, changedRelSet, relPathFn
   }
   if (gitOk === false || (gitOk === null && !hasGitRef(root, baseRef))) return [];
 
-  const blessedMap = (tamperedDisable ? baseCfg?.directiveBudget : config.directiveBudget) ?? {};
+  const needRatchetState = candidates.length > 0 || shouldCheckRatchetCfg;
+  const ratchetState = needRatchetState ? resolveTrustedRatchetState(root, baseRef, baseRaw, opts) : null;
+  const blessedMap = ratchetState?.baseRaw !== null
+    ? (ratchetState?.trustedCfg?.directiveBudget ?? {})
+    : (config.directiveBudget ?? {});
   const errors = [];
   for (const cand of candidates) {
     evaluateAntiGamingCandidate(cand, root, baseRef, blessedMap, emptyDir, errors);
   }
-  if (shouldCheckRatchetCfg) checkRatchetConfigAntiGaming(root, baseRef, errors);
+  if (shouldCheckRatchetCfg && ratchetState) checkRatchetConfigAntiGaming(ratchetState, errors);
   if (checkToolchain) {
     const toolchainRels = toolchainFromSet ?? listChangedToolchainConfigsFromGit(root, baseRef, config.ignore);
     if (toolchainRels.length > 0) checkToolchainConfigsAntiGaming(root, baseRef, toolchainRels, errors);

@@ -528,6 +528,7 @@ function resolveCheckContext(root, options) {
   const hasBaseRef = options.baseRef !== undefined && options.baseRef !== null;
   const baseDiff = hasBaseRef ? listGitChangedFilesSinceRef(root, options.baseRef) : null;
   const effectiveBaseRef = baseDiff?.mergeBase ?? 'HEAD';
+  const effectiveReadOnly = Boolean(options.readOnly || hasBaseRef);
   const cfgPath = path.join(root, CONFIG_NAME);
   if (!fs.existsSync(cfgPath)) {
     return { earlyResult: buildMissingConfigResult(root, options, baseDiff, effectiveBaseRef) };
@@ -538,7 +539,7 @@ function resolveCheckContext(root, options) {
   let gitStatus = null;
   if (!baseDiff && (options.changedOnly || options.measurement === undefined) && precomputedChanged === undefined) {
     gitStatus = listGitChangedRelFilesDetailed(root);
-    if (gitStatus?.status === 'ok' && !gitStatus.files.has(CONFIG_NAME) && !options.isHook) {
+    if (gitStatus?.status === 'ok' && !gitStatus.files.has(CONFIG_NAME) && !options.isHook && !effectiveReadOnly) {
       removeApprovedMarker(root);
     }
   }
@@ -560,7 +561,7 @@ function resolveCheckContext(root, options) {
   const filterRelSet = options.changedOnly ? resolvedChanged : null;
   const deadExportFilterSet = options.deadExportFilterSet ?? filterRelSet ?? (precomputedChanged !== undefined ? precomputedChanged : null);
   return {
-    earlyResult: null, hasBaseRef, baseDiff, effectiveBaseRef, config, configFingerprint,
+    earlyResult: null, hasBaseRef, baseDiff, effectiveBaseRef, effectiveReadOnly, config, configFingerprint,
     resolvedChanged, filterRelSet, deadExportFilterSet,
   };
 }
@@ -569,11 +570,10 @@ export function runCheck(root, options = {}) {
   const ctx = resolveCheckContext(root, options);
   if (ctx.earlyResult) return ctx.earlyResult;
   const {
-    hasBaseRef, baseDiff, effectiveBaseRef, config, configFingerprint,
+    baseDiff, effectiveBaseRef, effectiveReadOnly, config, configFingerprint,
     resolvedChanged, filterRelSet, deadExportFilterSet,
   } = ctx;
   const isStopHook = Boolean(options.isHook && !options.isCommitGate && !options.isPreEdit);
-  const effectiveReadOnly = Boolean(options.readOnly || hasBaseRef);
   const m = options.measurement ?? measureConfig(root, config, filterRelSet, deadExportFilterSet, {
     skipWarnings: Boolean(options.skipWarnings),
     readOnly: effectiveReadOnly,
@@ -614,7 +614,12 @@ export function runCheck(root, options = {}) {
   // 5. Anti-gaming guard (blocks unauthorized new escape hatches & config relaxations vs baseRef) & yellow-zone warnings
   if (options.antiGaming !== false) {
     const antiGamingTargets = m.antiGamingFiles ?? [...m.allScannedFiles, ...(m.docScannedFiles ?? [])];
-    errors.push(...checkAntiGaming(root, antiGamingTargets, config, changedRelSet, relPath, { baseRef: effectiveBaseRef }));
+    errors.push(...checkAntiGaming(root, antiGamingTargets, config, changedRelSet, relPath, {
+      baseRef: effectiveBaseRef,
+      readOnly: effectiveReadOnly,
+      isHook: Boolean(options.isHook),
+      alwaysCheckConfig: Boolean(options.isCommitGate || options.isPreEdit),
+    }));
   }
   // 5b. Closure-stage checks (dead exports, thin shims, duplicates, fragmentation:companionWarn, doc-sync) run in commit-gate & CLI check;
   //     Stop Hook stays fast & focused on real-time guardrails (placeholders, test integrity, signature bloat, hardcoding, boundaries, sync-io, no-undef)

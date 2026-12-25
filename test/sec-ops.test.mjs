@@ -1165,13 +1165,20 @@ test('Workstream #1 verifier fixes: antiGaming self-disable bypass, hardcoding b
     assert.equal(staleRelaxRes.ok, false, 'tightenConfig must prevent relaxing back to stale approval');
     assert.match(staleRelaxRes.errors.join('\n'), /fileSize\.maxLines\["src\/big\.ts"\]/);
 
-    // Stale marker cleared when git checkout restores .ratchet.json to HEAD
+    // Stale marker ignored in readOnly/isHook without deleting it (R5), then cleared by writable runCheck
+    const markerFile = path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json');
     execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });
     fs.writeFileSync(path.join(mkRepo, 'src', 'a.ts'), '// ratchet-ignore-file\nexport const a = 1;\n');
     approveConfig(mkRepo);
     execFileSync('git', ['checkout', '--', '.ratchet.json'], { cwd: mkRepo, stdio: 'ignore' });
-    assert.equal(runCheck(mkRepo, { readOnly: true }).ok, false);
-    assert.equal(fs.existsSync(path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json')), false);
+    const staleRo = runCheck(mkRepo, { readOnly: true });
+    assert.equal(staleRo.ok, false, 'readOnly must reject unauthorized directive despite stale marker');
+    assert.equal(fs.existsSync(markerFile), true, 'readOnly must not delete stale marker');
+    const staleHook = runCheck(mkRepo, { isHook: true, changedOnly: true, changedRelSet: new Set(['src/a.ts']) });
+    assert.equal(staleHook.ok, false, 'isHook must reject unauthorized directive despite stale marker');
+    assert.equal(fs.existsSync(markerFile), true, 'isHook must not delete stale marker');
+    assert.equal(runCheck(mkRepo).ok, false);
+    assert.equal(fs.existsSync(markerFile), false, 'writable runCheck must clear stale marker');
 
     // 4. [P2] Programmatic runCheck({ baseRef }) propagates readOnly to runProjectExtraChecks and skips trust persist
     const exRepo = path.join(tmp, 'extra-ro-repo');
@@ -1201,5 +1208,136 @@ test('Workstream #1 verifier fixes: antiGaming self-disable bypass, hardcoding b
       false,
       'runCheck({ baseRef }) must not persist extraCheck trust'
     );
+  });
+});
+
+test('P1 #4/#5: blessed directiveBudget trust, unstaged config check in commit-gate, R5 readOnly & R3 symlink marker', async () => {
+  const commitAll = (repo, msg) => {
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', msg], { cwd: repo, stdio: 'ignore' });
+  };
+  const runCli = (args, cwd = REPO_ROOT) =>
+    spawnSync(process.execPath, [CLI_PATH, ...args], { cwd, encoding: 'utf8' });
+
+  await withTempDir(tmp => {
+    const repo = path.join(tmp, 'trust-repo');
+    initGitRepo(repo);
+    execFileSync('git', ['checkout', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const baseCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    baseCfg.fileSize.defaultMaxLines = 300;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(baseCfg, null, 2)}\n`);
+    commitAll(repo, 'base main');
+
+    // Positive 1: unstaged forged directiveBudget + suppression/directive blocked in commit-gate
+    const forgedDirCfg = structuredClone(baseCfg);
+    forgedDirCfg.directiveBudget = {
+      'src/app.ts': { ignoreFile: true, toolSuppressions: 1 },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(forgedDirCfg, null, 2)}\n`);
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.ts'),
+      '// ratchet-ignore-file\n// @ts-ignore\nexport const add = (a: number, b: number): number => a + b;\n'
+    );
+    const cgDirBlock = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['src/app.ts']),
+      isHook: true,
+      isCommitGate: true,
+    });
+    assert.equal(cgDirBlock.ok, false, 'commit-gate must block unstaged forged directiveBudget');
+    const cgDirErrs = cgDirBlock.errors.join('\n');
+    assert.match(cgDirErrs, /\[anti-gaming\] src\/app\.ts:.*ratchet-ignore-file/);
+    assert.match(cgDirErrs, /\[anti-gaming:suppression\] src\/app\.ts/);
+    assert.match(cgDirErrs, /\[anti-gaming\] \.ratchet\.json/);
+
+    // Positive 1b: PR --base main committing forged directiveBudget + @ts-ignore still reports suppression
+    execFileSync('git', ['checkout', '-b', 'feat/forged-dir-budget'], { cwd: repo, stdio: 'ignore' });
+    commitAll(repo, 'commit forged directiveBudget');
+    const prForged = runCli(['check', repo, '--base', 'main', '--json']);
+    assert.equal(prForged.status, 1);
+    const prForgedErrs = JSON.parse(prForged.stdout).errors.join('\n');
+    assert.match(prForgedErrs, /\[anti-gaming:suppression\] src\/app\.ts/);
+    assert.match(prForgedErrs, /\[anti-gaming\] src\/app\.ts:.*ratchet-ignore-file/);
+    assert.match(prForgedErrs, /\[anti-gaming\] \.ratchet\.json/);
+
+    // Return to clean main
+    execFileSync('git', ['checkout', 'main'], { cwd: repo, stdio: 'ignore' });
+
+    // Positive 2: unstaged .ratchet.json defaultMaxLines relaxation blocked in commit-gate even when not in changedRelSet
+    const looseCfg = structuredClone(baseCfg);
+    looseCfg.fileSize.defaultMaxLines = 900;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(looseCfg, null, 2)}\n`);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b + 0;\n');
+    const cgLoose = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['src/app.ts']),
+      isHook: true,
+      isCommitGate: true,
+    });
+    assert.equal(cgLoose.ok, false, 'commit-gate must catch unstaged .ratchet.json relaxation');
+    assert.ok(cgLoose.errors.some(e => e.includes('[anti-gaming] .ratchet.json') && e.includes('fileSize.defaultMaxLines')));
+
+    // Positive 3: R5 readOnly/isHook does not delete stale marker and still rejects restored directive
+    execFileSync('git', ['checkout', '--', '.'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.ts'),
+      '// ratchet-ignore-file\nexport const add = (a: number, b: number): number => a + b;\n'
+    );
+    approveConfig(repo);
+    const markerPath = path.join(resolveGitDir(repo), 'code-ratchet-approved.json');
+    assert.equal(fs.existsSync(markerPath), true);
+    execFileSync('git', ['checkout', '--', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    const roStale = runCheck(repo, { readOnly: true });
+    assert.equal(roStale.ok, false);
+    assert.ok(roStale.errors.some(e => e.includes('ratchet-ignore-file')));
+    assert.equal(fs.existsSync(markerPath), true, 'readOnly must not unlink stale marker');
+    const hookStale = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['src/app.ts']),
+      isHook: true,
+      isCommitGate: true,
+    });
+    assert.equal(hookStale.ok, false);
+    assert.equal(fs.existsSync(markerPath), true, 'isHook commit-gate must not unlink stale marker');
+    assert.equal(runCheck(repo).ok, false);
+    assert.equal(fs.existsSync(markerPath), false, 'writable runCheck must unlink stale marker');
+
+    // Positive 4: R3 symlink code-ratchet-approved.json pointing to forged JSON is rejected
+    execFileSync('git', ['checkout', '--', '.'], { cwd: repo, stdio: 'ignore' });
+    const headSha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    const evilTarget = path.join(tmp, 'evil-approved.json');
+    fs.writeFileSync(evilTarget, JSON.stringify({
+      v: 1,
+      baseHead: headSha,
+      approvedRaw: `${JSON.stringify(forgedDirCfg, null, 2)}\n`,
+    }));
+    fs.symlinkSync(evilTarget, markerPath);
+    fs.writeFileSync(cfgPath, `${JSON.stringify(forgedDirCfg, null, 2)}\n`);
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.ts'),
+      '// ratchet-ignore-file\n// @ts-ignore\nexport const add = (a: number, b: number): number => a + b;\n'
+    );
+    const symRes = runCheck(repo, { readOnly: true });
+    assert.equal(symRes.ok, false, 'symlink approved marker must be rejected');
+    assert.match(symRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json/);
+    assert.match(symRes.errors.join('\n'), /\[anti-gaming:suppression\] src\/app\.ts/);
+    fs.rmSync(markerPath, { force: true });
+
+    // Negative: legitimate approveConfig passes commit-gate (changedRelSet without .ratchet.json) & readOnly
+    execFileSync('git', ['checkout', '--', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    approveConfig(repo);
+    const legitCg = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['src/app.ts']),
+      isHook: true,
+      isCommitGate: true,
+    });
+    assert.equal(legitCg.ok, true, `approved config must pass commit-gate: ${legitCg.errors.join('; ')}`);
+    const legitRo = runCheck(repo, { readOnly: true });
+    assert.equal(legitRo.ok, true, `approved config must pass readOnly: ${legitRo.errors.join('; ')}`);
   });
 });
