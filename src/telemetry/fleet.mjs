@@ -373,6 +373,7 @@ function sampleDebtItemEvidence(repoPath, item, fileCache) {
     ...(item.examples?.length ? { examples: item.examples.slice(0, 3) } : {}),
     ...(item.testFile ? { testFile: item.testFile, localOnly: Boolean(item.localOnly) } : {}),
     ...(item.churn ? { churn: `${item.churn.heat} ${item.churn.commits}c/${item.churn.windowDays}d` } : {}),
+    ...(item.stale ? { stale: true, current: item.current ?? 0, ...(item.action ? { action: item.action } : {}) } : {}),
     ...(snippet ? { snippet } : {}),
   };
 }
@@ -384,8 +385,12 @@ function collectDebtCalibrationSamples(repoName, repoPath, checkRes, debt, cfg, 
   const manualIgnores = cfg?.deadExports?.ignore ?? [];
   if (testOnlyItems.length < 5 && deadCount < 3 && tightenCount < 5 && manualIgnores.length === 0) return;
 
+  const p0Ordered = [
+    ...debt.tiers.P0.items.filter(i => !i.stale),
+    ...debt.tiers.P0.items.filter(i => i.stale),
+  ];
   const samples = [
-    ...debt.tiers.P0.items.slice(0, 2),
+    ...p0Ordered.slice(0, 2),
     ...testOnlyItems.slice(0, 3),
     ...debt.tiers.P2.items.slice(0, 2),
   ].map(item => sampleDebtItemEvidence(repoPath, item, fileCache));

@@ -780,3 +780,64 @@ test('HOOK_BYPASS_FRICTION correlates prior same-file blocked samples without mi
     assert.equal(sigB.evidence[1].inferredFromBlocked, undefined);
   });
 });
+
+test('DEBT_CALIBRATION_SAMPLE prioritizes live P0 items and marks stale cleaned baselines', () => {
+  withTempDir(sandbox => {
+    const tmpHome = path.join(sandbox, 'home');
+    const repoMixed = path.join(sandbox, 'repo-mixed-p0');
+    const repoAllStale = path.join(sandbox, 'repo-all-stale-p0');
+    fs.mkdirSync(tmpHome, { recursive: true });
+    const setup = (repo, baselineSyms, srcCode) => {
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+      fs.writeFileSync(path.join(repo, 'src', 'a.ts'), srcCode);
+      initGitRepo(repo);
+      initConfig(repo);
+      const cfgPath = path.join(repo, '.ratchet.json');
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfg.deadExports = { ...(cfg.deadExports ?? {}), enabled: true, mode: 'strict', baseline: { 'src/a.ts': baselineSyms } };
+      fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+      execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+      recordRunStats(repo, { source: 'cli', blocked: false, homeDir: tmpHome });
+    };
+    setup(
+      repoMixed,
+      ['goneOne', 'goneTwo', 'liveUnused'],
+      'export function liveUnused() {\n  return 42;\n}\n'
+    );
+    setup(
+      repoAllStale,
+      ['oldA', 'oldB', 'oldC'],
+      'export function used() {\n  return 1;\n}\n'
+    );
+
+    const fleet = collectFleetDiagnostics({ repos: [repoMixed, repoAllStale], homeDir: tmpHome, fresh: true });
+    const mixedSig = fleet.anomalies.find(a => a.kind === 'DEBT_CALIBRATION_SAMPLE' && a.repo === 'repo-mixed-p0');
+    const staleSig = fleet.anomalies.find(a => a.kind === 'DEBT_CALIBRATION_SAMPLE' && a.repo === 'repo-all-stale-p0');
+    assert.ok(mixedSig, 'expected DEBT_CALIBRATION_SAMPLE for repo-mixed-p0');
+    assert.ok(staleSig, 'expected DEBT_CALIBRATION_SAMPLE for repo-all-stale-p0');
+
+    const mixedP0 = mixedSig.evidence.filter(e => e.tier === 'P0');
+    assert.equal(mixedP0.length, 2);
+    assert.match(mixedP0[0].target, /liveUnused$/);
+    assert.equal(mixedP0[0].line, 1);
+    assert.match(mixedP0[0].snippet ?? '', /liveUnused/);
+    assert.equal(mixedP0[0].stale, undefined);
+
+    assert.match(mixedP0[1].target, /goneOne$/);
+    assert.equal(mixedP0[1].stale, true);
+    assert.equal(mixedP0[1].current, 0);
+    assert.match(mixedP0[1].action ?? '', /already cleaned/i);
+
+    const staleP0 = staleSig.evidence.filter(e => e.tier === 'P0');
+    assert.equal(staleP0.length, 2);
+    assert.ok(staleP0.every(e => e.stale === true && e.current === 0 && /already cleaned/i.test(e.action ?? '')));
+
+    const formatted = formatFleetDiagnosticsReport(fleet).join('\n');
+    const liveLine = formatted.split('\n').find(l => l.includes('liveUnused'));
+    const staleLine = formatted.split('\n').find(l => l.includes('goneOne'));
+    assert.ok(liveLine && !liveLine.includes('[stale]'), `live P0 line must not be marked [stale]: ${liveLine}`);
+    assert.ok(staleLine && staleLine.includes('[stale]') && /already cleaned/i.test(staleLine), `stale P0 line must show [stale] and action: ${staleLine}`);
+  });
+});
