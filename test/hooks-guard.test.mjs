@@ -2825,7 +2825,7 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     initGitRepo(repo);
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 1;\nexport const alphaBeta = 2;\nexport const alphaGamma = 3;\n');
     fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 1;\n');
     fs.writeFileSync(path.join(repo, 'src', 'gamma.ts'), 'export const gamma = 1;\n');
     fs.writeFileSync(path.join(repo, 'src', 'delta.ts'), 'export const delta = 1;\n');
@@ -2918,8 +2918,8 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['checkout', '--', 'src/gamma.ts', 'src/delta.ts'], { cwd: repo, stdio: 'ignore' });
 
-    // 3. Combined docSyncReminder (default advisory warn -> stderr) + parityReminder (default deny once), retry allows both
-    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 2;\n');
+    // 3. Combined docSyncReminder (default advisory warn -> stderr, structural export change) + parityReminder (default deny once), retry allows both
+    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 2;\nexport const alphaGamma = 3;\n');
     execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
     const combinedFirst = evaluatePreEditResult(
       makeCommitPayload(validCmd, 'conv-parity-combined'),

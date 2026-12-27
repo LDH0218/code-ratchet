@@ -264,6 +264,8 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
       skipExtraChecks: Boolean(options.skipExtraChecks),
       homeDir: options.homeDir,
       trustExtraChecks: options.trustExtraChecks,
+      deadExportsCache: options.deadExportsCache,
+      statCache: options.statCache,
     });
     if (chk && !chk.ok && Array.isArray(chk.errors)) {
       for (const err of chk.errors.slice(0, 8)) {
@@ -476,6 +478,9 @@ function evaluateSingleTx(tx, state) {
       skipExtraChecks: !commitCfg.runExtraChecks,
       skipExternalBins: true,
       isPreEdit: true,
+      homeDir: deps.homeDir,
+      deadExportsCache: state.requestCache?.deadExportsCache,
+      statCache: state.requestCache?.statCache,
     });
     reasons.push(...purity.errors);
     txWarnings.push(...purity.warnings);
@@ -729,6 +734,7 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   if (!txs) return { decision: 'allow', reasons: [], root: null, docSyncReminder: null, parityReminder: null, hardCutoverReminder: null };
 
   const repoStates = new Map();
+  const requestCache = { deadExportsCache: new Map(), statCache: new Map() };
   const activeRepos = [];
   const strictReasons = [];
   const warnReasons = [];
@@ -757,6 +763,7 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
       committedInChain: repoState.committedInChain,
       lastCommittedEntries: repoState.lastCommittedEntries,
       lastCommittedMessage: repoState.lastCommittedMessage,
+      requestCache,
       deps,
     });
     repoState.lastCommittedEntries = txOut.committedEntries;

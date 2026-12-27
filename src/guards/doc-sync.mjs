@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
@@ -768,11 +769,107 @@ export function evaluatePreEditDocSync({ rel, ext, oldContent, config, denyError
   }
 }
 
+const STRUCT_EXPORT_PATTERNS = [
+  /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][\w$]*)/gm,
+  /^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][\w]*)/gm,
+  /^(?:func|type|var|const)\s+(?:\([^)]*\)\s+)?([A-Z][\w]*)/gm,
+  /^(?:async\s+)?(?:def|class)\s+([A-Za-z_][\w]*)/gm,
+];
+
+function extractPublicExportNames(content) {
+  const names = new Set();
+  const text = String(content ?? '');
+  for (const re of STRUCT_EXPORT_PATTERNS) {
+    re.lastIndex = 0;
+    for (const m of text.matchAll(re)) {
+      if (m[1]) names.add(m[1]);
+    }
+  }
+  for (const m of text.matchAll(/^\s*export\s*\{([^}]+)\}/gm)) {
+    for (const part of m[1].split(',')) {
+      const cleaned = part.trim().replace(/^type\s+/, '');
+      const tok = cleaned.split(/\s+as\s+/);
+      const name = (tok[1] ?? tok[0] ?? '').trim();
+      if (name && /^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+    }
+  }
+  return names;
+}
+
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const item of a) if (!b.has(item)) return false;
+  return true;
+}
+
+function readGitShowSafe(root, spec) {
+  try {
+    return execFileSync('git', ['-c', 'core.quotepath=false', 'show', spec], {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+      maxBuffer: MAX_DOC_FILE_BYTES,
+    }).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function listRenamedOrDeletedFiles(root) {
+  const hit = new Set();
+  for (const args of [
+    ['diff', '--cached', '--name-status', '-z'],
+    ['diff', '--name-status', '-z'],
+  ]) {
+    try {
+      const raw = execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+        cwd: root,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000,
+      }).toString('utf8');
+      const parts = raw.split('\0');
+      for (let i = 0; i < parts.length; i++) {
+        const st = parts[i];
+        if (!st) continue;
+        if (st.startsWith('R') || st.startsWith('C')) {
+          const oldF = parts[++i];
+          const newF = parts[++i];
+          if (st.startsWith('R')) {
+            if (oldF) hit.add(toPosix(oldF));
+            if (newF) hit.add(toPosix(newF));
+          }
+        } else {
+          const f = parts[++i];
+          if (st.startsWith('D') && f) hit.add(toPosix(f));
+        }
+      }
+    } catch {
+      /* ignore non-git or timeout */
+    }
+  }
+  return hit;
+}
+
+function hasStructuralChangeForDocRef(root, rel, deletedOrRenamed) {
+  if (!root || !fs.existsSync(path.join(root, '.git'))) return true;
+  if (deletedOrRenamed.has(rel)) return true;
+  const abs = path.join(root, rel);
+  if (!fs.existsSync(abs)) return true;
+  const headText = readGitShowSafe(root, `HEAD:${rel}`);
+  if (headText === null) return false;
+  const curText = readGitShowSafe(root, `:${rel}`) ?? readDocTextSafe(abs);
+  if (curText === null) return false;
+  if (headText === curText) return false;
+  return !setsEqual(extractPublicExportNames(headText), extractPublicExportNames(curText));
+}
+
 function collectReverseRefMatches(root, config, docCfg, docFiles, changedRelSet) {
+  const deletedOrRenamed = root ? listRenamedOrDeletedFiles(root) : new Set();
   const changedCode = new Set();
   for (const rel of changedRelSet) {
     if (isTrackedDocPath(rel, docCfg)) continue;
     if (REF_REMINDER_IGNORE_FILES.has(path.posix.basename(rel).toLowerCase()) || TEST_FILE_REF_RE.test(rel)) continue;
+    if (!hasStructuralChangeForDocRef(root, rel, deletedOrRenamed)) continue;
     changedCode.add(rel);
   }
   if (changedCode.size === 0) return [];
@@ -828,7 +925,9 @@ export function collectDocSyncReminder(changedRelSet, config, root = null) {
       return {
         kind: 'ref',
         matches: refMatches,
-        message: `[code-ratchet] [doc-sync:ref] Referenced code changed without doc updates: ${sample}${extra} — verify rules still hold.`,
+        message:
+          `[code-ratchet] [doc-sync:ref] Referenced code changed structurally (delete/rename/export) without doc updates: ${sample}${extra} — ` +
+          'verify rules still hold (if updating governance/skill docs, commit them separately).',
       };
     }
   }

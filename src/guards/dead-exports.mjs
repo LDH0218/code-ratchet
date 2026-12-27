@@ -5,6 +5,11 @@ import { scanFileLex, stripCodeByLine } from '../lexer.mjs';
 import { hasPyvenvMarker, isPythonEnvDirName } from '../repo-walk.mjs';
 import { JS_TS_EXTS, isTestFileContent, isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { isThinShimIndexOrConfig, resolveThinShimConfig, scanThinShims } from './thin-shim.mjs';
+import {
+  computeDeadExportsCacheSig,
+  loadDeadExportsGraphCache,
+  saveDeadExportsGraphCache,
+} from './dead-exports-cache.mjs';
 import { partitionCorpusFiles, resolveJsTsCandidatesByGraph } from './dead-exports-graph.mjs';
 import {
   POLYGLOT_EXTRA_SYMBOL_EXTS,
@@ -527,8 +532,18 @@ function scanDeadExportTargets(root, deadCfg, options, cache) {
     return { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [], testOnlyExports: [] };
   }
   const corpusFiles = walkReferenceCorpus(root, allRoots, ignore, relPath, corpusExts);
+  const sig = computeDeadExportsCacheSig(options.aliases, options.graphPrecision);
+  const sharedStore = options.deadExportsCache?.get(root);
+  const ownsStore = !sharedStore || sharedStore.sig !== sig;
+  const graphCache = ownsStore
+    ? loadDeadExportsGraphCache(root, sig, { homeDir: options.homeDir, readOnly: options.readOnly })
+    : sharedStore;
+  if (ownsStore && options.deadExportsCache) options.deadExportsCache.set(root, graphCache);
+  const statCache = options.statCache ?? new Map();
   const testRefByKey = new Map();
-  const { prodCorpus, testCorpus } = partitionCorpusFiles(corpusFiles, root, relPath, cache, deadCfg.testOnlyMode);
+  const { prodCorpus, testCorpus } = partitionCorpusFiles(
+    corpusFiles, root, relPath, cache, deadCfg.testOnlyMode, graphCache, statCache
+  );
   const activeTestMap = deadCfg.testOnlyMode === 'off' ? null : testRefByKey;
   const runTokenPass = cands => {
     resolveCandidatePass(cands, prodCorpus, root, relPath, cache);
@@ -538,10 +553,12 @@ function scanDeadExportTargets(root, deadCfg, options, cache) {
     resolveJsTsCandidatesByGraph(candidateByName, prodCorpus, testCorpus, {
       root, relPathFn: relPath, lexCache: cache, getEntry: getFileLexEntry,
       aliases: options.aliases, testRefByKey: activeTestMap, resolvePolyglot: runTokenPass,
+      graphCache, statCache,
     });
   } else {
     runTokenPass(candidateByName);
   }
+  saveDeadExportsGraphCache(graphCache);
   return classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache, testRefByKey);
 }
 

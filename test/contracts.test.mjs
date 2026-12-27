@@ -5305,7 +5305,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
       version: '1.0.0',
       scripts: { build: 'echo build', test: 'echo test' },
     }, null, 2));
-    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1;\nexport const realBeta = 2;\nexport const realGamma = 3;\n');
     fs.writeFileSync(path.join(repo, 'src', 'unused-later.ts'), 'export const later = 1;\n');
     fs.writeFileSync(path.join(repo, 'docs', 'API Spec.md'), '# API Spec\n');
     fs.writeFileSync(path.join(repo, 'docs', 'guide.md'), [
@@ -5601,7 +5601,18 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.match(commitLongLine.errors.join('\n'), /\[long-line\]/);
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\n');
 
-    // 8c. Hard commit error (bad message) blocks with [commit:msg] WITHOUT consuming one-shot doc-sync reminder
+    // 8c. Value-only edit (same public exports) must NOT trigger [doc-sync:ref]; bad message still blocks with [commit:msg]
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\nexport const realBeta = 2;\nexport const realGamma = 3;\n');
+    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
+    const valueOnlyCommit = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd, 'conv-doc-sync-valonly'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
+    );
+    assert.equal(JSON.parse(valueOnlyCommit.stdout).decision, 'allow');
+    assert.doesNotMatch(valueOnlyCommit.stderr ?? '', /\[doc-sync:ref\]/, 'value-only edit must not fire noisy doc-sync:ref');
+
+    // Removing a public export triggers [doc-sync:ref] after valid commit message
+    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\nexport const realGamma = 3;\n');
     execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
     const badMsgCommit = evaluatePreEditResult(
       makeCommitPayload('git commit -m "wip"'),
@@ -5618,8 +5629,9 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     );
     const firstCommitBody = JSON.parse(firstCommitRes.stdout);
     assert.equal(firstCommitBody.decision, 'allow', 'default doc-sync reminder must be non-blocking advisory warn');
-    assert.match(firstCommitRes.stderr, /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
+    assert.match(firstCommitRes.stderr, /\[doc-sync:ref\] Referenced code changed structurally .* src\/real\.ts/);
     assert.match(firstCommitRes.stderr, /AGENTS\.md:L2/);
+    assert.match(firstCommitRes.stderr, /commit them separately/);
     assert.match(firstCommitRes.stderr, /Reminder: commit allowed/);
     const statsAfterRef = readRepoStats(repo);
     assert.equal(statsAfterRef.preEditBlocked, preBlockedBeforeReminder, 'one-shot doc-sync reminder must not inflate preEditBlocked');
@@ -5637,7 +5649,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.doesNotMatch(retryCommitRes.stderr ?? '', /\[doc-sync:ref\]/);
     assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
 
-    // 8f. Positive re-arm: re-editing & re-staging src/real.ts changes fingerprint -> reminds once more; off mode silences completely
+    // 8f. Positive re-arm: removing another export in src/real.ts changes fingerprint -> reminds once more; off mode silences completely
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1000;\n');
     execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
     const offEnvRes = evaluatePreEditResult(

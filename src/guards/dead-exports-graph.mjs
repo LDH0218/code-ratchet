@@ -1,6 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createProjectResolver, extractFileImports, listJsTsWorkspacePackageDirs } from '../imports/index.mjs';
+import {
+  extractManifestBasenames,
+  fileStatStamp,
+  getCachedGraphEntry,
+  setCachedGraphBindings,
+  setCachedGraphTestFlag,
+  setCachedManifestBasenames,
+} from './dead-exports-cache.mjs';
 import { scanFileLex } from '../lexer.mjs';
 import { isTestFileContent, isTestFilePath } from '../rules.mjs';
 
@@ -292,16 +300,39 @@ function recordFileBindings(graph, rel, b, isTest) {
   for (const sr of b.starReexports) addMapSet(graph.starReexports, rel, sr);
   for (const nsr of b.nsReexports) addMapSet(graph.nsReexports, `${rel}::${nsr.exportedName}`, nsr.target);
 }
+function getStampCached(file, rel, ctx) {
+  if (ctx?.statCache?.has(rel)) return ctx.statCache.get(rel);
+  const stamp = fileStatStamp(file);
+  if (ctx?.statCache) ctx.statCache.set(rel, stamp);
+  return stamp;
+}
 function scanCorpusFile(graph, file, isTest, ctx, resolver, candidateRe) {
   const rel = ctx.relPathFn(ctx.root, file), ext = path.extname(rel).toLowerCase();
   graph.allRels.add(rel);
   graph.fileByRel.set(rel, file);
   if (!isTest) graph.prodRels.push(rel);
   if (!JS_TS_GRAPH_EXTS.has(ext)) { (isTest ? graph.globalWildcardTest : graph.globalWildcardProd).push(rel); return; }
+  const stamp = ctx.graphCache ? getStampCached(file, rel, ctx) : null;
+  const cachedGraph = stamp ? getCachedGraphEntry(ctx.graphCache, rel, stamp) : null;
+  if (cachedGraph?.hasParse && cachedGraph.bindings) {
+    recordFileBindings(graph, rel, cachedGraph.bindings, isTest);
+    return;
+  }
   const raw = ctx.lexCache.get(rel)?.content ?? readRawSafe(file);
-  if (raw === null || !fileNeedsGraphParse(raw, candidateRe)) return;
+  if (raw === null) return;
+  if (!raw.includes('import') && !raw.includes('from') && !raw.includes('require') && !raw.includes('ssrLoadModule')) {
+    if (stamp) {
+      setCachedGraphBindings(ctx.graphCache, rel, stamp, isTest, {
+        importedTargets: new Set(), direct: [], wildcards: [], namedReexports: [], starReexports: [], nsReexports: [], hasDynamic: false,
+      }, extractManifestBasenames(raw));
+    }
+    return;
+  }
+  if (!fileNeedsGraphParse(raw, candidateRe)) return;
   const entry = ctx.getEntry(file, rel, ctx.lexCache);
-  recordFileBindings(graph, rel, parseJsTsBindings(entry.content, rel, ext, resolver, entry.lex), isTest);
+  const bindings = parseJsTsBindings(entry.content, rel, ext, resolver, entry.lex);
+  if (stamp) setCachedGraphBindings(ctx.graphCache, rel, stamp, isTest, bindings, extractManifestBasenames(entry.content));
+  recordFileBindings(graph, rel, bindings, isTest);
 }
 function buildGraphData(prodCorpus, testCorpus, ctx, resolver, candidateRe) {
   const graph = {
@@ -392,6 +423,19 @@ function scanGlobalWildcards(callers, graph, candidateByName, ctx, onHit) {
     }
   }
 }
+function readDynamicManifestRaw(file, rel, ownersByBase, ctx) {
+  const stamp = ctx.graphCache && file ? getStampCached(file, rel, ctx) : null;
+  const cachedGraph = stamp ? getCachedGraphEntry(ctx.graphCache, rel, stamp) : null;
+  if (cachedGraph && Array.isArray(cachedGraph.basenames) && !cachedGraph.basenames.some(b => ownersByBase.has(b))) {
+    return null;
+  }
+  const raw = ctx.lexCache.get(rel)?.content ?? (file ? readRawSafe(file) : null);
+  if (!raw) return null;
+  if (stamp && (!cachedGraph || !Array.isArray(cachedGraph.basenames))) {
+    setCachedManifestBasenames(ctx.graphCache, rel, stamp, extractManifestBasenames(raw));
+  }
+  return raw;
+}
 function scanDynamicManifestRefs(graph, candidateByName, ctx, onHit) {
   if (graph.globalWildcardProd.length === 0 || candidateByName.size === 0) return;
   const ownersByBase = new Map();
@@ -401,7 +445,7 @@ function scanDynamicManifestRefs(graph, candidateByName, ctx, onHit) {
   for (const rel of graph.prodRels) {
     if (candidateByName.size === 0) break;
     const file = graph.fileByRel.get(rel);
-    const raw = ctx.lexCache.get(rel)?.content ?? (file ? readRawSafe(file) : null);
+    const raw = readDynamicManifestRaw(file, rel, ownersByBase, ctx);
     if (!raw) continue;
     let strText = null;
     for (const [base, pairs] of ownersByBase) {
@@ -551,19 +595,29 @@ function exemptTestOnlyInfraModules(graph, pkgEntries, jsTs, prodCorpus, testCor
     }
   }
 }
-function partitionCorpusFiles(corpusFiles, root, relPath, cache, testOnlyMode) {
+function partitionCorpusFiles(corpusFiles, root, relPath, cache, testOnlyMode, graphCache = null, statCache = null) {
   const prodCorpus = [], testCorpus = [];
   if (testOnlyMode === 'off') { prodCorpus.push(...corpusFiles); return { prodCorpus, testCorpus }; }
   for (const file of corpusFiles) {
     const rel = relPath(root, file);
     if (isTestFilePath(rel)) { testCorpus.push(file); continue; }
     const ext = path.extname(rel).toLowerCase();
+    const isContentChecked = JS_TS_GRAPH_EXTS.has(ext) || ext === '.py';
+    if (!isContentChecked) { prodCorpus.push(file); continue; }
+    const stamp = graphCache ? getStampCached(file, rel, { statCache }) : null;
+    const cachedGraph = stamp ? getCachedGraphEntry(graphCache, rel, stamp) : null;
+    if (cachedGraph && typeof cachedGraph.isTest === 'boolean') {
+      (cachedGraph.isTest ? testCorpus : prodCorpus).push(file);
+      continue;
+    }
     let raw = cache.get(rel)?.content;
-    if (raw === undefined && (JS_TS_GRAPH_EXTS.has(ext) || ext === '.py')) {
+    if (raw === undefined) {
       raw = readRawSafe(file);
       if (raw !== null) cache.set(rel, { content: raw });
     }
-    (raw && isTestFileContent(raw, ext) ? testCorpus : prodCorpus).push(file);
+    const isTest = Boolean(raw && isTestFileContent(raw, ext));
+    if (stamp) setCachedGraphTestFlag(graphCache, rel, stamp, isTest);
+    (isTest ? testCorpus : prodCorpus).push(file);
   }
   return { prodCorpus, testCorpus };
 }

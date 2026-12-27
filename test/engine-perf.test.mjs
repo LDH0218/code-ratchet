@@ -916,3 +916,47 @@ test('Stop Hook defers full-repo auto-tighten above fast file threshold while st
     assert.ok(tinyStats.baselinesTightened >= 1);
   });
 });
+
+test('dead-exports incremental cache: persists under plugin home, honors readOnly, and invalidates on file edits', () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-decache-'));
+  try {
+    const repo = path.join(sandbox, 'repo');
+    const homeDir = path.join(sandbox, 'home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'src', 'lib.ts'), 'export const usedSym = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), "import { usedSym } from './lib.ts';\nconsole.log(usedSym);\n");
+    initConfig(repo);
+    fs.writeFileSync(path.join(repo, 'src', 'lib.ts'), 'export const usedSym = 1;\nexport const deadSym = 2;\n');
+
+    // 1. readOnly must NOT write cache file
+    const roRes = runCheck(repo, { readOnly: true, homeDir });
+    assert.equal(roRes.ok, false);
+    assert.ok(roRes.errors.some(e => e.includes('deadSym')));
+    const cacheDir = path.join(homeDir, '.code-ratchet', 'cache', 'dead-exports');
+    assert.equal(fs.existsSync(cacheDir), false, 'readOnly check must not persist dead-exports cache');
+
+    // 2. Normal check writes cache outside target repo
+    const first = runCheck(repo, { homeDir });
+    assert.equal(first.ok, false);
+    assert.ok(first.errors.some(e => e.includes('deadSym')));
+    assert.ok(fs.existsSync(cacheDir) && fs.readdirSync(cacheDir).some(f => f.endsWith('.json')));
+    assert.equal(fs.existsSync(path.join(repo, '.git', 'dead-exports')), false);
+
+    // 3. Repeat check with shared request caches stays accurate
+    const shared = { deadExportsCache: new Map(), statCache: new Map(), homeDir };
+    const second = runCheck(repo, shared);
+    assert.ok(second.errors.some(e => e.includes('deadSym')));
+    assert.ok(!second.errors.some(e => e.includes('usedSym')));
+
+    // 4. Editing app.ts to import deadSym invalidates cache by mtime:size and clears dead-exports
+    const appPath = path.join(repo, 'src', 'app.ts');
+    fs.writeFileSync(appPath, "import { usedSym, deadSym } from './lib.ts';\nconsole.log(usedSym, deadSym);\n");
+    const nextTime = new Date(Date.now() + 2000);
+    fs.utimesSync(appPath, nextTime, nextTime);
+    const third = runCheck(repo, { homeDir });
+    assert.ok(!third.errors.some(e => e.includes('deadSym')), 'cache must invalidate when importing file changes');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

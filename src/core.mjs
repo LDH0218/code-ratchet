@@ -581,6 +581,9 @@ export function runCheck(root, options = {}) {
     isHook: Boolean(options.isHook), isCommitGate: Boolean(options.isCommitGate),
     isPreEdit: Boolean(options.isPreEdit), isStopHook,
     trustLocalBins: Boolean(options.trustLocalBins),
+    homeDir: options.homeDir,
+    deadExportsCache: options.deadExportsCache,
+    statCache: options.statCache,
   });
   const errors = [];
   const tightenHints = [];
