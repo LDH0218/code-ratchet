@@ -126,7 +126,7 @@ export async function runHookCliFast(explicitHarness, options = {}) {
     const prepared = await prepareHookFastPath(explicitHarness, startMs, ctx);
     if (!prepared) return;
     const { evaluateHookResult } = await import('./hook.mjs');
-    const res = evaluateHookResult(prepared.raw, { harness: explicitHarness, startMs });
+    const res = evaluateHookResult(prepared.raw, { harness: explicitHarness, startMs, event: options.event });
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
     if (res.exitCode !== 0) process.exit(res.exitCode);

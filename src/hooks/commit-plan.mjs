@@ -365,17 +365,6 @@ function isDocsModuleScope(scope, commitCfg) {
   return scope === 'docs';
 }
 
-/** Partition staged scopes into docs vs non-doc modules and detect the allowed 1 code module + 1 docs pairing. */
-export function splitDocCompanionScopes(activeScopes, commitCfg) {
-  const docScopes = [];
-  const codeScopes = [];
-  for (const s of activeScopes) {
-    if (isDocsModuleScope(s, commitCfg)) docScopes.push(s);
-    else codeScopes.push(s);
-  }
-  return { codeScopes, docScopes, isCodeWithDocs: codeScopes.length === 1 && docScopes.length === 1 };
-}
-
 function extractPatternStaticPrefix(pat) {
   const clean = toPosix(pat).replace(/^\.\//, '').replace(/^\/+/, '');
   if (!clean) return '';
@@ -768,14 +757,9 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
     return (b.isRenameBatch ? 1 : 0) - (a.isRenameBatch ? 1 : 0);
   });
 
-  let exemptMerged = false;
   for (const g of sorted) {
     const suggestedType = g.isRenameBatch ? 'refactor' : suggestTypeForBatch(g.scope, g.risk, g.entries);
     const allFiles = [...g.files];
-    if (allFiles.length === 1 && exemptFiles.length > 0 && sorted.length === 1) {
-      allFiles.push(...exemptFiles);
-      exemptMerged = true;
-    }
     const warnings = [];
     const batchMaxLines = resolveEffectiveCommitMaxLines(g.entries, commitCfg, root);
     if (g.cappedFiles > commitCfg.maxFiles) {
@@ -821,8 +805,8 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       suggestedAddCmd: `git add -- ${exemptFiles.map(quoteShellArg).join(' ')}`,
       warnings: [],
     });
-  } else if (exemptFiles.length > 0 && batches.length > 0 && !exemptMerged) {
-    const note = `Also stage exempt config (${exemptFiles.join(', ')}) with an appropriate batch or chore(ratchet)`;
+  } else if (exemptFiles.length > 0 && batches.length > 0) {
+    const note = `Commit exempt governance/config (${exemptFiles.join(', ')}) separately as chore(ratchet)`;
     batches[batches.length - 1].exemptNote = note;
   }
 

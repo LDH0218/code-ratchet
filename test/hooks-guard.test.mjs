@@ -790,18 +790,21 @@ test('commit:too-large excludes standard dependency lockfiles without relaxing o
     execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['checkout', '--', 'Cargo.lock'], { cwd: repo, stdio: 'ignore' });
 
-    // 2. Subdirectory lockfile > 600 lines + small source change (<= 600 lines) passes
+    // 2. Subdirectory lockfile > 600 lines passes standalone, while mixing with source is hard-blocked (Tier C)
     fs.writeFileSync(path.join(repo, 'packages', 'web', 'package-lock.json'), repeatLines('  "dep_', 720));
     fs.writeFileSync(path.join(repo, 'packages', 'web', 'app.ts'), repeatLines('export const line_', 25));
-    execFileSync('git', ['add', 'packages/web/package-lock.json', 'packages/web/app.ts'], { cwd: repo, stdio: 'ignore' });
-
+    execFileSync('git', ['add', 'packages/web/package-lock.json'], { cwd: repo, stdio: 'ignore' });
+    const subLockOnlyGate = runCommitGate('pre-commit', repo);
+    assert.equal(subLockOnlyGate.ok, true, `standalone lockfile > 600L should pass, got: ${subLockOnlyGate.errors.join('; ')}`);
+    execFileSync('git', ['add', 'packages/web/app.ts'], { cwd: repo, stdio: 'ignore' });
     const mixedSmallGate = runCommitGate('pre-commit', repo);
-    assert.equal(mixedSmallGate.ok, true, `lockfile + small src should pass, got: ${mixedSmallGate.errors.join('; ')}`);
+    assert.equal(mixedSmallGate.ok, false, 'lockfile + src must be hard-blocked by Tier C isolation');
+    assert.ok(mixedSmallGate.errors.some(e => e.includes('[commit:mixed-modules]') && e.includes('dependency/lockfile')));
     const mixedSmallCmd = evaluatePreCommitCommand(
-      'git commit -m "chore(web): update npm dependencies and wire client" -m "Why: bump pkg\nChanges: lockfile + app\nVerified: npm test"',
+      'git commit -m "chore(web): update npm dependencies and wire client" -m "Why: bump pkg\nChanges: lockfile + app\nCross-module: try bypass\nVerified: npm test"',
       repo
     );
-    assert.equal(mixedSmallCmd.decision, 'allow', `expected allow, got: ${mixedSmallCmd.reasons.join('; ')}`);
+    assert.equal(mixedSmallCmd.decision, 'deny', 'Cross-module must not bypass Tier C lockfile isolation');
     const plan = buildCommitPlanForRepo(repo);
     const webBatch = plan.batches.find(b => b.scope === 'web');
     assert.ok(webBatch && !webBatch.warnings.some(w => w.includes('> cap 600')), 'commit-plan must not warn on lockfile lines');
@@ -5037,5 +5040,469 @@ test('commit-friction: allow 1 code module + docs pairing and accurate non-colli
         `expected [commit:scope-mismatch] for '${header}', got ${res.reasons.join('; ')}`
       );
     }
+  });
+});
+
+test('commit policy 3-tier table-driven matrix: companion allow, Cross-module warn, Tier C hard block', () => {
+  withTempDir(tmp => {
+    const repo = path.join(tmp, 'atomic-repo');
+    const write = (rel, content) => {
+      const full = path.join(repo, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+    const reset = () => {
+      git('reset', '--hard', '-q', 'HEAD');
+      git('clean', '-fd', '-q');
+    };
+
+    fs.mkdirSync(repo, { recursive: true });
+    initGitRepo(repo);
+    write('src/perp-arb/strategy-profile.ts', 'export const DEFAULT_BAND_BPS = 10;\n');
+    write('src/perp-arb/order.service.ts', 'export const orderService = () => 1;\n');
+    write('.env.perp-arb.example', 'PERP_ARB_MODE=paper\n');
+    write('docs/perp-arb.md', '# Perp Arb\n');
+    write('ops/arb-window-forensics.ts', 'export const readProfile = () => 1;\n');
+    write('test/perp-arb/profile.test.ts', 'export const t = 1;\n');
+    write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 1 });\n');
+    write('AGENTS.md', '# Agents\n');
+    write('REVIEW.md', '# Review\n');
+    write('.agents/skills/demo/SKILL.md', '# Skill\n');
+    write('package.json', '{ "name": "demo", "version": "1.0.0" }\n');
+    write('package-lock.json', '{ "lockfileVersion": 3 }\n');
+    write('Cargo.toml', '[package]\nname = "demo"\n');
+    write('Cargo.lock', 'version = 3\n');
+    write('ops/vps/deploy.sh', '#!/bin/sh\necho deploy\n');
+    write('deploy/bot.service', '[Unit]\nDescription=bot\n');
+    write('ops/allowed_signers', 'user ssh-ed25519 AAAA\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 800,
+      requireBody: true,
+      allowMixedPaths: ['.ratchet.json'],
+      modules: {
+        'perp-arb': { paths: ['src/perp-arb/**'], risk: 'business' },
+        'admin-web': { paths: ['apps/admin-web/**'], risk: 'ui' },
+        ops: { paths: ['ops/**'], risk: 'infra' },
+        docs: { paths: ['docs/**'], risk: 'docs' },
+      },
+    };
+    write('.ratchet.json', `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(ratchet): seed 3-tier fixture');
+
+    const runCase = ({ setup, files, header, body = 'Why: test\nChanges: update\nVerified: ok' }) => {
+      reset();
+      setup();
+      git('add', '--', ...files);
+      return evaluatePreCommitCommand(
+        `git commit -m "${header}" -m "${body}"`,
+        repo,
+        { env: {} }
+      );
+    };
+
+    const touchPerpArbWithKey = () => {
+      write(
+        'src/perp-arb/strategy-profile.ts',
+        'export const DEFAULT_BAND_BPS = 12;\nexport const twinClosedTailBandEntryBps = 25;\n'
+      );
+    };
+
+    const cases = [
+      {
+        name: 'Tier A: perp-arb + module test + env example + docs + ops referencing changed config key -> allow',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('test/perp-arb/profile.test.ts', 'export const t = 2;\n');
+          write('.env.perp-arb.example', 'PERP_ARB_MODE=live\nTWIN_CLOSED_TAIL_BAND=25\n');
+          write('docs/perp-arb.md', '# Perp Arb v2\n');
+          write('ops/arb-window-forensics.ts', 'export const band = twinClosedTailBandEntryBps;\n');
+        },
+        files: [
+          'src/perp-arb/strategy-profile.ts',
+          'test/perp-arb/profile.test.ts',
+          '.env.perp-arb.example',
+          'docs/perp-arb.md',
+          'ops/arb-window-forensics.ts',
+        ],
+        header: 'fix(perp-arb): tune twin tail band and sync template',
+        expectDecision: 'allow',
+        expectWarn: false,
+      },
+      {
+        name: 'Tier A negative: wrong scope (ops instead of primary perp-arb) -> scope-mismatch',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('ops/arb-window-forensics.ts', 'export const band = twinClosedTailBandEntryBps;\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'ops/arb-window-forensics.ts'],
+        header: 'fix(ops): wrong primary scope',
+        expectDecision: 'deny',
+        expectTag: '[commit:scope-mismatch]',
+      },
+      {
+        name: 'Tier B negative: perp-arb + unrelated admin-web (generic word config only, no Cross-module) -> deny',
+        setup: () => {
+          write('src/perp-arb/strategy-profile.ts', 'export const config = 2;\nexport const twinClosedTailBandEntryBps = 25;\n');
+          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
+        header: 'fix(perp-arb): mix unrelated admin banner',
+        expectDecision: 'deny',
+        expectTag: '[commit:mixed-modules]',
+      },
+      {
+        name: 'Tier B negative: empty Cross-module declaration -> still deny',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
+        header: 'fix(perp-arb): mix with blank reason',
+        body: 'Why: test\nCross-module:   \nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: '[commit:mixed-modules]',
+      },
+      {
+        name: 'Tier B positive: perp-arb + unrelated admin-web with Cross-module reason -> warn & allow',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
+        header: 'fix(perp-arb): update profile and banner copy',
+        body: 'Why: atomic UX rollout\nCross-module: keep banner label aligned\nVerified: ok',
+        expectDecision: 'allow',
+        expectWarn: true,
+        expectTag: '[commit:mixed-modules]',
+      },
+      {
+        name: 'Tier B negative: Cross-module reason with wrong scope -> scope-mismatch',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
+        header: 'fix(admin-web): wrong scope with cross-module',
+        body: 'Why: test\nCross-module: aligned\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: '[commit:scope-mismatch]',
+      },
+      {
+        name: 'Tier C: .ratchet.json + code -> hard block even with Cross-module',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('.ratchet.json', `${JSON.stringify({ ...cfg, commit: { ...cfg.commit, maxLines: 750 } }, null, 2)}\n`);
+        },
+        files: ['src/perp-arb/strategy-profile.ts', '.ratchet.json'],
+        header: 'fix(perp-arb): mix ratchet config',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'referee/governance',
+      },
+      {
+        name: 'Tier C: AGENTS.md + code -> hard block (not treated as docs)',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('AGENTS.md', '# Agents v2\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'AGENTS.md'],
+        header: 'fix(perp-arb): mix agents doc',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'referee/governance',
+      },
+      {
+        name: 'Tier C: REVIEW.md + code -> hard block',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('REVIEW.md', '# Review v2\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'REVIEW.md'],
+        header: 'fix(perp-arb): mix review doc',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'referee/governance',
+      },
+      {
+        name: 'Tier C: .agents/skills/** + code -> hard block',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('.agents/skills/demo/SKILL.md', '# Skill v2\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', '.agents/skills/demo/SKILL.md'],
+        header: 'fix(perp-arb): mix skill file',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'referee/governance',
+      },
+      {
+        name: 'Tier C: package-lock.json + code -> hard block even with Cross-module',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('package-lock.json', '{ "lockfileVersion": 3, "requires": true }\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'package-lock.json'],
+        header: 'fix(perp-arb): mix lockfile',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'dependency/lockfile',
+      },
+      {
+        name: 'Tier C: ops/vps/* + code -> hard block even with Cross-module',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('ops/vps/deploy.sh', '#!/bin/sh\necho deploy v2\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'ops/vps/deploy.sh'],
+        header: 'fix(perp-arb): mix vps script',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'privileged-ops/deploy',
+      },
+      {
+        name: 'Tier C: systemd unit + code -> hard block',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('deploy/bot.service', '[Unit]\nDescription=bot v2\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'deploy/bot.service'],
+        header: 'fix(perp-arb): mix systemd unit',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'privileged-ops/deploy',
+      },
+      {
+        name: 'Tier C: allowed_signers + code -> hard block',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('ops/allowed_signers', 'user ssh-ed25519 BBBB\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'ops/allowed_signers'],
+        header: 'fix(perp-arb): mix allowed_signers',
+        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        expectDecision: 'deny',
+        expectTag: 'privileged-ops/deploy',
+      },
+      {
+        name: 'Tier C negative (anti-FP): standalone package.json + package-lock.json -> allow',
+        setup: () => {
+          write('package.json', '{ "name": "demo", "version": "1.0.1" }\n');
+          write('package-lock.json', '{ "lockfileVersion": 3, "requires": true }\n');
+        },
+        files: ['package.json', 'package-lock.json'],
+        header: 'chore(deps): bump version lockfile',
+        expectDecision: 'allow',
+        expectWarn: false,
+      },
+      {
+        name: 'Tier C negative (anti-FP): standalone ops/vps + systemd unit -> allow',
+        setup: () => {
+          write('ops/vps/deploy.sh', '#!/bin/sh\necho v2\n');
+          write('deploy/bot.service', '[Unit]\nDescription=bot v2\n');
+        },
+        files: ['ops/vps/deploy.sh', 'deploy/bot.service'],
+        header: 'chore(ops): update vps deploy unit',
+        expectDecision: 'allow',
+        expectWarn: false,
+      },
+      {
+        name: 'Tier C negative (anti-FP): *.service.ts is not misclassified as systemd unit',
+        setup: () => {
+          touchPerpArbWithKey();
+          write('src/perp-arb/order.service.ts', 'export const orderService = () => 2;\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'src/perp-arb/order.service.ts'],
+        header: 'fix(perp-arb): update order service',
+        expectDecision: 'allow',
+        expectWarn: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = runCase(tc);
+      assert.equal(res.decision, tc.expectDecision, `${tc.name}: got ${JSON.stringify(res)}`);
+      if (tc.expectTag) {
+        assert.ok(res.reasons.some(r => r.includes(tc.expectTag)), `${tc.name}: missing '${tc.expectTag}' in ${res.reasons.join('; ')}`);
+      }
+      if (tc.expectWarn === false) {
+        assert.equal(res.reasons.length, 0, `${tc.name}: expected no warnings, got ${res.reasons.join('; ')}`);
+      }
+      if (tc.expectWarn === true) {
+        assert.ok(res.reasons.length > 0, `${tc.name}: expected warning reason`);
+      }
+    }
+  });
+});
+
+test('Stop hook session baseline & once-only manual-review reminders (cache stays outside repo)', () => {
+  withTempDir(tmp => {
+    const repo = path.join(tmp, 'repo');
+    const homeDir = path.join(tmp, 'plugin-home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
+    initConfig(repo);
+    commitAll(repo, 'init');
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const relaxConfig = (cap) => {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfg.fileSize.defaultMaxLines = cap;
+      fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    };
+
+    const table = [
+      {
+        name: 'SessionStart baseline ignores pre-existing anti-gaming .ratchet.json across turns',
+        run: () => {
+          const sid = 'sess-start-preexisting';
+          relaxConfig(1500);
+          const start = evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'SessionStart' }),
+            { harness: 'claude', homeDir, event: 'session-start' }
+          );
+          assert.equal(start.stdout, '');
+          for (let i = 0; i < 3; i++) {
+            const stop = evaluateHookResult(
+              JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+              { harness: 'claude', homeDir }
+            );
+            assert.equal(stop.stdout, '', `turn ${i + 1} must not block pre-existing .ratchet.json`);
+          }
+          // New ordinary code issue introduced during the session MUST still block every turn
+          fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function bad() { try { return 1; } catch {} }\n');
+          const blocked1 = JSON.parse(evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+            { harness: 'claude', homeDir }
+          ).stdout);
+          assert.equal(blocked1.decision, 'block');
+          assert.match(blocked1.reason, /ts-empty-catch/);
+        },
+      },
+      {
+        name: 'Lazy baseline (no SessionStart) ignores untouched pre-existing .ratchet.json',
+        run: () => {
+          const sid = 'sess-lazy-preexisting';
+          relaxConfig(1500);
+          for (let i = 0; i < 3; i++) {
+            const stop = evaluateHookResult(
+              JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+              { harness: 'claude', homeDir }
+            );
+            assert.equal(stop.stdout, '', `lazy turn ${i + 1} must allow untouched .ratchet.json`);
+          }
+        },
+      },
+      {
+        name: 'New anti-gaming fingerprint introduced mid-session reminds once then stops blocking',
+        run: () => {
+          const sid = 'sess-new-antigaming';
+          // Start clean
+          const start = evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'SessionStart' }),
+            { harness: 'claude', homeDir, event: 'session-start' }
+          );
+          assert.equal(start.stdout, '');
+          // Introduce relaxation A -> blocks ONCE
+          relaxConfig(1500);
+          const first = JSON.parse(evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+            { harness: 'claude', homeDir }
+          ).stdout);
+          assert.equal(first.decision, 'block');
+          assert.match(first.reason, /\[anti-gaming\]/);
+          // Same fingerprint repeated -> allowed
+          const second = evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+            { harness: 'claude', homeDir }
+          );
+          assert.equal(second.stdout, '', 'same anti-gaming fingerprint must not block twice');
+          // Different relaxation B -> new fingerprint reminds ONCE, then allows
+          relaxConfig(1800);
+          const third = JSON.parse(evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+            { harness: 'claude', homeDir }
+          ).stdout);
+          assert.equal(third.decision, 'block');
+          assert.match(third.reason, /1800/);
+          const fourth = evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+            { harness: 'claude', homeDir }
+          );
+          assert.equal(fourth.stdout, '', 'second anti-gaming fingerprint must not block twice');
+        },
+      },
+      {
+        name: 'PreToolUse touch of .ratchet.json prevents lazy baseline from swallowing later relaxation',
+        run: () => {
+          const sid = 'sess-preedit-then-lazy';
+          const origCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          const tightened = structuredClone(origCfg);
+          tightened.fileSize.defaultMaxLines = 950;
+          const allowEdit = evaluatePreEditResult(
+            JSON.stringify({
+              cwd: repo,
+              session_id: sid,
+              tool_name: 'Write',
+              tool_input: { file_path: cfgPath, content: `${JSON.stringify(tightened, null, 2)}\n` },
+            }),
+            { harness: 'claude', homeDir }
+          );
+          assert.equal(allowEdit.stdout, '', 'tightening .ratchet.json should be allowed and recorded');
+          // Subsequently relax .ratchet.json without SessionStart
+          relaxConfig(1600);
+          const first = JSON.parse(evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+            { harness: 'claude', homeDir }
+          ).stdout);
+          assert.equal(first.decision, 'block', 'lazy baseline must not swallow touched .ratchet.json');
+          assert.match(first.reason, /\[anti-gaming\]/);
+          const second = evaluateHookResult(
+            JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: 'Stop', stop_hook_active: false }),
+            { harness: 'claude', homeDir }
+          );
+          assert.equal(second.stdout, '', 'same touched anti-gaming fingerprint must remind once then allow');
+        },
+      },
+      {
+        name: 'PreToolUse still asks/denies .ratchet.json relaxation (anti-gaming intact)',
+        run: () => {
+          const origRaw = fs.readFileSync(cfgPath, 'utf8');
+          const relaxed = JSON.parse(origRaw);
+          relaxed.fileSize.defaultMaxLines = 9999;
+          const res = evaluatePreEditResult(
+            JSON.stringify({
+              cwd: repo,
+              session_id: 'sess-preedit-ag',
+              tool_name: 'Write',
+              tool_input: { file_path: cfgPath, content: `${JSON.stringify(relaxed, null, 2)}\n` },
+            }),
+            { harness: 'claude', homeDir }
+          );
+          const out = JSON.parse(res.stdout);
+          assert.equal(out.hookSpecificOutput.permissionDecision, 'ask');
+          assert.match(out.hookSpecificOutput.permissionDecisionReason, /\[pre-edit:anti-gaming\]/);
+        },
+      },
+    ];
+
+    for (const tc of table) {
+      execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+      tc.run();
+    }
+
+    // Verify cache lives inside plugin home cache dir, never inside target repo or .git
+    const cacheDir = path.join(homeDir, '.code-ratchet', 'cache', 'stop-baselines');
+    assert.ok(fs.existsSync(cacheDir), 'stop-baseline cache dir must exist under plugin home');
+    assert.ok(fs.readdirSync(cacheDir).some(f => f.endsWith('.json')));
+    assert.equal(fs.existsSync(path.join(repo, '.git', 'stop-baselines')), false);
+    assert.equal(fs.existsSync(path.join(repo, 'stop-baselines')), false);
   });
 });

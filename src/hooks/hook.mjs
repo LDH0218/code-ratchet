@@ -28,6 +28,7 @@ import {
 } from './hook-proto.mjs';
 import { extractBaselineCountsFromConfig } from '../telemetry/fleet-scorecard.mjs';
 import { extractSessionId, resolveSessionHookScope } from './sessions.mjs';
+import { captureSessionStartBaseline, filterStopHookErrors } from './stop-baseline.mjs';
 import { recordRunStats } from '../telemetry/stats.mjs';
 
 export {
@@ -71,7 +72,16 @@ function tightenAfterHookPass(dir, res, evolveState, outChanges) {
   }
 }
 
-function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOtherActiveSessions = false, startMs = undefined) {
+function evaluateTargetRepo(
+  dir,
+  changed,
+  disableAutoEvolve,
+  multiTarget,
+  hasOtherActiveSessions = false,
+  startMs = undefined,
+  sessionOpts = {}
+) {
+  const { sessionId = null, homeDir = undefined } = sessionOpts;
   const evolve = disableAutoEvolve ? null : maybeAutoEvolveRepo(dir);
   const elapsedMs = () => (typeof startMs === 'number' ? Math.max(0, Math.round(performance.now() - startMs)) : undefined);
   let res;
@@ -91,19 +101,44 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
   const skipReasons = (res.warnings ?? []).some(w => String(w).includes('skipped untrusted extraCheck'))
     ? ['untrusted-extra']
     : [];
+  const filtered = !res.skipped
+    ? filterStopHookErrors(dir, sessionId, changed, res.ok ? [] : (res.errors ?? []), { homeDir })
+    : { blockingErrors: [], suppressedBaseline: [], suppressedNotified: [] };
   if (!res.ok && !res.skipped) {
+    if (filtered.blockingErrors.length > 0) {
+      recordRunStats(dir, {
+        source: 'hook',
+        blocked: true,
+        errors: filtered.blockingErrors,
+        touchedFiles: changed ? [...changed] : [],
+        autoUpgraded,
+        noUndefSkippedReason: res.noUndefSkippedReason ?? null,
+        skipReasons,
+        durationMs: elapsedMs(),
+      });
+      const prefix = multiTarget ? `[${path.basename(dir)}] ` : '';
+      return { errors: filtered.blockingErrors.map(e => `${prefix}${e}`), diag: null };
+    }
+    const noteParts = [];
+    if (filtered.suppressedBaseline.length > 0) {
+      noteParts.push(`ignored ${filtered.suppressedBaseline.length} pre-existing baseline issue(s)`);
+    }
+    if (filtered.suppressedNotified.length > 0) {
+      noteParts.push(`already notified ${filtered.suppressedNotified.length} manual-review issue(s) in this session`);
+    }
     recordRunStats(dir, {
       source: 'hook',
-      blocked: true,
-      errors: res.errors,
+      blocked: false,
       touchedFiles: changed ? [...changed] : [],
       autoUpgraded,
       noUndefSkippedReason: res.noUndefSkippedReason ?? null,
       skipReasons,
       durationMs: elapsedMs(),
     });
-    const prefix = multiTarget ? `[${path.basename(dir)}] ` : '';
-    return { errors: res.errors.map(e => `${prefix}${e}`), diag: null };
+    return {
+      errors: [],
+      diag: noteParts.length > 0 ? `[code-ratchet] ${noteParts.join('; ')}` : null,
+    };
   }
   if (!res.skipped) {
     let baselineSnapshot;
@@ -212,13 +247,22 @@ export function evaluateHookResult(rawStdin, options = {}) {
   const candidateDirs = collectCandidateDirs(payload, options.cwd);
   const targetDirs = resolveRatchetTargetDirs(candidateDirs, harness, payload);
   const effectiveDirs = targetDirs.length > 0 ? targetDirs : candidateDirs;
+  const sessionId = extractSessionId(payload);
+  const isSessionStart = options.event === 'session-start' || payload.hook_event_name === 'SessionStart';
+  if (isSessionStart) {
+    for (const dir of targetDirs) {
+      const changed = listGitChangedRelFiles(dir);
+      if (changed?.gitError) continue;
+      captureSessionStartBaseline(dir, sessionId, changed, { homeDir: options.homeDir, runCheckFn: runCheck });
+    }
+    return formatAllowResult(harness);
+  }
   const bypass = getHookBypassReason(harness, payload, { dirs: effectiveDirs });
   if (bypass.bypassed) {
     if (bypass.kind === 'retry-cap') recordRetryCapBypass(targetDirs, bypass.reason, startMs);
     return formatAllowResult(harness);
   }
 
-  const sessionId = extractSessionId(payload);
   const activeTargets = [];
   for (const dir of targetDirs) {
     const changed = listGitChangedRelFiles(dir);
@@ -226,7 +270,10 @@ export function evaluateHookResult(rawStdin, options = {}) {
       recordRunStats(dir, { source: 'hook', skipped: true, skipReason: 'git-timeout', durationMs: elapsedMs() });
       continue;
     }
-    if (changed !== null && changed.size === 0) continue;
+    if (changed !== null && changed.size === 0) {
+      if (sessionId) filterStopHookErrors(dir, sessionId, changed, [], { homeDir: options.homeDir });
+      continue;
+    }
     const scope = resolveSessionHookScope(dir, sessionId, changed);
     if (scope.skipCheck) {
       recordRunStats(dir, { source: 'hook', skipped: true, skipReason: 'session-skip', durationMs: elapsedMs() });
@@ -242,7 +289,10 @@ export function evaluateHookResult(rawStdin, options = {}) {
   const diagNotes = [];
   const multiTarget = activeTargets.length > 1;
   for (const { dir, changed, hasOtherActiveSessions } of activeTargets) {
-    const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget, hasOtherActiveSessions, startMs);
+    const out = evaluateTargetRepo(dir, changed, options.disableAutoEvolve, multiTarget, hasOtherActiveSessions, startMs, {
+      sessionId,
+      homeDir: options.homeDir,
+    });
     if (out.diag) diagNotes.push(out.diag);
     allErrors.push(...out.errors);
   }

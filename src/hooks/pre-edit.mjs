@@ -25,6 +25,7 @@ import {
   recordSessionReminderKey,
   recordSessionTouch,
 } from './sessions.mjs';
+import { recordStopSessionTouch } from './stop-baseline.mjs';
 import { recordInternalError, recordRunStats } from '../telemetry/stats.mjs';
 import { buildAskMetaItem } from '../telemetry/stats-causal.mjs';
 import { suggestFileSplit } from '../surgery.mjs';
@@ -425,10 +426,11 @@ function appendRootItems(map, root, slice) {
   map.set(root, [...(map.get(root) ?? []), ...slice]);
 }
 
-function recordPreEditTouches(touchedByRoot, sessionId) {
+function recordPreEditTouches(touchedByRoot, sessionId, homeDir) {
   if (!sessionId) return;
   for (const [root, absPaths] of touchedByRoot) {
     recordSessionTouch(root, sessionId, absPaths);
+    recordStopSessionTouch(root, sessionId, absPaths, { homeDir });
   }
 }
 
@@ -636,7 +638,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
     }
   }
   const sessionId = extractSessionId(payload);
-  recordPreEditTouches(touchedByRoot, sessionId);
+  recordPreEditTouches(touchedByRoot, sessionId, options.homeDir);
   recordAllowedPreEditStats(touchedByRoot, elapsedMs());
   const impact = (harness === 'claude' || harness === 'antigravity')
     ? collectImpactContext(impactCandidates, sessionId)
