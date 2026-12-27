@@ -104,6 +104,7 @@ function summarizeRecentDaily(stats, todayIso, health) {
     internalErrors2d: health.internalErrors2d,
     skipReasons2d: health.skipReasons2d,
     byRule: health.byRule2d,
+    bypassedByRule: health.bypassedByRule2d,
     approvalsByRule: health.approvalsByRule2d,
   };
 }
@@ -793,6 +794,10 @@ function buildStatsSection(repoName, repoPath, stats, cfg, nowIso) {
     autoTightens: stats.autoTightens ?? 0,
     baselinesTightened: stats.baselinesTightened ?? 0,
     byRule: stats.byRule ?? {},
+    bypassedByRule: stats.bypassedByRule ?? {},
+    ruleEpisodes: stats.ruleEpisodes ?? {},
+    reminderOutcomes: stats.reminderOutcomes ?? null,
+    preEditAskOutcomes: stats.preEditAskOutcomes ?? null,
   } : null;
   const nuCfg = resolveNoUndefConfig(cfg?.noUndef);
   const patternIds = Array.isArray(cfg?.patterns)

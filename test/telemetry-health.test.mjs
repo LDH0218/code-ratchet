@@ -24,8 +24,9 @@ import { installHarness } from '../src/hooks/installer.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { recordSessionTouch } from '../src/hooks/sessions.mjs';
 import {
-  readGlobalInternalErrors, readRepoStats, recordInternalError, recordRunStats, registerKnownRepo,
+  formatRepoStatsLines, readGlobalInternalErrors, readRepoStats, recordInternalError, recordRunStats, registerKnownRepo,
 } from '../src/telemetry/stats.mjs';
+import { summarizeCausalTelemetry } from '../src/telemetry/stats-causal.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STOP_HOOK = path.join(ROOT, 'scripts', 'stop-hook.mjs');
@@ -1728,5 +1729,179 @@ test('Scorecard tracks commit:* sub-rules without fake precision and REPEATED_RU
     const item = debt.tiers.P1.items.find(i => i.kind === 'boundaries-edge' && i.target === 'src/core/a.ts ~~> node:fs');
     assert.ok(item, 'expected stale transitive boundary debt item');
     assert.equal(item.file, 'src/core/a.ts', 'transitive edge file must strip ~~> suffix');
+  });
+});
+
+test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (docSync/parity/surgical), pre-edit ask allow rate, and legacy stats compat', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'causal-repo');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Repo\n');
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.mjs'), 'export const b = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'big.mjs'), `${Array.from({ length: 12 }, (_, i) => `const x${i} = ${i};`).join('\n')}\n`);
+    initConfig(repo);
+
+    // 1. Per-rule retry count & bypass attribution (including partial-fix resolution + TTL negative bound)
+    const t0 = Date.parse('2026-12-27T01:00:00Z');
+    const iso = offSec => new Date(t0 + offSec * 1000).toISOString();
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: iso(0),
+      errors: ['[ts-empty-catch] src/a.mjs:1 empty catch', '[complexity] src/a.mjs::f score=45'],
+    });
+    // Next block: ts-empty-catch fixed, complexity still failing -> ts-empty-catch resolves with 1 block
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: iso(10),
+      errors: ['[complexity] src/a.mjs::f score=43'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: iso(20),
+      errors: ['[complexity] src/a.mjs::f score=41'],
+    });
+    // Third try passes -> complexity resolves with 3 blocks
+    recordRunStats(repo, { source: 'hook', blocked: false, homeDir: fakeHome, now: iso(30), touchedFiles: ['src/a.mjs'] });
+
+    // Trigger dead-exports block then bypass with no explicit errors -> must infer bypassedByRule['dead-exports'] = 1
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: iso(40),
+      errors: ['[dead-exports] src/a.mjs:1 unused'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', bypassed: true, homeDir: fakeHome, now: iso(50),
+      detail: 'stop_hook_active=true', files: ['src/a.mjs'],
+    });
+
+    // Reverse check: stale block (> 30 min old) must NOT be misattributed to a later unrelated bypass
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: iso(60),
+      errors: ['[long-line] src/b.mjs:1 >160'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', bypassed: true, homeDir: fakeHome, now: iso(60 + 35 * 60),
+      detail: 'stop_hook_active=true', files: ['src/b.mjs'],
+    });
+
+    let st = readRepoStats(repo);
+    let summary = summarizeCausalTelemetry(st);
+    assert.equal(summary.avgRetriesToResolveByRule['ts-empty-catch'], 1);
+    assert.equal(summary.avgRetriesToResolveByRule.complexity, 3);
+    assert.equal(summary.bypassedByRule['dead-exports'], 1);
+    assert.equal(summary.bypassedByRule['long-line'], undefined, 'expired pending block must not be attributed to later bypass');
+    const bypEvent = st.recent.find(e => e.kind === 'bypassed' && e.rules?.includes('dead-exports'));
+    assert.ok(bypEvent?.inferredRules, 'inferred bypass rules should be tagged in recent');
+
+    // 2. Reminder next-turn adoption: docSync (adopted), parity (ignored on commit pass), surgicalHint (adopted + ignored)
+    const tRem = t0 + 40 * 60 * 1000;
+    const remIso = offSec => new Date(tRem + offSec * 1000).toISOString();
+    recordRunStats(repo, {
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: false, homeDir: fakeHome, now: remIso(0),
+      docSyncReminder: 'ref', docSyncTargets: ['README.md'],
+      parityReminder: true, parityTargets: ['src/b.mjs'],
+    });
+    // Agent updates README.md (docSync adopted), does NOT touch src/b.mjs, then re-runs commit -> parity ignored
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Repo\nUpdated docs.\n');
+    recordRunStats(repo, {
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: false, homeDir: fakeHome, now: remIso(15),
+      touchedFiles: ['src/a.mjs', 'README.md'],
+    });
+
+    // Surgical split hint #1 -> file shrinks before next pass -> adopted
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: remIso(25),
+      errors: ['[file-size] src/big.mjs: 12 lines > cap 10\n    surgical split hint: extract helper'],
+    });
+    fs.writeFileSync(path.join(repo, 'src', 'big.mjs'), 'export const slim = 1;\n');
+    recordRunStats(repo, { source: 'hook', blocked: false, homeDir: fakeHome, now: remIso(35), touchedFiles: ['src/big.mjs'] });
+
+    // Surgical split hint #2 -> file unchanged and bypassed -> ignored
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: remIso(45),
+      errors: ['[file-size] src/big.mjs: 12 lines > cap 10\n    surgical split hint: extract helper'],
+    });
+    recordRunStats(repo, { source: 'hook', bypassed: true, homeDir: fakeHome, now: remIso(55), files: ['src/big.mjs'] });
+
+    st = readRepoStats(repo);
+    summary = summarizeCausalTelemetry(st);
+    assert.deepEqual(summary.reminderAdoption.docSync, { sent: 1, adopted: 1, ignored: 0, adoptionPct: 100 });
+    assert.deepEqual(summary.reminderAdoption.parity, { sent: 1, adopted: 0, ignored: 1, adoptionPct: 0 });
+    assert.deepEqual(summary.reminderAdoption.surgicalHint, { sent: 2, adopted: 1, ignored: 1, adoptionPct: 50 });
+
+    // 3. Real pre-edit ask -> Allow (edit lands on disk) vs Deny (edit rejected / rewritten without directive)
+    const targetFile = path.join(repo, 'src', 'a.mjs');
+    const askAllowPayload = JSON.stringify({
+      cwd: repo,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Write',
+      tool_input: { file_path: targetFile, content: '// ratchet-ignore: justified\nexport const a = 2;\n' },
+    });
+    const ask1 = evaluatePreEditResult(askAllowPayload, { harness: 'claude', env: {} });
+    assert.match(ask1.stdout, /"permissionDecision":"ask"/);
+    // Simulate human clicking Allow -> file written to disk, then next pre-edit runs
+    fs.writeFileSync(targetFile, '// ratchet-ignore: justified\nexport const a = 2;\n');
+    evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(repo, 'src', 'b.mjs'), content: 'export const b = 2;\n' },
+      }),
+      { harness: 'claude', env: {} }
+    );
+
+    // Second ask -> human clicks Deny -> file stays unchanged on disk -> settled as denied on next hook
+    const ask2 = evaluatePreEditResult(
+      JSON.stringify({
+        cwd: repo,
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(repo, 'src', 'b.mjs'), content: '// ratchet-ignore: nope\nexport const b = 3;\n' },
+      }),
+      { harness: 'claude', env: {} }
+    );
+    assert.match(ask2.stdout, /"permissionDecision":"ask"/);
+    recordRunStats(repo, { source: 'hook', blocked: false, homeDir: fakeHome });
+
+    st = readRepoStats(repo);
+    summary = summarizeCausalTelemetry(st);
+    assert.equal(summary.preEditAskResolution.allowed, 1);
+    assert.equal(summary.preEditAskResolution.denied, 1);
+    assert.equal(summary.preEditAskResolution.allowPct, 50);
+    assert.deepEqual(summary.preEditAskResolution.byRule['pre-edit:anti-gaming'], {
+      allowed: 1, denied: 1, allowPct: 50,
+    });
+
+    // Formatting & fleet scorecard surface causal metrics cleanly
+    const repoText = formatRepoStatsLines(st).join('\n');
+    assert.match(repoText, /Causal metrics\s+:/);
+    assert.match(repoText, /bypassed=\[dead-exports:1/);
+    assert.match(repoText, /avgRetries=\[complexity:3/);
+    assert.match(repoText, /adopt=\[docSync=100%\(1\/1\), parity=0%\(0\/1\), surgical=50%\(1\/2\)\]/);
+    assert.match(repoText, /askAllow=50%\(1\/2\)/);
+
+    const card = buildFleetScorecard([{
+      name: 'causal-repo',
+      path: repo,
+      patternIds: [],
+      statsSummary: st,
+      recent2d: null,
+    }]);
+    assert.equal(card.causal.preEditAskResolution.allowPct, 50);
+    assert.equal(card.causal.avgRetriesToResolveByRule.complexity, 3);
+    assert.equal(card.causal.bypassedByRule['dead-exports'], 1);
+    const cardText = formatFleetScorecardLines(card).join('\n');
+    assert.match(cardText, /Causal:.*Bypassed=\[dead-exports:1.*AskAllow=50%\(1\/2\)/);
+
+    // 4. Legacy stats compatibility: missing causal fields must degrade cleanly with zero noise
+    const legacyStats = {
+      v: 1, since: '2026-12-01T00:00:00Z', runs: { hook: 1, preEdit: 0, commitGate: 0, cli: 0 },
+      hookPass: 1, hookBlocked: 0, byRule: {}, recent: [],
+    };
+    const legacySum = summarizeCausalTelemetry(legacyStats);
+    assert.deepEqual(legacySum.bypassedByRule, {});
+    assert.deepEqual(legacySum.avgRetriesToResolveByRule, {});
+    assert.equal(legacySum.preEditAskResolution.allowPct, null);
+    assert.equal(formatRepoStatsLines(legacyStats).some(l => l.includes('Causal metrics')), false);
   });
 });

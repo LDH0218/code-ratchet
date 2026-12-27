@@ -1,4 +1,5 @@
 import { RADAR_WINDOW_DAYS } from './fleet-health.mjs';
+import { summarizeCausalTelemetry } from './stats-causal.mjs';
 
 const BOY_SCOUT_PARENT_KEYS = [
   'boy-scout:hardcoding', 'pre-edit:boy-scout:hardcoding',
@@ -577,6 +578,55 @@ function aggregatePatternsGroup(repos) {
   return { ...entry, details };
 }
 
+function mergeFleetCausalStats(repos) {
+  const merged = {
+    preEditAsked: 0,
+    bypassedByRule: {},
+    ruleEpisodes: {},
+    reminderOutcomes: {
+      docSync: { sent: 0, adopted: 0, ignored: 0 },
+      parity: { sent: 0, adopted: 0, ignored: 0 },
+      surgicalHint: { sent: 0, adopted: 0, ignored: 0 },
+    },
+    preEditAskOutcomes: { allowed: 0, denied: 0, byRule: {} },
+  };
+  for (const repo of repos) {
+    const s = repo.statsSummary;
+    if (!s) continue;
+    merged.preEditAsked += s.preEditAsked ?? 0;
+    for (const [k, v] of Object.entries(s.bypassedByRule ?? {})) {
+      if (typeof v === 'number' && v > 0) merged.bypassedByRule[k] = (merged.bypassedByRule[k] ?? 0) + v;
+    }
+    for (const [k, ep] of Object.entries(s.ruleEpisodes ?? {})) {
+      if (!ep || typeof ep !== 'object') continue;
+      const dst = merged.ruleEpisodes[k] ?? { resolved: 0, totalBlocks: 0, bypassed: 0 };
+      dst.resolved += Number(ep.resolved ?? 0);
+      dst.totalBlocks += Number(ep.totalBlocks ?? 0);
+      dst.bypassed += Number(ep.bypassed ?? 0);
+      merged.ruleEpisodes[k] = dst;
+    }
+    for (const kind of ['docSync', 'parity', 'surgicalHint']) {
+      const rem = s.reminderOutcomes?.[kind];
+      if (!rem) continue;
+      merged.reminderOutcomes[kind].sent += Number(rem.sent ?? 0);
+      merged.reminderOutcomes[kind].adopted += Number(rem.adopted ?? 0);
+      merged.reminderOutcomes[kind].ignored += Number(rem.ignored ?? 0);
+    }
+    const ask = s.preEditAskOutcomes;
+    if (ask) {
+      merged.preEditAskOutcomes.allowed += Number(ask.allowed ?? 0);
+      merged.preEditAskOutcomes.denied += Number(ask.denied ?? 0);
+      for (const [rule, entry] of Object.entries(ask.byRule ?? {})) {
+        const dst = merged.preEditAskOutcomes.byRule[rule] ?? { allowed: 0, denied: 0 };
+        dst.allowed += Number(entry?.allowed ?? 0);
+        dst.denied += Number(entry?.denied ?? 0);
+        merged.preEditAskOutcomes.byRule[rule] = dst;
+      }
+    }
+  }
+  return summarizeCausalTelemetry(merged);
+}
+
 /**
  * Compute aggregate Fleet guardrail effectiveness metrics (catches, precision, baseline burn-down, doc-sync reminders, oxlint gaps).
  */
@@ -615,6 +665,7 @@ export function buildFleetScorecard(repos = []) {
     return g.id === 'commit:*' ? { ...entry, details: commitDetails } : entry;
   });
   const rulesById = Object.fromEntries(rules.map(r => [r.id, r]));
+  const causal = mergeFleetCausalStats(repos);
 
   return {
     repoCount: repos.length,
@@ -629,6 +680,7 @@ export function buildFleetScorecard(repos = []) {
       docSyncRefReminders48h,
       oxlintMissingCount: oxlintMissingRepos.length,
     },
+    causal,
     oxlintMissingRepos,
     rules,
     rulesById,
@@ -739,6 +791,26 @@ function formatScorecardRuleLine(r, indent, labelWidth) {
   return `${indent}${tag} ${r.label.padEnd(labelWidth)} caught=${r.caught}, approvals=${r.approvals}, ${prec}${ovr}${recentNote}${debtNote}${onboardNote}`;
 }
 
+function formatFleetCausalLine(causal) {
+  if (!causal) return null;
+  const parts = [];
+  const byp = Object.entries(causal.bypassedByRule ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (byp.length > 0) parts.push(`Bypassed=[${byp.slice(0, 4).map(([k, v]) => `${k}:${v}`).join(', ')}]`);
+  const ret = Object.entries(causal.avgRetriesToResolveByRule ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (ret.length > 0) parts.push(`AvgRetries=[${ret.slice(0, 4).map(([k, v]) => `${k}:${v}`).join(', ')}]`);
+  const remParts = [];
+  for (const [label, key] of [['docSync', 'docSync'], ['parity', 'parity'], ['surgical', 'surgicalHint']]) {
+    const r = causal.reminderAdoption?.[key];
+    if (r && (r.adopted + r.ignored) > 0) remParts.push(`${label}=${r.adoptionPct}%(${r.adopted}/${r.adopted + r.ignored})`);
+  }
+  if (remParts.length > 0) parts.push(`Adopt=[${remParts.join(', ')}]`);
+  const ask = causal.preEditAskResolution;
+  if (ask && (ask.allowed + ask.denied) > 0) {
+    parts.push(`AskAllow=${ask.allowPct}%(${ask.allowed}/${ask.allowed + ask.denied})`);
+  }
+  return parts.length > 0 ? `    Causal: ${parts.join(' · ')}` : null;
+}
+
 /**
  * Format Fleet guardrail scorecard into concise terminal-ready summary lines.
  */
@@ -756,6 +828,8 @@ export function formatFleetScorecardLines(scorecard) {
     `    Blocks=${t.totalBlocked} (commit-gate=${t.commitGateBlocked}/${t.commitGateRuns}) · Tightened=-${t.baselinesTightened}` +
       `${docRemPart} · Coverage=${oxNote}`,
   ];
+  const causalLine = formatFleetCausalLine(scorecard.causal);
+  if (causalLine) lines.push(causalLine);
   const nonSilent = [];
   const silentCheap = [];
   const silentHeavy = [];

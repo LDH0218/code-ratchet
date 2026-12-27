@@ -225,7 +225,9 @@ function recordBypassOutcome(stats, source, nowIso, event, errors) {
     stats.hookBypassed = (stats.hookBypassed ?? 0) + 1;
     bumpDailyBucket(stats, nowIso, 'hookBypassed');
   }
-  const rules = errors.length > 0 ? [...new Set(errors.flatMap(extractRuleTags))] : [];
+  const explicitRules = errors.length > 0 ? [...new Set(errors.flatMap(extractRuleTags))] : [];
+  const inferredRules = Array.isArray(event.inferredBypassRules) ? event.inferredBypassRules : [];
+  const rules = explicitRules.length > 0 ? explicitRules : inferredRules;
   const files = Array.isArray(event.files) && event.files.length > 0
     ? event.files.slice(0, 6)
     : extractFilesFromErrors(errors);
@@ -234,6 +236,7 @@ function recordBypassOutcome(stats, source, nowIso, event, errors) {
     at: nowIso, source, kind: 'bypassed', bypassed: true,
     detail: event.detail || 'retry cap / active guard bypassed',
     ...(rules.length > 0 ? { rules } : {}),
+    ...(explicitRules.length === 0 && inferredRules.length > 0 ? { inferredRules: true } : {}),
     ...(files.length > 0 ? { files } : {}),
     ...(samples.length > 0 ? { samples } : {}),
   });

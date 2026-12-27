@@ -45,6 +45,7 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
   }
   const skipReasons2d = mergeDailyMap(daily, days2d, 'skipReasons');
   const byRule2d = mergeDailyMap(daily, days2d, 'byRule');
+  const bypassedByRule2d = mergeDailyMap(daily, days2d, 'bypassedByRule');
   const askedByRule2d = mergeDailyMap(daily, days2d, 'askedByRule');
   const approvalsByRule2d = mergeDailyMap(daily, days2d, 'approvalsByRule');
   const accountedSkips = Math.max(
@@ -68,6 +69,7 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
     maxShellCommitMs,
     skipReasons2d,
     byRule2d,
+    bypassedByRule2d,
     askedByRule2d,
     approvalsByRule2d,
     internalErrors2d,

@@ -5,6 +5,9 @@ import path from 'node:path';
 import {
   appendRecent, applyOutcome, bumpDailyBucket, bumpDailySkipReason, setDailyMax,
 } from './stats-outcomes.mjs';
+import {
+  applyCausalTelemetry, createEmptyCausalStats, summarizeCausalTelemetry,
+} from './stats-causal.mjs';
 import { hasExplicitCodeRatchetHome, isEphemeralTmpRepo, resolveCodeRatchetHomeDir, resolveGitDir } from '../env-paths.mjs';
 
 const STATS_FILENAME = 'code-ratchet.stats.json';
@@ -48,6 +51,7 @@ function createEmptyStats(nowIso) {
     maxPreEditMs: 0, slowPreEditCount: 0, maxShellCommitMs: 0, slowShellCommitCount: 0,
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
     autoUpgrades: 0, surgicalHints: 0, lastScanMs: null, lastRegistryAt: null, daily: {}, recent: [],
+    ...createEmptyCausalStats(),
   };
 }
 
@@ -323,7 +327,9 @@ export function recordRunStats(root, event = {}) {
   }
   if (event.scanMs !== undefined) stats.lastScanMs = Math.round(Number(event.scanMs));
   applyDurationMetrics(stats, source, nowIso, event.durationMs, event.durationKind);
-  applyOutcome(stats, source, nowIso, event);
+  const { inferredBypassRules } = applyCausalTelemetry({ root, stats, source, nowIso, event });
+  const outcomeEvent = inferredBypassRules.length > 0 ? { ...event, inferredBypassRules } : event;
+  applyOutcome(stats, source, nowIso, outcomeEvent);
 
   const lastRegMs = stats.lastRegistryAt ? Date.parse(stats.lastRegistryAt) : 0;
   const needsRegSync = !lastRegMs || (Date.now() - lastRegMs > REGISTRY_SYNC_INTERVAL_MS) ||
@@ -338,6 +344,31 @@ export function recordRunStats(root, event = {}) {
     /* fail-open on read-only or concurrent stats write */
   }
   return stats;
+}
+
+function formatCausalSummaryLine(stats) {
+  const causal = summarizeCausalTelemetry(stats);
+  const parts = [];
+  const bypEntries = Object.entries(causal.bypassedByRule).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (bypEntries.length > 0) {
+    parts.push(`bypassed=[${bypEntries.slice(0, 3).map(([k, v]) => `${k}:${v}`).join(', ')}]`);
+  }
+  const retryEntries = Object.entries(causal.avgRetriesToResolveByRule)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (retryEntries.length > 0) {
+    parts.push(`avgRetries=[${retryEntries.slice(0, 3).map(([k, v]) => `${k}:${v}`).join(', ')}]`);
+  }
+  const remParts = [];
+  for (const [label, key] of [['docSync', 'docSync'], ['parity', 'parity'], ['surgical', 'surgicalHint']]) {
+    const r = causal.reminderAdoption[key];
+    if (r && (r.adopted + r.ignored) > 0) remParts.push(`${label}=${r.adoptionPct}%(${r.adopted}/${r.adopted + r.ignored})`);
+  }
+  if (remParts.length > 0) parts.push(`adopt=[${remParts.join(', ')}]`);
+  const ask = causal.preEditAskResolution;
+  if (ask.allowed + ask.denied > 0) {
+    parts.push(`askAllow=${ask.allowPct}%(${ask.allowed}/${ask.allowed + ask.denied})`);
+  }
+  return parts.length > 0 ? `  Causal metrics  : ${parts.join(' · ')}` : null;
 }
 
 export function formatRepoStatsLines(stats) {
@@ -379,6 +410,8 @@ export function formatRepoStatsLines(stats) {
     `  Auto-ratcheted  : ${tightStr} · ${stats.autoUpgrades ?? 0} auto-upgrade(s)` +
       `${hintNote}${approveNote}${docRemNote}${oxSkipNote}`
   );
+  const causalLine = formatCausalSummaryLine(stats);
+  if (causalLine) lines.push(causalLine);
   const recent = Array.isArray(stats.recent) ? stats.recent.slice(0, 4) : [];
   if (recent.length > 0) {
     lines.push('  Recent events   :');
