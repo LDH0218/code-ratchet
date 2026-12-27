@@ -52,6 +52,8 @@ function isDefaultTooLargeExemptPath(norm) {
 }
 
 const NON_CODE_TEST_BIND_RISKS = new Set(['test', 'docs', 'chore', 'data']);
+const GENERIC_SUBSCOPE_STEMS = new Set(['index', 'mod', 'lib', 'main', 'init', '__init__']);
+const RESERVED_SUBSCOPES = new Set(['docs', 'chore', 'ratchet']);
 const PURE_RENAME_STATUS_RE = /^R100$/i;
 const BULK_RENAME_MIN_FILES = 3;
 const BULK_RENAME_MAX_EXTRA_FILES = 5;
@@ -354,6 +356,122 @@ function detectPureDirRename(modules, crossScopePairs) {
   if (!fromFiles.every(f => movedFromFiles.has(f))) return null;
   if (!toFiles.every(f => movedToFiles.has(f))) return null;
   return { fromScope: first.from, toScope: first.to };
+}
+
+function isDocsModuleScope(scope, commitCfg) {
+  if (!scope) return false;
+  const spec = commitCfg?.modules?.[scope];
+  if (spec) return spec.risk === 'docs';
+  return scope === 'docs';
+}
+
+/** Partition staged scopes into docs vs non-doc modules and detect the allowed 1 code module + 1 docs pairing. */
+export function splitDocCompanionScopes(activeScopes, commitCfg) {
+  const docScopes = [];
+  const codeScopes = [];
+  for (const s of activeScopes) {
+    if (isDocsModuleScope(s, commitCfg)) docScopes.push(s);
+    else codeScopes.push(s);
+  }
+  return { codeScopes, docScopes, isCodeWithDocs: codeScopes.length === 1 && docScopes.length === 1 };
+}
+
+function extractPatternStaticPrefix(pat) {
+  const clean = toPosix(pat).replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!clean) return '';
+  if (!clean.includes('*')) return clean.replace(/\/+$/, '');
+  const staticParts = [];
+  for (const part of clean.split('/')) {
+    if (part.includes('*')) break;
+    staticParts.push(part);
+  }
+  return staticParts.join('/');
+}
+
+function extractModuleRelativeTail(rel, primaryScope, spec) {
+  const norm = toPosix(rel).replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!spec) {
+    const prefix = `${primaryScope}/`;
+    return norm.startsWith(prefix) ? norm.slice(prefix.length) : norm;
+  }
+  let bestPrefix = null;
+  for (const pat of [...(spec.paths ?? []), ...(spec.testPaths ?? [])]) {
+    if (matchModulePatternScore(norm, pat) <= 0) continue;
+    const prefix = extractPatternStaticPrefix(pat);
+    if (bestPrefix === null || prefix.length > bestPrefix.length) bestPrefix = prefix;
+  }
+  if (!bestPrefix) return norm;
+  if (norm === bestPrefix) return path.posix.basename(norm);
+  if (norm.startsWith(`${bestPrefix}/`)) return norm.slice(bestPrefix.length + 1);
+  return norm;
+}
+
+function extractNormalizedStem(fileName, isTest) {
+  let stem = fileName.replace(/\.d\.[cm]?ts$/i, '').replace(/\.[^.]+$/, '');
+  if (isTest) {
+    stem = stem.replace(/(?:[._-](?:test|spec))$/i, '').replace(/^(?:test|spec)[._-]/i, '');
+  }
+  const norm = stem.toLowerCase();
+  if (norm.length < 2 || GENERIC_SUBSCOPE_STEMS.has(norm)) return '';
+  return norm;
+}
+
+function collectAllowedSubScopes(primaryScope, primaryFiles, commitCfg) {
+  if (!Array.isArray(primaryFiles) || primaryFiles.length === 0) return new Set();
+  if (isDocsModuleScope(primaryScope, commitCfg)) return new Set();
+
+  const spec = commitCfg?.modules?.[primaryScope] ?? null;
+  const nonTestFiles = primaryFiles.filter(f => !isTestFilePath(f));
+  const basisFiles = nonTestFiles.length > 0 ? nonTestFiles : primaryFiles;
+
+  const tails = basisFiles.map(f => extractModuleRelativeTail(f, primaryScope, spec));
+  const dirLists = tails.map(t => {
+    const dir = path.posix.dirname(t);
+    return dir === '.' ? [] : dir.split('/').filter(Boolean).map(seg => seg.toLowerCase());
+  });
+
+  const commonDirs = [];
+  const firstDirs = dirLists[0];
+  for (let i = 0; i < firstDirs.length; i++) {
+    const seg = firstDirs[i];
+    if (dirLists.every(list => list[i] === seg)) commonDirs.push(seg);
+    else break;
+  }
+
+  const stems = new Set(
+    tails.map((t, idx) => extractNormalizedStem(path.posix.basename(t), isTestFilePath(basisFiles[idx])))
+  );
+  const candidates = new Set();
+  for (const seg of commonDirs) {
+    if (seg.length >= 2) candidates.add(seg);
+  }
+  if (commonDirs.length > 1) candidates.add(commonDirs.join('/'));
+  if (stems.size === 1) {
+    const [onlyStem] = stems;
+    if (onlyStem) candidates.add(onlyStem);
+  }
+
+  const primaryLower = primaryScope.toLowerCase();
+  const configuredOther = new Set(
+    Object.keys(commitCfg?.modules ?? {})
+      .map(name => name.toLowerCase())
+      .filter(name => name !== primaryLower)
+  );
+  const allowed = new Set();
+  for (const cand of candidates) {
+    if (configuredOther.has(cand)) continue;
+    if (cand !== primaryLower && RESERVED_SUBSCOPES.has(cand)) continue;
+    if (cand !== primaryLower && isDocsModuleScope(cand, commitCfg)) continue;
+    allowed.add(cand);
+  }
+  return allowed;
+}
+
+/** Return true if commit scope matches the primary module or a non-colliding sub-scope derived from its staged files. */
+export function isAllowedModuleScope(scope, primaryScope, primaryFiles, commitCfg) {
+  if (!scope) return true;
+  if (scope === primaryScope || (scope === 'ratchet' && primaryScope === 'chore')) return true;
+  return collectAllowedSubScopes(primaryScope, primaryFiles, commitCfg).has(scope.toLowerCase());
 }
 
 /**

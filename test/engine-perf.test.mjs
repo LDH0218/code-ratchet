@@ -23,7 +23,8 @@ import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
 import { formatFleetDiagnosticsReport } from '../src/telemetry/fleet-format.mjs';
 import { measureNoUndef } from '../src/guards/no-undef.mjs';
 import { parseRatchetConfig } from '../src/contracts.mjs';
-import { recordRunStats } from '../src/telemetry/stats.mjs';
+import { evaluateHookResult } from '../src/hooks/hook.mjs';
+import { readRepoStats, recordRunStats } from '../src/telemetry/stats.mjs';
 import { checkTauriIpcWithHelpers } from '../src/guards/tauri-ipc.mjs';
 
 function withTempDir(fn) {
@@ -839,5 +840,79 @@ test('DEBT_CALIBRATION_SAMPLE prioritizes live P0 items and marks stale cleaned 
     const staleLine = formatted.split('\n').find(l => l.includes('goneOne'));
     assert.ok(liveLine && !liveLine.includes('[stale]'), `live P0 line must not be marked [stale]: ${liveLine}`);
     assert.ok(staleLine && staleLine.includes('[stale]') && /already cleaned/i.test(staleLine), `stale P0 line must show [stale] and action: ${staleLine}`);
+  });
+});
+
+test('Stop Hook defers full-repo auto-tighten above fast file threshold while still tightening tiny repos', () => {
+  const buildRepo = (dir, fileCount, useGit) => {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(dir, 'src', 'mod_0.ts'), 'export function legacy() { try { return 1; } catch {} }\n');
+    for (let i = 1; i < fileCount; i++) {
+      fs.writeFileSync(path.join(dir, 'src', `mod_${i}.ts`), `export function f_${i}() { return ${i}; }\n`);
+    }
+    if (useGit) initGitRepo(dir);
+    initConfig(dir);
+    if (useGit) {
+      execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+    }
+    const cfgPath = path.join(dir, '.ratchet.json');
+    const beforeCfg = fs.readFileSync(cfgPath, 'utf8');
+    assert.equal(JSON.parse(beforeCfg).patterns.find(p => p.id === 'ts-empty-catch').budget['src/mod_0.ts'], 1);
+    fs.writeFileSync(path.join(dir, 'src', 'mod_0.ts'), 'export function legacy() { return 1; }\n');
+    return { cfgPath, beforeCfg };
+  };
+
+  withTempDir(sandbox => {
+    // Positive (git): 60-file repo exceeds fast Stop Hook threshold -> skips full-repo tighten & leaves .ratchet.json intact
+    const largeGitRepo = path.join(sandbox, 'large-git');
+    const { cfgPath: largeGitCfgPath, beforeCfg: largeGitBefore } = buildRepo(largeGitRepo, 60, true);
+    const largeGitRes = evaluateHookResult(
+      JSON.stringify({ cwd: largeGitRepo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(largeGitRes.exitCode, 0);
+    assert.equal(largeGitRes.stdout, '');
+    assert.equal(fs.readFileSync(largeGitCfgPath, 'utf8'), largeGitBefore, 'Stop Hook must not run full-repo tighten on 60-file git repo');
+    const largeGitStats = readRepoStats(largeGitRepo);
+    assert.equal(largeGitStats.autoTightens, 0);
+    assert.equal(largeGitStats.baselinesTightened, 0);
+
+    // Positive (non-git, changed === null): 60-file non-git repo also skips full-repo tighten in Stop Hook
+    const largeNoGitRepo = path.join(sandbox, 'large-nogit');
+    const { cfgPath: largeNoGitCfgPath, beforeCfg: largeNoGitBefore } = buildRepo(largeNoGitRepo, 60, false);
+    const largeNoGitRes = evaluateHookResult(
+      JSON.stringify({ cwd: largeNoGitRepo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(largeNoGitRes.exitCode, 0);
+    assert.equal(largeNoGitRes.stdout, '');
+    assert.equal(fs.readFileSync(largeNoGitCfgPath, 'utf8'), largeNoGitBefore, 'Stop Hook must not run full-repo tighten on 60-file non-git repo');
+    assert.equal(readRepoStats(largeNoGitRepo), null, 'non-git repo has no .git/code-ratchet.stats.json');
+
+    // Deferred CLI check still tightens the 60-file repo baseline cleanly
+    const cliBin = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'code-ratchet.mjs');
+    const cliJson = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'check', largeGitRepo, '--skip-extra', '--json'], { encoding: 'utf8' })
+    );
+    assert.equal(cliJson.ok, true);
+    assert.ok(cliJson.autoTightened >= 1, 'CLI check must still tighten deferred 60-file repo');
+    assert.deepEqual(JSON.parse(fs.readFileSync(largeGitCfgPath, 'utf8')).patterns.find(p => p.id === 'ts-empty-catch').budget, {});
+
+    // Negative (anti-regression): tiny 3-file repo below threshold still auto-tightens on Stop Hook pass
+    const tinyRepo = path.join(sandbox, 'tiny-git');
+    const { cfgPath: tinyCfgPath } = buildRepo(tinyRepo, 3, true);
+    const tinyRes = evaluateHookResult(
+      JSON.stringify({ cwd: tinyRepo, hook_event_name: 'Stop', stop_hook_active: false }),
+      { harness: 'claude' }
+    );
+    assert.equal(tinyRes.exitCode, 0);
+    assert.equal(tinyRes.stdout, '');
+    const tinyCfg = JSON.parse(fs.readFileSync(tinyCfgPath, 'utf8'));
+    assert.deepEqual(tinyCfg.patterns.find(p => p.id === 'ts-empty-catch').budget, {}, 'tiny repo must still auto-tighten in Stop Hook');
+    const tinyStats = readRepoStats(tinyRepo);
+    assert.equal(tinyStats.autoTightens, 1);
+    assert.ok(tinyStats.baselinesTightened >= 1);
   });
 });

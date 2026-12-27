@@ -26,6 +26,7 @@ import {
   recordSessionTouch,
 } from './sessions.mjs';
 import { recordInternalError, recordRunStats } from '../telemetry/stats.mjs';
+import { buildAskMetaItem } from '../telemetry/stats-causal.mjs';
 import { suggestFileSplit } from '../surgery.mjs';
 
 const DEFAULT_SOURCE_EXTS = getDefaultSourceExts();
@@ -358,10 +359,29 @@ function collectImpactContext(impactCandidates, sessionId) {
   return { text, roots, entries };
 }
 
-function recordPreEditStatsByRoot(eventsByRoot, kind, durationMs) {
+function recordPreEditStatsByRoot(eventsByRoot, kind, durationMs, askMetaByRoot = null) {
   for (const [root, errors] of eventsByRoot) {
     if (errors.length === 0) continue;
-    recordRunStats(root, { source: 'pre-edit', blocked: kind === 'deny', asked: kind === 'ask', errors, durationMs });
+    const askMeta = kind === 'ask' && askMetaByRoot ? (askMetaByRoot.get(root) ?? []) : undefined;
+    recordRunStats(root, {
+      source: 'pre-edit', blocked: kind === 'deny', asked: kind === 'ask', errors, durationMs,
+      ...(askMeta && askMeta.length > 0 ? { askMeta } : {}),
+    });
+  }
+}
+
+function appendAskMetaForOp(askMetaByRoot, root, op, newAsks) {
+  if (newAsks.length === 0) return;
+  appendRootItems(askMetaByRoot, root, [buildAskMetaItem({
+    root, absPath: op.absPath, oldContent: op.oldContent,
+    projectedContent: op.projectedContent, addedLines: op.addedLines, reasons: newAsks,
+  })]);
+}
+
+function recordAllowedPreEditStats(touchedByRoot, durationMs) {
+  for (const [root, absPaths] of touchedByRoot) {
+    const touchedFiles = [...new Set(absPaths.map(p => relPath(root, p)).filter(r => r && !r.startsWith('..')))];
+    recordRunStats(root, { source: 'pre-edit', blocked: false, touchedFiles, durationMs });
   }
 }
 
@@ -463,8 +483,11 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
         source: 'pre-edit',
         durationKind: 'shell-commit',
         blocked: false,
+        touchedFiles: commitGate.stagedFiles ?? [],
         docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
+        docSyncTargets: commitGate.docSyncReminder?.targetDocs ?? [],
         parityReminder: Boolean(commitGate.parityReminder),
+        parityTargets: commitGate.parityReminder?.groups?.flatMap(g => g.untouched ?? []) ?? [],
         durationMs: elapsedMs(),
       });
     }
@@ -483,8 +506,11 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
       source: 'pre-edit',
       durationKind: 'shell-commit',
       blocked: false,
+      touchedFiles: commitGate.stagedFiles ?? [],
       docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
+      docSyncTargets: commitGate.docSyncReminder?.targetDocs ?? [],
       parityReminder: Boolean(commitGate.parityReminder),
+      parityTargets: commitGate.parityReminder?.groups?.flatMap(g => g.untouched ?? []) ?? [],
       durationMs: elapsedMs(),
     });
   }
@@ -568,6 +594,7 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   const highRiskAskReasons = [];
   const denyByRoot = new Map();
   const askByRoot = new Map();
+  const askMetaByRoot = new Map();
   const touchedByRoot = new Map();
   const invalidConfigRoots = new Map();
   const impactCandidates = [];
@@ -589,7 +616,9 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
       upgradedAskToDeny = true;
     }
     appendRootItems(denyByRoot, root, denyErrors.slice(prevDeny));
-    appendRootItems(askByRoot, root, askReasons.slice(prevAsk));
+    const newAsks = askReasons.slice(prevAsk);
+    appendRootItems(askByRoot, root, newAsks);
+    appendAskMetaForOp(askMetaByRoot, root, op, newAsks);
     if (denyErrors.length === prevDeny && (askReasons.length === prevAsk || askFallsThroughToAllow)) {
       recordAllowedOpTouch(op, root, config, harness, touchedByRoot, impactCandidates);
     }
@@ -601,16 +630,14 @@ export function evaluatePreEditResult(rawStdin, options = {}) {
   }
   if (askReasons.length > 0) {
     if (harness === 'antigravity' || harness === 'claude') {
-      recordPreEditStatsByRoot(askByRoot, 'ask', elapsedMs());
+      recordPreEditStatsByRoot(askByRoot, 'ask', elapsedMs(), askMetaByRoot);
       const reason = `[code-ratchet] Human confirmation required:\n${askReasons.map(r => `- ${r}`).join('\n')}`;
       return formatPreEditResponse(harness, 'ask', reason);
     }
   }
   const sessionId = extractSessionId(payload);
   recordPreEditTouches(touchedByRoot, sessionId);
-  for (const root of touchedByRoot.keys()) {
-    recordRunStats(root, { source: 'pre-edit', blocked: false, durationMs: elapsedMs() });
-  }
+  recordAllowedPreEditStats(touchedByRoot, elapsedMs());
   const impact = (harness === 'claude' || harness === 'antigravity')
     ? collectImpactContext(impactCandidates, sessionId)
     : { text: '', roots: [], entries: [] };

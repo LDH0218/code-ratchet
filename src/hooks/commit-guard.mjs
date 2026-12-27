@@ -30,8 +30,10 @@ import {
   formatCommitPlanText,
   formatCommitTooLargeError,
   inferWorkingTreeStatus,
+  isAllowedModuleScope,
   resolveCommitConfig,
   resolveEffectiveCommitMaxLines,
+  splitDocCompanionScopes,
   STRUCTURAL_COMMIT_TYPES,
   summarizeCommitSize,
 } from './commit-plan.mjs';
@@ -143,6 +145,16 @@ function buildMixedModulesError(root, commitCfg, staged, modules, cutoverAnchors
   );
 }
 
+function pushScopeMismatch(errors, scope, isBreaking, stagedScopes, modules, suffix = '') {
+  const mismatches = stagedScopes.filter(s => s !== scope && !(scope === 'ratchet' && s === 'chore'));
+  const offending = mismatches.flatMap(s => (modules.get(s) ?? []).slice(0, 3).map(f => `${f} (${s})`));
+  const label = `${scope}${isBreaking ? '!' : ''}`;
+  errors.push(
+    `[commit:scope-mismatch] Commit scope '(${label})' does not match staged modules ` +
+    `[${mismatches.join(', ')}]: ${offending.join(', ')} — FIX: split commits by module or match scope${suffix}`
+  );
+}
+
 function checkScopeParity(parsed, stagedEntries, commitCfg, errors, root = null) {
   if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return { isContractCutover: false };
   const { scope, isBreaking, type } = parsed;
@@ -158,54 +170,48 @@ function checkScopeParity(parsed, stagedEntries, commitCfg, errors, root = null)
   }
   const stagedScopes = [...modules.keys()];
   if (isGitInMergeOrRebase(root) && (!scope || stagedScopes.includes(scope))) return { isContractCutover: false };
+  const { codeScopes, isCodeWithDocs } = splitDocCompanionScopes(stagedScopes, commitCfg);
 
-  if (stagedScopes.length > 1) {
-    if (pureDirRename) {
-      if (!STRUCTURAL_COMMIT_TYPES.has(type)) {
-        errors.push(
-          `[commit:mixed-refactor] Pure directory rename (${pureDirRename.fromScope} -> ${pureDirRename.toScope}) ` +
-          `must use a structural commit type (${[...STRUCTURAL_COMMIT_TYPES].join('/')}), not '${type}'` +
-          ' — FIX: separate directory renames from feature/fix commits'
-        );
-      }
-      if (scope && scope !== pureDirRename.toScope) {
-        errors.push(
-          `[commit:scope-mismatch] Pure directory rename scope '(${scope})' must target destination module ` +
-          `'${pureDirRename.toScope}' — FIX: use 'refactor(${pureDirRename.toScope}): ...'`
-        );
-      }
-      return { isContractCutover: false };
+  if (stagedScopes.length === 1 || (isCodeWithDocs && !pureDirRename)) {
+    if (!scope) return { isContractCutover: false };
+    const primaryScope = isCodeWithDocs ? codeScopes[0] : stagedScopes[0];
+    if (isAllowedModuleScope(scope, primaryScope, modules.get(primaryScope) ?? [], commitCfg)) {
+      const isCutover = Boolean(isCodeWithDocs && isBreaking && scope === primaryScope && cutoverAnchors.includes(primaryScope));
+      return { isContractCutover: isCutover };
     }
-    if (isBreaking && scope && cutoverAnchors.includes(scope)) return { isContractCutover: true };
-    if (!scope || (cutoverAnchors.includes(scope) && !isBreaking)) {
-      const breakdown = stagedScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
-      const fix = cutoverAnchors.length > 0
-        ? `split by module, OR for a breaking contract cutover use '${type}(${cutoverAnchors[0]})!: <subject>'`
-        : 'split commits by module';
-      errors.push(`[commit:mixed-modules] Staged files span ${stagedScopes.length} modules [${breakdown}] — FIX: ${fix}`);
-      return { isContractCutover: false };
-    }
-    const mismatches = stagedScopes.filter(s => s !== scope && !(scope === 'ratchet' && s === 'chore'));
-    const offending = mismatches.flatMap(s => modules.get(s).slice(0, 3).map(f => `${f} (${s})`));
-    const cutoverFix = cutoverAnchors.length > 0
-      ? `, OR for a breaking contract cutover use '${type}(${cutoverAnchors[0]})!: <subject>'`
-      : '';
-    errors.push(
-      `[commit:scope-mismatch] Commit scope '(${scope}${isBreaking ? '!' : ''})' does not match staged modules ` +
-      `[${mismatches.join(', ')}]: ${offending.join(', ')} — FIX: split commits by module or match scope${cutoverFix}`
-    );
+    pushScopeMismatch(errors, scope, false, stagedScopes, modules, isCodeWithDocs ? ` '${primaryScope}'` : '');
     return { isContractCutover: false };
   }
 
-  if (!scope) return { isContractCutover: false };
-  const mismatches = stagedScopes.filter(s => s !== scope && !(scope === 'ratchet' && s === 'chore'));
-  if (mismatches.length > 0) {
-    const offending = mismatches.flatMap(s => modules.get(s).slice(0, 3).map(f => `${f} (${s})`));
-    errors.push(
-      `[commit:scope-mismatch] Commit scope '(${scope})' does not match staged modules ` +
-      `[${mismatches.join(', ')}]: ${offending.join(', ')} — FIX: split commits by module or match scope`
-    );
+  if (pureDirRename) {
+    if (!STRUCTURAL_COMMIT_TYPES.has(type)) {
+      errors.push(
+        `[commit:mixed-refactor] Pure directory rename (${pureDirRename.fromScope} -> ${pureDirRename.toScope}) ` +
+        `must use a structural commit type (${[...STRUCTURAL_COMMIT_TYPES].join('/')}), not '${type}'` +
+        ' — FIX: separate directory renames from feature/fix commits'
+      );
+    }
+    if (scope && scope !== pureDirRename.toScope) {
+      errors.push(
+        `[commit:scope-mismatch] Pure directory rename scope '(${scope})' must target destination module ` +
+        `'${pureDirRename.toScope}' — FIX: use 'refactor(${pureDirRename.toScope}): ...'`
+      );
+    }
+    return { isContractCutover: false };
   }
+  if (isBreaking && scope && cutoverAnchors.includes(scope)) return { isContractCutover: true };
+  if (!scope || (cutoverAnchors.includes(scope) && !isBreaking)) {
+    const breakdown = stagedScopes.map(s => `${s} (${modules.get(s).length})`).join(', ');
+    const fix = cutoverAnchors.length > 0
+      ? `split by module, OR for a breaking contract cutover use '${type}(${cutoverAnchors[0]})!: <subject>'`
+      : 'split commits by module';
+    errors.push(`[commit:mixed-modules] Staged files span ${stagedScopes.length} modules [${breakdown}] — FIX: ${fix}`);
+    return { isContractCutover: false };
+  }
+  const cutoverFix = cutoverAnchors.length > 0
+    ? `, OR for a breaking contract cutover use '${type}(${cutoverAnchors[0]})!: <subject>'`
+    : '';
+  pushScopeMismatch(errors, scope, isBreaking, stagedScopes, modules, cutoverFix);
   return { isContractCutover: false };
 }
 
@@ -291,8 +297,9 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   if (!inVcsOp) {
     const { modules, cutoverAnchors, pureDirRename } = findContractCutoverAnchors(staged, commitCfg, root);
     const activeScopes = [...modules.keys()];
+    const { isCodeWithDocs } = splitDocCompanionScopes(activeScopes, commitCfg);
 
-    if (activeScopes.length > 1 && !pureDirRename) {
+    if (activeScopes.length > 1 && !pureDirRename && !isCodeWithDocs) {
       const hdr = options.headerMeta ?? null;
       const authorizedByHeader = Boolean(hdr?.isBreaking && hdr.scope && cutoverAnchors.includes(hdr.scope));
       const deferredToCommitMsg = Boolean(options.deferCutoverToCommitMsg && cutoverAnchors.length > 0);
@@ -605,6 +612,15 @@ function buildCommitParityKey(root, reminder) {
   return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
 }
 
+const ENTRY_DOC_CANDIDATES = ['README.md', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'CONTRIBUTING.md'];
+
+function extractDocSyncTargets(root, reminder) {
+  if (reminder.kind === 'ref' && Array.isArray(reminder.matches)) {
+    return [...new Set(reminder.matches.flatMap(m => (m.docs ?? []).map(d => d.doc)).filter(Boolean))];
+  }
+  return ENTRY_DOC_CANDIDATES.filter(name => fs.existsSync(path.join(root, name)));
+}
+
 function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, downgraded = false) {
   if (stagedRelSet.size === 0) return null;
   const reminder = collectDocSyncReminder(stagedRelSet, config, root);
@@ -619,6 +635,7 @@ function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, dow
   return {
     kind: reminder.kind,
     downgraded,
+    targetDocs: extractDocSyncTargets(root, reminder),
     message: `${reminder.message} ${suffix}`,
   };
 }
@@ -755,6 +772,7 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
         decision: shouldDeny ? 'deny' : 'allow',
         reasons: [],
         root,
+        stagedFiles: [...stagedForReminders],
         docSyncReminder,
         parityReminder,
         hardCutoverReminder,
@@ -845,7 +863,15 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   }
   const reminderRes = resolveRemindersAcrossRepos(activeRepos, deps);
   if (reminderRes) return reminderRes;
-  return { decision: 'allow', reasons: [], root: activeRepos[0].root, docSyncReminder: null, parityReminder: null, hardCutoverReminder: null };
+  return {
+    decision: 'allow',
+    reasons: [],
+    root: activeRepos[0].root,
+    stagedFiles: [...activeRepos[0].stagedForReminders],
+    docSyncReminder: null,
+    parityReminder: null,
+    hardCutoverReminder: null,
+  };
 }
 
 function collectCommitHotspotHints(root, yellowFiles, config, options = {}) {
@@ -876,7 +902,9 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
 
   let errors = [];
   let warnings = [];
+  let stagedRelFiles = [];
   if (stage === 'pre-commit') {
+    stagedRelFiles = getStagedFilesInfo(root).map(s => s.file).filter(Boolean);
     const res = evaluateStagedCommit(root, commitCfg, {
       runCheckFn: deps.runCheckFn,
       parity: config.parity,
@@ -906,17 +934,19 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
       return { ok: false, skipped: false, errors: missingErr, warnings: [] };
     }
     const rawMsg = fs.readFileSync(msgFile, 'utf8');
-    errors = validateCommitMessage(rawMsg, getStagedFilesInfo(root), commitCfg, root);
+    const stagedInfo = getStagedFilesInfo(root);
+    stagedRelFiles = stagedInfo.map(s => s.file).filter(Boolean);
+    errors = validateCommitMessage(rawMsg, stagedInfo, commitCfg, root);
   } else {
     throw new Error(`Unsupported commit-gate stage '${stage}' (expected 'pre-commit' or 'commit-msg')`);
   }
 
   if (commitCfg.mode === 'warn') {
-    recordRunStats(root, { source: 'commit-gate', blocked: false });
+    recordRunStats(root, { source: 'commit-gate', blocked: false, touchedFiles: stagedRelFiles });
     return { ok: true, skipped: false, errors: [], warnings: [...errors, ...warnings] };
   }
   const ok = errors.length === 0;
-  recordRunStats(root, { source: 'commit-gate', blocked: !ok, errors });
+  recordRunStats(root, { source: 'commit-gate', blocked: !ok, errors, touchedFiles: stagedRelFiles });
   return { ok, skipped: false, errors, warnings };
 }
 

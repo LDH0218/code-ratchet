@@ -7,7 +7,6 @@ import {
   CONFIG_NAME,
   listGitChangedRelFiles,
   maybeAutoEvolveRepo,
-  maybeAutoTightenAfterPass,
   measureConfig,
   reconcileBudgets,
   runCheck,
@@ -41,9 +40,13 @@ export {
   shouldBypassHook,
 };
 
-const MAX_HOOK_TIGHTEN_FILES = 400;
+// Stop Hook stays fast: only auto-tighten tiny repos (<= 40 source files);
+// medium/large repos defer full-repo tighten to CLI `check` / commit-gate.
+// Avoid wall-clock checkMs gating here because dirty `.ratchet.json` spawns git inside
+// anti-gaming even on 2-file repos (causing spurious skips across OS/CI speeds).
+const MAX_HOOK_TIGHTEN_FILES = 40;
 
-function tightenAfterHookPass(dir, res, evolveState, outChanges, changed) {
+function tightenAfterHookPass(dir, res, evolveState, outChanges) {
   if (!evolveState?.autoTighten || !res?.ok || (res.tightenHints?.length ?? 0) === 0) {
     return 0;
   }
@@ -55,10 +58,8 @@ function tightenAfterHookPass(dir, res, evolveState, outChanges, changed) {
   try {
     return withConfigLock(dir, () => {
       const config = readValidatedConfig(cfgPath);
-      if (changed !== null) {
-        const files = walkSourceFiles(dir, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? []);
-        if (files.length > MAX_HOOK_TIGHTEN_FILES) return 0;
-      }
+      const files = walkSourceFiles(dir, config.roots ?? ['.'], config.extensions ?? [], config.ignore ?? []);
+      if (files.length > MAX_HOOK_TIGHTEN_FILES) return 0;
       const m = measureConfig(dir, config, null, null, { skipExternalBins: true, skipWarnings: true });
       const { config: nextConfig, changes } = reconcileBudgets(config, m, { mode: 'tighten' });
       if (changes.length > 0) writeConfigAtomic(cfgPath, nextConfig);
@@ -95,6 +96,7 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
       source: 'hook',
       blocked: true,
       errors: res.errors,
+      touchedFiles: changed ? [...changed] : [],
       autoUpgraded,
       noUndefSkippedReason: res.noUndefSkippedReason ?? null,
       skipReasons,
@@ -115,13 +117,12 @@ function evaluateTargetRepo(dir, changed, disableAutoEvolve, multiTarget, hasOth
     const tightenedChanges = [];
     let baselinesTightened = 0;
     if (evolve && !hasOtherActiveSessions) {
-      baselinesTightened = changed === null
-        ? maybeAutoTightenAfterPass(dir, res, evolve, tightenedChanges)
-        : tightenAfterHookPass(dir, res, evolve, tightenedChanges, changed);
+      baselinesTightened = tightenAfterHookPass(dir, res, evolve, tightenedChanges);
     }
     recordRunStats(dir, {
       source: 'hook',
       blocked: false,
+      touchedFiles: changed ? [...changed] : [],
       autoUpgraded,
       baselinesTightened,
       tightenedChanges,
@@ -177,8 +178,11 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs,
       source: 'commit-gate',
       blocked: cg.decision === 'deny' && cg.reasons.length > 0,
       errors: cg.reasons,
+      touchedFiles: cg.stagedFiles ?? [],
       docSyncReminder: cg.docSyncReminder?.kind ?? null,
+      docSyncTargets: cg.docSyncReminder?.targetDocs ?? [],
       parityReminder: Boolean(cg.parityReminder),
+      parityTargets: cg.parityReminder?.groups?.flatMap(g => g.untouched ?? []) ?? [],
     });
   }
   if (cg.decision === 'deny') {

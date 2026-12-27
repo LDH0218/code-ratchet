@@ -4893,3 +4893,148 @@ test('commit-gate generalized [hard-cutover] reminder: additive-only / compat ma
     assert.equal(plainCommitRes.hardCutoverReminder, null, 'unstaged legacy_format must not leak into plain git commit scan');
   });
 });
+
+test('commit-friction: allow 1 code module + docs pairing and accurate non-colliding sub-scopes', () => {
+  withTempDir(repo => {
+    initGitRepo(repo);
+    const write = (rel, content) => {
+      const full = path.join(repo, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    write('src/telemetry/fleet.mjs', 'export const fleet = 1;\n');
+    write('src/hooks/a.mjs', 'export const a = 1;\n');
+    write('src/hooks/b.mjs', 'export const b = 1;\n');
+    write('src/hooks/index.mjs', 'export const idx = 1;\n');
+    write('src/guards/sync-io.mjs', 'export const syncIo = 1;\n');
+    write('src/lexer.mjs', 'export const lex = 1;\n');
+    write('src/billing.mjs', 'export const shadowBilling = 1;\n');
+    write('src/docs/helper.mjs', 'export const docHelper = 1;\n');
+    write('test/hooks-guard.test.mjs', 'export const t = 1;\n');
+    write('billing/pay.mjs', 'export const pay = 1;\n');
+    write('ops/deploy.mjs', 'export const deploy = 1;\n');
+    write('README.md', '# Repo\n');
+    write('docs/guide.md', '# Guide\n');
+    write('docs/engine.md', '# Engine Doc\n');
+
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      maxFiles: 15,
+      maxLines: 800,
+      requireBody: true,
+      allowMixedPaths: ['.ratchet.json'],
+      modules: {
+        engine: { paths: ['src/**'], risk: 'business', testPaths: ['test/**'] },
+        billing: { paths: ['billing/**'], risk: 'business' },
+        ops: { paths: ['ops/**'], risk: 'infra' },
+        docs: { paths: ['README.md', 'docs/**'], risk: 'docs' },
+      },
+    };
+    write('.ratchet.json', `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(engine): seed commit-friction fixture');
+
+    const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+    const reset = () => git('reset', '--hard', '-q', 'HEAD');
+    const body = 'Why: test\nChanges: update\nVerified: ok';
+    const checkCmd = (files, header) =>
+      evaluatePreCommitCommand(
+        `git add -- ${files.join(' ')} && git commit -m "${header}" -m "${body}"`,
+        repo,
+        { env: {} }
+      );
+
+    // 1. Positive: 1 code module + docs allowed with code module scope (pre-commit + commit-msg)
+    write('ops/deploy.mjs', 'export const deploy = 2;\n');
+    write('README.md', '# Repo v2\n');
+    const opsDocsAllow = checkCmd(['ops/deploy.mjs', 'README.md'], 'fix(ops): update deploy and docs');
+    assert.equal(opsDocsAllow.decision, 'allow', `expected ops+docs allow, got ${JSON.stringify(opsDocsAllow)}`);
+    git('add', 'ops/deploy.mjs', 'README.md');
+    assert.equal(runCommitGate('pre-commit', repo).ok, true);
+
+    // Negative: ops+docs with (docs) scope or another module scope (billing) stays blocked
+    const opsDocsAsDocs = checkCmd(['ops/deploy.mjs', 'README.md'], 'docs(docs): sneak ops under docs');
+    assert.equal(opsDocsAsDocs.decision, 'deny');
+    assert.ok(opsDocsAsDocs.reasons.some(r => r.includes('[commit:scope-mismatch]')));
+
+    const opsDocsWrongMod = checkCmd(['ops/deploy.mjs', 'README.md'], 'fix(billing): wrong scope for ops+docs');
+    assert.equal(opsDocsWrongMod.decision, 'deny');
+    assert.ok(opsDocsWrongMod.reasons.some(r => r.includes('[commit:scope-mismatch]')));
+
+    // Negative: 2 code modules + docs STILL blocked as commit:mixed-modules
+    write('billing/pay.mjs', 'export const pay = 2;\n');
+    const twoCodeWithDocs = checkCmd(['ops/deploy.mjs', 'billing/pay.mjs', 'README.md'], 'fix(ops): mixed two code mods + docs');
+    assert.equal(twoCodeWithDocs.decision, 'deny');
+    assert.ok(twoCodeWithDocs.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    // Negative: 2 code modules without docs STILL blocked as commit:mixed-modules
+    const twoCodeOnly = checkCmd(['ops/deploy.mjs', 'billing/pay.mjs'], 'fix(ops): mixed two code mods');
+    assert.equal(twoCodeOnly.decision, 'deny');
+    assert.ok(twoCodeOnly.reasons.some(r => r.includes('[commit:mixed-modules]')));
+
+    // Negative: pure dir rename into docs still enforced as pureDirRename (not bypassed as code+docs)
+    reset();
+    const mvToDocs = evaluatePreCommitCommand(
+      `git mv ops/deploy.mjs docs/deploy.mjs && git commit -m "fix(ops): move ops to docs" -m "${body}"`,
+      repo,
+      { env: {} }
+    );
+    assert.equal(mvToDocs.decision, 'deny');
+    assert.ok(mvToDocs.reasons.some(r => r.includes('[commit:mixed-refactor]')));
+    assert.ok(mvToDocs.reasons.some(r => r.includes('[commit:scope-mismatch]')));
+
+    // 2. Positive: accurate sub-directory / stem scopes under coarse 'engine' module
+    reset();
+    write('src/telemetry/fleet.mjs', 'export const fleet = 2;\n');
+    write('src/hooks/a.mjs', 'export const a = 2;\n');
+    write('src/hooks/b.mjs', 'export const b = 2;\n');
+    write('src/hooks/index.mjs', 'export const idx = 2;\n');
+    write('src/guards/sync-io.mjs', 'export const syncIo = 2;\n');
+    write('src/lexer.mjs', 'export const lex = 2;\n');
+    write('src/billing.mjs', 'export const shadowBilling = 2;\n');
+    write('src/docs/helper.mjs', 'export const docHelper = 2;\n');
+    write('test/hooks-guard.test.mjs', 'export const t = 2;\n');
+    write('README.md', '# Repo v3\n');
+    write('docs/engine.md', '# Engine Doc v2\n');
+
+    const subScopeAllowCases = [
+      [['src/telemetry/fleet.mjs'], 'fix(telemetry): update fleet telemetry'],
+      [['src/telemetry/fleet.mjs'], 'fix(fleet): update fleet telemetry'],
+      [['src/hooks/a.mjs'], 'fix(hooks): update hook a'],
+      [['src/hooks/a.mjs', 'src/hooks/b.mjs', 'test/hooks-guard.test.mjs'], 'fix(hooks): update hooks and test'],
+      [['src/hooks/a.mjs', 'README.md'], 'fix(hooks): update hook and readme'],
+      [['src/guards/sync-io.mjs'], 'fix(guards): harden sync-io guard'],
+      [['src/guards/sync-io.mjs'], 'fix(sync-io): harden sync-io guard'],
+      [['src/lexer.mjs'], 'fix(lexer): handle edge token'],
+      [['src/telemetry/fleet.mjs', 'src/hooks/a.mjs'], 'fix(engine): update engine subsystems'],
+    ];
+    for (const [files, header] of subScopeAllowCases) {
+      const res = checkCmd(files, header);
+      assert.equal(res.decision, 'allow', `expected allow for '${header}' on [${files.join(', ')}], got ${JSON.stringify(res)}`);
+    }
+
+    // Negative: wrong scope, mismatched sibling sub-scope, colliding configured module, reserved/generic scopes
+    const subScopeDenyCases = [
+      [['src/telemetry/fleet.mjs'], 'fix(unrelated): wrong scope'],
+      [['src/telemetry/fleet.mjs', 'src/hooks/a.mjs'], 'fix(telemetry): spans hooks too'],
+      [['src/telemetry/fleet.mjs'], 'fix(billing): spoof another configured module'],
+      [['src/billing.mjs'], 'fix(billing): filename collides with configured module'],
+      [['src/docs/helper.mjs'], 'fix(docs): dir collides with docs module'],
+      [['src/hooks/index.mjs'], 'fix(index): generic stem rejected'],
+      [['docs/engine.md'], 'docs(engine): doc-only commit cannot use code scope'],
+      [['.ratchet.json'], 'fix(ops): config-only scope mismatch'],
+    ];
+    write('.ratchet.json', `${JSON.stringify({ ...cfg, commit: { ...cfg.commit, maxLines: 750 } }, null, 2)}\n`);
+    for (const [files, header] of subScopeDenyCases) {
+      const res = checkCmd(files, header);
+      assert.equal(res.decision, 'deny', `expected deny for '${header}' on [${files.join(', ')}]`);
+      assert.ok(
+        res.reasons.some(r => r.includes('[commit:scope-mismatch]')),
+        `expected [commit:scope-mismatch] for '${header}', got ${res.reasons.join('; ')}`
+      );
+    }
+  });
+});
