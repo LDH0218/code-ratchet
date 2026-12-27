@@ -242,6 +242,57 @@ function recordBypassOutcome(stats, source, nowIso, event, errors) {
   });
 }
 
+const MAX_COMMIT_MIXED_PAIRS = 20;
+const COMMIT_MIXED_PAIR_RE = /\[commit:mixed-modules\][^\n]*?\b(?:modules|across)\s+\[([^\]]+)\]/;
+const MODULE_COUNT_TOKEN_RE = /^([a-z0-9._/-]+)\s*\(\d+\)$/i;
+
+function extractCommitMixedPairKey(errLine) {
+  const text = String(errLine ?? '');
+  if (!text.includes('[commit:mixed-modules]') || /\bIsolated\b/.test(text)) return null;
+  const match = text.match(COMMIT_MIXED_PAIR_RE);
+  if (!match?.[1]) return null;
+  const names = [];
+  for (const part of match[1].split(',')) {
+    const m = part.trim().match(MODULE_COUNT_TOKEN_RE);
+    if (m?.[1]) names.push(m[1].toLowerCase());
+  }
+  const unique = [...new Set(names)].sort();
+  return unique.length >= 2 ? unique.slice(0, 4).join(' + ') : null;
+}
+
+function pruneMapCap(map, maxEntries) {
+  const entries = Object.entries(map);
+  if (entries.length <= maxEntries) return map;
+  entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+function recordCommitMixedPairs(stats, nowIso, errors) {
+  const seen = new Set();
+  for (const err of errors) {
+    const pairKey = extractCommitMixedPairKey(err);
+    if (pairKey) seen.add(pairKey);
+  }
+  if (seen.size === 0) return;
+  if (!stats.commitMixedPairs || typeof stats.commitMixedPairs !== 'object') stats.commitMixedPairs = {};
+  const day = String(nowIso ?? '').slice(0, 10);
+  let dailyBucket = null;
+  if (day) {
+    if (!stats.daily || typeof stats.daily !== 'object') stats.daily = {};
+    if (!stats.daily[day] || typeof stats.daily[day] !== 'object') stats.daily[day] = {};
+    if (!stats.daily[day].commitMixedPairs || typeof stats.daily[day].commitMixedPairs !== 'object') {
+      stats.daily[day].commitMixedPairs = {};
+    }
+    dailyBucket = stats.daily[day].commitMixedPairs;
+  }
+  for (const key of seen) {
+    stats.commitMixedPairs[key] = (stats.commitMixedPairs[key] ?? 0) + 1;
+    if (dailyBucket) dailyBucket[key] = (dailyBucket[key] ?? 0) + 1;
+  }
+  stats.commitMixedPairs = pruneMapCap(stats.commitMixedPairs, MAX_COMMIT_MIXED_PAIRS);
+  if (dailyBucket) stats.daily[day].commitMixedPairs = pruneMapCap(dailyBucket, MAX_COMMIT_MIXED_PAIRS);
+}
+
 export function applyOutcome(stats, source, nowIso, event) {
   const errors = Array.isArray(event.errors) ? event.errors : [];
   if (event.bypassed) return recordBypassOutcome(stats, source, nowIso, event, errors);
@@ -254,6 +305,7 @@ export function applyOutcome(stats, source, nowIso, event) {
     stats.totalViolationsCaught = (stats.totalViolationsCaught ?? 0) + errors.length;
     bumpDailyBucket(stats, nowIso, 'violations', errors.length);
     const rules = tallyErrorsByRule(stats, errors, true, nowIso);
+    recordCommitMixedPairs(stats, nowIso, errors);
     const files = extractFilesFromErrors(errors);
     const samples = summarizeErrorSamples(errors);
     const preview = rules.slice(0, 4).join(', ');

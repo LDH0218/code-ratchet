@@ -46,6 +46,7 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
   const skipReasons2d = mergeDailyMap(daily, days2d, 'skipReasons');
   const byRule2d = mergeDailyMap(daily, days2d, 'byRule');
   const bypassedByRule2d = mergeDailyMap(daily, days2d, 'bypassedByRule');
+  const commitMixedPairs2d = mergeDailyMap(daily, days2d, 'commitMixedPairs');
   const askedByRule2d = mergeDailyMap(daily, days2d, 'askedByRule');
   const approvalsByRule2d = mergeDailyMap(daily, days2d, 'approvalsByRule');
   const accountedSkips = Math.max(
@@ -70,6 +71,7 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
     skipReasons2d,
     byRule2d,
     bypassedByRule2d,
+    commitMixedPairs2d,
     askedByRule2d,
     approvalsByRule2d,
     internalErrors2d,
@@ -78,7 +80,8 @@ export function summarizeRecentHealth(stats, nowIso = new Date().toISOString()) 
 }
 
 /**
- * Emit self-health anomaly signals (`HOOK_INTERNAL_ERROR`, `HOOK_SKIP_ANOMALY`, `SLOW_HOOK_RUNTIME`).
+ * Emit self-health anomaly signals (`HOOK_INTERNAL_ERROR`, `HOOK_RETRY_LOOP`, `CROSS_MODULE_HOTSPOT`,
+ * `HOOK_SKIP_ANOMALY`, `SLOW_HOOK_RUNTIME`).
  */
 export function collectHealthAnomalies(repoName, repoPath, health, anomalies) {
   if (!health) return;
@@ -95,6 +98,42 @@ export function collectHealthAnomalies(repoName, repoPath, health, anomalies) {
     });
   }
   if (health.isGlobal) return;
+
+  const loopRules = Object.entries(health.bypassedByRule2d ?? {})
+    .filter(([, count]) => typeof count === 'number' && count >= 2)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 5);
+  if (loopRules.length > 0) {
+    const totalLoops = loopRules.reduce((sum, [, n]) => sum + n, 0);
+    const items = loopRules.map(([rule, n]) => `${rule} (${n}x)`).join(', ');
+    anomalies.push({
+      kind: 'HOOK_RETRY_LOOP',
+      severity: 'high',
+      repo: repoName,
+      path: repoPath,
+      count: totalLoops,
+      detail: `repeated Stop-hook retry-cap loops in last ${RADAR_WINDOW_DAYS}d: ${items} — suspect pre-existing or human-only gate`,
+      evidence: loopRules.map(([rule, count]) => ({ target: rule, count, detail: `${count} retry-cap bypass(es)` })),
+    });
+  }
+
+  const hotPairs = Object.entries(health.commitMixedPairs2d ?? {})
+    .filter(([, count]) => typeof count === 'number' && count >= 3)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 5);
+  if (hotPairs.length > 0) {
+    const totalHits = hotPairs.reduce((sum, [, n]) => sum + n, 0);
+    const items = hotPairs.map(([pair, n]) => `${pair} (${n}x)`).join(', ');
+    anomalies.push({
+      kind: 'CROSS_MODULE_HOTSPOT',
+      severity: 'medium',
+      repo: repoName,
+      path: repoPath,
+      count: totalHits,
+      detail: `frequent cross-module commit blocks in last ${RADAR_WINDOW_DAYS}d: ${items} — review module boundaries or companion rules`,
+      evidence: hotPairs.map(([pair, count]) => ({ target: pair, count, detail: `${count} mixed-module block(s)` })),
+    });
+  }
 
   const skips = health.skipReasons2d ?? {};
   const gitTimeout = skips['git-timeout'] ?? 0;

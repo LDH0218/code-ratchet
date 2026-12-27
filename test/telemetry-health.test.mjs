@@ -1905,3 +1905,86 @@ test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (do
     assert.equal(formatRepoStatsLines(legacyStats).some(l => l.includes('Causal metrics')), false);
   });
 });
+
+test('Telemetry alerts: HOOK_RETRY_LOOP (high) & CROSS_MODULE_HOTSPOT (medium) with anti-FP and 2d decay', async () => {
+  await withTempDir(async tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 1;\n');
+    initConfig(repo);
+    registerKnownRepo(repo, { homeDir: fakeHome });
+
+    const nowMs = Date.parse('2026-12-28T05:00:00Z');
+    const isoAt = deltaMs => new Date(nowMs + deltaMs).toISOString();
+
+    // 1. Single bypass must NOT fire HOOK_RETRY_LOOP
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: isoAt(-600_000),
+      errors: ['[anti-gaming] .ratchet.json: raising fileSize.defaultMaxLines (1000 -> 1500)'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', bypassed: true, homeDir: fakeHome, now: isoAt(-590_000),
+      detail: 'executionNum >= 2', files: ['.ratchet.json'],
+    });
+    // 2. Two mixed-module blocks must NOT fire CROSS_MODULE_HOTSPOT, and Tier C Isolated must NOT enter pair counts
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-500_000),
+      errors: ['[commit:mixed-modules] Staged files span 2 modules [perp-arb (1), ops (1)] — FIX: split'],
+    });
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-490_000),
+      errors: ['[commit:mixed-modules] Staged files span 2 modules [ops (1), perp-arb (1)] — FIX: split'],
+    });
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-480_000),
+      errors: ['[commit:mixed-modules] Isolated referee/governance [.ratchet.json] cannot be mixed with non-isolated file(s) [src/a.mjs]'],
+    });
+
+    const belowThreshold = await collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(0), useCache: false });
+    assert.equal(belowThreshold.anomalies.some(a => a.kind === 'HOOK_RETRY_LOOP'), false);
+    assert.equal(belowThreshold.anomalies.some(a => a.kind === 'CROSS_MODULE_HOTSPOT'), false);
+
+    // 3. Second retry-cap bypass + third normalized pair block trigger both signals
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: isoAt(-300_000),
+      errors: ['[anti-gaming] .ratchet.json: raising fileSize.defaultMaxLines (1000 -> 1500)'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', bypassed: true, homeDir: fakeHome, now: isoAt(-290_000),
+      detail: 'executionNum >= 2', files: ['.ratchet.json'],
+    });
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-200_000),
+      errors: ['[commit:mixed-modules] Staged files span 2 modules [perp-arb (2), ops (1)] — FIX: split'],
+    });
+
+    const st = readRepoStats(repo);
+    assert.equal(st.commitMixedPairs['ops + perp-arb'], 3);
+    assert.equal(Object.keys(st.commitMixedPairs).length, 1, 'Tier C Isolated error must not pollute commitMixedPairs');
+
+    const fleet = await collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(0), useCache: false });
+    const loopAlert = fleet.anomalies.find(a => a.kind === 'HOOK_RETRY_LOOP');
+    assert.ok(loopAlert, 'expected HOOK_RETRY_LOOP anomaly');
+    assert.equal(loopAlert.severity, 'high');
+    assert.equal(loopAlert.count, 2);
+    assert.equal(loopAlert.evidence[0].target, 'anti-gaming');
+
+    const pairAlert = fleet.anomalies.find(a => a.kind === 'CROSS_MODULE_HOTSPOT');
+    assert.ok(pairAlert, 'expected CROSS_MODULE_HOTSPOT anomaly');
+    assert.equal(pairAlert.severity, 'medium');
+    assert.equal(pairAlert.evidence[0].target, 'ops + perp-arb');
+    assert.equal(pairAlert.evidence[0].count, 3);
+
+    const report = formatFleetDiagnosticsReport(fleet).join('\n');
+    assert.match(report, /\[HIGH\] \[HOOK_RETRY_LOOP\]/);
+    assert.match(report, /\[MEDIUM\] \[CROSS_MODULE_HOTSPOT\]/);
+    assert.match(report, /ops \+ perp-arb \(3x\)/);
+
+    // 4. Reverse check: 3 days later both 2-day signals auto-heal
+    const healed = await collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(3 * 86400_000), useCache: false });
+    assert.equal(healed.anomalies.some(a => a.kind === 'HOOK_RETRY_LOOP'), false);
+    assert.equal(healed.anomalies.some(a => a.kind === 'CROSS_MODULE_HOTSPOT'), false);
+  });
+});
