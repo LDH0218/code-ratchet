@@ -35,6 +35,7 @@ import {
 } from '../src/hooks/hook.mjs';
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
+import { parseGitTransactions } from '../src/hooks/commit-shell.mjs';
 import { detectCommitModules } from '../src/profiles.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { buildCodexSkillMarkdown, buildSlashCommandMarkdown, installGitHook } from '../src/hooks/installer.mjs';
@@ -4451,6 +4452,39 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
       'git add src/admin/auth.mjs && git commit -m "$(cat <<\\EOF\nharden(admin): tighten auth guard\n\nWhy: clean boundary\nChanges: auth\nVerified: ratchet pass\nEOF\n)"'
     );
     assert.equal(validBareHeredoc.decision, 'allow', `expected <<\\EOF heredoc allow, got ${JSON.stringify(validBareHeredoc)}`);
+
+    // ANSI-C $'...' quoting: valid multi-line message decodes escapes (including \' and \\),
+    // while invalid/escaped commits and plain single quotes keep strict enforcement.
+    const validAnsiC = runShellPre(
+      "git add src/admin/auth.mjs && git commit -m $'harden(admin): it\\'s tight\\\\clean\\n\\nWhy: boundary\\nChanges: auth\\tguard\\nVerified: ratchet pass'"
+    );
+    assert.equal(validAnsiC.decision, 'allow', `expected ANSI-C $'...' commit allow, got ${JSON.stringify(validAnsiC)}`);
+
+    const validAnsiCHex = runShellPre(
+      "git add src/admin/auth.mjs && git commit -m $'harden(admin): tighten auth hex guard\\x0a\\x0aWhy: a\\nChanges: b\\nVerified: c'"
+    );
+    assert.equal(validAnsiCHex.decision, 'allow', `expected ANSI-C hex newline allow, got ${JSON.stringify(validAnsiCHex)}`);
+
+    const invalidAnsiCCases = [
+      "git add src/admin/auth.mjs && git commit -m $'wip\\n\\nWhy: bad'",
+      "git add src/admin/auth.mjs && git commit -m $'harden(platform): wrong scope\\n\\nWhy: a\\nChanges: b\\nVerified: c'",
+      "git add src/admin/auth.mjs && git commit -m $'harden(admin): it\\'s ok\\n\\nWhy: a\\nChanges: b\\nVerified: c' && git commit --no-verify -m 'wip'",
+      "git commit -m \"$(echo $'it\\'s')\" --no-verify",
+    ];
+    for (const cmd of invalidAnsiCCases) {
+      const res = runShellPre(cmd);
+      assert.equal(res.decision, 'deny', `expected ANSI-C/quote boundary denied: ${cmd}`);
+    }
+    const plainSingleTx = parseGitTransactions(
+      "git commit -m 'harden(admin): literal\\n\\nWhy: a\\nChanges: b'",
+      repo
+    );
+    assert.equal(plainSingleTx?.[0]?.message, 'harden(admin): literal\\n\\nWhy: a\\nChanges: b');
+    const ansiCTx = parseGitTransactions(
+      "git commit -m $'harden(admin): it\\'s ok\\n\\nWhy: a\\t\\x31'",
+      repo
+    );
+    assert.equal(ansiCTx?.[0]?.message, "harden(admin): it's ok\n\nWhy: a\t1");
 
     execSync('git add src/platform/config.mjs src/admin/auth.mjs', { cwd: repo, stdio: 'ignore' });
     assert.equal(runShellPre('echo git commit').decision, 'allow');

@@ -18,6 +18,38 @@ const LEADING_REDIR_OP_RE = /^(?:\d+)?(?:&>>?|>>?|<<?|<&|>&|<>)$/;
 const GIT_REVISION_RE = /^(?:HEAD(?:[~^]\d*)*|ORIG_HEAD|MERGE_HEAD|FETCH_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|@(?:\{[^}]+\})?|[0-9a-f]{7,40})$/i;
 const HEREDOC_QUOTED_RE = /^\$\(\s*cat\s+<<-?\s*\\?(['"])([A-Za-z0-9_]+)\\?\1[^\n]*\n([\s\S]*?)\n[ \t]*\2\s*\)/;
 const HEREDOC_BARE_RE = /^\$\(\s*cat\s+<<-?\s*\\?([A-Za-z0-9_]+)[^\n]*\n([\s\S]*?)\n[ \t]*\1\s*\)/;
+const ANSI_C_ESCAPES = {
+  a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v',
+  '\\': '\\', "'": "'", '"': '"', '?': '?',
+};
+const ANSI_C_CODE_RE = /^\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3}))/;
+
+function readAnsiCSingleQuoted(cmd, startIdx) {
+  let out = '';
+  let i = startIdx + 2;
+  while (i < cmd.length) {
+    const ch = cmd[i];
+    if (ch === "'") return { text: out, nextIdx: i };
+    if (ch === '\\' && cmd[i + 1] !== undefined) {
+      const nxt = cmd[i + 1];
+      const simple = ANSI_C_ESCAPES[nxt];
+      if (simple !== undefined) { out += simple; i += 2; continue; }
+      const cm = cmd.slice(i).match(ANSI_C_CODE_RE);
+      if (cm) {
+        const val = cm[1] ? parseInt(cm[1], 16) : parseInt(cm[2], 8);
+        out += String.fromCharCode(val & 0xff);
+        i += cm[0].length;
+        continue;
+      }
+      out += ch + nxt;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return { text: out, nextIdx: cmd.length - 1 };
+}
 
 function matchCatHeredoc(slice) {
   const qm = slice.match(HEREDOC_QUOTED_RE);
@@ -31,11 +63,18 @@ function readDollarSubshell(cmd, startIdx) {
   let depth = 1;
   let i = startIdx + 2;
   let inSingle = false;
+  let inAnsiSingle = false;
   let inDouble = false;
   while (i < cmd.length && depth > 0) {
     const ch = cmd[i];
     if (inSingle) {
       if (ch === "'") inSingle = false;
+      i++;
+      continue;
+    }
+    if (inAnsiSingle) {
+      if (ch === '\\' && cmd[i + 1] !== undefined) { i += 2; continue; }
+      if (ch === "'") inAnsiSingle = false;
       i++;
       continue;
     }
@@ -50,6 +89,7 @@ function readDollarSubshell(cmd, startIdx) {
       i++;
       continue;
     }
+    if (ch === '$' && cmd[i + 1] === "'") { inAnsiSingle = true; i += 2; continue; }
     if (ch === "'") inSingle = true;
     else if (ch === '"') inDouble = true;
     else if (ch === '(') depth++;
@@ -138,6 +178,13 @@ function splitShellSegments(cmd) {
       curTok += cmd.slice(i, sub.nextIdx + 1);
       hasTok = true;
       i = sub.nextIdx;
+      continue;
+    }
+    if (ch === '$' && nxt === "'") {
+      const ac = readAnsiCSingleQuoted(cmd, i);
+      curTok += ac.text;
+      hasTok = true;
+      i = ac.nextIdx;
       continue;
     }
     if (ch === '`') {
