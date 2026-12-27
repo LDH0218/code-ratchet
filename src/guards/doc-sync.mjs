@@ -4,7 +4,7 @@ import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs'
 import { hasPyvenvMarker, isPythonEnvDirName } from '../repo-walk.mjs';
 import { matchesPathPattern } from '../rules.mjs';
 
-export const DEFAULT_MAX_AGENT_DOC_LINES = 150;
+export const DEFAULT_MAX_AGENT_DOC_LINES = 200;
 const MAX_DOC_FILE_BYTES = 512 * 1024;
 const BUILD_OUTPUT_DIRS = new Set([
   '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', 'out', 'target', 'obj',

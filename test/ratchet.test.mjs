@@ -285,7 +285,7 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     initConfig(root);
     assert.equal(runCheck(root).ok, true);
 
-    const megaBody = Array.from({ length: 186 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const megaBody = Array.from({ length: 210 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     fs.writeFileSync(path.join(root, 'src', 'svc.ts'), `function megaFn() {\n${megaBody}\n  return v0;\n}\n`);
     const res = runCheck(root);
     assert.equal(res.ok, false);
@@ -738,11 +738,11 @@ test('Gate B: surgical split call-graph cluster hints, mega-function phase hints
     const megaPipeline = [
       'export function settleOrderPipeline(step: string) {',
       '  // 1. Validate cart payload',
-      mkLines('val', 62),
+      mkLines('val', 72),
       '  // 2. Reserve warehouse stock',
-      mkLines('res', 62),
+      mkLines('res', 72),
       '  // 3. Dispatch payment capture',
-      mkLines('pay', 62),
+      mkLines('pay', 72),
       '  return step;',
       '}',
     ].join('\n');

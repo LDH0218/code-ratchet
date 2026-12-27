@@ -252,7 +252,7 @@ export const BUILTIN_WEB_LANGUAGES = [
     caps: {
       maxLines: 1000,
       byExt: {
-        '.tsx': { maxLines: 1000, maxFnLines: 250, maxComplexity: 65 },
+        '.tsx': { maxLines: 1000, maxFnLines: 300, maxComplexity: 65 },
       },
     },
     fnStyle: 'brace',
@@ -280,7 +280,7 @@ export const BUILTIN_WEB_LANGUAGES = [
     caps: {
       maxLines: 1000,
       byExt: {
-        '.jsx': { maxLines: 1000, maxFnLines: 250, maxComplexity: 65 },
+        '.jsx': { maxLines: 1000, maxFnLines: 300, maxComplexity: 65 },
       },
     },
     fnStyle: 'brace',

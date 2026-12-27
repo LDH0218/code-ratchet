@@ -400,7 +400,7 @@ test('S-07 + Direction 1: case/symlink bypass, Codex apply_patch Move+projection
 
     // 6. Direction 1: functionSize & complexity enforced in-memory for new/grown functions while respecting legacy untouched & long-line skipped
     const fnGrowPath = path.join(repo, 'src', 'fn-guard.ts');
-    const bigBody = Array.from({ length: 185 }, (_, i) => `  const f${i} = ${i};`).join('\n');
+    const bigBody = Array.from({ length: 215 }, (_, i) => `  const f${i} = ${i};`).join('\n');
     const fnRes = JSON.parse(
       evaluatePreEditResult(
         JSON.stringify({
@@ -2915,7 +2915,7 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['checkout', '--', 'src/gamma.ts', 'src/delta.ts'], { cwd: repo, stdio: 'ignore' });
 
-    // 3. Combined docSyncReminder + parityReminder: both surface together in one deny, and one retry allows both
+    // 3. Combined docSyncReminder (default advisory warn -> stderr) + parityReminder (default deny once), retry allows both
     fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 2;\n');
     execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
     const combinedFirst = evaluatePreEditResult(
@@ -2924,8 +2924,9 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     );
     const combinedBody = JSON.parse(combinedFirst.stdout);
     assert.equal(combinedBody.decision, 'deny');
-    assert.match(combinedBody.reason, /\[doc-sync:ref\]/);
+    assert.match(combinedFirst.stderr, /\[doc-sync:ref\]/);
     assert.match(combinedBody.reason, /\[parity:ab-pair\]/);
+    assert.doesNotMatch(combinedBody.reason, /\[doc-sync:ref\]/);
     const combinedRetry = evaluatePreEditResult(
       makeCommitPayload(validCmd, 'conv-parity-combined'),
       { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
@@ -2966,14 +2967,14 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     const wsRetry = evaluateHookResult(windsurfPayload, { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
     assert.equal(wsRetry.exitCode, 0);
 
-    // 6. Mixed downgrade: docSync denies while CODE_RATCHET_PARITY_REMINDER=warn downgrades parity to stderr (not deny reason)
+    // 6. Mixed downgrade: CODE_RATCHET_DOC_SYNC_REMINDER=error denies while CODE_RATCHET_PARITY_REMINDER=warn downgrades parity to stderr (not deny reason)
     execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['checkout', '--', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
     fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 99;\n');
     execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
     const mixedDowngrade = evaluatePreEditResult(
       makeCommitPayload(validCmd, 'conv-parity-mixed-downgrade'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_PARITY_REMINDER: 'warn' } }
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error', CODE_RATCHET_PARITY_REMINDER: 'warn' } }
     );
     const mixedBody = JSON.parse(mixedDowngrade.stdout);
     assert.equal(mixedBody.decision, 'deny');
@@ -3316,7 +3317,7 @@ test('commit.opsPaths and commit.requireOpsOnBreaking enforce OPS: line and conf
 });
 
 test('commit:too-large exempts stylesheets, applies UI 2x / per-module maxLines, enriches errors, and blocks relaxation', () => {
-  assert.equal(resolveCommitConfig({ mode: 'strict' }).maxLines, 800, 'default commit.maxLines must be 800');
+  assert.equal(resolveCommitConfig({ mode: 'strict' }).maxLines, 1000, 'default commit.maxLines must be 1000');
   const makeLines = (prefix, count) =>
     Array.from({ length: count }, (_, i) => `${prefix}_${i}`).join('\n') + '\n';
 
@@ -3669,10 +3670,10 @@ test('P1 #13: PreToolUse blocks ratchet-* inserted in existing block comment and
     const targetFile = path.join(repo, 'src', 'calc.js');
     const existingAllowedFile = path.join(repo, 'src', 'legacy.js');
     fs.writeFileSync(targetFile, '/**\n * calc docs\n */\nexport function calc() {\n  return 1;\n}\n');
-    const body165 = Array.from({ length: 165 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const body165 = Array.from({ length: 215 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     fs.writeFileSync(
       existingAllowedFile,
-      `// ratchet-max-fn-lines: 200\nexport function legacy() {\n${body165}\n  return v0;\n}\n`
+      `// ratchet-max-fn-lines: 250\nexport function legacy() {\n${body165}\n  return v0;\n}\n`
     );
     initGitRepo(repo);
     initConfig(repo);

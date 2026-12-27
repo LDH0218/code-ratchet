@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig, withConfigLock, writeConfigAtomic } from './config-io.mjs';
 import { makeContractError } from './contracts.mjs';
-import { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN } from './profiles.mjs';
+import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
+import { DEFAULT_COMMIT_MAX_LINES, LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN } from './profiles.mjs';
 import { reconcileBudgets } from './reconcile.mjs';
 import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, JS_TS_EXTS, TS_DECL_EXCLUDES,
@@ -187,8 +188,10 @@ function upgradeGen22DeepModuleCaps(config, prevEngineGen, deps, upgradedFields)
     if (config.functionSize.defaultMaxLines === 180) {
       config.functionSize.defaultMaxLines = deps.DEFAULT_MAX_FN_LINES;
       upgradedFields.push('functionSize.defaultMaxLines');
-      loweredFn = true;
-      oldFnCap = 180;
+      if (deps.DEFAULT_MAX_FN_LINES < 180) {
+        loweredFn = true;
+        oldFnCap = 180;
+      }
     }
     if (bumpExactTierValues(config.functionSize.tierMaxLines, 300, 250, ['.tsx', '.jsx'])) {
       upgradedFields.push('functionSize.tierMaxLines');
@@ -197,6 +200,30 @@ function upgradeGen22DeepModuleCaps(config, prevEngineGen, deps, upgradedFields)
     }
   }
   return { loweredFn, oldFnCap, oldFnTierCaps };
+}
+
+function upgradeGen25RelaxSub1000LineCaps(config, prevEngineGen, deps, upgradedFields) {
+  if (prevEngineGen >= 25) return { raisedFnTier: false };
+  let raisedFnTier = false;
+  if (config.functionSize && config.functionSize.enabled !== false) {
+    if (config.functionSize.defaultMaxLines === 150) {
+      config.functionSize.defaultMaxLines = deps.DEFAULT_MAX_FN_LINES;
+      upgradedFields.push('functionSize.defaultMaxLines');
+    }
+    if (bumpExactTierValues(config.functionSize.tierMaxLines, 250, 300, ['.tsx', '.jsx'])) {
+      upgradedFields.push('functionSize.tierMaxLines');
+      raisedFnTier = true;
+    }
+  }
+  if (config.commit && typeof config.commit === 'object' && config.commit.maxLines === 800) {
+    config.commit.maxLines = DEFAULT_COMMIT_MAX_LINES;
+    upgradedFields.push('commit.maxLines');
+  }
+  if (config.docSync && typeof config.docSync === 'object' && config.docSync.maxAgentDocLines === 150) {
+    config.docSync.maxAgentDocLines = DEFAULT_MAX_AGENT_DOC_LINES;
+    upgradedFields.push('docSync.maxAgentDocLines');
+  }
+  return { raisedFnTier };
 }
 
 function appendMissingUnique(list, triggers, extras) {
@@ -302,10 +329,13 @@ function upgradeStructuralSections(config, detected, deps, upgradedFields) {
     loweredFnDefaultCap = true;
     if (gen22.oldFnCap !== null) oldFnDefaultCap = Math.max(oldFnDefaultCap ?? 0, gen22.oldFnCap);
   }
+  const gen25 = upgradeGen25RelaxSub1000LineCaps(config, prevEngineGen, deps, upgradedFields);
+  const oldFnTierCaps = gen25.raisedFnTier ? null : gen22.oldFnTierCaps;
+  if (gen25.raisedFnTier && oldFnDefaultCap === null) loweredFnDefaultCap = false;
   const slopFlags = upgradeSlopAndShimSections(config, detected, prevEngineGen, upgradedFields);
   return {
     prevEngineGen, addedTierMaxLines, oldDefaultCap, addedFnSize,
-    loweredFnDefaultCap, oldFnDefaultCap, oldFnTierCaps: gen22.oldFnTierCaps,
+    loweredFnDefaultCap, oldFnDefaultCap, oldFnTierCaps,
     addedComplexity, freezeNewMtsCts, ...slopFlags,
   };
 }

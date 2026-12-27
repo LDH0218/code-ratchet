@@ -113,7 +113,7 @@ test('Contract 33: Language Adapter Registry & Polyglot Patterns', async () => {
     assert.equal(runCheck(repo).ok, true, 'C/C++ clean seed must pass');
 
     writeFiles(repo, {
-      'src/engine.cpp': `int big_cpp(int n) {\n${makeLongBody(185, 'n += 1;')}\n  return n;\n}\n` +
+      'src/engine.cpp': `int big_cpp(int n) {\n${makeLongBody(215, 'n += 1;')}\n  return n;\n}\n` +
         `int complex_cpp(int n) {\n  try { work(); } catch (...) {}\n` +
         `  try { work(); } catch (...) { /* intentional */ }\n  const char* lit = "catch (...) {}";\n` +
         `${makeNestedIfBody(9, 'n += 1;')}\n  return n;\n}\n`,
@@ -889,7 +889,7 @@ test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-
     assert.equal(evolved.autoUpgraded, true);
     const upCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
     assert.equal(upCfg.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(CURRENT_ENGINE_GEN, 24);
+    assert.equal(CURRENT_ENGINE_GEN, 25);
     assert.deepEqual(upCfg.boundaries.baseline.sccs, [
       { nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 3 },
     ]);

@@ -260,8 +260,8 @@ test('Contract 2: single-source directive parser blocks string/template spoofing
     );
     assert.equal(runCheck(root).ok, false, 'Multiline template + inline string spoof must not bypass check');
 
-    // Attack 3: string spoofing ratchet-max-fn-lines above mega function (>180 default cap)
-    const mega = Array.from({ length: 188 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    // Attack 3: string spoofing ratchet-max-fn-lines above mega function (>200 default cap)
+    const mega = Array.from({ length: 208 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     fs.writeFileSync(
       path.join(root, 'src', 'a.ts'),
       `const fake = "ratchet-max-fn-lines: 999";\nexport function mega() {\n${mega}\n  return v0;\n}\n`
@@ -1251,8 +1251,8 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
   });
 });
 
-test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrated caps (1000L/150L/strict), gen-6/22 upgrade, and restrained Stop hook', () => {
-  assert.equal(DEFAULT_MAX_FN_LINES, 150);
+test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrated caps (1000L/200L/strict), gen-6/22/25 upgrade, and restrained Stop hook', () => {
+  assert.equal(DEFAULT_MAX_FN_LINES, 200);
   const emptyDebt = analyzeDebt(os.tmpdir());
   assert.equal(emptyDebt.tiers.P0.roi, 'highest');
   assert.equal(emptyDebt.tiers.P3.roi, 'low');
@@ -1263,7 +1263,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
   withTempDir(repo => {
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    const legacy155Fn = `export function legacyMidFn() {\n${mkLines('mid', 152)}\n  return mid_0;\n}\n`;
+    const legacy155Fn = `export function legacyMidFn() {\n${mkLines('mid', 202)}\n  return mid_0;\n}\n`;
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
       `export function localOnlyLegacy() { return 1; }\nexport function usedEntry() { return localOnlyLegacy(); }\n${legacy155Fn}`
@@ -1285,13 +1285,13 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
     const up = { config: evolveRepoConfig(repo) };
     assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.config.deadExports.mode, 'strict');
-    assert.equal(up.config.functionSize.defaultMaxLines, 150);
+    assert.equal(up.config.functionSize.defaultMaxLines, 200);
     assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['localOnlyLegacy']);
-    assert.equal(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'], 155);
+    assert.equal(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'], 205);
     assert.equal(runCheck(repo).ok, true, 'upgraded legacy repo must pass without breaking');
 
-    // Newly added 156-line function is blocked under new 150L default
-    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 154)}\n  return n_0;\n}\n`);
+    // Newly added 206-line function is blocked under new 200L default
+    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 204)}\n  return n_0;\n}\n`);
     fs.appendFileSync(path.join(repo, 'src', 'main.ts'), "import { tooLongNew } from './fresh';\ntooLongNew();\n");
     const blocked = runCheck(repo);
     assert.equal(blocked.ok, false);
@@ -1330,11 +1330,58 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
     assert.equal(up22.fileSize.tierMaxLines['.ts'], 1000);
     assert.equal(up22.fileSize.tierMaxLines['.tsx'], 1000);
     assert.deepEqual(up22.fileSize.maxLines, {}, '982L file under new 1000L cap must release cleanly from baseline');
-    assert.equal(up22.functionSize.defaultMaxLines, 150);
-    assert.equal(up22.functionSize.tierMaxLines['.tsx'], 250);
-    assert.equal(up22.functionSize.maxLines['src/deep.ts::mid165'], 165);
-    assert.equal(up22.functionSize.maxLines['src/Panel.tsx::Panel'], 269);
-    assert.equal(runCheck(repo).ok, true, 'Gen 21 -> 22 auto-upgrade must pass non-destructively');
+    assert.equal(up22.functionSize.defaultMaxLines, 200);
+    assert.equal(up22.functionSize.tierMaxLines['.tsx'], 300);
+    assert.deepEqual(up22.functionSize.maxLines, {}, '165L/269L fns under Gen 25 relaxed 200L/300L caps must release cleanly');
+    assert.equal(runCheck(repo).ok, true, 'Gen 21 -> 25 auto-upgrade must pass non-destructively');
+  });
+
+  // 1c. Gen 24 -> Gen 25 auto-upgrade relaxes exact old defaults (150/250/800/150) without touching stricter custom caps
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        engineGen: 24,
+        roots: ['src'],
+        extensions: ['.ts', '.tsx'],
+        fileSize: { defaultMaxLines: 1000, maxLines: {} },
+        functionSize: { enabled: true, defaultMaxLines: 150, tierMaxLines: { '.tsx': 250, '.jsx': 250 }, maxLines: {} },
+        commit: { mode: 'strict', maxLines: 800, maxFiles: 15 },
+        docSync: { mode: 'error', maxAgentDocLines: 150 },
+        patterns: [],
+      }, null, 2)
+    );
+    const relaxed = evolveRepoConfig(repo);
+    assert.equal(relaxed.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(relaxed.functionSize.defaultMaxLines, 200);
+    assert.deepEqual(relaxed.functionSize.tierMaxLines, { '.tsx': 300, '.jsx': 300 });
+    assert.equal(relaxed.commit.maxLines, 1000);
+    assert.equal(relaxed.docSync.maxAgentDocLines, 200);
+
+    // Reverse boundary: stricter custom caps MUST be preserved untouched
+    fs.writeFileSync(
+      path.join(repo, '.ratchet.json'),
+      JSON.stringify({
+        version: 1,
+        engineGen: 24,
+        roots: ['src'],
+        extensions: ['.ts', '.tsx'],
+        fileSize: { defaultMaxLines: 1000, maxLines: {} },
+        functionSize: { enabled: true, defaultMaxLines: 120, tierMaxLines: { '.tsx': 220 }, maxLines: {} },
+        commit: { mode: 'strict', maxLines: 600, maxFiles: 15 },
+        docSync: { mode: 'error', maxAgentDocLines: 35 },
+        patterns: [],
+      }, null, 2)
+    );
+    const kept = evolveRepoConfig(repo);
+    assert.equal(kept.functionSize.defaultMaxLines, 120);
+    assert.deepEqual(kept.functionSize.tierMaxLines, { '.tsx': 220 });
+    assert.equal(kept.commit.maxLines, 600);
+    assert.equal(kept.docSync.maxAgentDocLines, 35);
   });
 
   // 2. Full P0-P3 ROI debt report (frozen + yellow-zone + surgical split/fn hints + stylesheet review + CLI --debt/--json + restrained Stop hook)
@@ -1407,15 +1454,15 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
     const oversizedPhasedFn = [
       'export function oversizedPipeline(step: string) {',
       '  // 1. Validate request payload',
-      mkLines('val', 64),
+      mkLines('val', 70),
       '  // 2. Persist state ledger',
-      mkLines('per', 64),
+      mkLines('per', 70),
       '  // 3. Emit audit event',
-      mkLines('aud', 64),
+      mkLines('aud', 70),
       '  return step;',
       '}',
     ].join('\n');
-    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 139)}\n  return yf_0;\n}\n`;
+    const yellowFn = `export function nearCapFn() {\n${mkLines('yf', 184)}\n  return yf_0;\n}\n`;
     fs.writeFileSync(path.join(repo, 'src', 'p2.ts'), `${deeplyNested}\n${oversizedPhasedFn}\n${yellowFn}`);
 
     // P3: oversized code monolith (>1000L with cohesive cluster -> surgical split hint) + large stylesheet (>1000L)
@@ -1453,7 +1500,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
 
     const { config } = initConfig(repo);
     assert.equal(config.deadExports.mode, 'strict');
-    assert.equal(config.functionSize.defaultMaxLines, 150);
+    assert.equal(config.functionSize.defaultMaxLines, 200);
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'freeze'], { cwd: repo, stdio: 'ignore' });
 
@@ -1542,9 +1589,9 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
   }
 
   // 2. Tiered fn/complexity caps & Crash Early config validation
-  assert.equal(defaultFnCapForFile('src/App.tsx'), 250);
-  assert.equal(defaultFnCapForFile('src/App.jsx'), 250);
-  assert.equal(defaultFnCapForFile('src/engine.ts'), 150);
+  assert.equal(defaultFnCapForFile('src/App.tsx'), 300);
+  assert.equal(defaultFnCapForFile('src/App.jsx'), 300);
+  assert.equal(defaultFnCapForFile('src/engine.ts'), 200);
   assert.equal(defaultComplexityCapForFile('src/App.tsx'), 65);
   assert.equal(defaultComplexityCapForFile('src/engine.ts'), 40);
   assert.throws(
@@ -1658,8 +1705,8 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
     assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 1000);
     assert.equal(up.config.fileSize.tierMaxLines['.ts'], 1000);
     assert.equal(up.config.fileSize.tierMaxLines['.py'], 1100);
-    assert.equal(up.config.functionSize.defaultMaxLines, 150);
-    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 250);
+    assert.equal(up.config.functionSize.defaultMaxLines, 200);
+    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 300);
     assert.equal(up.config.complexity.defaultMaxScore, 40);
     assert.equal(up.config.complexity.tierMaxScores['.tsx'], 65);
     assert.equal(up.config.fragmentation.mode, 'error');
@@ -2069,7 +2116,7 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
     // Typed-return TS/MTS arrow fn must be scanned
     const bigTypedArrow = [
       'export const typedArrow = async (x: string): Promise<number> => {',
-      ...Array.from({ length: 185 }, (_, i) => `  const v_${i} = ${i};`),
+      ...Array.from({ length: 205 }, (_, i) => `  const v_${i} = ${i};`),
       '  return x.length + v_0;',
       '};',
     ].join('\n');
@@ -2357,8 +2404,8 @@ test('Contract 15: code-only pattern stripping, Next.js 15/16 convention stems, 
     initConfig(repo);
     assert.equal(runCheck(repo).ok, true, 'Python __init__/*, Go raw string `\\`, and _test.py/_test.go long-line must pass');
 
-    // Python huge fn with unindented docstring inside MUST still measure full line count (>180L)
-    const pyLines = Array.from({ length: 185 }, (_, i) => `    x_${i} = ${i}`);
+    // Python huge fn with unindented docstring inside MUST still measure full line count (>200L)
+    const pyLines = Array.from({ length: 205 }, (_, i) => `    x_${i} = ${i}`);
     fs.writeFileSync(
       path.join(repo, 'src', 'worker.py'),
       ['def huge_with_doc():', '    """', 'unindented docstring', '    """', ...pyLines, '    return x_0'].join('\n') + '\n'
@@ -2466,13 +2513,13 @@ test('Contract 17: Two-stage PreToolUse gate blocks zero-mid-state violations up
 
     const fn149 = [
       'export function bigFn(a: number) {',
-      ...Array.from({ length: 147 }, (_, i) => `  const v${i} = ${i};`),
+      ...Array.from({ length: 197 }, (_, i) => `  const v${i} = ${i};`),
       '  return v0 + a;',
       '}',
     ].join('\n');
     const legacy186 = [
       'export function legacyBig(a: number) {',
-      ...Array.from({ length: 184 }, (_, i) => `  const l${i} = ${i};`),
+      ...Array.from({ length: 206 }, (_, i) => `  const l${i} = ${i};`),
       '  return l0 + a;',
       '}',
     ].join('\n');
@@ -2872,7 +2919,7 @@ test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isol
 
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
-      `${mkFn('legacyMonolith', 199)}\nexport function tinyHelper(x: number) { return x + 1; }\n`
+      `${mkFn('legacyMonolith', 219)}\nexport function tinyHelper(x: number) { return x + 1; }\n`
     );
     fs.writeFileSync(
       path.join(repo, 'src', 'classes.ts'),
@@ -2923,7 +2970,7 @@ test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isol
     // 1. boyScout + autoTighten multi-turn: shrinking 202->192 auto-tightens watermark to 192; editing peer fn or clean.ts next turn must NOT self-lock
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
-      `${mkFn('legacyMonolith', 189)}\nexport function tinyHelper(x: number) { return x + 1; }\n`
+      `${mkFn('legacyMonolith', 209)}\nexport function tinyHelper(x: number) { return x + 1; }\n`
     );
     const stop1 = evaluateHookResult(
       JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: false }),
@@ -2931,11 +2978,11 @@ test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isol
     );
     assert.equal(stop1.stdout, '');
     const tightenedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    assert.equal(tightenedCfg.functionSize.maxLines['src/legacy.ts::legacyMonolith'], 192);
+    assert.equal(tightenedCfg.functionSize.maxLines['src/legacy.ts::legacyMonolith'], 212);
 
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
-      `${mkFn('legacyMonolith', 189)}\nexport function tinyHelper(x: number) { return x + 2; }\n`
+      `${mkFn('legacyMonolith', 209)}\nexport function tinyHelper(x: number) { return x + 2; }\n`
     );
     fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export function cleanFn(x: number) { return x + 1; }\n');
     const stop2 = evaluateHookResult(
@@ -2945,10 +2992,10 @@ test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isol
     assert.equal(stop2.stdout, '', `unexpected Stop lock after autoTighten: ${stop2.stdout}`);
     assert.equal(runCheck(repo).ok, true);
 
-    // Growing legacyMonolith above tightened watermark (192 -> 193) is still caught
+    // Growing legacyMonolith above tightened watermark (212 -> 213) is still caught
     fs.writeFileSync(
       path.join(repo, 'src', 'legacy.ts'),
-      `${mkFn('legacyMonolith', 190)}\nexport function tinyHelper(x: number) { return x + 2; }\n`
+      `${mkFn('legacyMonolith', 210)}\nexport function tinyHelper(x: number) { return x + 2; }\n`
     );
     assert.equal(runCheck(repo, { readonly: true }).ok, false);
     git('checkout', '--', 'src/legacy.ts', 'src/clean.ts', '.ratchet.json');
@@ -3336,8 +3383,8 @@ test('Contract 22: fleet radar resolves Next.js dynamic route paths, symbol line
     fs.mkdirSync(path.join(repo, 'app', 'api', 'users', '[id]'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
 
-    // Create a flat oversized function (>180 lines, no empty-line split points) inside a dynamic route path
-    const bodyLines = Array.from({ length: 185 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    // Create a flat oversized function (>200 lines, no empty-line split points) inside a dynamic route path
+    const bodyLines = Array.from({ length: 205 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     const routePath = path.join(repo, 'app', 'api', 'users', '[id]', 'route.ts');
     fs.writeFileSync(
       routePath,
@@ -5288,7 +5335,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
       'npm run legacy-script',
       '```',
     ].join('\n'));
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 165 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 215 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
     execSync('git init -q', { cwd: repo });
     execSync('git add . && git -c user.name="t" -c user.email="t@t" commit -qm init', { cwd: repo });
 
@@ -5416,26 +5463,26 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(up19.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up19.docSync?.mode, 'error');
 
-    // 7b. Bloat ratchet: frozen at 166 -> growing to 169 fails hard, slimming tightens & clears,
+    // 7b. Bloat ratchet: frozen at 216 -> growing to 219 fails hard, slimming tightens & clears,
     //     re-bloating fails hard, and direct baseline.bloat raise is blocked by anti-relaxation
-    assert.equal(config.docSync.baseline.bloat['AGENTS.md'], 166);
+    assert.equal(config.docSync.baseline.bloat['AGENTS.md'], 216);
     assert.ok(debt.tiers.P1.items.some(i => i.ruleId === 'doc-bloat' && i.file === 'AGENTS.md' && i.source === 'frozen'));
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 168 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 218 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
     const bloatGrowCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(bloatGrowCheck.ok, false);
-    assert.ok(bloatGrowCheck.errors.some(e => e.includes('[doc-sync:bloat] AGENTS.md: 169 lines > baseline 166')));
+    assert.ok(bloatGrowCheck.errors.some(e => e.includes('[doc-sync:bloat] AGENTS.md: 219 lines > baseline 216')));
 
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 155 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), Array.from({ length: 205 }, (_, i) => `- Rule ${i + 1}`).join('\n') + '\n');
     const bloatShrinkCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(bloatShrinkCheck.ok, true);
-    assert.ok(bloatShrinkCheck.tightenHints.some(h => h.includes('doc-sync:bloat AGENTS.md reduced (166 -> 156)')));
+    assert.ok(bloatShrinkCheck.tightenHints.some(h => h.includes('doc-sync:bloat AGENTS.md reduced (216 -> 206)')));
     const shrunkCfg = tightenConfig(repo).config;
-    assert.equal(shrunkCfg.docSync.baseline.bloat['AGENTS.md'], 156);
+    assert.equal(shrunkCfg.docSync.baseline.bloat['AGENTS.md'], 206);
     const bloatRelax = classifyRatchetConfigEdit(
       JSON.stringify(shrunkCfg),
       JSON.stringify({
         ...shrunkCfg,
-        docSync: { ...shrunkCfg.docSync, baseline: { ...shrunkCfg.docSync.baseline, bloat: { 'AGENTS.md': 200 } } },
+        docSync: { ...shrunkCfg.docSync, baseline: { ...shrunkCfg.docSync.baseline, bloat: { 'AGENTS.md': 250 } } },
       })
     );
     assert.equal(bloatRelax.allow, false);
@@ -5490,15 +5537,15 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
       '```',
     ].join('\n') + '\n');
     fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'style.mdc'), 'Follow `src/missing-cursor-ref.ts` style.\n');
-    fs.writeFileSync(path.join(repo, 'packages', 'web', 'AGENTS.md'), Array.from({ length: 160 }, (_, i) => `- W${i}`).join('\n') + '\n');
+    fs.writeFileSync(path.join(repo, 'packages', 'web', 'AGENTS.md'), Array.from({ length: 210 }, (_, i) => `- W${i}`).join('\n') + '\n');
     const optionBErrCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(optionBErrCheck.ok, false);
     assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:path] .agents/skills/release/SKILL.md') && e.includes('scripts/missing-inline-tool.mjs') && e.includes('scripts/missing-fence-tool.mjs')));
     assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:script] .agents/skills/release/SKILL.md') && e.includes('make missing-target')));
     assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:path] .cursor/rules/style.mdc') && e.includes('src/missing-cursor-ref.ts')));
-    assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:bloat] packages/web/AGENTS.md: 161 lines > max 150 lines')));
+    assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:bloat] packages/web/AGENTS.md: 211 lines > max 200 lines')));
 
-    // Gen 23 -> Gen 24 auto-upgrade freezes clean legacy doc drift/bloat while leaving dirty doc regressions unmasked
+    // Gen 23 -> Gen 25 auto-upgrade freezes clean legacy doc drift/bloat while leaving dirty doc regressions unmasked
     execSync('git add Makefile scripts/ok-tool.mjs README.md AGENTS.md test/real.test.ts .agents/skills/release/SKILL.md packages/web/AGENTS.md && git -c user.name="t" -c user.email="t@t" commit -qm gen23-legacy', { cwd: repo });
     const gen23Cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     gen23Cfg.engineGen = 23;
@@ -5508,7 +5555,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.equal(up24.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up24.docSync.baseline.paths['.agents/skills/release/SKILL.md'], 2);
     assert.equal(up24.docSync.baseline.scripts['.agents/skills/release/SKILL.md'], 1);
-    assert.equal(up24.docSync.baseline.bloat['packages/web/AGENTS.md'], 161);
+    assert.equal(up24.docSync.baseline.bloat['packages/web/AGENTS.md'], 211);
     assert.equal(up24.docSync.baseline.paths['.cursor/rules/style.mdc'], undefined, 'dirty doc must not be frozen on Gen 24 upgrade');
 
     // Restore clean Agent docs & tighten before testing commit-gate reverse-ref & entry reminders
@@ -5564,15 +5611,16 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.match(JSON.parse(badMsgCommit.stdout).reason, /\[commit:msg\]/);
     const preBlockedBeforeReminder = readRepoStats(repo)?.preEditBlocked ?? 0;
 
-    // 8d. Valid git commit fires one-shot [doc-sync:ref], records telemetry, and does NOT inflate preEditBlocked
+    // 8d. Valid git commit fires one-shot ADVISORY [doc-sync:ref] (allow + stderr), records telemetry, and does NOT inflate preEditBlocked
     const firstCommitRes = evaluatePreEditResult(
       makeCommitPayload(validCommitCmd),
       { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
     const firstCommitBody = JSON.parse(firstCommitRes.stdout);
-    assert.equal(firstCommitBody.decision, 'deny');
-    assert.match(firstCommitBody.reason, /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
-    assert.match(firstCommitBody.reason, /AGENTS\.md:L2/);
+    assert.equal(firstCommitBody.decision, 'allow', 'default doc-sync reminder must be non-blocking advisory warn');
+    assert.match(firstCommitRes.stderr, /\[doc-sync:ref\] Referenced code changed without doc updates: src\/real\.ts/);
+    assert.match(firstCommitRes.stderr, /AGENTS\.md:L2/);
+    assert.match(firstCommitRes.stderr, /Reminder: commit allowed/);
     const statsAfterRef = readRepoStats(repo);
     assert.equal(statsAfterRef.preEditBlocked, preBlockedBeforeReminder, 'one-shot doc-sync reminder must not inflate preEditBlocked');
     assert.ok((statsAfterRef?.docSyncReminders ?? 0) >= 1);
@@ -5580,27 +5628,36 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.match(formatRepoStatsLines(statsAfterRef).join('\n'), /doc-sync reminder\(s\) \(\d+ ref\)/);
     const remCountAfterFirst = statsAfterRef.docSyncReminders;
 
-    // 8e. Reverse check (zero deadlock): re-running exact same git commit after confirming docs still hold ALLOWS immediately
+    // 8e. Reverse check (dedup): re-running exact same git commit stays silent and does not double-count
     const retryCommitRes = evaluatePreEditResult(
       makeCommitPayload(validCommitCmd),
       { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
     assert.equal(JSON.parse(retryCommitRes.stdout).decision, 'allow');
+    assert.doesNotMatch(retryCommitRes.stderr ?? '', /\[doc-sync:ref\]/);
     assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
 
-    // 8f. Positive re-arm: re-editing & re-staging src/real.ts changes fingerprint -> reminds once more
+    // 8f. Positive re-arm: re-editing & re-staging src/real.ts changes fingerprint -> reminds once more; off mode silences completely
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1000;\n');
     execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
+    const offEnvRes = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd, 'conv-doc-sync-off'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'off' } }
+    );
+    assert.equal(JSON.parse(offEnvRes.stdout).decision, 'allow');
+    assert.doesNotMatch(offEnvRes.stderr ?? '', /\[doc-sync:ref\]/);
+    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
+
     const rearmedCommitRes = evaluatePreEditResult(
       makeCommitPayload(validCommitCmd),
       { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
-    assert.equal(JSON.parse(rearmedCommitRes.stdout).decision, 'deny');
-    assert.match(JSON.parse(rearmedCommitRes.stdout).reason, /\[doc-sync:ref\]/);
+    assert.equal(JSON.parse(rearmedCommitRes.stdout).decision, 'allow');
+    assert.match(rearmedCommitRes.stderr, /\[doc-sync:ref\]/);
     assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst + 1);
     execSync('git reset && git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
 
-    // 8g. Unreferenced entry/manifest (package.json) fires one-shot [doc-sync] at commit time, then allows retry
+    // 8g. Unreferenced entry/manifest (package.json) fires one-shot advisory [doc-sync] at commit time
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
       name: 'doc-sync-demo',
       version: '1.0.1',
@@ -5612,29 +5669,42 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
       makeCommitPayload(pkgCmd, 'conv-doc-sync-entry'),
       { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
-    assert.equal(JSON.parse(pkgFirst.stdout).decision, 'deny');
-    assert.match(JSON.parse(pkgFirst.stdout).reason, /\[doc-sync\] Entry\/manifest files changed without doc updates/);
+    assert.equal(JSON.parse(pkgFirst.stdout).decision, 'allow');
+    assert.match(pkgFirst.stderr, /\[doc-sync\] Entry\/manifest files changed without doc updates/);
     const pkgRetry = evaluatePreEditResult(
       makeCommitPayload(pkgCmd, 'conv-doc-sync-entry'),
       { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
     assert.equal(JSON.parse(pkgRetry.stdout).decision, 'allow');
+    assert.doesNotMatch(pkgRetry.stderr ?? '', /\[doc-sync\]/);
     execSync('git reset && git checkout -- package.json', { cwd: repo, stdio: 'ignore' });
 
-    // 8h. Non-interactive env downgrades soft doc-sync reminder to allow+stderr warning without weakening hard commit guardrails or allowing inline env bypass
+    // 8h. Explicit CODE_RATCHET_DOC_SYNC_REMINDER=error still blocks once interactively, non-interactive env downgrades even =error, and hard guardrails never weaken
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 2000;\n');
     execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
+    const optInBlockRes = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd, 'conv-doc-sync-optin-block'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error' } }
+    );
+    assert.equal(JSON.parse(optInBlockRes.stdout).decision, 'deny');
+    assert.match(JSON.parse(optInBlockRes.stdout).reason, /\[doc-sync:ref\]/);
+    const optInRetry = evaluatePreEditResult(
+      makeCommitPayload(validCommitCmd, 'conv-doc-sync-optin-block'),
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error' } }
+    );
+    assert.equal(JSON.parse(optInRetry.stdout).decision, 'allow');
+
     const inlineBypassRes = evaluatePreEditResult(
       makeCommitPayload(`CODE_RATCHET_NON_INTERACTIVE=1 ${validCommitCmd}`, 'conv-doc-sync-inline-bypass'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: {} }
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error' } }
     );
-    assert.equal(JSON.parse(inlineBypassRes.stdout).decision, 'deny', 'inline shell env must NOT bypass interactive doc-sync reminder');
+    assert.equal(JSON.parse(inlineBypassRes.stdout).decision, 'deny', 'inline shell env must NOT bypass opt-in blocking doc-sync reminder');
 
     const remBeforeNonInteractive = readRepoStats(repo).docSyncReminders;
     const preBlockedBeforeNonInteractive = readRepoStats(repo).preEditBlocked;
     const nonInteractiveRes = evaluatePreEditResult(
       makeCommitPayload(validCommitCmd, 'conv-doc-sync-runner'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_NON_INTERACTIVE: '1' } }
+      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error', CODE_RATCHET_NON_INTERACTIVE: '1' } }
     );
     assert.equal(JSON.parse(nonInteractiveRes.stdout).decision, 'allow');
     assert.match(nonInteractiveRes.stderr, /\[doc-sync:ref\]/);

@@ -85,11 +85,11 @@
   },
   "functionSize": {
     "enabled": true,
-    "defaultMaxLines": 150,
+    "defaultMaxLines": 200,
     "maxLines": {},
     "tierMaxLines": {
-      ".tsx": 250,
-      ".jsx": 250
+      ".tsx": 300,
+      ".jsx": 300
     }
   },
   "nestedButton": false,
@@ -204,7 +204,7 @@
       "timeoutSec": 5
     }
   ],
-  "engineGen": 24,
+  "engineGen": 25,
   "complexity": {
     "enabled": true,
     "defaultMaxScore": 40,
@@ -279,7 +279,7 @@
     "mode": "strict",
     "calibrated": true,
     "maxFiles": 15,
-    "maxLines": 800,
+    "maxLines": 1000,
     "requireBody": true,
     "blockNoVerify": true,
     "blockBulkAddCommit": true,
@@ -323,7 +323,7 @@
   },
   "docSync": {
     "mode": "error",
-    "maxAgentDocLines": 150,
+    "maxAgentDocLines": 200,
     "blockHandoff": true,
     "checkScripts": true,
     "checkPaths": true,
@@ -533,6 +533,16 @@
     "baseline": {
       "edges": {},
       "cycles": []
+    }
+  },
+  "directiveBudget": {
+    "test/contracts.test.mjs": {
+      "maxComplexityCap": 999,
+      "complexityCount": 1,
+      "inlineIgnores": 9
+    },
+    "test/ratchet.test.mjs": {
+      "inlineIgnores": 2
     }
   }
 }

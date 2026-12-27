@@ -51,7 +51,7 @@ export {
   relPath, resolveContainedPath, resolveGitMergeBase, walkSourceFiles, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 24;
+export const CURRENT_ENGINE_GEN = 25;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 

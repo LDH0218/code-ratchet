@@ -726,7 +726,7 @@ test('Gen 16 -> 17 upgrade freezes newly-unmasked clean legacy functions without
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
 
-    const body200 = Array.from({ length: 195 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const body200 = Array.from({ length: 205 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     const cleanLegacy = [
       'export function legacyMultiline(',
       '  opts: {',

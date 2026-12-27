@@ -621,7 +621,7 @@ function extractDocSyncTargets(root, reminder) {
   return ENTRY_DOC_CANDIDATES.filter(name => fs.existsSync(path.join(root, name)));
 }
 
-function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, downgraded = false) {
+function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, downgraded = false, nonInteractive = false) {
   if (stagedRelSet.size === 0) return null;
   const reminder = collectDocSyncReminder(stagedRelSet, config, root);
   if (!reminder) return null;
@@ -630,7 +630,9 @@ function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, dow
   if (hasSessionReminderKey(root, dedupScope, key)) return null;
   recordSessionReminderKey(root, dedupScope, key);
   const suffix = downgraded
-    ? '(Non-interactive warning: commit allowed; verify cited doc stays current.)'
+    ? (nonInteractive
+        ? '(Non-interactive warning: commit allowed; verify cited doc stays current.)'
+        : '(Reminder: commit allowed; verify cited doc stays current.)')
     : '(Check cited doc; update & stage docs if drifted, or re-run git commit as-is if docs still hold.)';
   return {
     kind: reminder.kind,
@@ -644,6 +646,13 @@ function shouldDisableReminder(env, envKey) {
   const src = env && typeof env === 'object' ? env : process.env;
   const val = String(src?.[envKey] ?? '').trim().toLowerCase();
   return val === 'off' || val === 'false' || val === '0';
+}
+
+function shouldForceBlockReminder(env, envKey) {
+  if (isNonInteractiveEnv(env)) return false;
+  const src = env && typeof env === 'object' ? env : process.env;
+  const val = String(src?.[envKey] ?? '').trim().toLowerCase();
+  return val === 'error' || val === 'block';
 }
 
 function buildCommitHardCutoverKey(root, reminder) {
@@ -743,13 +752,18 @@ function prefixTxReasons(txReasons, txCount, idx) {
 function resolveRemindersAcrossRepos(activeRepos, deps) {
   for (const repoState of activeRepos) {
     const { root, config, commitCfg, stagedForReminders, stagedEntriesForReminders } = repoState;
-    const downgradeDocSync = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
+    const disableDocSync = shouldDisableReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
+    const nonInteractive = isNonInteractiveEnv(deps.env);
+    const forceBlockDocSync = commitCfg.mode !== 'warn' && shouldForceBlockReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
+    const downgradeDocSync = !forceBlockDocSync;
     const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_PARITY_REMINDER');
     const disableHardCutover = shouldDisableReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
     const downgradeHardCutover = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
-    const docSyncReminder = resolveCommitDocSyncReminder(
-      root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync
-    );
+    const docSyncReminder = disableDocSync
+      ? null
+      : resolveCommitDocSyncReminder(
+          root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync, nonInteractive
+        );
     const parityReminder = resolveCommitParityReminder(
       root, stagedForReminders, config, deps.sessionId ?? null, downgradeParity
     );

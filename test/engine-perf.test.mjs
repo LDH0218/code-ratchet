@@ -635,8 +635,8 @@ test('P0 #1/#2/#3: extraChecks commit-gate trust/onCommit and config-diff bypass
   // commit.calibrated downgrade, and stricter tierMaxLines/tierMaxScores deletion
   assert.equal(diff({ version: 1, fileSize: { maxLines: {} } }, { version: 1, fileSize: { defaultMaxLines: 1500, maxLines: {} } }).allow, false);
   assert.equal(diff({ version: 1, fileSize: { maxLines: {} } }, { version: 1, fileSize: { defaultMaxLines: 900, maxLines: {} } }).allow, true);
-  assert.equal(diff({ version: 1, functionSize: { maxLines: {} } }, { version: 1, functionSize: { defaultMaxLines: 170, maxLines: {} } }).allow, false);
-  assert.equal(diff({ version: 1, functionSize: { maxLines: {} } }, { version: 1, functionSize: { defaultMaxLines: 150, maxLines: {} } }).allow, true);
+  assert.equal(diff({ version: 1, functionSize: { maxLines: {} } }, { version: 1, functionSize: { defaultMaxLines: 220, maxLines: {} } }).allow, false);
+  assert.equal(diff({ version: 1, functionSize: { maxLines: {} } }, { version: 1, functionSize: { defaultMaxLines: 200, maxLines: {} } }).allow, true);
   assert.equal(diff({ version: 1, docSync: { mode: 'error' } }, { version: 1, docSync: { mode: 'error', maxAgentDocLines: 0 } }).allow, false);
   assert.equal(diff({ version: 1, docSync: { mode: 'error' } }, { version: 1, docSync: { mode: 'error', maxAgentDocLines: 120 } }).allow, true);
   assert.equal(diff({ version: 1, fragmentation: { mode: 'error' } }, { version: 1, fragmentation: { mode: 'error', maxParams: 9 } }).allow, false);
