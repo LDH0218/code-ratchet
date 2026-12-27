@@ -930,7 +930,7 @@ test('Workstream #1: config anti-gaming in checkAntiGaming/runCheck and PR --bas
     fs.mkdirSync(path.join(prRepo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(prRepo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }, null, 2));
     // Create a legacy oversized function so boy-scout step-down against baseRef is also exercised
-    const legacyBody = Array.from({ length: 160 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    const legacyBody = Array.from({ length: 215 }, (_, i) => `  const v${i} = ${i};`).join('\n');
     const legacyFn = `export function legacyBig(): number {\n${legacyBody}\n  return v0;\n}\n`;
     fs.writeFileSync(path.join(prRepo, 'src', 'legacy.ts'), legacyFn);
     fs.writeFileSync(path.join(prRepo, 'src', 'feat.ts'), 'export const greet = (name: string): string => `hi ${name}`;\n');
@@ -979,7 +979,7 @@ test('Workstream #1: config anti-gaming in checkAntiGaming/runCheck and PR --bas
 
     // 3d. PR branch touching legacy oversized function triggers boy-scout step-down against baseRef
     execFileSync('git', ['checkout', '-b', 'feat/boyscout', 'main'], { cwd: prRepo, stdio: 'ignore' });
-    const touchedBody = Array.from({ length: 160 }, (_, i) => `  const v${i} = ${i < 20 ? i + 100 : i};`).join('\n');
+    const touchedBody = Array.from({ length: 215 }, (_, i) => `  const v${i} = ${i < 20 ? i + 100 : i};`).join('\n');
     fs.writeFileSync(
       path.join(prRepo, 'src', 'legacy.ts'),
       `export function legacyBig(): number {\n${touchedBody}\n  return v0;\n}\n`
@@ -1138,6 +1138,53 @@ test('Workstream #1 verifier fixes: antiGaming self-disable bypass, hardcoding b
     const forgedBoundaryRes = runCheck(mkRepo, { readOnly: true });
     assert.equal(forgedBoundaryRes.ok, false);
     assert.match(forgedBoundaryRes.errors.join('\n'), /boundaries\.mode/);
+
+    // Official gen 24 -> 25 exact default cap upgrades pass after approveConfig,
+    // while stricter custom caps raised to 200 or arbitrary 150 -> 201 raises remain blocked
+    execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });
+    fs.rmSync(path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json'), { force: true });
+    const gen24Base = structuredClone(mkBaseCfg);
+    gen24Base.engineGen = 24;
+    gen24Base.functionSize = { enabled: true, defaultMaxLines: 150, tierMaxLines: { '.tsx': 250, '.jsx': 250 }, maxLines: {} };
+    gen24Base.commit = { mode: 'strict', maxFiles: 15, maxLines: 800 };
+    gen24Base.docSync = { mode: 'error', maxAgentDocLines: 150, blockHandoff: true, checkScripts: true, checkPaths: true, exclude: [], baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} } };
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(gen24Base, null, 2)}\n`);
+    commitAll(mkRepo, 'gen24 exact defaults base');
+
+    const gen25Cfg = structuredClone(gen24Base);
+    gen25Cfg.engineGen = 25;
+    gen25Cfg.functionSize.defaultMaxLines = 200;
+    gen25Cfg.functionSize.tierMaxLines = { '.tsx': 300, '.jsx': 300 };
+    gen25Cfg.commit.maxLines = 1000;
+    gen25Cfg.docSync.maxAgentDocLines = 200;
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(gen25Cfg, null, 2)}\n`);
+    approveConfig(mkRepo);
+    assert.equal(runCheck(mkRepo, { readOnly: true }).ok, true, 'approved exact gen 24->25 default cap migration must pass');
+
+    // Negative 1: arbitrary 150 -> 201 raise is still blocked even after approveConfig
+    const overCfg = structuredClone(gen25Cfg);
+    overCfg.functionSize.defaultMaxLines = 201;
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(overCfg, null, 2)}\n`);
+    approveConfig(mkRepo);
+    const overRes = runCheck(mkRepo, { readOnly: true });
+    assert.equal(overRes.ok, false, 'approve must not allow raising official default 150 -> 201');
+    assert.match(overRes.errors.join('\n'), /functionSize\.defaultMaxLines/);
+
+    // Negative 2: raising a stricter custom cap (120 -> 200) is still blocked even after approveConfig
+    execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });
+    fs.rmSync(path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json'), { force: true });
+    const strictCustomBase = structuredClone(gen24Base);
+    strictCustomBase.functionSize.defaultMaxLines = 120;
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(strictCustomBase, null, 2)}\n`);
+    commitAll(mkRepo, 'stricter custom 120 base');
+    const raiseCustom = structuredClone(strictCustomBase);
+    raiseCustom.engineGen = 25;
+    raiseCustom.functionSize.defaultMaxLines = 200;
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(raiseCustom, null, 2)}\n`);
+    approveConfig(mkRepo);
+    const raiseCustomRes = runCheck(mkRepo, { readOnly: true });
+    assert.equal(raiseCustomRes.ok, false, 'approve must not allow raising stricter custom cap 120 -> 200');
+    assert.match(raiseCustomRes.errors.join('\n'), /functionSize\.defaultMaxLines/);
 
     // Clean slate + stale lifecycle after tightenConfig lowers an approved watermark on same HEAD
     execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });

@@ -7,13 +7,15 @@ import { classifyRatchetConfigEdit } from './config-diff.mjs';
 import { resolveGitDir } from './env-paths.mjs';
 import { resolveBoyScoutConfig } from './guards/boy-scout.mjs';
 import { parseFileDirectives, parseToolSuppressions } from './contracts.mjs';
+import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
 import { formatDeadExportAndShimWarnings } from './guards/dead-exports.mjs';
 import { formatFragmentationWarnings } from './guards/fragmentation.mjs';
 import { formatHardcodingWarnings } from './guards/hardcoding.mjs';
 import { classifyToolchainConfigEdit, isToolchainConfigFile } from './guards/toolchain-config.mjs';
 import { stripCodeByLine } from './lexer.mjs';
+import { DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
 import { isIgnoredRelPath } from './repo-walk.mjs';
-import { defaultComplexityCapForFile, isTestFilePath } from './rules.mjs';
+import { DEFAULT_MAX_FN_LINES, defaultComplexityCapForFile, isTestFilePath } from './rules.mjs';
 import { formatDuplicateWarnings } from './guards/slop.mjs';
 import { formatTestIntegrityWarnings } from './guards/test-integrity.mjs';
 
@@ -226,6 +228,32 @@ function copyApprovedBaselines(merged, approvedCfg) {
   else delete merged.directiveBudget;
 }
 
+function copyApprovedGen25DefaultCapUpgrades(merged, approvedCfg) {
+  if (Number(merged.engineGen ?? 1) >= 25 || Number(approvedCfg.engineGen ?? 1) < 25) return;
+  if (isPlainObj(merged.functionSize) && isPlainObj(approvedCfg.functionSize)) {
+    if (merged.functionSize.defaultMaxLines === 150 && approvedCfg.functionSize.defaultMaxLines === DEFAULT_MAX_FN_LINES) {
+      merged.functionSize.defaultMaxLines = DEFAULT_MAX_FN_LINES;
+    }
+    if (isPlainObj(merged.functionSize.tierMaxLines) && isPlainObj(approvedCfg.functionSize.tierMaxLines)) {
+      for (const ext of ['.tsx', '.jsx']) {
+        if (merged.functionSize.tierMaxLines[ext] === 250 && approvedCfg.functionSize.tierMaxLines[ext] === 300) {
+          merged.functionSize.tierMaxLines[ext] = 300;
+        }
+      }
+    }
+  }
+  if (isPlainObj(merged.commit) && isPlainObj(approvedCfg.commit)) {
+    if (merged.commit.maxLines === 800 && approvedCfg.commit.maxLines === DEFAULT_COMMIT_MAX_LINES) {
+      merged.commit.maxLines = DEFAULT_COMMIT_MAX_LINES;
+    }
+  }
+  if (isPlainObj(merged.docSync) && isPlainObj(approvedCfg.docSync)) {
+    if (merged.docSync.maxAgentDocLines === 150 && approvedCfg.docSync.maxAgentDocLines === DEFAULT_MAX_AGENT_DOC_LINES) {
+      merged.docSync.maxAgentDocLines = DEFAULT_MAX_AGENT_DOC_LINES;
+    }
+  }
+}
+
 function mergeApprovedBaselinesOntoHead(headRaw, approvedRaw) {
   if (!approvedRaw) return headRaw;
   try {
@@ -234,6 +262,7 @@ function mergeApprovedBaselinesOntoHead(headRaw, approvedRaw) {
     if (!isPlainObj(headCfg) || !isPlainObj(approvedCfg)) return headRaw;
     const merged = structuredClone(headCfg);
     copyApprovedBaselines(merged, approvedCfg);
+    copyApprovedGen25DefaultCapUpgrades(merged, approvedCfg);
     return JSON.stringify(merged);
   } catch {
     return headRaw;
@@ -323,7 +352,7 @@ function checkRatchetConfigAntiGaming(ratchetState, errors) {
   const shown = diff.relaxations.slice(0, 3).join('; ');
   const extra = diff.relaxations.length > 3 ? ` (+${diff.relaxations.length - 3} more)` : '';
   errors.push(
-    `[anti-gaming] ${CONFIG_NAME}: ${shown}${extra} — revert weakening or run 'code-ratchet approve' if user-approved`
+    `[anti-gaming] ${CONFIG_NAME}: ${shown}${extra} — revert weakening, run 'code-ratchet approve' for baselines/official default migrations, or review & commit .ratchet.json if intentionally raising policy caps`
   );
 }
 
