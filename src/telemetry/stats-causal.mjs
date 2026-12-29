@@ -295,6 +295,9 @@ function inferBypassRulesFromPending(episodes, files) {
   if (fileSet.size > 0) {
     const byFile = hookEps.filter(([, ep]) => (ep.files ?? []).some(f => fileSet.has(f)));
     if (byFile.length > 0) return byFile.map(([rule]) => rule);
+    return hookEps
+      .filter(([, ep]) => !Array.isArray(ep.files) || ep.files.length === 0)
+      .map(([rule]) => rule);
   }
   return hookEps.map(([rule]) => rule);
 }

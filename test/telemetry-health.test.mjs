@@ -1773,6 +1773,26 @@ test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (do
       detail: 'stop_hook_active=true', files: ['src/a.mjs'],
     });
 
+    // Reverse check: pending block on a disjoint file (.ratchet.json) must NOT be misattributed to bypass on src/c.mjs
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: iso(55),
+      errors: ['[anti-gaming] .ratchet.json: raising functionSize.defaultMaxLines (150 -> 200)'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', bypassed: true, homeDir: fakeHome, now: iso(58),
+      detail: 'executionNum >= 2', files: ['src/c.mjs'],
+    });
+
+    // Reverse check: file-less repo-level pending block remains eligible when bypass omits matching files
+    recordRunStats(repo, {
+      source: 'hook', blocked: true, homeDir: fakeHome, now: iso(59),
+      errors: ['[doc-sync] repo-wide missing changelog entry'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', bypassed: true, homeDir: fakeHome, now: iso(59.5),
+      detail: 'executionNum >= 2', files: ['src/c.mjs'],
+    });
+
     // Reverse check: stale block (> 30 min old) must NOT be misattributed to a later unrelated bypass
     recordRunStats(repo, {
       source: 'hook', blocked: true, homeDir: fakeHome, now: iso(60),
@@ -1788,6 +1808,8 @@ test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (do
     assert.equal(summary.avgRetriesToResolveByRule['ts-empty-catch'], 1);
     assert.equal(summary.avgRetriesToResolveByRule.complexity, 3);
     assert.equal(summary.bypassedByRule['dead-exports'], 1);
+    assert.equal(summary.bypassedByRule['anti-gaming'], undefined, 'disjoint-file pending block must not be misattributed');
+    assert.equal(summary.bypassedByRule['doc-sync'], 1, 'file-less repo-level pending block should still infer');
     assert.equal(summary.bypassedByRule['long-line'], undefined, 'expired pending block must not be attributed to later bypass');
     const bypEvent = st.recent.find(e => e.kind === 'bypassed' && e.rules?.includes('dead-exports'));
     assert.ok(bypEvent?.inferredRules, 'inferred bypass rules should be tagged in recent');

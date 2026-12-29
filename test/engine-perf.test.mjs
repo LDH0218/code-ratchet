@@ -724,6 +724,7 @@ test('HOOK_BYPASS_FRICTION correlates prior same-file blocked samples without mi
       {
         at: iso(-2000), source: 'hook', kind: 'bypassed', bypassed: true,
         detail: 'executionNum >= 2', files: ['src/a.ts', 'src/b.ts'],
+        rules: ['anti-gaming'], inferredRules: true,
       },
       {
         at: iso(-4000), source: 'hook', kind: 'blocked', detail: '1 violation(s): complexity',
@@ -772,11 +773,13 @@ test('HOOK_BYPASS_FRICTION correlates prior same-file blocked samples without mi
     assert.deepEqual(sigA.evidence[0].relatedRules, ['complexity']);
     assert.equal(sigA.evidence[0].inferredFromBlocked, true);
     assert.match(sigA.detail, /related: complexity/);
+    assert.doesNotMatch(sigA.detail, /anti-gaming/);
     assert.match(formatFleetDiagnosticsReport(fleet).join('\n'), /\[prior block\]/);
 
     assert.ok(sigB);
     assert.deepEqual(sigB.evidence[0].samples, ['[hardcoding] src/a.ts:1: literal']);
     assert.equal(sigB.evidence[0].inferredFromBlocked, undefined);
+    assert.match(sigB.detail, /\(hardcoding\)/);
     assert.deepEqual(sigB.evidence[1].samples, []);
     assert.equal(sigB.evidence[1].inferredFromBlocked, undefined);
   });

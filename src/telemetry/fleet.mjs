@@ -111,11 +111,14 @@ function summarizeRecentDaily(stats, todayIso, health) {
 
 function formatBypassDetail(latest, totalBypassed, relatedRules = null) {
   if (!latest) return `${totalBypassed} total bypass(es)`;
-  const rulesNote = latest.rules?.length
-    ? ` (${latest.rules.join(', ')})`
-    : relatedRules?.length
-      ? ` (related: ${relatedRules.join(', ')})`
-      : '';
+  const preferRelated = Boolean(latest.inferredRules && relatedRules?.length);
+  const rulesNote = preferRelated
+    ? ` (related: ${relatedRules.join(', ')})`
+    : latest.rules?.length
+      ? ` (${latest.rules.join(', ')})`
+      : relatedRules?.length
+        ? ` (related: ${relatedRules.join(', ')})`
+        : '';
   const filesNote = latest.files?.length ? ` on [${latest.files.join(', ')}]` : '';
   return `${latest.detail}${rulesNote}${filesNote}`;
 }
