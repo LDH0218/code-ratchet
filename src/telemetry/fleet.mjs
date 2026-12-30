@@ -123,48 +123,44 @@ function formatBypassDetail(latest, totalBypassed, relatedRules = null) {
   return `${latest.detail}${rulesNote}${filesNote}`;
 }
 
+function selectBypassMatches(ev, blockedEvents, bypassTs, files) {
+  const fileSet = new Set(files);
+  const evRules = new Set(Array.isArray(ev.rules) ? ev.rules : []);
+  const inWindow = blockedEvents.filter(b => {
+    const bTs = Date.parse(b?.at);
+    return Number.isFinite(bTs) && bTs <= bypassTs && (bypassTs - bTs) <= BYPASS_CORRELATION_WINDOW_MS &&
+      Array.isArray(b.samples) && b.samples.length > 0;
+  }).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const fileHit = fileSet.size > 0
+    ? inWindow.filter(b => Array.isArray(b.files) && b.files.some(f => fileSet.has(f))) : [];
+  const ruleHit = evRules.size > 0
+    ? inWindow.filter(b => (!ev.source || !b.source || b.source === ev.source) &&
+        Array.isArray(b.rules) && b.rules.some(r => evRules.has(r))) : [];
+  const ruleTs = ruleHit.length > 0 ? Date.parse(ruleHit[0].at) : -Infinity;
+  const fileTs = fileHit.length > 0 ? Date.parse(fileHit[0].at) : -Infinity;
+  return ruleTs >= fileTs && ruleHit.length > 0 ? ruleHit : fileHit;
+}
+
 function correlateBypassEvidence(ev, blockedEvents) {
   const files = Array.isArray(ev.files) ? ev.files : [];
-  if (Array.isArray(ev.samples) && ev.samples.length > 0) {
-    return { at: ev.at, files, samples: ev.samples };
-  }
+  if (Array.isArray(ev.samples) && ev.samples.length > 0) return { at: ev.at, files, samples: ev.samples };
   const bypassTs = Date.parse(ev.at);
-  if (files.length === 0 || !Number.isFinite(bypassTs)) {
+  if ((files.length === 0 && !(ev.rules?.length > 0)) || !Number.isFinite(bypassTs)) {
     return { at: ev.at, files, samples: [] };
   }
-  const fileSet = new Set(files);
-  const matched = blockedEvents
-    .filter(b => {
-      const bTs = Date.parse(b?.at);
-      return Number.isFinite(bTs) &&
-        bTs <= bypassTs &&
-        (bypassTs - bTs) <= BYPASS_CORRELATION_WINDOW_MS &&
-        Array.isArray(b.samples) && b.samples.length > 0 &&
-        Array.isArray(b.files) && b.files.some(f => fileSet.has(f));
-    })
-    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  const samples = [];
-  const seenSamples = new Set();
-  const relatedRules = [];
-  const seenRules = new Set();
+  const matched = selectBypassMatches(ev, blockedEvents, bypassTs, files);
+  const samples = [], seenSamples = new Set(), relatedRules = [], seenRules = new Set();
   for (const b of matched) {
-    for (const r of b.rules ?? []) {
-      if (!seenRules.has(r)) { seenRules.add(r); relatedRules.push(r); }
-    }
+    for (const r of b.rules ?? []) { if (!seenRules.has(r)) { seenRules.add(r); relatedRules.push(r); } }
     for (const s of b.samples) {
-      if (seenSamples.has(s)) continue;
-      seenSamples.add(s);
-      samples.push(s);
+      if (!seenSamples.has(s)) { seenSamples.add(s); samples.push(s); }
       if (samples.length >= 3) break;
     }
     if (samples.length >= 3) break;
   }
   if (samples.length === 0) return { at: ev.at, files, samples: [] };
   return {
-    at: ev.at,
-    files,
-    samples,
-    inferredFromBlocked: true,
+    at: ev.at, files, samples, inferredFromBlocked: true,
     ...(relatedRules.length > 0 ? { relatedRules } : {}),
   };
 }
@@ -258,6 +254,15 @@ function buildRepeatedRuleEntries(acc, byRule2d, askedByRule2d) {
   ].sort((a, b) => b.count - a.count || a.target.localeCompare(b.target));
 }
 
+function summarizeExemptionDetails(events) {
+  const counts = new Map();
+  for (const e of events) {
+    const key = String(e.detail ?? '').trim();
+    if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([text, n]) => (n > 1 ? `${n}x ${text}` : text)).join('; ');
+}
+
 function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, opts = {}) {
   const { nowMs = Date.now(), byRule2d = null, askedByRule2d = null } = opts;
   if (!stats) return;
@@ -313,7 +318,7 @@ function collectStatAnomalies(repoName, repoPath, stats, cfg, anomalies, opts = 
       severity: 'info',
       repo: repoName,
       path: repoPath,
-      detail: events.map(e => e.detail).join('; '),
+      detail: summarizeExemptionDetails(events),
       evidence: events.map(e => ({ at: e.at, kind: e.kind, samples: e.samples ?? [] })),
       ...(ignoreSample.length > 0 ? { deadExportsIgnoreSample: ignoreSample } : {}),
     });

@@ -785,6 +785,106 @@ test('HOOK_BYPASS_FRICTION correlates prior same-file blocked samples without mi
   });
 });
 
+test('HOOK_BYPASS_FRICTION prefers fresher same-source rule match over stale same-file block and deduplicates exemption details', () => {
+  withTempDir(sandbox => {
+    const tmpHome = path.join(sandbox, 'home');
+    const repoRuleWin = path.join(sandbox, 'repo-rule-win');
+    const repoFileWin = path.join(sandbox, 'repo-file-win');
+    fs.mkdirSync(tmpHome, { recursive: true });
+    for (const r of [repoRuleWin, repoFileWin]) {
+      fs.mkdirSync(path.join(r, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(r, 'tsconfig.json'), '{}');
+      fs.writeFileSync(path.join(r, 'src', 'a.ts'), 'export function a() { return 1; }\n');
+      initGitRepo(r);
+      initConfig(r);
+      execFileSync('git', ['add', '.'], { cwd: r, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: r, stdio: 'ignore' });
+      recordRunStats(r, { source: 'hook', blocked: false, homeDir: tmpHome });
+    }
+
+    const now = Date.now();
+    const iso = offsetMs => new Date(now + offsetMs).toISOString();
+    const writeRecent = (repo, recent) => {
+      const p = path.join(repo, '.git', 'code-ratchet.stats.json');
+      const json = JSON.parse(fs.readFileSync(p, 'utf8'));
+      json.recent = recent;
+      fs.writeFileSync(p, JSON.stringify(json, null, 2));
+    };
+
+    // Positive: fresher same-source anti-gaming block on .ratchet.json beats earlier resolved ts-empty-catch on src/a.ts
+    writeRecent(repoRuleWin, [
+      {
+        at: iso(-2000), source: 'hook', kind: 'bypassed', bypassed: true,
+        detail: 'executionNum >= 2', files: ['src/a.ts'],
+        rules: ['anti-gaming'], inferredRules: true,
+      },
+      {
+        at: iso(-16000), source: 'hook', kind: 'blocked', detail: '1 violation(s): anti-gaming',
+        rules: ['anti-gaming'], files: ['.ratchet.json'],
+        samples: ['[anti-gaming] .ratchet.json: raising functionSize.defaultMaxLines (150 -> 200)'],
+      },
+      {
+        at: iso(-45000), source: 'hook', kind: 'blocked', detail: '1 violation(s): ts-empty-catch',
+        rules: ['ts-empty-catch'], files: ['src/a.ts'],
+        samples: ['[ts-empty-catch] src/a.ts: 1 > baseline 0'],
+      },
+      {
+        at: iso(-50000), source: 'pre-edit', kind: 'asked',
+        detail: '1 confirmation(s): pre-edit:anti-gaming',
+        rules: ['pre-edit:anti-gaming'], files: ['src/a.ts'],
+        samples: ['[pre-edit:anti-gaming] src/a.ts: adding noqa'],
+      },
+      {
+        at: iso(-55000), source: 'pre-edit', kind: 'asked',
+        detail: '1 confirmation(s): pre-edit:anti-gaming',
+        rules: ['pre-edit:anti-gaming'], files: ['src/a.ts'],
+        samples: ['[pre-edit:anti-gaming] src/a.ts: adding type: ignore'],
+      },
+    ]);
+
+    // Guardrail: when same-file block is fresher than an older same-rule block, fresher same-file block wins
+    writeRecent(repoFileWin, [
+      {
+        at: iso(-2000), source: 'hook', kind: 'bypassed', bypassed: true,
+        detail: 'executionNum >= 2', files: ['src/a.ts'],
+        rules: ['anti-gaming'], inferredRules: true,
+      },
+      {
+        at: iso(-10000), source: 'hook', kind: 'blocked', detail: '1 violation(s): complexity',
+        rules: ['complexity'], files: ['src/a.ts'],
+        samples: ['[complexity] src/a.ts::a: score=48 > cap 40'],
+      },
+      {
+        at: iso(-40000), source: 'hook', kind: 'blocked', detail: '1 violation(s): anti-gaming',
+        rules: ['anti-gaming'], files: ['.ratchet.json'],
+        samples: ['[anti-gaming] .ratchet.json: old block'],
+      },
+    ]);
+
+    const fleet = collectFleetDiagnostics({ repos: [repoRuleWin, repoFileWin], homeDir: tmpHome, fresh: true });
+    const sigRuleWin = fleet.anomalies.find(a => a.kind === 'HOOK_BYPASS_FRICTION' && a.repo === 'repo-rule-win');
+    const sigFileWin = fleet.anomalies.find(a => a.kind === 'HOOK_BYPASS_FRICTION' && a.repo === 'repo-file-win');
+    const exemptSig = fleet.anomalies.find(a => a.kind === 'RECENT_EXEMPTION_SIGNAL' && a.repo === 'repo-rule-win');
+
+    assert.ok(sigRuleWin);
+    assert.deepEqual(sigRuleWin.evidence[0].relatedRules, ['anti-gaming']);
+    assert.deepEqual(
+      sigRuleWin.evidence[0].samples,
+      ['[anti-gaming] .ratchet.json: raising functionSize.defaultMaxLines (150 -> 200)'],
+    );
+    assert.match(sigRuleWin.detail, /related: anti-gaming/);
+    assert.doesNotMatch(sigRuleWin.detail, /ts-empty-catch/);
+
+    assert.ok(sigFileWin);
+    assert.deepEqual(sigFileWin.evidence[0].relatedRules, ['complexity']);
+    assert.match(sigFileWin.detail, /related: complexity/);
+    assert.doesNotMatch(sigFileWin.detail, /anti-gaming/);
+
+    assert.ok(exemptSig);
+    assert.equal(exemptSig.detail, '2x 1 confirmation(s): pre-edit:anti-gaming');
+  });
+});
+
 test('DEBT_CALIBRATION_SAMPLE prioritizes live P0 items and marks stale cleaned baselines', () => {
   withTempDir(sandbox => {
     const tmpHome = path.join(sandbox, 'home');
