@@ -8,7 +8,6 @@ import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import { collectHardCutoverReminder } from '../guards/hard-cutover.mjs';
 import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.mjs';
 import { collectUnlinkedImportTargets, isNonInteractiveEnv } from './hook-proto.mjs';
-import { detectCommitModules } from '../profiles.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
 import { matchesPathPattern } from '../rules.mjs';
 import { parseGitTransactions } from './commit-shell.mjs';
@@ -22,16 +21,10 @@ import {
   getWorkingTreeEntries,
   toPosix,
 } from './commit-git.mjs';
-import {
-  buildMixedModulesNotice,
-  evaluateCommitPolicy,
-  evaluateScopeParityPolicy,
-} from './commit-policy.mjs';
+import { evaluateCommitIsolation } from './commit-policy.mjs';
 import {
   buildCommitPlan,
-  classifyFileModule,
   evaluateBulkRenameIsolation,
-  findContractCutoverAnchors,
   findOpsTriggeredPaths,
   formatCommitPlanText,
   formatCommitTooLargeError,
@@ -127,13 +120,12 @@ function extractHeaderMetaFromMessage(rawMessage) {
 
 function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null, options = {}) {
   const errors = [];
-  const warnings = Array.isArray(options.warnings) ? options.warnings : [];
   const text = String(rawMessage ?? '').replace(/\r\n/g, '\n');
   const cleanLines = text.split('\n').filter(l => !l.trim().startsWith('#'));
   const header = (cleanLines[0] ?? '').trim();
 
   if (!header) {
-    return ['[commit:msg] Empty commit message — FIX: use `<type>(<scope>): <subject>` with Why/Changes/Verified body'];
+    return ['[commit:msg] Empty commit message — FIX: use `<type>(<scope>): <subject>` or `<type>: <subject>` with Why/Changes/Verified body'];
   }
   if (isBypassCommitMessage(header, root)) return [];
 
@@ -141,7 +133,7 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
   if (!parsed || !VALID_COMMIT_TYPES.has(parsed.type)) {
     const shown = options.redactHeader ? '<external message file>' : header;
     errors.push(
-      `[commit:msg] Header '${shown}' must follow '<type>(<scope>): <subject>' ` +
+      `[commit:msg] Header '${shown}' must follow '<type>(<scope>): <subject>' or '<type>: <subject>' ` +
       `(types: ${[...VALID_COMMIT_TYPES].join(', ')})`
     );
     return errors;
@@ -152,23 +144,13 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
     const shownSubj = options.redactHeader ? '<redacted>' : subject.trim();
     errors.push(
       `[commit:msg] Vague commit subject '${shownSubj}'` +
-      ' — FIX: state the concrete module behavior or boundary fixed'
+      ' — FIX: state the concrete behavior or boundary changed'
     );
   }
 
-  const hasMultipleConfiguredModules = Object.keys(commitCfg.modules).length > 1;
-  if (commitCfg.mode === 'strict' && hasMultipleConfiguredModules && !scope) {
-    errors.push(
-      '[commit:msg] Missing (<scope>) in strict multi-module repo — FIX: specify module scope e.g. `fix(platform): ...`'
-    );
-  }
-
-  const { isContractCutover } = evaluateScopeParityPolicy(
-    { parsed, stagedEntries, commitCfg, root, rawMessage: text, inMergeOrRebase: isGitInMergeOrRebase(root) },
-    errors,
-    warnings
-  );
   if (!isGitInMergeOrRebase(root) && stagedEntries.length > 0) {
+    const isolation = evaluateCommitIsolation(stagedEntries);
+    if (!isolation.ok) errors.push(...isolation.errors);
     const sizeSummary = summarizeCommitSize(stagedEntries, commitCfg, root, { headerMeta: parsed });
     const effectiveMaxLines = resolveEffectiveCommitMaxLines(stagedEntries, commitCfg, root);
     const tooLargeErr = formatCommitTooLargeError(sizeSummary, commitCfg, effectiveMaxLines);
@@ -178,7 +160,7 @@ function validateCommitMessage(rawMessage, stagedEntries, commitCfg, root = null
 
   const nonTrivialLines = stagedEntries.reduce((sum, e) => sum + (e.total ?? 0), 0);
   const needsBody = commitCfg.requireBody && (
-    isContractCutover || (type !== 'docs' && (stagedEntries.length > 1 || nonTrivialLines > 15))
+    parsed.isBreaking || (type !== 'docs' && (stagedEntries.length > 1 || nonTrivialLines > 15))
   );
   const bodyText = cleanLines.slice(1).join('\n').trim();
   if (needsBody && bodyText.length < 12) {
@@ -210,27 +192,8 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
   const warnings = [];
   const inVcsOp = isGitInMergeOrRebase(root);
   if (!inVcsOp) {
-    const policy = evaluateCommitPolicy(root, staged, commitCfg, classifyFileModule, {
-      rawMessage: options.rawMessage ?? null,
-    });
-    const { cutoverAnchors, pureDirRename } = findContractCutoverAnchors(staged, commitCfg, root);
-
-    if (policy.tier === 'C') {
-      errors.push(...policy.isolatedErrors);
-    } else if (!policy.isolatedOnly && !pureDirRename && policy.tier === 'B') {
-      const hdr = options.headerMeta ?? null;
-      const authorizedByHeader = Boolean(hdr?.isBreaking && hdr.scope && cutoverAnchors.includes(hdr.scope));
-      const deferredToCommitMsg = Boolean(options.deferCutoverToCommitMsg);
-      if (policy.crossModuleReason) {
-        warnings.push(
-          buildMixedModulesNotice(root, commitCfg, staged, policy.allModules, cutoverAnchors, {
-            crossModuleReason: policy.crossModuleReason,
-          })
-        );
-      } else if (!authorizedByHeader && !deferredToCommitMsg) {
-        errors.push(buildMixedModulesNotice(root, commitCfg, staged, policy.allModules, cutoverAnchors));
-      }
-    }
+    const isolation = evaluateCommitIsolation(staged);
+    if (!isolation.ok) errors.push(...isolation.errors);
 
     const hdr = options.headerMeta ?? null;
     const sizeSummary = summarizeCommitSize(staged, commitCfg, root, { headerMeta: hdr });
@@ -436,11 +399,12 @@ function evaluateSingleTx(tx, state) {
     const scopeWt = isWholeTreeAdd ? remainingWt : remainingWt.filter(e => !e.isUntracked);
     const plan = buildCommitPlan(root, commitCfg, { entries: scopeWt });
     const cappedCount = plan.batches.reduce((sum, b) => sum + (b.cappedFiles ?? 0), 0);
-    if (plan.batches.length > 1 || cappedCount > commitCfg.maxFiles) {
+    const hasOversizedBatch = plan.batches.some(b => b.warnings.some(w => w.includes('> cap ')));
+    if (plan.batches.length > 1 || cappedCount > commitCfg.maxFiles || hasOversizedBatch) {
       const preview = formatCommitPlanText(plan).slice(0, 12).join('\n');
       reasons.push(
-        "[commit:bulk-add] Bulk 'git add -A/.' or 'git commit -a' is blocked across mixed/large working tree" +
-        ` — FIX: stage one module batch at a time:\n${preview}`
+        "[commit:bulk-add] Bulk 'git add -A/.' or 'git commit -a' is blocked across isolated or oversized changes" +
+        ` — FIX: stage one clean batch at a time:\n${preview}`
       );
     }
   }
@@ -916,9 +880,6 @@ export function buildCommitPlanForRepo(root) {
   const hasExplicit = config.commit !== undefined;
   const commitCfg = hasExplicit
     ? resolveCommitConfig(config.commit)
-    : resolveCommitConfig({ mode: 'strict', modules: detectCommitModules(root) });
-  if (Object.keys(commitCfg.modules).length === 0) {
-    commitCfg.modules = resolveCommitConfig({ modules: detectCommitModules(root) }).modules;
-  }
-  return { ...buildCommitPlan(root, commitCfg), calibrated: commitCfg.calibrated, mode: commitCfg.mode };
+    : resolveCommitConfig({ mode: 'strict' });
+  return { ...buildCommitPlan(root, commitCfg), mode: commitCfg.mode };
 }

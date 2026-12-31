@@ -10,7 +10,6 @@ import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '.
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
-import { detectCommitModules } from '../src/profiles.mjs';
 import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,

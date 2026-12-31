@@ -10,7 +10,6 @@ import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '.
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
-import { detectCommitModules } from '../src/profiles.mjs';
 import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,
@@ -639,9 +638,9 @@ test('Cut #4: .ratchet.json PreToolUse semantic diff allows tightening/calibrati
       })],
       ['lower defaultMaxLines', clone(c => { c.fileSize.defaultMaxLines = 600; })],
       ['shrink deadExports & boundaries baselines', clone(c => { c.deadExports.baseline = {}; c.boundaries.baseline.edges = {}; })],
-      ['calibrate commit.modules', clone(c => {
-        c.commit.calibrated = true;
-        c.commit.modules.core = { paths: ['src/core/**'], risk: 'core' };
+      ['remove legacy commit.modules and calibrated fields', clone(c => {
+        delete c.commit.calibrated;
+        delete c.commit.modules;
       })],
     ];
     for (const [label, nextText] of allowCases) {
@@ -681,16 +680,15 @@ test('Cut #4: .ratchet.json PreToolUse semantic diff allows tightening/calibrati
       assert.match(cx.hookSpecificOutput.permissionDecisionReason, matchRe);
     }
 
-    // 3. After commit.calibrated = true, opening allowCutover/exemptTooLarge or promoting risk to shared triggers relaxation
+    // 3. Raising effective module maxLines or opening exemptTooLarge triggers relaxation, while removing unused calibrated/modules allows
     const calibratedBase = structuredClone(baseCfg);
     calibratedBase.commit.calibrated = true;
     fs.writeFileSync(cfgPath, `${JSON.stringify(calibratedBase, null, 2)}\n`);
     const cloneCal = fn => { const c = structuredClone(calibratedBase); fn(c); return `${JSON.stringify(c, null, 2)}\n`; };
 
     const calRelaxCases = [
-      ['add allowCutover on calibrated module', cloneCal(c => { c.commit.modules.src.allowCutover = true; }), /allowCutover/],
-      ['promote calibrated module risk to shared', cloneCal(c => { c.commit.modules.src.risk = 'shared'; }), /allowCutover/],
-      ['add exemptTooLarge on calibrated module', cloneCal(c => { c.commit.modules.src.exemptTooLarge = true; }), /exemptTooLarge/],
+      ['add exemptTooLarge on legacy module', cloneCal(c => { c.commit.modules.src.exemptTooLarge = true; }), /exemptTooLarge/],
+      ['promote legacy module risk to ui (2x maxLines)', cloneCal(c => { c.commit.modules.src.risk = 'ui'; }), /maxLines/],
     ];
     for (const [label, nextText, matchRe] of calRelaxCases) {
       const ag = evalEdit(nextText, 'antigravity');
@@ -700,12 +698,18 @@ test('Cut #4: .ratchet.json PreToolUse semantic diff allows tightening/calibrati
       assert.equal(cx?.hookSpecificOutput?.permissionDecision, 'deny', `expected Codex deny for ${label}`);
       assert.match(cx.hookSpecificOutput.permissionDecisionReason, matchRe);
     }
-    // Tightening calibrated module (adding normal business module) stays silent ALLOW
+    // Tightening or cleaning up legacy commit.modules stays silent ALLOW
     const tightenCal = cloneCal(c => {
       c.commit.modules.extra = { paths: ['src/extra/**'], risk: 'business' };
     });
     assert.equal(evalEdit(tightenCal, 'antigravity').decision, 'allow');
     assert.equal(evalEdit(tightenCal, 'codex'), null);
+    const cleanupLegacy = cloneCal(c => {
+      delete c.commit.calibrated;
+      delete c.commit.modules;
+    });
+    assert.equal(evalEdit(cleanupLegacy, 'antigravity').decision, 'allow');
+    assert.equal(evalEdit(cleanupLegacy, 'codex'), null);
   });
 });
 

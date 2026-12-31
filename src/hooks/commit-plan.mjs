@@ -5,6 +5,7 @@ import { stripCommentsByLine } from '../lexer.mjs';
 import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES } from '../profiles.mjs';
 import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { getWorkingTreeEntries, toPosix } from './commit-git.mjs';
+import { classifyIsolatedClass } from './commit-policy.mjs';
 
 const CHORE_FILE_RE = new RegExp(
   '^(?:\\.github/|package(?:-lock)?\\.json$|Cargo\\.(?:toml|lock)$|tsconfig.*\\.json$|' +
@@ -52,14 +53,12 @@ function isDefaultTooLargeExemptPath(norm) {
 }
 
 const NON_CODE_TEST_BIND_RISKS = new Set(['test', 'docs', 'chore', 'data']);
-const GENERIC_SUBSCOPE_STEMS = new Set(['index', 'mod', 'lib', 'main', 'init', '__init__']);
-const RESERVED_SUBSCOPES = new Set(['docs', 'chore', 'ratchet']);
 const PURE_RENAME_STATUS_RE = /^R100$/i;
 const BULK_RENAME_MIN_FILES = 3;
 const BULK_RENAME_MAX_EXTRA_FILES = 5;
 const BULK_RENAME_MAX_EXTRA_LINES = 80;
 
-export const STRUCTURAL_COMMIT_TYPES = new Set(['refactor', 'chore', 'docs', 'test']);
+const STRUCTURAL_COMMIT_TYPES = new Set(['refactor', 'chore', 'docs', 'test']);
 
 /** Return true for 100% pure renames with zero content line edits. */
 function isPureRenameEntry(entry) {
@@ -82,7 +81,7 @@ export function resolveCommitConfig(rawCommit) {
     blockBulkAddCommit: true,
     runExtraChecks: false,
     requireOpsOnBreaking: false,
-    allowMixedPaths: ['.ratchet.json'],
+    allowMixedPaths: [],
     tooLargeExclude: [],
     opsPaths: [],
     modules: {},
@@ -118,7 +117,7 @@ export function resolveCommitConfig(rawCommit) {
     blockBulkAddCommit: rawCommit.blockBulkAddCommit !== false,
     runExtraChecks: rawCommit.runExtraChecks === true,
     requireOpsOnBreaking: rawCommit.requireOpsOnBreaking === true,
-    allowMixedPaths: Array.isArray(rawCommit.allowMixedPaths) ? rawCommit.allowMixedPaths : ['.ratchet.json'],
+    allowMixedPaths: Array.isArray(rawCommit.allowMixedPaths) ? rawCommit.allowMixedPaths : [],
     tooLargeExclude: Array.isArray(rawCommit.tooLargeExclude) ? rawCommit.tooLargeExclude : [],
     opsPaths: Array.isArray(rawCommit.opsPaths) ? rawCommit.opsPaths : [],
     modules,
@@ -322,193 +321,6 @@ export function classifyFileModule(rel, commitCfg, root = null) {
     file: norm, scope: top, risk: 'business', isTest: false, isExempt, isTooLargeExempt, allowCutover: false,
     maxLines: defaultMaxLines,
   };
-}
-
-/** Return true for modifications/deletions/renames of existing tracked files (excluding pure adds/copies). */
-function isExistingChangeStatus(status) {
-  if (!status) return false;
-  const head = String(status).trim().charAt(0).toUpperCase();
-  return head !== '' && head !== 'A' && head !== 'C' && head !== '?';
-}
-
-function detectPureDirRename(modules, crossScopePairs) {
-  if (modules.size !== 2 || crossScopePairs.length === 0) return null;
-  const first = crossScopePairs[0];
-  if (!first.pure || first.fromAllowCutover || first.toAllowCutover) return null;
-  const movedFromFiles = new Set();
-  const movedToFiles = new Set();
-  for (const pair of crossScopePairs) {
-    if (
-      !pair.pure ||
-      pair.from !== first.from ||
-      pair.to !== first.to ||
-      pair.fromAllowCutover ||
-      pair.toAllowCutover
-    ) {
-      return null;
-    }
-    movedFromFiles.add(pair.oldFile);
-    movedToFiles.add(pair.newFile);
-  }
-  const fromFiles = modules.get(first.from);
-  const toFiles = modules.get(first.to);
-  if (!fromFiles || !toFiles) return null;
-  if (!fromFiles.every(f => movedFromFiles.has(f))) return null;
-  if (!toFiles.every(f => movedToFiles.has(f))) return null;
-  return { fromScope: first.from, toScope: first.to };
-}
-
-function isDocsModuleScope(scope, commitCfg) {
-  if (!scope) return false;
-  const spec = commitCfg?.modules?.[scope];
-  if (spec) return spec.risk === 'docs';
-  return scope === 'docs';
-}
-
-function extractPatternStaticPrefix(pat) {
-  const clean = toPosix(pat).replace(/^\.\//, '').replace(/^\/+/, '');
-  if (!clean) return '';
-  if (!clean.includes('*')) return clean.replace(/\/+$/, '');
-  const staticParts = [];
-  for (const part of clean.split('/')) {
-    if (part.includes('*')) break;
-    staticParts.push(part);
-  }
-  return staticParts.join('/');
-}
-
-function extractModuleRelativeTail(rel, primaryScope, spec) {
-  const norm = toPosix(rel).replace(/^\.\//, '').replace(/^\/+/, '');
-  if (!spec) {
-    const prefix = `${primaryScope}/`;
-    return norm.startsWith(prefix) ? norm.slice(prefix.length) : norm;
-  }
-  let bestPrefix = null;
-  for (const pat of [...(spec.paths ?? []), ...(spec.testPaths ?? [])]) {
-    if (matchModulePatternScore(norm, pat) <= 0) continue;
-    const prefix = extractPatternStaticPrefix(pat);
-    if (bestPrefix === null || prefix.length > bestPrefix.length) bestPrefix = prefix;
-  }
-  if (!bestPrefix) return norm;
-  if (norm === bestPrefix) return path.posix.basename(norm);
-  if (norm.startsWith(`${bestPrefix}/`)) return norm.slice(bestPrefix.length + 1);
-  return norm;
-}
-
-function extractNormalizedStem(fileName, isTest) {
-  let stem = fileName.replace(/\.d\.[cm]?ts$/i, '').replace(/\.[^.]+$/, '');
-  if (isTest) {
-    stem = stem.replace(/(?:[._-](?:test|spec))$/i, '').replace(/^(?:test|spec)[._-]/i, '');
-  }
-  const norm = stem.toLowerCase();
-  if (norm.length < 2 || GENERIC_SUBSCOPE_STEMS.has(norm)) return '';
-  return norm;
-}
-
-function collectAllowedSubScopes(primaryScope, primaryFiles, commitCfg) {
-  if (!Array.isArray(primaryFiles) || primaryFiles.length === 0) return new Set();
-  if (isDocsModuleScope(primaryScope, commitCfg)) return new Set();
-
-  const spec = commitCfg?.modules?.[primaryScope] ?? null;
-  const nonTestFiles = primaryFiles.filter(f => !isTestFilePath(f));
-  const basisFiles = nonTestFiles.length > 0 ? nonTestFiles : primaryFiles;
-
-  const tails = basisFiles.map(f => extractModuleRelativeTail(f, primaryScope, spec));
-  const dirLists = tails.map(t => {
-    const dir = path.posix.dirname(t);
-    return dir === '.' ? [] : dir.split('/').filter(Boolean).map(seg => seg.toLowerCase());
-  });
-
-  const commonDirs = [];
-  const firstDirs = dirLists[0];
-  for (let i = 0; i < firstDirs.length; i++) {
-    const seg = firstDirs[i];
-    if (dirLists.every(list => list[i] === seg)) commonDirs.push(seg);
-    else break;
-  }
-
-  const stems = new Set(
-    tails.map((t, idx) => extractNormalizedStem(path.posix.basename(t), isTestFilePath(basisFiles[idx])))
-  );
-  const candidates = new Set();
-  for (const seg of commonDirs) {
-    if (seg.length >= 2) candidates.add(seg);
-  }
-  if (commonDirs.length > 1) candidates.add(commonDirs.join('/'));
-  if (stems.size === 1) {
-    const [onlyStem] = stems;
-    if (onlyStem) candidates.add(onlyStem);
-  }
-
-  const primaryLower = primaryScope.toLowerCase();
-  const configuredOther = new Set(
-    Object.keys(commitCfg?.modules ?? {})
-      .map(name => name.toLowerCase())
-      .filter(name => name !== primaryLower)
-  );
-  const allowed = new Set();
-  for (const cand of candidates) {
-    if (configuredOther.has(cand)) continue;
-    if (cand !== primaryLower && RESERVED_SUBSCOPES.has(cand)) continue;
-    if (cand !== primaryLower && isDocsModuleScope(cand, commitCfg)) continue;
-    allowed.add(cand);
-  }
-  return allowed;
-}
-
-/** Return true if commit scope matches the primary module or a non-colliding sub-scope derived from its staged files. */
-export function isAllowedModuleScope(scope, primaryScope, primaryFiles, commitCfg) {
-  if (!scope) return true;
-  if (scope === primaryScope || (scope === 'ratchet' && primaryScope === 'chore')) return true;
-  return collectAllowedSubScopes(primaryScope, primaryFiles, commitCfg).has(scope.toLowerCase());
-}
-
-/**
- * Group non-exempt staged entries by module scope and identify contract cutover anchors:
- * modules with allowCutover (default: risk === 'shared') that modify/delete/rename at least one non-test file.
- */
-export function findContractCutoverAnchors(stagedEntries, commitCfg, root = null) {
-  const modules = new Map();
-  const anchorSet = new Set();
-  const crossScopePairs = [];
-  let exemptOnly = true;
-  const addModFile = (scope, file) => {
-    if (!modules.has(scope)) modules.set(scope, []);
-    if (!modules.get(scope).includes(file)) modules.get(scope).push(file);
-  };
-  for (const entry of stagedEntries) {
-    const info = classifyFileModule(entry.file, commitCfg, root);
-    const isRename = String(entry.status ?? '').trim().toUpperCase().startsWith('R');
-    const oldInfo = isRename && entry.oldFile ? classifyFileModule(entry.oldFile, commitCfg, root) : null;
-    if (!info.isExempt) {
-      exemptOnly = false;
-      addModFile(info.scope, info.file);
-    }
-    if (oldInfo && !oldInfo.isExempt && oldInfo.scope !== info.scope) {
-      exemptOnly = false;
-      addModFile(oldInfo.scope, oldInfo.file);
-      if (!info.isExempt) {
-        crossScopePairs.push({
-          from: oldInfo.scope,
-          to: info.scope,
-          oldFile: oldInfo.file,
-          newFile: info.file,
-          fromAllowCutover: oldInfo.allowCutover,
-          toAllowCutover: info.allowCutover,
-          pure: isPureRenameEntry(entry),
-        });
-      }
-    }
-    if (isRename) {
-      if (oldInfo && !oldInfo.isExempt && oldInfo.allowCutover && !oldInfo.isTest) {
-        anchorSet.add(oldInfo.scope);
-      }
-    } else if (!info.isExempt && info.allowCutover && !info.isTest && isExistingChangeStatus(entry.status)) {
-      anchorSet.add(info.scope);
-    }
-  }
-  const pureDirRename = detectPureDirRename(modules, crossScopePairs);
-  return { modules, exemptOnly, cutoverAnchors: [...anchorSet], pureDirRename };
 }
 
 /** Infer effective commit status ('A' | 'D' | 'R' | 'C' | 'M') from a porcelain working-tree entry. */
@@ -728,53 +540,115 @@ function splitMixedRenameGroup(g, commitCfg, root) {
   ];
 }
 
+const ISOLATED_BATCH_META = {
+  lockfile: {
+    scope: 'deps',
+    risk: 'chore',
+    order: 0,
+    suggestedType: 'chore',
+    suggestedHeader: 'chore(deps): update dependency manifests or lockfiles',
+  },
+  'privileged-ops': {
+    scope: 'ops',
+    risk: 'infra',
+    order: 1,
+    suggestedType: 'chore',
+    suggestedHeader: 'chore(ops): update deployment or privileged ops config',
+  },
+  referee: {
+    scope: 'ratchet',
+    risk: 'chore',
+    order: 4,
+    suggestedType: 'chore',
+    suggestedHeader: 'chore(ratchet): update governance or ratchet config',
+  },
+};
+
+function inferVerticalSliceMeta(entries, commitCfg, root) {
+  const infos = entries.map(e => classifyFileModule(e.file, commitCfg, root));
+  if (infos.every(i => i.risk === 'docs' || i.scope === 'docs')) {
+    return { scope: 'docs', risk: 'docs' };
+  }
+  if (infos.every(i => i.isTest || i.risk === 'test' || i.scope === 'test')) {
+    return { scope: 'test', risk: 'test' };
+  }
+  if (infos.every(i => i.risk === 'data' || i.scope === 'data')) {
+    return { scope: 'data', risk: 'data' };
+  }
+  const primaryInfos = infos.filter(i => !i.isTest && i.risk !== 'docs' && i.scope !== 'docs');
+  const basis = primaryInfos.length > 0 ? primaryInfos : infos;
+  const distinctScopes = [...new Set(basis.map(i => i.scope).filter(Boolean))];
+  if (distinctScopes.length === 1) {
+    return { scope: distinctScopes[0], risk: basis[0].risk ?? 'business' };
+  }
+  return { scope: 'change', risk: 'business' };
+}
+
 export function buildCommitPlan(root, commitCfg, options = {}) {
   const entries = options.entries ?? getWorkingTreeEntries(root);
-  const groups = new Map();
-  const exemptFiles = [];
+  const isolatedBuckets = new Map();
+  const sliceEntries = [];
 
   for (const entry of entries) {
-    const info = classifyFileModule(entry.file, commitCfg, root);
-    if (info.isExempt) {
-      exemptFiles.push(entry.file);
-      continue;
+    const cls = classifyIsolatedClass(entry.file)
+      ?? (entry.oldFile && String(entry.status ?? '').toUpperCase().startsWith('R')
+        ? classifyIsolatedClass(entry.oldFile)
+        : null);
+    if (cls) {
+      if (!isolatedBuckets.has(cls)) isolatedBuckets.set(cls, []);
+      isolatedBuckets.get(cls).push(entry);
+    } else {
+      sliceEntries.push(entry);
     }
-    if (!groups.has(info.scope)) {
-      groups.set(info.scope, { scope: info.scope, risk: info.risk, entries: [] });
-    }
-    groups.get(info.scope).entries.push(entry);
   }
 
-  const normalizedGroups = [...groups.values()]
-    .map(g => buildGroupStats(g.scope, g.risk, g.entries, commitCfg, root))
-    .flatMap(g => splitMixedRenameGroup(g, commitCfg, root));
+  const rawGroups = [];
+  for (const [cls, clsEntries] of isolatedBuckets.entries()) {
+    const meta = ISOLATED_BATCH_META[cls];
+    rawGroups.push({
+      ...buildGroupStats(meta.scope, meta.risk, clsEntries, commitCfg, root),
+      order: meta.order,
+      isolatedClass: cls,
+      forcedType: meta.suggestedType,
+      forcedHeader: meta.suggestedHeader,
+    });
+  }
+  if (sliceEntries.length > 0) {
+    const sliceMeta = inferVerticalSliceMeta(sliceEntries, commitCfg, root);
+    const sliceStats = buildGroupStats(sliceMeta.scope, sliceMeta.risk, sliceEntries, commitCfg, root);
+    for (const part of splitMixedRenameGroup(sliceStats, commitCfg, root)) {
+      rawGroups.push({
+        ...part,
+        order: part.isRenameBatch ? 2 : 3,
+      });
+    }
+  }
 
+  const sorted = rawGroups.sort((a, b) => a.order - b.order);
   const batches = [];
-  const riskOrder = { infra: 0, shared: 1, business: 2, ui: 3, extension: 4, test: 5, data: 6, docs: 7, chore: 8 };
-  const sorted = normalizedGroups.sort((a, b) => {
-    const riskDiff = (riskOrder[a.risk] ?? 9) - (riskOrder[b.risk] ?? 9);
-    if (riskDiff !== 0) return riskDiff;
-    return (b.isRenameBatch ? 1 : 0) - (a.isRenameBatch ? 1 : 0);
-  });
-
   for (const g of sorted) {
-    const suggestedType = g.isRenameBatch ? 'refactor' : suggestTypeForBatch(g.scope, g.risk, g.entries);
+    const suggestedType = g.forcedType ?? (g.isRenameBatch ? 'refactor' : suggestTypeForBatch(g.scope, g.risk, g.entries));
     const allFiles = [...g.files];
     const warnings = [];
     const batchMaxLines = resolveEffectiveCommitMaxLines(g.entries, commitCfg, root);
     if (g.cappedFiles > commitCfg.maxFiles) {
-      warnings.push(`Batch has ${g.cappedFiles} files (> cap ${commitCfg.maxFiles}); split by sub-feature`);
+      warnings.push(`Batch has ${g.cappedFiles} files (> cap ${commitCfg.maxFiles}); split into smaller vertical slices`);
     }
     if (g.cappedLines > batchMaxLines) {
-      warnings.push(`Batch has ~${g.cappedLines} lines (> cap ${batchMaxLines}); split refactor vs behavior`);
+      warnings.push(`Batch has ~${g.cappedLines} lines (> cap ${batchMaxLines}); split refactor vs behavior or smaller slices`);
     }
     const opsHits = findOpsTriggeredPaths(g.entries, commitCfg);
+    const scopePart = g.scope && g.scope !== 'change' ? `(${g.scope})` : '';
     const headerDesc = g.isRenameBatch
-      ? `rename/move files in ${g.scope}`
-      : `<describe boundary change in ${g.scope}>`;
+      ? 'rename/move files'
+      : g.scope && g.scope !== 'change'
+        ? `<describe change in ${g.scope}>`
+        : '<describe vertical slice change>';
+    const suggestedHeader = g.forcedHeader ?? `${suggestedType}${scopePart}: ${headerDesc}`;
     batches.push({
       scope: g.scope,
       risk: g.risk,
+      ...(g.isolatedClass ? { isolatedClass: g.isolatedClass } : {}),
       files: allFiles,
       testFiles: g.testFiles,
       estLines: g.estLines,
@@ -783,42 +657,13 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
       pureRenameCount: g.pureRenameCount,
       opsHits,
       suggestedType,
-      suggestedHeader: `${suggestedType}(${g.scope}): ${headerDesc}`,
+      suggestedHeader,
       suggestedAddCmd: `git add -- ${allFiles.map(quoteShellArg).join(' ')}`,
       warnings,
     });
   }
 
-  if (batches.length === 0 && exemptFiles.length > 0) {
-    batches.push({
-      scope: 'ratchet',
-      risk: 'chore',
-      files: exemptFiles,
-      testFiles: [],
-      estLines: 0,
-      cappedFiles: 0,
-      cappedLines: 0,
-      pureRenameCount: 0,
-      opsHits: [],
-      suggestedType: 'chore',
-      suggestedHeader: 'chore(ratchet): update ratchet config or calibrated module boundaries',
-      suggestedAddCmd: `git add -- ${exemptFiles.map(quoteShellArg).join(' ')}`,
-      warnings: [],
-    });
-  } else if (exemptFiles.length > 0 && batches.length > 0) {
-    const note = `Commit exempt governance/config (${exemptFiles.join(', ')}) separately as chore(ratchet)`;
-    batches[batches.length - 1].exemptNote = note;
-  }
-
-  const cutoverAnchors = batches.length > 1
-    ? findContractCutoverAnchors(
-        entries.map(e => ({ file: e.file, ...(e.oldFile ? { oldFile: e.oldFile } : {}), status: inferWorkingTreeStatus(e) })),
-        commitCfg,
-        root
-      ).cutoverAnchors
-    : [];
-
-  return { ok: true, root: path.resolve(root), batchCount: batches.length, batches, exemptFiles, cutoverAnchors };
+  return { ok: true, root: path.resolve(root), batchCount: batches.length, batches };
 }
 
 export function formatCommitPlanText(plan) {
@@ -833,15 +678,7 @@ export function formatCommitPlanText(plan) {
       lines.push(`    Ops   : include 'OPS: <pre-deploy action|none>' in commit body (${b.opsHits.slice(0, 3).join(', ')})`);
     }
     for (const w of b.warnings) lines.push(`    Warn  : ${w}`);
-    if (b.exemptNote) lines.push(`    Note  : ${b.exemptNote}`);
   });
-  if (Array.isArray(plan.cutoverAnchors) && plan.cutoverAnchors.length > 0) {
-    const anchor = plan.cutoverAnchors[0];
-    lines.push(
-      `  Tip: Breaking contract hard cutover from '${anchor}' may stage affected modules together ` +
-      `using '<type>(${anchor})!: <subject>' + Why/Changes/Verified body`
-    );
-  }
   lines.push('  Commit body template: Why: / Changes: / Verified: (add OPS: <action|none> when deploy steps apply)');
   return lines;
 }

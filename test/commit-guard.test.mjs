@@ -10,7 +10,6 @@ import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '.
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
-import { detectCommitModules } from '../src/profiles.mjs';
 import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,
@@ -140,22 +139,24 @@ test('S-06 + S-08 + O-06 + S-10: commit-guard -F containment, shell bypasses, me
     assert.equal(forgedMerge.decision, 'deny');
     assert.ok(forgedMerge.reasons.some(r => r.includes('[commit:msg]')));
 
-    // 3. O-06: Active MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD exempts mixed-modules & too-large
+    // 3. O-06: Active MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD exempts Tier C isolation & too-large
     fs.writeFileSync(path.join(repo, 'src', 'auth', 'login.ts'), 'export const login = 2;\n');
     fs.writeFileSync(path.join(repo, 'src', 'billing', 'pay.ts'), 'export const pay = 2;\n');
-    execFileSync('git', ['add', 'src/auth/login.ts', 'src/billing/pay.ts'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents\n');
+    execFileSync('git', ['add', 'src/auth/login.ts', 'src/billing/pay.ts', 'AGENTS.md'], { cwd: repo, stdio: 'ignore' });
 
-    // Without MERGE_HEAD -> blocked for mixed-modules & too-large
+    // Without MERGE_HEAD -> blocked for Tier C isolation & too-large (maxFiles=1)
     const nonMergeMixed = runCommitGate('pre-commit', repo);
     assert.equal(nonMergeMixed.ok, false);
     assert.ok(nonMergeMixed.errors.some(e => e.includes('[commit:mixed-modules]')));
+    assert.ok(nonMergeMixed.errors.some(e => e.includes('[commit:too-large]')));
 
     const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
     for (const stateFile of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']) {
       const statePath = path.join(repo, '.git', stateFile);
       fs.writeFileSync(statePath, `${headSha}\n`);
       const res = runCommitGate('pre-commit', repo);
-      assert.equal(res.ok, true, `expected ${stateFile} to exempt mixed-modules/too-large, got ${res.errors.join('; ')}`);
+      assert.equal(res.ok, true, `expected ${stateFile} to exempt isolation/too-large, got ${res.errors.join('; ')}`);
       if (stateFile === 'MERGE_HEAD') {
         const mergeCmd = evaluatePreCommitCommand('git commit -m "Merge branch feature"', repo);
         assert.equal(mergeCmd.decision, 'allow');
@@ -168,9 +169,9 @@ test('S-06 + S-08 + O-06 + S-10: commit-guard -F containment, shell bypasses, me
     // 4. S-10: commit-plan uses `git add --` and safe POSIX single-quoting
     fs.writeFileSync(path.join(repo, 'src', 'auth', '-dash name$(id).ts'), 'export const d = 1;\n');
     const plan = buildCommitPlanForRepo(repo);
-    const authBatch = plan.batches.find(b => b.scope === 'auth');
-    assert.ok(authBatch.suggestedAddCmd.startsWith('git add -- '), `expected -- separator in ${authBatch.suggestedAddCmd}`);
-    assert.ok(authBatch.suggestedAddCmd.includes("'src/auth/-dash name$(id).ts'"), `expected single-quoted path in ${authBatch.suggestedAddCmd}`);
+    const sliceBatch = plan.batches.find(b => !b.isolatedClass);
+    assert.ok(sliceBatch.suggestedAddCmd.startsWith('git add -- '), `expected -- separator in ${sliceBatch.suggestedAddCmd}`);
+    assert.ok(sliceBatch.suggestedAddCmd.includes("'src/auth/-dash name$(id).ts'"), `expected single-quoted path in ${sliceBatch.suggestedAddCmd}`);
   });
 });
 
@@ -241,24 +242,23 @@ test('commit:too-large excludes standard dependency lockfiles without relaxing o
     );
     assert.equal(validLockCmd.decision, 'allow', `expected allow, got: ${validLockCmd.reasons.join('; ')}`);
 
-    // Other commit guards still enforce blockNoVerify, requireBody, and scope parity on lockfiles
+    // Other commit guards still enforce blockNoVerify and requireBody on lockfiles (scope is optional)
     const noVerifyLock = evaluatePreCommitCommand(
-      'git commit --no-verify -m "chore(chore): bump cargo dependencies" -m "Why: a\nChanges: b\nVerified: c"',
+      'git commit --no-verify -m "chore(deps): bump cargo dependencies" -m "Why: a\nChanges: b\nVerified: c"',
       repo
     );
     assert.equal(noVerifyLock.decision, 'deny');
     assert.ok(noVerifyLock.reasons.some(r => r.includes('[commit:anti-bypass]')));
 
-    const missingBodyLock = evaluatePreCommitCommand('git commit -m "chore(chore): bump cargo dependencies"', repo);
+    const missingBodyLock = evaluatePreCommitCommand('git commit -m "chore: bump cargo dependencies"', repo);
     assert.equal(missingBodyLock.decision, 'deny');
     assert.ok(missingBodyLock.reasons.some(r => r.includes('[commit:msg]')));
 
-    const badScopeLock = evaluatePreCommitCommand(
-      'git commit -m "feat(web): bump cargo dependencies" -m "Why: a\nChanges: b\nVerified: c"',
+    const scopelessLock = evaluatePreCommitCommand(
+      'git commit -m "chore: bump cargo dependencies" -m "Why: a\nChanges: b\nVerified: c"',
       repo
     );
-    assert.equal(badScopeLock.decision, 'deny');
-    assert.ok(badScopeLock.reasons.some(r => r.includes('[commit:scope-mismatch]')));
+    assert.equal(scopelessLock.decision, 'allow', `scopeless valid lockfile commit should allow, got: ${scopelessLock.reasons.join('; ')}`);
 
     execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['checkout', '--', 'Cargo.lock'], { cwd: repo, stdio: 'ignore' });
@@ -279,8 +279,11 @@ test('commit:too-large excludes standard dependency lockfiles without relaxing o
     );
     assert.equal(mixedSmallCmd.decision, 'deny', 'Cross-module must not bypass Tier C lockfile isolation');
     const plan = buildCommitPlanForRepo(repo);
-    const webBatch = plan.batches.find(b => b.scope === 'web');
-    assert.ok(webBatch && !webBatch.warnings.some(w => w.includes('> cap 600')), 'commit-plan must not warn on lockfile lines');
+    assert.equal(plan.batchCount, 2, 'lockfile and code must split into 2 batches');
+    const depsBatch = plan.batches.find(b => b.isolatedClass === 'lockfile');
+    const webBatch = plan.batches.find(b => !b.isolatedClass);
+    assert.ok(depsBatch && !depsBatch.warnings.some(w => w.includes('> cap 600')), 'commit-plan must not warn on lockfile lines');
+    assert.ok(webBatch && !webBatch.warnings.some(w => w.includes('> cap 600')), 'commit-plan must not warn on small source change');
 
     // 3. Source > 600 lines is still blocked by commit:too-large (both with and without lockfile)
     fs.writeFileSync(path.join(repo, 'packages', 'web', 'app.ts'), repeatLines('export const big_', 650));
@@ -326,12 +329,6 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     fs.writeFileSync(path.join(repo, 'data', 'notes.txt'), 'seed\n');
     fs.writeFileSync(path.join(repo, 'fixtures', 'corpus.txt'), 'seed\n');
     initGitRepo(repo);
-
-    // detectCommitModules recognizes data/ dir with risk='data' and ignores non-directory 'content' file
-    const detected = detectCommitModules(repo);
-    assert.equal(detected.data?.risk, 'data');
-    assert.equal(detected.content, undefined);
-    assert.equal(detected.platform?.risk, 'infra');
 
     initConfig(repo);
     const cfgPath = path.join(repo, '.ratchet.json');
@@ -385,13 +382,13 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     );
     assert.equal(bulkDataCmd.decision, 'allow', `single-module data bulk-add should allow, got: ${bulkDataCmd.reasons.join('; ')}`);
 
-    // Scope, requireBody, and blockNoVerify still apply to data files
+    // requireBody and blockNoVerify still apply to data files (scope is optional)
     execFileSync('git', ['add', 'data'], { cwd: repo, stdio: 'ignore' });
     assert.equal(evaluatePreCommitCommand('git commit --no-verify -m "chore(data): x" -m "Why: a\nChanges: b\nVerified: c"', repo).decision, 'deny');
     assert.equal(evaluatePreCommitCommand('git commit -m "chore(data): missing body"', repo).decision, 'deny');
     assert.equal(
-      evaluatePreCommitCommand('git commit -m "feat(core): wrong scope" -m "Why: a\nChanges: b\nVerified: c"', repo).decision,
-      'deny'
+      evaluatePreCommitCommand('git commit -m "chore: update data pack" -m "Why: a\nChanges: b\nVerified: c"', repo).decision,
+      'allow'
     );
 
     execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
@@ -491,13 +488,13 @@ test('commit:too-large exempts non-code data/asset files, isolates A/D from M, a
     execFileSync('git', ['add', 'data/notes.txt'], { cwd: repo, stdio: 'ignore' });
     assert.equal(runCommitGate('pre-commit', repo).ok, true, 'non-JSON file inside risk:data module should be exempt by default');
 
-    // buildCommitPlanForRepo normalizes auto-detected modules when commit.modules is empty
+    // buildCommitPlanForRepo plans data batch cleanly when commit.modules is empty
     const savedModules = cfg.commit.modules;
     cfg.commit.modules = {};
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
     const autoPlan = buildCommitPlanForRepo(repo);
-    const autoDataBatch = autoPlan.batches.find(b => b.scope === 'data');
-    assert.ok(autoDataBatch && autoDataBatch.warnings.length === 0, `auto-detected data module should have 0 warnings, got: ${JSON.stringify(autoDataBatch?.warnings)}`);
+    const autoDataBatch = autoPlan.batches[0];
+    assert.ok(autoDataBatch && autoDataBatch.files.includes('data/notes.txt'));
     cfg.commit.modules = savedModules;
 
     // Explicit exemptTooLarge: false overrides risk:data default
@@ -608,9 +605,9 @@ test('commit:too-large exempts test files from prod budget while preserving prod
     const testOnlyGate = runCommitGate('pre-commit', repo);
     assert.equal(testOnlyGate.ok, true, `723L modified test should pass, got: ${testOnlyGate.errors.join('; ')}`);
     const plan = buildCommitPlanForRepo(repo);
-    const evalBatch = plan.batches.find(b => b.scope === 'eval-engine');
-    assert.ok(evalBatch && evalBatch.estLines >= 700 && evalBatch.cappedLines === 0, `unexpected batch: ${JSON.stringify(evalBatch)}`);
-    assert.equal(evalBatch.warnings.length, 0);
+    const testBatch = plan.batches[0];
+    assert.ok(testBatch && testBatch.estLines >= 700 && testBatch.cappedLines === 0, `unexpected batch: ${JSON.stringify(testBatch)}`);
+    assert.equal(testBatch.warnings.length, 0);
 
     const testOnlyPre = evaluatePreCommitCommand(
       'git commit -m "test(eval-engine): add full VPR regression matrix" -m "Why: keep poison + gold samples together\nChanges: 723L matrix\nVerified: npm test"',
@@ -694,52 +691,57 @@ test('red-team P0-2/P1-3/P1-5/P1-6: commit-msg hook gating, amend/chain, -F defe
     assert.equal(evalTestClass.scope, 'eval-engine');
     assert.equal(evalTestClass.isTooLargeExempt, true, 'companion test bound to normal module stays exempt');
 
-    // P0-2 Positive (NO commit-msg hook installed): pre-commit and message-less / uncreated -F commit MUST block mixed modules
+    // P0-2 Positive: Ordinary vertical slice across contracts + eval-engine passes freely without !: or Cross-module
     fs.writeFileSync(path.join(repo, 'src', 'contracts', 'schema.ts'), 'export interface S { id: string; v: number; }\n');
     fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 2;\n');
     execFileSync('git', ['add', 'src/contracts/schema.ts', 'src/eval-engine/runner.ts'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(runCommitGate('pre-commit', repo).ok, true, 'ordinary vertical slice across dirs must pass pre-commit');
+    const sliceCmd = evaluatePreCommitCommand('git commit -m "feat: add v field to schema and runner" -m "Why: vertical slice\nChanges: schema + runner\nVerified: npm test"', repo);
+    assert.equal(sliceCmd.decision, 'allow', `vertical slice should allow, got: ${sliceCmd.reasons.join('; ')}`);
+
+    // P0-2 Positive (NO commit-msg hook installed): Tier C mix (.ratchet.json + code) MUST block even on message-less / uncreated -F commit
+    fs.writeFileSync(cfgPath, `${JSON.stringify({ ...cfg, commit: { ...cfg.commit, maxLines: 50 } }, null, 2)}\n`);
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents\n');
+    execFileSync('git', ['add', 'AGENTS.md'], { cwd: repo, stdio: 'ignore' });
     const noHookPreCommit = runCommitGate('pre-commit', repo);
-    assert.equal(noHookPreCommit.ok, false, 'pre-commit without managed commit-msg hook must NOT silently defer cutover');
+    assert.equal(noHookPreCommit.ok, false, 'Tier C mix must block in pre-commit');
     assert.ok(noHookPreCommit.errors.some(e => e.includes('[commit:mixed-modules]')));
 
     const noHookCmd = evaluatePreCommitCommand('git commit', repo);
     assert.equal(noHookCmd.decision, 'deny');
     assert.ok(noHookCmd.reasons.some(e => e.includes('[commit:mixed-modules]')));
 
-    // P0-2 Negative / Zero-FP (WITH managed commit-msg hook installed): -F <uncreated> and -F - defer cutover cleanly, while blocked -F still denies
+    // External -F file is still blocked even with managed commit-msg hook installed
     installGitHook(repo);
-    assert.equal(runCommitGate('pre-commit', repo).ok, true, 'pre-commit WITH managed commit-msg hook defers valid cutover anchor');
-    const deferredUncreated = evaluatePreCommitCommand('git commit -F /tmp/ratchet-will-be-created-later.txt', repo);
-    assert.equal(deferredUncreated.decision, 'allow', `uncreated -F with managed hook should defer, got: ${deferredUncreated.reasons.join('; ')}`);
-    const deferredStdin = evaluatePreCommitCommand('git commit -F -', repo);
-    assert.equal(deferredStdin.decision, 'allow', `stdin -F - with managed hook should defer, got: ${deferredStdin.reasons.join('; ')}`);
     const blockedExternal = evaluatePreCommitCommand('git commit -F /etc/hosts', repo);
     assert.equal(blockedExternal.decision, 'deny');
     assert.ok(blockedExternal.reasons.some(e => e.includes('Refusing to read commit message file')));
 
-    // P0-2 Positive: Chained commit && commit --amend --no-edit catches mixed modules from chain + chain message
+    // P0-2 Positive: Chained commit && commit --amend --no-edit catches Tier C mix from chain
     execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
     const chainedAmend = evaluatePreCommitCommand(
       'git add src/contracts/schema.ts && git commit -m "feat(contracts): add v" -m "Why: x\nChanges: y\nVerified: z" && ' +
-        'git add src/eval-engine/runner.ts && git commit --amend --no-edit',
+        'git add AGENTS.md && git commit --amend --no-edit',
       repo
     );
     assert.equal(chainedAmend.decision, 'deny');
-    assert.ok(chainedAmend.reasons.some(e => e.includes('Commit #2') && (e.includes('[commit:mixed-modules]') || e.includes('[commit:scope-mismatch]'))));
+    assert.ok(chainedAmend.reasons.some(e => e.includes('Commit #2') && e.includes('[commit:mixed-modules]')));
 
-    // P0-2 Positive & Negative: Single --amend --no-edit checks HEAD message (non-breaking blocks, breaking allows)
+    // P0-2 Positive & Negative: Single --amend --no-edit checks HEAD files (mixing Tier C blocks, vertical slice allows)
     execFileSync('git', ['add', 'src/contracts/schema.ts'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['commit', '--no-verify', '-qm', 'feat(contracts): non-breaking edit\n\nWhy: x\nChanges: y\nVerified: z'], { cwd: repo, stdio: 'ignore' });
-    const amendNonBreaking = evaluatePreCommitCommand('git add src/eval-engine/runner.ts && git commit --amend --no-edit', repo);
-    assert.equal(amendNonBreaking.decision, 'deny');
-    assert.ok(amendNonBreaking.reasons.some(e => e.includes('[commit:mixed-modules]') || e.includes('[commit:scope-mismatch]')));
+    execFileSync('git', ['commit', '--no-verify', '-qm', 'feat(contracts): add version field\n\nWhy: x\nChanges: y\nVerified: z'], { cwd: repo, stdio: 'ignore' });
+    const amendTierC = evaluatePreCommitCommand('git add AGENTS.md && git commit --amend --no-edit', repo);
+    assert.equal(amendTierC.decision, 'deny');
+    assert.ok(amendTierC.reasons.some(e => e.includes('[commit:mixed-modules]')));
 
-    execFileSync('git', ['commit', '--no-verify', '--amend', '-qm', 'refactor(contracts)!: breaking cutover\n\nWhy: x\nChanges: y\nVerified: z'], { cwd: repo, stdio: 'ignore' });
-    const amendBreaking = evaluatePreCommitCommand('git add src/eval-engine/runner.ts && git commit --amend --no-edit', repo);
-    assert.equal(amendBreaking.decision, 'allow', `breaking HEAD --amend --no-edit should allow, got: ${amendBreaking.reasons.join('; ')}`);
+    const amendSlice = evaluatePreCommitCommand('git add src/eval-engine/runner.ts && git commit --amend --no-edit', repo);
+    assert.equal(amendSlice.decision, 'allow', `amending vertical slice consumer should allow, got: ${amendSlice.reasons.join('; ')}`);
 
-    // P1-5 Positive & Negative: git add -Av / -uv block mixed working tree, while git add -u <pathspec> scopes cleanly
+    // P1-5 Positive & Negative: git add -Av / -uv block working tree mixing Tier C, while git add -u <pathspec> scopes cleanly
     fs.writeFileSync(path.join(repo, 'src', 'payments', 'charge.ts'), 'export const charge = () => 2;\n');
+    execFileSync('git', ['add', 'AGENTS.md'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-verify', '-qm', 'chore(ratchet): track agents doc'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents v2\n');
     const addAv = evaluatePreCommitCommand(
       'git add -Av && git commit -m "fix(payments): update charge" -m "Why: x\nChanges: y\nVerified: z"',
       repo
@@ -763,18 +765,7 @@ test('red-team P0-2/P1-3/P1-5/P1-6: commit-msg hook gating, amend/chain, -F defe
     // Reset dirty files before P1-6 rename tests
     execFileSync('git', ['checkout', '--', '.'], { cwd: repo, stdio: 'ignore' });
 
-    // P1-6 Positive 1: Spoofing cutover anchor by renaming eval-engine file INTO contracts must FAIL
-    execFileSync('git', ['mv', 'src/eval-engine/runner.ts', 'src/contracts/runner.ts'], { cwd: repo, stdio: 'ignore' });
-    const spoofMove = evaluatePreCommitCommand(
-      'git commit -m "refactor(contracts)!: spoof cutover via move" -m "Why: x\nChanges: y\nVerified: z"',
-      repo
-    );
-    assert.equal(spoofMove.decision, 'deny', 'moving non-shared file into contracts must NOT grant cutover anchor');
-    assert.ok(spoofMove.reasons.some(e => e.includes('[commit:mixed-modules]') || e.includes('[commit:scope-mismatch]')));
-
-    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
-
-    // P1-6 Positive 2: Large rename numstat (-z) enforces commit:too-large
+    // P1-6 Positive 1: Large rename numstat (-z) enforces commit:too-large
     const baseLines = Array.from({ length: 120 }, (_, i) => `export const c${i} = ${i};`).join('\n') + '\n';
     fs.writeFileSync(path.join(repo, 'src', 'payments', 'big.ts'), baseLines);
     commitAll(repo, 'feat(payments): seed big file\n\nWhy: test rename numstat\nChanges: add big.ts\nVerified: unit test');
@@ -788,15 +779,15 @@ test('red-team P0-2/P1-3/P1-5/P1-6: commit-msg hook gating, amend/chain, -F defe
 
     execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
 
-    // P1-6 Negative / Zero-FP: Legitimate rename inside allowCutover module + consumer update ALLOWS
+    // P1-6 Negative / Zero-FP: Moving a file across directories + updating consumer ALLOWS cleanly
     execFileSync('git', ['mv', 'src/contracts/schema.ts', 'src/contracts/schema-v2.ts'], { cwd: repo, stdio: 'ignore' });
     fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 99;\n');
     execFileSync('git', ['add', 'src/eval-engine/runner.ts'], { cwd: repo, stdio: 'ignore' });
-    const legitRenameCutover = evaluatePreCommitCommand(
-      'git commit -m "refactor(contracts)!: rename schema to schema-v2" -m "Why: hard cutover\nChanges: rename + consumer\nVerified: npm test"',
+    const legitRenameSlice = evaluatePreCommitCommand(
+      'git commit -m "refactor: rename schema to schema-v2 and update runner" -m "Why: hard cutover\nChanges: rename + consumer\nVerified: npm test"',
       repo
     );
-    assert.equal(legitRenameCutover.decision, 'allow', `legitimate contracts rename cutover should allow, got: ${legitRenameCutover.reasons.join('; ')}`);
+    assert.equal(legitRenameSlice.decision, 'allow', `legitimate rename + consumer slice should allow, got: ${legitRenameSlice.reasons.join('; ')}`);
   });
 });
 
@@ -846,15 +837,14 @@ test('commit:too-large exempts stylesheets, applies UI 2x / per-module maxLines,
     const cssGate = runCommitGate('pre-commit', repo);
     assert.equal(cssGate.ok, true, `CSS/SCSS reskin should pass commit:too-large, got: ${cssGate.errors.join('; ')}`);
 
-    // Reverse 1a: mixing CSS with business file still triggers commit:mixed-modules
+    // Vertical slice: CSS + small business file is allowed cleanly
     fs.writeFileSync(path.join(repo, 'src', 'engine', 'calc.ts'), makeLines('// e1', 400) + 'export const calc = () => 2;\n');
     execFileSync('git', ['add', 'src/engine/calc.ts'], { cwd: repo, stdio: 'ignore' });
-    const cssMixCmd = evaluatePreCommitCommand(
-      'git commit -m "feat(admin-web): restyle and tweak engine" -m "Why: test\nChanges: mix\nVerified: ok"',
+    const cssSliceCmd = evaluatePreCommitCommand(
+      'git commit -m "feat: restyle dashboard and update engine calc" -m "Why: vertical slice\nChanges: css + calc\nVerified: ok"',
       repo
     );
-    assert.equal(cssMixCmd.decision, 'deny');
-    assert.ok(cssMixCmd.reasons.some(r => r.includes('[commit:mixed-modules]')));
+    assert.equal(cssSliceCmd.decision, 'allow', `CSS + small engine slice should allow, got: ${cssSliceCmd.reasons.join('; ')}`);
 
     // Reverse 1b: oversized CSS > fileSize cap (1000L) is still blocked by fileSize
     execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
@@ -980,36 +970,39 @@ test('P0 #8: commit-guard seals pathspecs, pathspec reset, multi-repo chains, ho
     commitAll(repo, 'chore(ratchet): init multi-module repo');
     commitAll(uncontrolled, 'init uncontrolled');
 
-    // Modify both tracked files (nothing staged yet)
+    // Modify a tracked source file + a Tier C governance file (nothing staged yet)
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents\n');
+    commitAll(repo, 'chore(ratchet): track AGENTS.md');
     fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 2;\n');
     fs.writeFileSync(path.join(repo, 'src', 'modb', 'b.ts'), 'export const b = 2;\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents v2\n');
 
-    // 1. Positional pathspecs on git commit (default --only vs -i/--include)
+    // 1. Positional pathspecs on git commit (default --only vs -i/--include) still enforce Tier C isolation
     const mixedPathspec = evaluatePreCommitCommand(
-      'git commit -m "feat(moda): sneak both modules" -m "Why: x\nChanges: y\nVerified: z" src/moda/a.ts src/modb/b.ts',
+      'git commit -m "feat: sneak governance into code" -m "Why: x\nChanges: y\nVerified: z" src/moda/a.ts AGENTS.md',
       repo
     );
     assert.equal(mixedPathspec.decision, 'deny');
     assert.ok(mixedPathspec.reasons.some(r => r.includes('[commit:mixed-modules]')));
 
     const includeMixed = evaluatePreCommitCommand(
-      'git add src/moda/a.ts && git commit -i -m "feat(moda): include b" -m "Why: x\nChanges: y\nVerified: z" src/modb/b.ts',
+      'git add src/moda/a.ts && git commit -i -m "feat: include governance" -m "Why: x\nChanges: y\nVerified: z" AGENTS.md',
       repo
     );
     assert.equal(includeMixed.decision, 'deny');
     assert.ok(includeMixed.reasons.some(r => r.includes('[commit:mixed-modules]')));
 
-    // Reverse 1: default --only pathspec commits only modb while preserving staged moda for next commit in chain
+    // Reverse 1: default --only pathspec commits only AGENTS.md while preserving staged moda for next commit in chain
     const onlyChainedOk = evaluatePreCommitCommand(
       'git add src/moda/a.ts && ' +
-        'git commit -m "feat(modb): update b only" -m "Why: only b\nChanges: b\nVerified: ok" src/modb/b.ts && ' +
+        'git commit -m "chore(ratchet): update agents doc" -m "Why: governance\nChanges: AGENTS\nVerified: ok" AGENTS.md && ' +
         'git commit -m "feat(moda): update staged a" -m "Why: a\nChanges: a\nVerified: ok"',
       repo
     );
     assert.equal(onlyChainedOk.decision, 'allow', `chained --only + staged commit must allow: ${JSON.stringify(onlyChainedOk)}`);
 
-    // 2. git reset with pathspec must NOT wipe other staged files
-    execFileSync('git', ['add', 'src/moda/a.ts', 'src/modb/b.ts'], { cwd: repo, stdio: 'ignore' });
+    // 2. git reset with pathspec must NOT wipe other staged files (so Tier C isolation remains enforced)
+    execFileSync('git', ['add', 'src/moda/a.ts', 'AGENTS.md'], { cwd: repo, stdio: 'ignore' });
     const resetNoopBypass = evaluatePreCommitCommand(
       'git reset HEAD -- src/nonexistent.ts && git commit -m "feat(moda): bypass reset" -m "Why: x\nChanges: y\nVerified: z"',
       repo
@@ -1017,24 +1010,17 @@ test('P0 #8: commit-guard seals pathspecs, pathspec reset, multi-repo chains, ho
     assert.equal(resetNoopBypass.decision, 'deny');
     assert.ok(resetNoopBypass.reasons.some(r => r.includes('[commit:mixed-modules]')));
 
-    const resetWrongScope = evaluatePreCommitCommand(
-      'git reset -- src/moda/a.ts && git commit -m "feat(moda): wrong scope" -m "Why: x\nChanges: y\nVerified: z"',
+    // Reverse 2: resetting AGENTS.md leaves only moda staged -> allowed; full reset + vertical slice -> allowed
+    const resetTierCOk = evaluatePreCommitCommand(
+      'git reset -- AGENTS.md && git commit -m "feat(moda): only a left" -m "Why: x\nChanges: y\nVerified: z"',
       repo
     );
-    assert.equal(resetWrongScope.decision, 'deny');
-    assert.ok(resetWrongScope.reasons.some(r => r.includes('[commit:scope-mismatch]')));
-
-    // Reverse 2: resetting modb leaves only moda staged -> allowed; full reset + add moda -> allowed
-    const resetModBOk = evaluatePreCommitCommand(
-      'git reset -- src/modb/b.ts && git commit -m "feat(moda): only a left" -m "Why: x\nChanges: y\nVerified: z"',
+    assert.equal(resetTierCOk.decision, 'allow', `pathspec reset leaving moda must allow: ${JSON.stringify(resetTierCOk)}`);
+    const fullResetSliceOk = evaluatePreCommitCommand(
+      'git reset && git add src/moda/a.ts src/modb/b.ts && git commit -m "feat: update vertical slice a and b" -m "Why: x\nChanges: y\nVerified: z"',
       repo
     );
-    assert.equal(resetModBOk.decision, 'allow', `pathspec reset leaving moda must allow: ${JSON.stringify(resetModBOk)}`);
-    const fullResetOk = evaluatePreCommitCommand(
-      'git reset && git add src/moda/a.ts && git commit -m "feat(moda): clean reset" -m "Why: x\nChanges: y\nVerified: z"',
-      repo
-    );
-    assert.equal(fullResetOk.decision, 'allow', `full reset + single module add must allow: ${JSON.stringify(fullResetOk)}`);
+    assert.equal(fullResetSliceOk.decision, 'allow', `full reset + vertical slice add must allow: ${JSON.stringify(fullResetSliceOk)}`);
     execFileSync('git', ['reset'], { cwd: repo, stdio: 'ignore' });
 
     // 3. Multi-repo chain: uncontrolled first commit must NOT mask controlled second commit

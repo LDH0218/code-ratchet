@@ -10,7 +10,6 @@ import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '.
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
-import { detectCommitModules } from '../src/profiles.mjs';
 import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import {
   collectUnlinkedImportTargets,
@@ -67,7 +66,7 @@ function runStopHookScript(stdinText, args = [], cwd = os.tmpdir()) {
   });
 }
 
-test('breaking contract hard cutover (<type>(<anchor>)!:) allows compile-green cross-module commits while blocking abuse', () => {
+test('vertical slice commits span multiple directories freely while keeping requireBody, maxLines & Tier C gates', () => {
   const repeatLines = (prefix, count) =>
     Array.from({ length: count }, (_, i) => `${prefix}${i}`).join('\n') + '\n';
 
@@ -78,17 +77,12 @@ test('breaking contract hard cutover (<type>(<anchor>)!:) allows compile-green c
     fs.mkdirSync(path.join(repo, 'fixtures'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
     fs.writeFileSync(path.join(repo, 'src', 'contracts', 'blind-anchor.ts'), 'export interface BlindAnchor { id: string; }\n');
-    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'blind-anchor.test.ts'), 'export const t = 1;\n');
     fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 1;\n');
     fs.writeFileSync(path.join(repo, 'src', 'platform', 'env.ts'), 'export const ENV = "dev";\n');
     fs.writeFileSync(path.join(repo, 'fixtures', 'anchors.txt'), 'anchor-1\n');
     initGitRepo(repo);
 
-    // detectCommitModules auto-classifies src/contracts as risk:'shared'
-    const detected = detectCommitModules(repo);
-    assert.equal(detected.contracts?.risk, 'shared');
-
-    // Contract validation rejects non-boolean allowCutover
+    // Persisted legacy commit.modules schema still validates cleanly and rejects invalid types
     assert.throws(
       () => parseRatchetConfig({
         version: 1,
@@ -102,167 +96,69 @@ test('breaking contract hard cutover (<type>(<anchor>)!:) allows compile-green c
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     cfg.roots = ['src'];
     cfg.fileSize.roots = ['src'];
-    cfg.commit = {
-      mode: 'strict',
-      calibrated: true,
-      maxFiles: 15,
-      maxLines: 600,
-      modules: {
-        contracts: { paths: ['src/contracts/**'], risk: 'shared' },
-        fixtures: { paths: ['fixtures/**'], risk: 'business' },
-        'eval-engine': { paths: ['src/eval-engine/**'], risk: 'business' },
-        platform: { paths: ['src/platform/**'], risk: 'infra', allowCutover: true },
-      },
-    };
+    cfg.commit = { mode: 'strict', maxFiles: 15, maxLines: 600 };
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-    commitAll(repo, 'chore(contracts): initial');
+    commitAll(repo, 'chore: initial');
 
     const cliBin = fileURLToPath(new URL('../bin/code-ratchet.mjs', import.meta.url));
     installGitHook(repo, { binPath: cliBin });
 
-    // Single-module Conventional Commits breaking header is supported
-    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 2;\n');
-    const singleBreaking = evaluatePreCommitCommand(
-      'git add src/eval-engine/runner.ts && git commit -m "feat(eval-engine)!: drop legacy runner mode" -m "Why: hard cutover\nChanges: simplify run\nVerified: npm test"',
-      repo
-    );
-    assert.equal(singleBreaking.decision, 'allow', `single-module breaking header should allow, got: ${singleBreaking.reasons.join('; ')}`);
-
-    // Negative 1: Parallel business modules without a contract anchor stay blocked even with '!'
-    fs.writeFileSync(path.join(repo, 'fixtures', 'anchors.txt'), 'anchor-2\n');
-    const parallelMixed = evaluatePreCommitCommand(
-      'git add src/eval-engine/runner.ts fixtures/anchors.txt && git commit -m "refactor(eval-engine)!: mixed parallel" -m "Why: x\nChanges: y\nVerified: z"',
-      repo
-    );
-    assert.equal(parallelMixed.decision, 'deny');
-    assert.ok(parallelMixed.reasons.some(r => r.includes('[commit:mixed-modules]')));
-
-    // Negative 2: Purely added (A) file in contracts is NOT a breaking change and stays blocked
-    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'new-schema.ts'), 'export interface Extra { ok: boolean; }\n');
-    const pureAddAnchor = evaluatePreCommitCommand(
-      'git add src/contracts/new-schema.ts src/eval-engine/runner.ts && git commit -m "feat(contracts)!: add new schema + caller" -m "Why: x\nChanges: y\nVerified: z"',
-      repo
-    );
-    assert.equal(pureAddAnchor.decision, 'deny');
-    assert.ok(pureAddAnchor.reasons.some(r => r.includes('[commit:mixed-modules]')));
-    fs.rmSync(path.join(repo, 'src', 'contracts', 'new-schema.ts'), { force: true });
-
-    // Negative 3: Modifying only a test file inside contracts does NOT authorize a cross-module cutover
-    fs.writeFileSync(path.join(repo, 'src', 'contracts', 'blind-anchor.test.ts'), 'export const t = 2;\n');
-    const testOnlyAnchor = evaluatePreCommitCommand(
-      'git add src/contracts/blind-anchor.test.ts src/eval-engine/runner.ts && git commit -m "refactor(contracts)!: fake anchor via test" -m "Why: x\nChanges: y\nVerified: z"',
-      repo
-    );
-    assert.equal(testOnlyAnchor.decision, 'deny');
-    assert.ok(testOnlyAnchor.reasons.some(r => r.includes('[commit:mixed-modules]')));
-    execFileSync('git', ['checkout', '--', 'src/contracts/blind-anchor.test.ts'], { cwd: repo, stdio: 'ignore' });
-
-    // Real breaking contract hard cutover: modify existing contracts + fixtures + eval-engine
+    // 1. Vertical slice spanning contracts + fixtures + eval-engine passes without scope, !:, or Cross-module
     fs.writeFileSync(
       path.join(repo, 'src', 'contracts', 'blind-anchor.ts'),
       'export interface BlindAnchor { id: string; split: "dev" | "holdout"; }\n'
     );
+    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 2;\n');
+    fs.writeFileSync(path.join(repo, 'fixtures', 'anchors.txt'), 'anchor-2\n');
 
     const plan = buildCommitPlanForRepo(repo);
-    assert.deepEqual(plan.cutoverAnchors, ['contracts']);
-    assert.ok(formatCommitPlanText(plan).some(l => l.includes('contracts)!:')));
+    assert.equal(plan.batchCount, 1, 'ordinary vertical slice across directories should cluster into 1 batch');
 
-    // Negative 4: Missing '!' marker blocks in PreToolUse (with cutover FIX hint) AND in real git commit-msg hook
-    const missingBang = evaluatePreCommitCommand(
+    const verticalSlice = evaluatePreCommitCommand(
       'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
-      'git commit -m "refactor(contracts): require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      'git commit -m "feat: add split field across schema, runner, and fixtures" -m "Why: vertical slice\nChanges: 3 dirs\nVerified: npm test"',
       repo
     );
-    assert.equal(missingBang.decision, 'deny');
-    assert.ok(missingBang.reasons.some(r => r.includes('[commit:mixed-modules]') && r.includes('(contracts)!:')));
+    assert.equal(verticalSlice.decision, 'allow', `vertical slice should allow, got: ${verticalSlice.reasons.join('; ')}`);
 
-    // Negative 5: Downstream scope with '!' blocks
-    const wrongScopeBang = evaluatePreCommitCommand(
+    // Clean vertical slice also allows `git add -A` when no Tier C files are mixed and caps hold
+    const bulkSlice = evaluatePreCommitCommand(
+      'git add -A && git commit -m "feat: add split field across schema, runner, and fixtures" -m "Why: vertical slice\nChanges: 3 dirs\nVerified: npm test"',
+      repo
+    );
+    assert.equal(bulkSlice.decision, 'allow', `clean vertical slice bulk add should allow, got: ${bulkSlice.reasons.join('; ')}`);
+
+    // 2. Negative: Missing body still blocked on multi-file / breaking commits
+    const noBody = evaluatePreCommitCommand(
       'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
-      'git commit -m "refactor(eval-engine)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      'git commit -m "refactor!: require split field"',
       repo
     );
-    assert.equal(wrongScopeBang.decision, 'deny');
-    assert.ok(wrongScopeBang.reasons.some(r => r.includes('[commit:mixed-modules]') || r.includes('[commit:scope-mismatch]')));
+    assert.equal(noBody.decision, 'deny');
+    assert.ok(noBody.reasons.some(r => r.includes('[commit:msg]')));
 
-    // Negative 6: Bulk git add -A still blocked for cross-module cutover
-    const bulkCutover = evaluatePreCommitCommand(
-      'git add -A && git commit -m "refactor(contracts)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
-      repo
-    );
-    assert.equal(bulkCutover.decision, 'deny');
-    assert.ok(bulkCutover.reasons.some(r => r.includes('[commit:bulk-add]')));
-
-    // Negative 7: Missing body still blocked even with valid '<type>(<anchor>)!:'
-    const noBodyCutover = evaluatePreCommitCommand(
-      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
-      'git commit -m "refactor(contracts)!: require split field"',
-      repo
-    );
-    assert.equal(noBodyCutover.decision, 'deny');
-    assert.ok(noBodyCutover.reasons.some(r => r.includes('[commit:msg]')));
-
-    // Negative 8: Prod maxLines cap still enforced on cutover commits
+    // 3. Negative: Prod maxLines cap still enforced on vertical slices
     fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), repeatLines('export const bloat_', 650));
-    const oversizedCutover = evaluatePreCommitCommand(
+    const oversizedSlice = evaluatePreCommitCommand(
       'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
-      'git commit -m "refactor(contracts)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
+      'git commit -m "feat: add split field" -m "Why: vertical slice\nChanges: oversized\nVerified: npm test"',
       repo
     );
-    assert.equal(oversizedCutover.decision, 'deny');
-    assert.ok(oversizedCutover.reasons.some(r => r.includes('[commit:too-large]')));
+    assert.equal(oversizedSlice.decision, 'deny');
+    assert.ok(oversizedSlice.reasons.some(r => r.includes('[commit:too-large]')));
     fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 3;\n');
 
-    // Negative 9: Explicit allowCutover: false disables cutover even on risk:'shared'
-    cfg.commit.modules.contracts.allowCutover = false;
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-    const optOutCutover = evaluatePreCommitCommand(
-      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
-      'git commit -m "refactor(contracts)!: require split field" -m "Why: hard cutover\nChanges: 3 modules\nVerified: tsc"',
-      repo
-    );
-    assert.equal(optOutCutover.decision, 'deny');
-    assert.ok(optOutCutover.reasons.some(r => r.includes('[commit:mixed-modules]')));
-    delete cfg.commit.modules.contracts.allowCutover;
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-
-    // Positive 1: PreToolUse allows valid breaking contract hard cutover across contracts + fixtures + eval-engine
-    const validCutover = evaluatePreCommitCommand(
-      'git add src/contracts/blind-anchor.ts fixtures/anchors.txt src/eval-engine/runner.ts && ' +
-      'git commit -m "refactor(contracts)!: require split field on BlindAnchor" -m "Why: atomic compile-green hard cutover\nChanges: schema + fixtures + eval-engine\nVerified: tsc && npm test"',
-      repo
-    );
-    assert.equal(validCutover.decision, 'allow', `valid breaking contract cutover should allow, got: ${validCutover.reasons.join('; ')}`);
-
-    // Positive 2 & Negative 4b: End-to-end real Git hooks (pre-commit defers to commit-msg; missing '!' rejected, valid '!' succeeds)
+    // 4. End-to-end real Git hooks allow the clean vertical slice commit
     execFileSync('git', ['add', 'src/contracts/blind-anchor.ts', 'fixtures/anchors.txt', 'src/eval-engine/runner.ts'], { cwd: repo, stdio: 'ignore' });
-    assert.throws(
-      () => execFileSync(
-        'git',
-        ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'refactor(contracts): forgot bang', '-m', 'Why: x\nChanges: y\nVerified: z'],
-        { cwd: repo, stdio: 'pipe' }
-      ),
-      err => /\[commit:mixed-modules\]/.test(String(err.stderr ?? ''))
-    );
     execFileSync(
       'git',
       [
         '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit',
-        '-m', 'refactor(contracts)!: require split field on BlindAnchor',
-        '-m', 'Why: atomic compile-green hard cutover\nChanges: schema + fixtures + eval-engine\nVerified: tsc && npm test',
+        '-m', 'feat: require split field on BlindAnchor',
+        '-m', 'Why: atomic compile-green vertical slice\nChanges: schema + fixtures + eval-engine\nVerified: tsc && npm test',
       ],
       { cwd: repo, stdio: 'pipe' }
     );
-
-    // Positive 3: Explicit allowCutover: true on an infra module also authorizes breaking cutover
-    fs.writeFileSync(path.join(repo, 'src', 'platform', 'env.ts'), 'export const ENV = "prod";\n');
-    fs.writeFileSync(path.join(repo, 'src', 'eval-engine', 'runner.ts'), 'export const run = () => 4;\n');
-    const explicitAnchorCutover = evaluatePreCommitCommand(
-      'git add src/platform/env.ts src/eval-engine/runner.ts && ' +
-      'git commit -m "harden(platform)!: change ENV contract" -m "Why: hard cutover\nChanges: env + runner\nVerified: npm test"',
-      repo
-    );
-    assert.equal(explicitAnchorCutover.decision, 'allow', `explicit allowCutover:true should allow, got: ${explicitAnchorCutover.reasons.join('; ')}`);
   });
 });
 
@@ -320,29 +216,13 @@ test('pure R100 renames exempt maxFiles & directory moves while blocking mixed r
     );
     assert.equal(dirMvBulkCmd.decision, 'allow', `bulk-add of pure dir mv should allow, got: ${dirMvBulkCmd.reasons.join('; ')}`);
 
-    // 3. Negative: bulk pure rename with non-structural type (feat/fix) or wrong scope is blocked
+    // 3. Negative: bulk pure rename with non-structural type (feat/fix) is blocked
     const dirMvFeatDenied = evaluatePreCommitCommand(
       'git commit -m "feat(wallet): rename dev-wallet and ship feature" -m "Why: x\nChanges: y\nVerified: z"',
       repo
     );
     assert.equal(dirMvFeatDenied.decision, 'deny');
     assert.ok(dirMvFeatDenied.reasons.some(r => r.includes('[commit:mixed-refactor]')));
-
-    const dirMvWrongScope = evaluatePreCommitCommand(
-      'git commit -m "refactor(dev-wallet): wrong old scope" -m "Why: x\nChanges: y\nVerified: z"',
-      repo
-    );
-    assert.equal(dirMvWrongScope.decision, 'deny');
-    assert.ok(dirMvWrongScope.reasons.some(r => r.includes('[commit:scope-mismatch]') && r.includes('wallet')));
-
-    // 4. Negative: mixing a third unrelated module (admin) into pure dir rename still triggers mixed-modules
-    fs.writeFileSync(path.join(repo, 'src', 'admin', 'panel.ts'), 'export const panel = 2;\n');
-    execFileSync('git', ['add', 'src/admin/panel.ts'], { cwd: repo, stdio: 'ignore' });
-    const thirdModMixed = runCommitGate('pre-commit', repo);
-    assert.equal(thirdModMixed.ok, false);
-    assert.ok(thirdModMixed.errors.some(e => e.includes('[commit:mixed-modules]')));
-    execFileSync('git', ['reset', '-q', 'HEAD', '--', 'src/admin/panel.ts'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['checkout', '--', 'src/admin/panel.ts'], { cwd: repo, stdio: 'ignore' });
 
     // Commit the clean directory rename so subsequent tests run inside single scope `wallet`
     execFileSync(
@@ -387,19 +267,7 @@ test('pure R100 renames exempt maxFiles & directory moves while blocking mixed r
     );
     assert.equal(singleRenameFeat.decision, 'allow', `single rename in normal feat must not false-positive, got: ${singleRenameFeat.reasons.join('; ')}`);
 
-    // 7. Negative: pureDirRename must NOT allow piggybacking substantive edits in toScope or moving files out of shared anchors
-    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['mv', 'src/admin/panel.ts', 'src/wallet/panel.ts'], { cwd: repo, stdio: 'ignore' });
-    fs.writeFileSync(path.join(repo, 'src', 'wallet', 'mod-16.ts'), bigLogic);
-    execFileSync('git', ['add', 'src/wallet/mod-16.ts'], { cwd: repo, stdio: 'ignore' });
-    const piggybackDirMv = evaluatePreCommitCommand(
-      'git commit -m "refactor(wallet): move panel and rewrite mod-16" -m "Why: mix\nChanges: move + 95L\nVerified: ok"',
-      repo
-    );
-    assert.equal(piggybackDirMv.decision, 'deny', 'cross-scope R100 + unrelated edit in toScope must NOT bypass mixed-modules');
-    assert.ok(piggybackDirMv.reasons.some(r => r.includes('[commit:mixed-modules]')));
-
-    // 8. Negative: chained `git mv` on a dirty modified file preserves line count (does not launder into 0L R100), and `-n` is ignored
+    // 7. Negative: chained `git mv` on a dirty modified file preserves line count (does not launder into 0L R100), and `-n` is ignored
     execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
     const hugeLines = Array.from({ length: 650 }, (_, i) => `export const dirty_${i} = ${i};`).join('\n') + '\n';
     fs.writeFileSync(path.join(repo, 'src', 'wallet', 'mod-16.ts'), hugeLines);
@@ -414,19 +282,7 @@ test('pure R100 renames exempt maxFiles & directory moves while blocking mixed r
       'git mv -n src/admin/panel.ts src/wallet/panel.ts && git add src/wallet/mod-16.ts && git commit -m "refactor(wallet): dry run mv" -m "Why: x\nChanges: y\nVerified: z"',
       repo
     );
-    assert.equal(dryRunMv.reasons.some(r => r.includes('[commit:mixed-modules]')), false, 'git mv -n dry-run must not invent a cross-module move');
-
-    // Moving a file OUT of an allowCutover (risk: 'shared') module must NOT be exempted by pureDirRename
-    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
-    cfg.commit.modules.admin.risk = 'shared';
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-    commitAll(repo, 'chore(ratchet): mark admin as shared anchor');
-    execFileSync('git', ['mv', 'src/admin/panel.ts', 'src/wallet/panel.ts'], { cwd: repo, stdio: 'ignore' });
-    const sharedMoveOut = evaluatePreCommitCommand(
-      'git commit -m "refactor(wallet): move shared panel out" -m "Why: move\nChanges: move\nVerified: ok"',
-      repo
-    );
-    assert.equal(sharedMoveOut.decision, 'deny', 'moving file out of shared anchor must require breaking cutover, not pureDirRename');
+    assert.equal(dryRunMv.reasons.some(r => r.includes('[commit:mixed-modules]')), false, 'git mv -n dry-run must not invent an isolation error');
   });
 });
 
@@ -771,152 +627,7 @@ test('commit-gate generalized [hard-cutover] reminder: additive-only / compat ma
   });
 });
 
-test('commit-friction: allow 1 code module + docs pairing and accurate non-colliding sub-scopes', () => {
-  withTempDir(repo => {
-    initGitRepo(repo);
-    const write = (rel, content) => {
-      const full = path.join(repo, rel);
-      fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, content);
-    };
-    write('src/telemetry/fleet.mjs', 'export const fleet = 1;\n');
-    write('src/hooks/a.mjs', 'export const a = 1;\n');
-    write('src/hooks/b.mjs', 'export const b = 1;\n');
-    write('src/hooks/index.mjs', 'export const idx = 1;\n');
-    write('src/guards/sync-io.mjs', 'export const syncIo = 1;\n');
-    write('src/lexer.mjs', 'export const lex = 1;\n');
-    write('src/billing.mjs', 'export const shadowBilling = 1;\n');
-    write('src/docs/helper.mjs', 'export const docHelper = 1;\n');
-    write('test/hooks-guard.test.mjs', 'export const t = 1;\n');
-    write('billing/pay.mjs', 'export const pay = 1;\n');
-    write('ops/deploy.mjs', 'export const deploy = 1;\n');
-    write('README.md', '# Repo\n');
-    write('docs/guide.md', '# Guide\n');
-    write('docs/engine.md', '# Engine Doc\n');
-
-    initConfig(repo);
-    const cfgPath = path.join(repo, '.ratchet.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cfg.commit = {
-      mode: 'strict',
-      calibrated: true,
-      maxFiles: 15,
-      maxLines: 800,
-      requireBody: true,
-      allowMixedPaths: ['.ratchet.json'],
-      modules: {
-        engine: { paths: ['src/**'], risk: 'business', testPaths: ['test/**'] },
-        billing: { paths: ['billing/**'], risk: 'business' },
-        ops: { paths: ['ops/**'], risk: 'infra' },
-        docs: { paths: ['README.md', 'docs/**'], risk: 'docs' },
-      },
-    };
-    write('.ratchet.json', `${JSON.stringify(cfg, null, 2)}\n`);
-    commitAll(repo, 'chore(engine): seed commit-friction fixture');
-
-    const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
-    const reset = () => git('reset', '--hard', '-q', 'HEAD');
-    const body = 'Why: test\nChanges: update\nVerified: ok';
-    const checkCmd = (files, header) =>
-      evaluatePreCommitCommand(
-        `git add -- ${files.join(' ')} && git commit -m "${header}" -m "${body}"`,
-        repo,
-        { env: {} }
-      );
-
-    // 1. Positive: 1 code module + docs allowed with code module scope (pre-commit + commit-msg)
-    write('ops/deploy.mjs', 'export const deploy = 2;\n');
-    write('README.md', '# Repo v2\n');
-    const opsDocsAllow = checkCmd(['ops/deploy.mjs', 'README.md'], 'fix(ops): update deploy and docs');
-    assert.equal(opsDocsAllow.decision, 'allow', `expected ops+docs allow, got ${JSON.stringify(opsDocsAllow)}`);
-    git('add', 'ops/deploy.mjs', 'README.md');
-    assert.equal(runCommitGate('pre-commit', repo).ok, true);
-
-    // Negative: ops+docs with (docs) scope or another module scope (billing) stays blocked
-    const opsDocsAsDocs = checkCmd(['ops/deploy.mjs', 'README.md'], 'docs(docs): sneak ops under docs');
-    assert.equal(opsDocsAsDocs.decision, 'deny');
-    assert.ok(opsDocsAsDocs.reasons.some(r => r.includes('[commit:scope-mismatch]')));
-
-    const opsDocsWrongMod = checkCmd(['ops/deploy.mjs', 'README.md'], 'fix(billing): wrong scope for ops+docs');
-    assert.equal(opsDocsWrongMod.decision, 'deny');
-    assert.ok(opsDocsWrongMod.reasons.some(r => r.includes('[commit:scope-mismatch]')));
-
-    // Negative: 2 code modules + docs STILL blocked as commit:mixed-modules
-    write('billing/pay.mjs', 'export const pay = 2;\n');
-    const twoCodeWithDocs = checkCmd(['ops/deploy.mjs', 'billing/pay.mjs', 'README.md'], 'fix(ops): mixed two code mods + docs');
-    assert.equal(twoCodeWithDocs.decision, 'deny');
-    assert.ok(twoCodeWithDocs.reasons.some(r => r.includes('[commit:mixed-modules]')));
-
-    // Negative: 2 code modules without docs STILL blocked as commit:mixed-modules
-    const twoCodeOnly = checkCmd(['ops/deploy.mjs', 'billing/pay.mjs'], 'fix(ops): mixed two code mods');
-    assert.equal(twoCodeOnly.decision, 'deny');
-    assert.ok(twoCodeOnly.reasons.some(r => r.includes('[commit:mixed-modules]')));
-
-    // Negative: pure dir rename into docs still enforced as pureDirRename (not bypassed as code+docs)
-    reset();
-    const mvToDocs = evaluatePreCommitCommand(
-      `git mv ops/deploy.mjs docs/deploy.mjs && git commit -m "fix(ops): move ops to docs" -m "${body}"`,
-      repo,
-      { env: {} }
-    );
-    assert.equal(mvToDocs.decision, 'deny');
-    assert.ok(mvToDocs.reasons.some(r => r.includes('[commit:mixed-refactor]')));
-    assert.ok(mvToDocs.reasons.some(r => r.includes('[commit:scope-mismatch]')));
-
-    // 2. Positive: accurate sub-directory / stem scopes under coarse 'engine' module
-    reset();
-    write('src/telemetry/fleet.mjs', 'export const fleet = 2;\n');
-    write('src/hooks/a.mjs', 'export const a = 2;\n');
-    write('src/hooks/b.mjs', 'export const b = 2;\n');
-    write('src/hooks/index.mjs', 'export const idx = 2;\n');
-    write('src/guards/sync-io.mjs', 'export const syncIo = 2;\n');
-    write('src/lexer.mjs', 'export const lex = 2;\n');
-    write('src/billing.mjs', 'export const shadowBilling = 2;\n');
-    write('src/docs/helper.mjs', 'export const docHelper = 2;\n');
-    write('test/hooks-guard.test.mjs', 'export const t = 2;\n');
-    write('README.md', '# Repo v3\n');
-    write('docs/engine.md', '# Engine Doc v2\n');
-
-    const subScopeAllowCases = [
-      [['src/telemetry/fleet.mjs'], 'fix(telemetry): update fleet telemetry'],
-      [['src/telemetry/fleet.mjs'], 'fix(fleet): update fleet telemetry'],
-      [['src/hooks/a.mjs'], 'fix(hooks): update hook a'],
-      [['src/hooks/a.mjs', 'src/hooks/b.mjs', 'test/hooks-guard.test.mjs'], 'fix(hooks): update hooks and test'],
-      [['src/hooks/a.mjs', 'README.md'], 'fix(hooks): update hook and readme'],
-      [['src/guards/sync-io.mjs'], 'fix(guards): harden sync-io guard'],
-      [['src/guards/sync-io.mjs'], 'fix(sync-io): harden sync-io guard'],
-      [['src/lexer.mjs'], 'fix(lexer): handle edge token'],
-      [['src/telemetry/fleet.mjs', 'src/hooks/a.mjs'], 'fix(engine): update engine subsystems'],
-    ];
-    for (const [files, header] of subScopeAllowCases) {
-      const res = checkCmd(files, header);
-      assert.equal(res.decision, 'allow', `expected allow for '${header}' on [${files.join(', ')}], got ${JSON.stringify(res)}`);
-    }
-
-    // Negative: wrong scope, mismatched sibling sub-scope, colliding configured module, reserved/generic scopes
-    const subScopeDenyCases = [
-      [['src/telemetry/fleet.mjs'], 'fix(unrelated): wrong scope'],
-      [['src/telemetry/fleet.mjs', 'src/hooks/a.mjs'], 'fix(telemetry): spans hooks too'],
-      [['src/telemetry/fleet.mjs'], 'fix(billing): spoof another configured module'],
-      [['src/billing.mjs'], 'fix(billing): filename collides with configured module'],
-      [['src/docs/helper.mjs'], 'fix(docs): dir collides with docs module'],
-      [['src/hooks/index.mjs'], 'fix(index): generic stem rejected'],
-      [['docs/engine.md'], 'docs(engine): doc-only commit cannot use code scope'],
-      [['.ratchet.json'], 'fix(ops): config-only scope mismatch'],
-    ];
-    write('.ratchet.json', `${JSON.stringify({ ...cfg, commit: { ...cfg.commit, maxLines: 750 } }, null, 2)}\n`);
-    for (const [files, header] of subScopeDenyCases) {
-      const res = checkCmd(files, header);
-      assert.equal(res.decision, 'deny', `expected deny for '${header}' on [${files.join(', ')}]`);
-      assert.ok(
-        res.reasons.some(r => r.includes('[commit:scope-mismatch]')),
-        `expected [commit:scope-mismatch] for '${header}', got ${res.reasons.join('; ')}`
-      );
-    }
-  });
-});
-
-test('commit policy 3-tier table-driven matrix: companion allow, Cross-module warn, Tier C hard block', () => {
+test('commit policy change-kind isolation matrix: vertical slices allow freely, Tier C hard-blocks', () => {
   withTempDir(tmp => {
     const repo = path.join(tmp, 'atomic-repo');
     const write = (rel, content) => {
@@ -944,6 +655,7 @@ test('commit policy 3-tier table-driven matrix: companion allow, Cross-module wa
     write('.agents/skills/demo/SKILL.md', '# Skill\n');
     write('package.json', '{ "name": "demo", "version": "1.0.0" }\n');
     write('package-lock.json', '{ "lockfileVersion": 3 }\n');
+    write('pnpm-lock.yaml', 'lockfileVersion: 9.0\n');
     write('Cargo.toml', '[package]\nname = "demo"\n');
     write('Cargo.lock', 'version = 3\n');
     write('ops/vps/deploy.sh', '#!/bin/sh\necho deploy\n');
@@ -952,22 +664,9 @@ test('commit policy 3-tier table-driven matrix: companion allow, Cross-module wa
     initConfig(repo);
     const cfgPath = path.join(repo, '.ratchet.json');
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cfg.commit = {
-      mode: 'strict',
-      calibrated: true,
-      maxFiles: 15,
-      maxLines: 800,
-      requireBody: true,
-      allowMixedPaths: ['.ratchet.json'],
-      modules: {
-        'perp-arb': { paths: ['src/perp-arb/**'], risk: 'business' },
-        'admin-web': { paths: ['apps/admin-web/**'], risk: 'ui' },
-        ops: { paths: ['ops/**'], risk: 'infra' },
-        docs: { paths: ['docs/**'], risk: 'docs' },
-      },
-    };
+    cfg.commit = { mode: 'strict', maxFiles: 15, maxLines: 800, requireBody: true };
     write('.ratchet.json', `${JSON.stringify(cfg, null, 2)}\n`);
-    commitAll(repo, 'chore(ratchet): seed 3-tier fixture');
+    commitAll(repo, 'chore: seed change-kind isolation fixture');
 
     const runCase = ({ setup, files, header, body = 'Why: test\nChanges: update\nVerified: ok' }) => {
       reset();
@@ -980,7 +679,7 @@ test('commit policy 3-tier table-driven matrix: companion allow, Cross-module wa
       );
     };
 
-    const touchPerpArbWithKey = () => {
+    const touchPerpArb = () => {
       write(
         'src/perp-arb/strategy-profile.ts',
         'export const DEFAULT_BAND_BPS = 12;\nexport const twinClosedTailBandEntryBps = 25;\n'
@@ -989,179 +688,147 @@ test('commit policy 3-tier table-driven matrix: companion allow, Cross-module wa
 
     const cases = [
       {
-        name: 'Tier A: perp-arb + module test + env example + docs + ops referencing changed config key -> allow',
+        name: 'Vertical slice: backend + UI + ops script + test + env example + docs without scope -> allow',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
+          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
           write('test/perp-arb/profile.test.ts', 'export const t = 2;\n');
           write('.env.perp-arb.example', 'PERP_ARB_MODE=live\nTWIN_CLOSED_TAIL_BAND=25\n');
           write('docs/perp-arb.md', '# Perp Arb v2\n');
-          write('ops/arb-window-forensics.ts', 'export const band = twinClosedTailBandEntryBps;\n');
+          write('ops/arb-window-forensics.ts', 'export const band = 25;\n');
         },
         files: [
           'src/perp-arb/strategy-profile.ts',
+          'apps/admin-web/Banner.tsx',
           'test/perp-arb/profile.test.ts',
           '.env.perp-arb.example',
           'docs/perp-arb.md',
           'ops/arb-window-forensics.ts',
         ],
-        header: 'fix(perp-arb): tune twin tail band and sync template',
+        header: 'feat: roll out twin tail band across backend, UI, and docs',
         expectDecision: 'allow',
         expectWarn: false,
       },
       {
-        name: 'Tier A negative: wrong scope (ops instead of primary perp-arb) -> scope-mismatch',
+        name: 'Vertical slice: arbitrary optional scope on multi-dir change -> allow without scope-mismatch',
         setup: () => {
-          touchPerpArbWithKey();
-          write('ops/arb-window-forensics.ts', 'export const band = twinClosedTailBandEntryBps;\n');
-        },
-        files: ['src/perp-arb/strategy-profile.ts', 'ops/arb-window-forensics.ts'],
-        header: 'fix(ops): wrong primary scope',
-        expectDecision: 'deny',
-        expectTag: '[commit:scope-mismatch]',
-      },
-      {
-        name: 'Tier B negative: perp-arb + unrelated admin-web (generic word config only, no Cross-module) -> deny',
-        setup: () => {
-          write('src/perp-arb/strategy-profile.ts', 'export const config = 2;\nexport const twinClosedTailBandEntryBps = 25;\n');
+          touchPerpArb();
           write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
-        header: 'fix(perp-arb): mix unrelated admin banner',
-        expectDecision: 'deny',
-        expectTag: '[commit:mixed-modules]',
-      },
-      {
-        name: 'Tier B negative: empty Cross-module declaration -> still deny',
-        setup: () => {
-          touchPerpArbWithKey();
-          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
-        },
-        files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
-        header: 'fix(perp-arb): mix with blank reason',
-        body: 'Why: test\nCross-module:   \nVerified: ok',
-        expectDecision: 'deny',
-        expectTag: '[commit:mixed-modules]',
-      },
-      {
-        name: 'Tier B positive: perp-arb + unrelated admin-web with Cross-module reason -> warn & allow',
-        setup: () => {
-          touchPerpArbWithKey();
-          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
-        },
-        files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
-        header: 'fix(perp-arb): update profile and banner copy',
-        body: 'Why: atomic UX rollout\nCross-module: keep banner label aligned\nVerified: ok',
+        header: 'fix(tail-band): keep backend profile and banner aligned',
         expectDecision: 'allow',
-        expectWarn: true,
-        expectTag: '[commit:mixed-modules]',
+        expectWarn: false,
       },
       {
-        name: 'Tier B negative: Cross-module reason with wrong scope -> scope-mismatch',
+        name: 'Tier C: .ratchet.json + code -> hard block',
         setup: () => {
-          touchPerpArbWithKey();
-          write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
-        },
-        files: ['src/perp-arb/strategy-profile.ts', 'apps/admin-web/Banner.tsx'],
-        header: 'fix(admin-web): wrong scope with cross-module',
-        body: 'Why: test\nCross-module: aligned\nVerified: ok',
-        expectDecision: 'deny',
-        expectTag: '[commit:scope-mismatch]',
-      },
-      {
-        name: 'Tier C: .ratchet.json + code -> hard block even with Cross-module',
-        setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('.ratchet.json', `${JSON.stringify({ ...cfg, commit: { ...cfg.commit, maxLines: 750 } }, null, 2)}\n`);
         },
         files: ['src/perp-arb/strategy-profile.ts', '.ratchet.json'],
-        header: 'fix(perp-arb): mix ratchet config',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix ratchet config with code',
         expectDecision: 'deny',
         expectTag: 'referee/governance',
       },
       {
         name: 'Tier C: AGENTS.md + code -> hard block (not treated as docs)',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('AGENTS.md', '# Agents v2\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'AGENTS.md'],
-        header: 'fix(perp-arb): mix agents doc',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix agents doc with code',
         expectDecision: 'deny',
         expectTag: 'referee/governance',
       },
       {
         name: 'Tier C: REVIEW.md + code -> hard block',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('REVIEW.md', '# Review v2\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'REVIEW.md'],
-        header: 'fix(perp-arb): mix review doc',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix review doc with code',
         expectDecision: 'deny',
         expectTag: 'referee/governance',
       },
       {
         name: 'Tier C: .agents/skills/** + code -> hard block',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('.agents/skills/demo/SKILL.md', '# Skill v2\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', '.agents/skills/demo/SKILL.md'],
-        header: 'fix(perp-arb): mix skill file',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix skill file with code',
         expectDecision: 'deny',
         expectTag: 'referee/governance',
       },
       {
-        name: 'Tier C: package-lock.json + code -> hard block even with Cross-module',
+        name: 'Tier C: package-lock.json + code -> hard block',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('package-lock.json', '{ "lockfileVersion": 3, "requires": true }\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'package-lock.json'],
-        header: 'fix(perp-arb): mix lockfile',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix lockfile with code',
         expectDecision: 'deny',
         expectTag: 'dependency/lockfile',
       },
       {
-        name: 'Tier C: ops/vps/* + code -> hard block even with Cross-module',
+        name: 'Tier C: pnpm-lock.yaml + code -> hard block',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
+          write('pnpm-lock.yaml', 'lockfileVersion: 9.1\n');
+        },
+        files: ['src/perp-arb/strategy-profile.ts', 'pnpm-lock.yaml'],
+        header: 'fix: mix pnpm lockfile with code',
+        expectDecision: 'deny',
+        expectTag: 'dependency/lockfile',
+      },
+      {
+        name: 'Tier C: ops/vps/* + code -> hard block',
+        setup: () => {
+          touchPerpArb();
           write('ops/vps/deploy.sh', '#!/bin/sh\necho deploy v2\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'ops/vps/deploy.sh'],
-        header: 'fix(perp-arb): mix vps script',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix vps script with code',
         expectDecision: 'deny',
         expectTag: 'privileged-ops/deploy',
       },
       {
         name: 'Tier C: systemd unit + code -> hard block',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('deploy/bot.service', '[Unit]\nDescription=bot v2\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'deploy/bot.service'],
-        header: 'fix(perp-arb): mix systemd unit',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix systemd unit with code',
         expectDecision: 'deny',
         expectTag: 'privileged-ops/deploy',
       },
       {
         name: 'Tier C: allowed_signers + code -> hard block',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('ops/allowed_signers', 'user ssh-ed25519 BBBB\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'ops/allowed_signers'],
-        header: 'fix(perp-arb): mix allowed_signers',
-        body: 'Why: test\nCross-module: try bypass\nVerified: ok',
+        header: 'fix: mix allowed_signers with code',
         expectDecision: 'deny',
         expectTag: 'privileged-ops/deploy',
+      },
+      {
+        name: 'Tier C: mixing two different isolated classes (referee + lockfile) -> hard block',
+        setup: () => {
+          write('AGENTS.md', '# Agents v2\n');
+          write('package-lock.json', '{ "lockfileVersion": 3, "requires": true }\n');
+        },
+        files: ['AGENTS.md', 'package-lock.json'],
+        header: 'chore: mix referee and lockfile',
+        expectDecision: 'deny',
+        expectTag: 'referee/governance',
       },
       {
         name: 'Tier C negative (anti-FP): standalone package.json + package-lock.json -> allow',
@@ -1188,7 +855,7 @@ test('commit policy 3-tier table-driven matrix: companion allow, Cross-module wa
       {
         name: 'Tier C negative (anti-FP): *.service.ts is not misclassified as systemd unit',
         setup: () => {
-          touchPerpArbWithKey();
+          touchPerpArb();
           write('src/perp-arb/order.service.ts', 'export const orderService = () => 2;\n');
         },
         files: ['src/perp-arb/strategy-profile.ts', 'src/perp-arb/order.service.ts'],
@@ -1207,9 +874,19 @@ test('commit policy 3-tier table-driven matrix: companion allow, Cross-module wa
       if (tc.expectWarn === false) {
         assert.equal(res.reasons.length, 0, `${tc.name}: expected no warnings, got ${res.reasons.join('; ')}`);
       }
-      if (tc.expectWarn === true) {
-        assert.ok(res.reasons.length > 0, `${tc.name}: expected warning reason`);
-      }
     }
+
+    // commit-plan separates Tier C classes from vertical slice automatically
+    reset();
+    touchPerpArb();
+    write('apps/admin-web/Banner.tsx', 'export const Banner = () => ({ config: 2 });\n');
+    write('AGENTS.md', '# Agents v2\n');
+    write('package-lock.json', '{ "lockfileVersion": 3, "requires": true }\n');
+    const plan = buildCommitPlanForRepo(repo);
+    assert.equal(plan.batchCount, 3, `expected deps + slice + ratchet batches, got ${JSON.stringify(plan.batches.map(b => b.scope))}`);
+    assert.ok(plan.batches.some(b => b.isolatedClass === 'lockfile' && b.files.includes('package-lock.json')));
+    assert.ok(plan.batches.some(b => b.isolatedClass === 'referee' && b.files.includes('AGENTS.md')));
+    const slice = plan.batches.find(b => !b.isolatedClass);
+    assert.ok(slice && slice.files.includes('src/perp-arb/strategy-profile.ts') && slice.files.includes('apps/admin-web/Banner.tsx'));
   });
 });
