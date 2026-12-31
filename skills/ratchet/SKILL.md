@@ -1,6 +1,6 @@
 ---
 name: ratchet
-description: Single smart /ratchet entry point that checks .ratchet.json regressions, triages architecture & P0-P3 debt, seals repeated agent mistakes at the highest mechanical level, and routes to deep architecture review, Kernel Recast, git bug-history mining (REVIEW.md), exemption approval, or fleet status based on repo signals or plain-language user intent.
+description: "Smart /ratchet entry point: check .ratchet.json regressions, triage architecture & P0-P3 debt, seal repeated mistakes, run Kernel Recast, mine REVIEW.md, approve exemptions, or inspect fleet status."
 argument-hint: "[optional goal, or leave blank]"
 license: MIT
 ---
