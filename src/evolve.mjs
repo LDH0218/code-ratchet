@@ -8,7 +8,7 @@ import { reconcileBudgets } from './reconcile.mjs';
 import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, JS_TS_EXTS, TS_DECL_EXCLUDES,
 } from './rules.mjs';
-import { measureDirectiveBudget } from './surgery.mjs';
+import { measureDirectiveBudget, syncApprovedConfigOnAutoUpgrade } from './surgery.mjs';
 
 const GEN20_POLYGLOT_SYMBOL_EXTS = new Set(['.py', '.rs', '.go']);
 const GEN20_NEW_FN_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
@@ -561,6 +561,7 @@ export function upgradeConfigWithDeps(root, options, deps) {
     return { root: path.resolve(root), cfgPath, dryRun: true, ...res };
   }
   return withConfigLock(root, () => {
+    const preUpgradeRaw = fs.readFileSync(cfgPath, 'utf8');
     const config = readValidatedConfig(cfgPath);
     if (options?.ifOutdated && (config.engineGen ?? 1) >= deps.CURRENT_ENGINE_GEN) {
       return {
@@ -570,6 +571,7 @@ export function upgradeConfigWithDeps(root, options, deps) {
     }
     const res = computeUpgradedConfig(root, config, opts, deps);
     writeConfigAtomic(cfgPath, res.config);
+    if (!opts.allowSizeRaise) syncApprovedConfigOnAutoUpgrade(root, preUpgradeRaw, res.config);
     return { root: path.resolve(root), cfgPath, dryRun: false, skipped: false, ...res };
   });
 }

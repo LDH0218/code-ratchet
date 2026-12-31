@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LOCK_NAME, withConfigLock, writeConfigAtomic } from '../src/config-io.mjs';
-import { approveConfig, initConfig, relPath, runCheck, tightenConfig } from '../src/core.mjs';
+import { approveConfig, initConfig, maybeAutoEvolveRepo, relPath, runCheck, tightenConfig } from '../src/core.mjs';
 import { classifyToolchainConfigEdit } from '../src/guards/toolchain-config.mjs';
 import { checkAntiGaming, measureDirectiveBudget } from '../src/surgery.mjs';
 import {
@@ -1386,5 +1386,67 @@ test('P1 #4/#5: blessed directiveBudget trust, unstaged config check in commit-g
     assert.equal(legitCg.ok, true, `approved config must pass commit-gate: ${legitCg.errors.join('; ')}`);
     const legitRo = runCheck(repo, { readOnly: true });
     assert.equal(legitRo.ok, true, `approved config must pass readOnly: ${legitRo.errors.join('; ')}`);
+  });
+});
+
+test('auto-upgrade gen 24->25 exact defaults passes anti-gaming without laundering tampering', async () => {
+  await withTempDir(tmp => {
+    const repo = path.join(tmp, 'gen24-auto-evolve');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\n');
+    initConfig(repo);
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const gen24Base = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    gen24Base.engineGen = 24;
+    gen24Base.functionSize = { enabled: true, defaultMaxLines: 150, tierMaxLines: { '.tsx': 250, '.jsx': 250 }, maxLines: {} };
+    gen24Base.commit = { mode: 'strict', maxFiles: 15, maxLines: 800 };
+    gen24Base.docSync = {
+      mode: 'error', maxAgentDocLines: 150, blockHandoff: true, checkScripts: true, checkPaths: true, exclude: [],
+      baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(gen24Base, null, 2)}\n`);
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'gen24 base'], { cwd: repo, stdio: 'ignore' });
+
+    // Positive: clean gen 24 -> 25 auto-upgrade passes check & commit-gate without self-blocking
+    const ev = maybeAutoEvolveRepo(repo);
+    assert.equal(ev.autoUpgraded, true);
+    const upgraded = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(upgraded.engineGen, 25);
+    assert.equal(upgraded.functionSize.defaultMaxLines, 200);
+    const checkAfter = runCheck(repo, { readOnly: true });
+    assert.equal(checkAfter.ok, true, `auto-upgraded gen 24->25 must pass anti-gaming: ${checkAfter.errors.join('; ')}`);
+    const cgAfter = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['src/app.ts']),
+      isHook: true,
+      isCommitGate: true,
+    });
+    assert.equal(cgAfter.ok, true, `auto-upgraded gen 24->25 must pass commit-gate: ${cgAfter.errors.join('; ')}`);
+
+    // Negative 1: post-upgrade manual raise (200 -> 201) is still blocked
+    const postTamper = structuredClone(upgraded);
+    postTamper.functionSize.defaultMaxLines = 201;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(postTamper, null, 2)}\n`);
+    const postTamperRes = runCheck(repo, { readOnly: true });
+    assert.equal(postTamperRes.ok, false, 'manual raise after auto-upgrade must still be blocked');
+    assert.match(postTamperRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+
+    // Negative 2: pre-upgrade tampering on gen 24 (dirty oversized file + hand-added watermark) must NOT be laundered
+    execFileSync('git', ['checkout', '--', '.'], { cwd: repo, stdio: 'ignore' });
+    fs.rmSync(path.join(resolveGitDir(repo), 'code-ratchet-approved.json'), { force: true });
+    const bigBody = Array.from({ length: 1015 }, (_, i) => `export const n${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'big.ts'), bigBody);
+    const preTamper = structuredClone(gen24Base);
+    preTamper.fileSize.maxLines = { 'src/big.ts': 1016 };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(preTamper, null, 2)}\n`);
+    maybeAutoEvolveRepo(repo);
+    const preTamperRes = runCheck(repo, { readOnly: true });
+    assert.equal(preTamperRes.ok, false, 'pre-upgrade tampering must never be laundered into approved marker');
+    assert.match(preTamperRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*fileSize\.maxLines/);
   });
 });

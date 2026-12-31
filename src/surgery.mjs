@@ -199,6 +199,19 @@ export function syncApprovedConfigOnTighten(root, config) {
   recordApprovedConfig(root, config);
 }
 
+export function syncApprovedConfigOnAutoUpgrade(root, preUpgradeRaw, nextConfig) {
+  const baseHead = readGitHeadSha(root);
+  const headRaw = baseHead ? readGitRefFile(root, 'HEAD', CONFIG_NAME) : null;
+  if (!baseHead || headRaw === null) return;
+  const approvedRaw = readApprovedRatchetRaw(root, 'HEAD');
+  const effectiveOldRaw = mergeApprovedBaselinesOntoHead(headRaw, approvedRaw);
+  // Never launder pre-existing unapproved relaxations (including lowered engineGen or raised baselines).
+  if (!classifyRatchetConfigEdit(effectiveOldRaw, preUpgradeRaw).allow) return;
+  const nextRaw = `${JSON.stringify(nextConfig, null, 2)}\n`;
+  if (classifyRatchetConfigEdit(effectiveOldRaw, nextRaw).allow) return;
+  recordApprovedConfig(root, nextConfig);
+}
+
 function copyApprovedBaselines(merged, approvedCfg) {
   if (isPlainObj(merged.fileSize) && isPlainObj(approvedCfg.fileSize?.maxLines)) {
     merged.fileSize.maxLines = approvedCfg.fileSize.maxLines;
