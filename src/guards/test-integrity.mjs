@@ -46,15 +46,21 @@ const TAUTOLOGY_PATTERNS = {
 
 const JS_TEST_CALL_RE = /^\s*(?:test|it)\s*\(/;
 const GO_TEST_FN_RE = /^\s*func\s+Test\w*\s*\(/;
-const RUST_TEST_ATTR_RE = /^\s*#\[(?:[\w:]+::)?test\b/;
-const RUST_FN_DECL_RE = /^\s*(?:async\s+)?fn\s+[A-Za-z_]\w*/;
+const RUST_TEST_ATTR_RE = /^\s*#\[(?:[\w:]+::)?(?:test|rstest)\b/;
+const RUST_SHOULD_PANIC_RE = /^\s*#\[[^\]]*\bshould_panic\b/;
+const RUST_FN_DECL_RE = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_]\w*/;
 const PY_TEST_DEF_RE = /^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(/;
 
 const ASSERT_CUE_RE = new RegExp(
-  '\\b(?:assert|assert_\\w+|expect|should|verify|check|rejects|throws|fail|panic|matches|' +
-    't\\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|pytest\\.raises|pytest\\.fail)\\b',
+  '\\b(?:(?:debug_|prop_)?assert(?:_\\w+)?|expect|should|verify|check|rejects|throws|fail|panic|matches|' +
+    't\\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|pytest\\.(?:raises|warns|fail))\\b',
   'i'
 );
+const CAMEL_ASSERT_CUE_RE = /\bassert[A-Z]\w*\b/;
+
+function hasAssertionCue(cleaned) {
+  return ASSERT_CUE_RE.test(cleaned) || CAMEL_ASSERT_CUE_RE.test(cleaned);
+}
 
 export function resolveTestIntegrityConfig(raw) {
   if (raw === false) {
@@ -270,21 +276,42 @@ function extractPythonTestBody(codeLines, startIdx, indent) {
   return chunks.join('\n');
 }
 
+function extractRustTestBlock(codeLines, i) {
+  let hasShouldPanic = RUST_SHOULD_PANIC_RE.test(codeLines[i] ?? '');
+  for (let p = i - 1; p >= Math.max(0, i - 8); p--) {
+    const prev = (codeLines[p] ?? '').trim();
+    if (!prev) continue;
+    if (/[;{}]/.test(prev) || RUST_TEST_ATTR_RE.test(prev) || RUST_FN_DECL_RE.test(prev)) break;
+    if (RUST_SHOULD_PANIC_RE.test(prev)) hasShouldPanic = true;
+  }
+  const limit = Math.min(codeLines.length, i + 20);
+  for (let k = i + 1; k < limit; k++) {
+    const seg = codeLines[k] ?? '';
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    if (RUST_TEST_ATTR_RE.test(seg)) return null;
+    if (RUST_SHOULD_PANIC_RE.test(seg)) { hasShouldPanic = true; continue; }
+    if (RUST_FN_DECL_RE.test(seg)) {
+      const body = extractBraceBodySpan(codeLines, k, false)?.body ?? null;
+      return body === null ? null : { body, hasShouldPanic };
+    }
+    if (/[;{}]/.test(trimmed)) return null;
+  }
+  return null;
+}
+
 function inspectBlockAtLine(codeLines, i, ext, tiCfg, hits, warnings) {
   const line = codeLines[i] ?? '';
   const lineNum = i + 1;
   let body = null;
+  let attrAsserts = false;
   if (JS_TS_EXT_SET.has(ext) && JS_TEST_CALL_RE.test(line)) {
     body = extractBraceBodySpan(codeLines, i, true)?.body ?? null;
   } else if (ext === '.go' && GO_TEST_FN_RE.test(line)) {
     body = extractBraceBodySpan(codeLines, i, false)?.body ?? null;
   } else if (ext === '.rs' && RUST_TEST_ATTR_RE.test(line)) {
-    for (let k = i + 1; k < Math.min(codeLines.length, i + 5); k++) {
-      if (RUST_FN_DECL_RE.test(codeLines[k] ?? '')) {
-        body = extractBraceBodySpan(codeLines, k, false)?.body ?? null;
-        break;
-      }
-    }
+    const rsBlock = extractRustTestBlock(codeLines, i);
+    if (rsBlock) { body = rsBlock.body; attrAsserts = rsBlock.hasShouldPanic; }
   } else if (ext === '.py') {
     const m = line.match(PY_TEST_DEF_RE);
     if (m) body = extractPythonTestBody(codeLines, i, m[1].length);
@@ -301,7 +328,7 @@ function inspectBlockAtLine(codeLines, i, ext, tiCfg, hits, warnings) {
     }
     return;
   }
-  if (tiCfg.noAssertWarn && !ASSERT_CUE_RE.test(cleaned)) {
+  if (tiCfg.noAssertWarn && !attrAsserts && !hasAssertionCue(cleaned)) {
     warnings.push({ line: lineNum, detail: line.trim().slice(0, 72) });
   }
 }

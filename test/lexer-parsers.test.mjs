@@ -341,6 +341,116 @@ test('B-04: test-integrity extractBraceBodySpan handles destructured args, optio
   assert.equal(res.warnings[0].line, 12);
 });
 
+test('test-integrity Python unittest & pytest assertion cues (positive + negative boundaries)', () => {
+  const pyCode = [
+    'import unittest',
+    'import pytest',
+    '',
+    'class TestBudget(unittest.TestCase):',
+    '    def test_unittest_methods(self) -> None:',
+    '        self.assertEqual(1 + 1, 2)',
+    '        self.assertIsNone(None)',
+    '        self.assertAlmostEqual(0.1 + 0.2, 0.3)',
+    '',
+    '    async def test_async_assert_raises_and_logs(self) -> None:',
+    '        with self.assertLogs("app", level="WARNING"):',
+    '            pass',
+    '        with self.assertRaises(ValueError):',
+    '            raise ValueError("boom")',
+    '',
+    '    def test_multiline_sig_unittest(',
+    '        self,',
+    '    ) -> None:',
+    '        self.assertIn("ok", ["ok"])',
+    '',
+    '    def test_mock_snake_assert(self, mock_fn) -> None:',
+    '        mock_fn.assert_called_once_with(42)',
+    '',
+    '    def test_pytest_raises_and_warns() -> None:',
+    '        with pytest.raises(KeyError):',
+    '            {}["missing"]',
+    '',
+    '    def test_pytest_warns_only() -> None:',
+    '        with pytest.warns(UserWarning):',
+    '            emit_warning()',
+    '',
+    '    def test_empty_pass(self) -> None:',
+    '        """Docstring only should still count as empty."""',
+    '        pass',
+    '',
+    '    def test_no_assert_body(self) -> None:',
+    '        value = compute_only(1, 2)',
+    '        return value',
+    '',
+    '    def test_lowercase_assertion_var_not_a_cue(self) -> None:',
+    '        assertion = compute_only(1, 2)',
+    '        return assertion',
+    '',
+    '    def test_commented_assert_not_a_cue(self) -> None:',
+    '        # self.assertEqual(1, 1)',
+    '        compute_only(1, 2)',
+  ].join('\n');
+
+  const res = scanTestIntegrityInFile(pyCode, '.py', null, null, { config: true, isTestFile: true });
+  assert.deepEqual(
+    res.hits.map(h => ({ kind: h.kind, line: h.line })),
+    [{ kind: 'empty-test', line: 32 }]
+  );
+  assert.deepEqual(
+    res.warnings.map(w => w.line),
+    [36, 40, 44]
+  );
+});
+
+test('test-integrity Rust should_panic, debug_assert!/prop_assert!, and #[rstest] (positive + negative boundaries)', () => {
+  const rsCode = [
+    '#[cfg(test)]',
+    'mod tests {',
+    '    #[test]',
+    '    #[should_panic(expected = "bad")]',
+    '    fn panics_after_attr() { trigger_bad(); }',
+    '',
+    '    #[should_panic(',
+    '        expected = "bad"',
+    '    )]',
+    '    #[test]',
+    '    fn panics_before_attr() { trigger_bad(); }',
+    '',
+    '    #[test]',
+    '    fn uses_debug_and_prop_assert() {',
+    '        debug_assert_eq!(1 + 1, 2);',
+    '        prop_assert!(true || compute());',
+    '    }',
+    '',
+    '    #[rstest]',
+    '    #[case(1, 2)]',
+    '    #[case(2, 3)]',
+    '    fn parameterized_ok(#[case] a: i32, #[case] b: i32) { assert_eq!(a + 1, b); }',
+    '',
+    '    #[test]',
+    '    #[should_panic]',
+    '    fn empty_should_panic_still_flagged() {}',
+    '',
+    '    #[test]',
+    '    fn no_assert_after_panic_test() { compute_only(); }',
+    '',
+    '    #[rstest]',
+    '    #[case(1)]',
+    '    fn rstest_missing_assert(#[case] a: i32) { let _x = a + 1; }',
+    '}',
+  ].join('\n');
+
+  const res = scanTestIntegrityInFile(rsCode, '.rs', null, null, { config: true, isTestFile: false });
+  assert.deepEqual(
+    res.hits.map(h => ({ kind: h.kind, line: h.line })),
+    [{ kind: 'empty-test', line: 24 }]
+  );
+  assert.deepEqual(
+    res.warnings.map(w => w.line),
+    [28, 31]
+  );
+});
+
 test('S-09 + B-11: rules.mjs linear-time glob matching & ./ root normalization', () => {
   // B-11: leading ./ in roots
   assert.equal(isInRoots('src/a.ts', ['./src']), true);
