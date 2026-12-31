@@ -36,7 +36,6 @@ import {
 import { parseArgs, validateCommandArgs } from '../bin/code-ratchet.mjs';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { parseGitTransactions } from '../src/hooks/commit-shell.mjs';
-import { detectCommitModules } from '../src/profiles.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { buildCodexSkillMarkdown, buildSlashCommandMarkdown, installGitHook } from '../src/hooks/installer.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
@@ -584,44 +583,41 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     fs.writeFileSync(path.join(repo, 'ops/deploy.sh'), '#!/bin/sh\necho ok\n');
     fs.writeFileSync(path.join(repo, 'test/perp-arb-exec.test.mjs'), 'export const t = 1;\n');
 
-    // Legacy Gen-14 repo auto-upgrades to Gen-15 with auto-detected modules & calibration warning
+    // Legacy Gen-14 repo auto-upgrades cleanly without requiring commit.modules calibration
     fs.writeFileSync(
       path.join(repo, '.ratchet.json'),
       JSON.stringify({ version: 1, engineGen: 14, roots: ['src'], patterns: [] }, null, 2)
     );
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents\n');
     execSync('git add .', { cwd: repo, stdio: 'ignore' });
     execSync('git -c user.name="t" -c user.email="t@t" commit -m "init"', { cwd: repo, stdio: 'ignore' });
 
-    const detected = detectCommitModules(repo);
-    assert.ok(detected['perp-arb'] && detected['news-trading'] && detected.platform && detected.admin && detected.ops);
     const up = evolveRepoConfig(repo);
     assert.equal(up.engineGen, CURRENT_ENGINE_GEN);
     assert.equal(up.commit.mode, 'strict');
-    assert.equal(up.commit.calibrated, false);
-
-    const preCalChk = runCheck(repo);
-    assert.ok(preCalChk.warnings.some(w => w.includes('[commit-calibration]')));
-
-    // Calibrate modules (set calibrated = true) clears calibration warning
-    const cfgObj = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
-    cfgObj.commit.calibrated = true;
-    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
-    execSync('git add .ratchet.json && git -c user.name="t" -c user.email="t@t" commit -m "chore(ratchet): calibrate"', {
-      cwd: repo, stdio: 'ignore',
-    });
+    assert.equal(up.commit.modules, undefined);
     assert.ok(!runCheck(repo).warnings.some(w => w.includes('[commit-calibration]')));
 
-    // Dirty work across multiple modules clusters into atomic batches & binds companion tests
+    const cfgObj = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    execSync('git add .ratchet.json && git -c user.name="t" -c user.email="t@t" commit -m "chore(ratchet): upgrade config"', {
+      cwd: repo, stdio: 'ignore',
+    });
+
+    // Dirty work across ordinary code + test stays in 1 vertical-slice batch, while Tier C governance splits out
     fs.writeFileSync(path.join(repo, 'src/platform/config.mjs'), 'export const X = 2;\n');
     fs.writeFileSync(path.join(repo, 'src/projects/perp-arb/exec.mjs'), 'export const run = () => 2;\n');
     fs.writeFileSync(path.join(repo, 'test/perp-arb-exec.test.mjs'), 'export const t = 2;\n');
     fs.writeFileSync(path.join(repo, 'src/admin/auth.mjs'), 'export const auth = () => false;\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents v2\n');
 
     const plan = buildCommitPlanForRepo(repo);
-    assert.equal(plan.batchCount, 3);
-    const perpBatch = plan.batches.find(b => b.scope === 'perp-arb');
-    assert.ok(perpBatch.files.includes('src/projects/perp-arb/exec.mjs'));
-    assert.ok(perpBatch.files.includes('test/perp-arb-exec.test.mjs'));
+    assert.equal(plan.batchCount, 2);
+    const sliceBatch = plan.batches.find(b => !b.isolatedClass);
+    const govBatch = plan.batches.find(b => b.isolatedClass === 'referee');
+    assert.ok(sliceBatch.files.includes('src/projects/perp-arb/exec.mjs'));
+    assert.ok(sliceBatch.files.includes('test/perp-arb-exec.test.mjs'));
+    assert.ok(sliceBatch.files.includes('src/platform/config.mjs'));
+    assert.ok(govBatch.files.includes('AGENTS.md'));
 
     // PreToolUse shell gate matrix across Antigravity run_command & Claude Bash
     const runShellPre = (command, harness = 'antigravity') => {
@@ -641,21 +637,23 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     assert.equal(noVerifyRes.decision, 'deny');
     assert.match(noVerifyRes.reason, /\[commit:anti-bypass\]/);
 
-    const bulkRes = runShellPre('git add -A && git commit -m "fix(platform): x"', 'claude');
+    // Bulk add across code + Tier C governance file is denied
+    const bulkRes = runShellPre('git add -A && git commit -m "fix: update everything"', 'claude');
     assert.equal(bulkRes.permissionDecision, 'deny');
     assert.match(bulkRes.permissionDecisionReason, /\[commit:bulk-add\]/);
 
-    const badScopeRes = runShellPre(
-      'git add src/admin/auth.mjs && git commit -m "fix(perp-arb): update auth" -m "Why: fix\nChanges: auth\nVerified: ok"'
+    // Mixing ordinary code with Tier C governance file is denied
+    const mixedTierCRes = runShellPre(
+      'git add src/platform/config.mjs AGENTS.md && git commit -m "fix: mix code and governance" -m "Why: test\nChanges: two\nVerified: ok"'
     );
-    assert.equal(badScopeRes.decision, 'deny');
-    assert.match(badScopeRes.reason, /\[commit:scope-mismatch\]/);
+    assert.equal(mixedTierCRes.decision, 'deny');
+    assert.match(mixedTierCRes.reason, /\[commit:mixed-modules\]/);
 
-    const mixedStageRes = runShellPre(
-      'git add src/platform/config.mjs src/admin/auth.mjs && git commit -m "fix(platform): both" -m "Why: test\nChanges: two\nVerified: ok"'
+    // Vertical slice across platform + admin is allowed cleanly (scope optional)
+    const verticalSliceRes = runShellPre(
+      'git add src/platform/config.mjs src/admin/auth.mjs && git commit -m "fix: align config and auth guard" -m "Why: vertical slice\nChanges: config + auth\nVerified: ok"'
     );
-    assert.equal(mixedStageRes.decision, 'deny');
-    assert.match(mixedStageRes.reason, /\[commit:mixed-modules\]/);
+    assert.equal(verticalSliceRes.decision, 'allow', `expected vertical slice allowed, got ${JSON.stringify(verticalSliceRes)}`);
 
     fs.writeFileSync(path.join(repo, 'src/platform/extra.mjs'), 'export const Y = 1;\n');
     const missingBodyRes = runShellPre('git add src/platform/config.mjs src/platform/extra.mjs && git commit -m "harden(platform): tweak config"');
@@ -668,16 +666,16 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     assert.equal(goodSingleRes.decision, 'allow');
     assert.equal(runShellPre('git commit -m "Revert \\"bad commit\\""').decision, 'allow');
 
-    // Chained multi-commit atomic transactions in one shell call are allowed when each batch is pure & valid
+    // Chained multi-commit atomic transactions in one shell call are allowed when each batch is clean & valid
     const goodChainRes = runShellPre(
       'git add src/platform/config.mjs && git commit -m "harden(platform): update config X" -m "Why: clean\nChanges: X\nVerified: ok" && ' +
-      'git add src/admin/auth.mjs && git commit -m "harden(admin): update auth guard" -m "Why: clean\nChanges: auth\nVerified: ok"'
+      'git add AGENTS.md && git commit -m "chore(ratchet): update agents doc" -m "Why: governance\nChanges: AGENTS\nVerified: ok"'
     );
     assert.equal(goodChainRes.decision, 'allow', `expected chained atomic commits allowed, got ${JSON.stringify(goodChainRes)}`);
 
     const badChainRes = runShellPre(
       'git add src/platform/config.mjs && git commit -m "harden(platform): update config X" -m "Why: clean\nChanges: X\nVerified: ok" && ' +
-      'git add src/admin/auth.mjs src/projects/perp-arb/exec.mjs && git commit -m "harden(admin): mixed second commit" -m "Why: clean\nChanges: two\nVerified: ok"'
+      'git add src/admin/auth.mjs AGENTS.md && git commit -m "harden: mixed second commit" -m "Why: clean\nChanges: two\nVerified: ok"'
     );
     assert.equal(badChainRes.decision, 'deny');
     assert.match(badChainRes.reason, /\[commit:mixed-modules\] \(Commit #2\)/);
@@ -706,43 +704,19 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     commitRatchetCfg('chore(ratchet): restore fixture config');
     execSync('git reset', { cwd: repo, stdio: 'ignore' });
 
-    // Import-aware companion test binding binds unrelated test filenames to dominant business domain (without testPaths),
-    // while keeping genuine multi-domain pipeline tests in 'test'
-    fs.writeFileSync(path.join(repo, 'src/projects/news-trading/bot.mjs'), 'export const tick = () => 2;\n');
-    fs.writeFileSync(
-      path.join(repo, 'test/bsc-dual-engine.test.mjs'),
-      "import { tick } from '../src/projects/news-trading/bot.mjs';\nvoid tick;\n"
-    );
-    fs.writeFileSync(
-      path.join(repo, 'test/cross-module.test.mjs'),
-      "import { run } from '../src/projects/perp-arb/exec.mjs';\nimport { tick } from '../src/projects/news-trading/bot.mjs';\nvoid [run, tick];\n"
-    );
-    const importBoundRes = runShellPre(
-      'git add src/projects/news-trading/bot.mjs test/bsc-dual-engine.test.mjs && git commit -m "fix(news-trading): fix bot tick behavior" -m "Why: fix\nChanges: bot + test\nVerified: ok"'
-    );
-    assert.equal(importBoundRes.decision, 'allow', `expected import-bound test allowed, got ${JSON.stringify(importBoundRes)}`);
-    const crossTestMixed = runShellPre(
-      'git add src/projects/news-trading/bot.mjs test/cross-module.test.mjs && git commit -m "fix(news-trading): update cross test" -m "Why: fix\nChanges: two\nVerified: ok"'
-    );
-    assert.equal(crossTestMixed.decision, 'deny');
-    assert.match(crossTestMixed.reason, /\[commit:mixed-modules\]/);
-    fs.writeFileSync(path.join(repo, 'src/projects/news-trading/bot.mjs'), 'export const tick = () => 1;\n');
-    fs.rmSync(path.join(repo, 'test/bsc-dual-engine.test.mjs'), { force: true });
-    fs.rmSync(path.join(repo, 'test/cross-module.test.mjs'), { force: true });
-
-    // Real Git hooks (pre-commit + commit-msg) enforce staged purity, quality, and message scope end-to-end
+    // Real Git hooks (pre-commit + commit-msg) enforce Tier C isolation, quality, and message rules end-to-end
     const cliBin = fileURLToPath(new URL('../bin/code-ratchet.mjs', import.meta.url));
     installGitHook(repo, { binPath: cliBin });
-    execSync('git add src/platform/config.mjs src/admin/auth.mjs', { cwd: repo, stdio: 'ignore' });
+    execSync('git add src/platform/config.mjs AGENTS.md', { cwd: repo, stdio: 'ignore' });
     assert.throws(
-      () => execSync('git -c user.name="t" -c user.email="t@t" commit -m "fix(platform): mixed"', { cwd: repo, stdio: 'pipe' }),
+      () => execSync('git -c user.name="t" -c user.email="t@t" commit -m "fix: mixed with governance"', { cwd: repo, stdio: 'pipe' }),
       err => /\[commit:mixed-modules\]/.test(String(err.stderr ?? ''))
     );
 
     execSync('git reset && git add src/platform/config.mjs', { cwd: repo, stdio: 'ignore' });
     assert.throws(
-      () => execSync('git -c user.name="t" -c user.email="t@t" commit -m "fix(admin): wrong scope"', { cwd: repo, stdio: 'pipe' }),
-      err => /\[commit:scope-mismatch\]/.test(String(err.stderr ?? ''))
+      () => execSync('git -c user.name="t" -c user.email="t@t" commit -m "wip"', { cwd: repo, stdio: 'pipe' }),
+      err => /\[commit:msg\]/.test(String(err.stderr ?? ''))
     );
 
     // Quality error in staged file blocks commit via pre-commit gate
@@ -771,19 +745,19 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     // P0-2 Shell parser bypasses (newlines, git -c, -nm/-am/-anm, ./, -u, absolute /usr/bin/git, subshell) & valid heredoc/--message=
     fs.writeFileSync(path.join(repo, 'src/admin/auth.mjs'), 'export const auth = () => false;\n');
     const bypassCases = [
-      'git add src/platform/config.mjs src/admin/auth.mjs\ngit commit --no-verify -m "wip"',
+      'git add src/platform/config.mjs AGENTS.md\ngit commit --no-verify -m "wip"',
       'git -c core.hooksPath=/dev/null commit --no-verify -m "wip"',
       'git -c core.hooksPath=/dev/null commit -m "fix(admin): hooksPath only" -m "Why: a\nChanges: b\nVerified: c"',
       'GIT_CONFIG_PARAMETERS="core.hooksPath=/dev/null" git commit -m "fix(admin): env hooksPath" -m "Why: a\nChanges: b\nVerified: c"',
-      'git add src/admin/auth.mjs && git commit --amend -m "fix(admin): amend over platform HEAD" -m "Why: x\nChanges: y\nVerified: z"',
+      'git add AGENTS.md && git commit --amend -m "fix: amend governance over platform HEAD" -m "Why: x\nChanges: y\nVerified: z"',
       'git commit -nm "wip"',
       'git commit -nm"wip!"',
       'git commit -m"bad msg"',
-      'git commit -am "fix(platform): wrong dirty scope" -m "Why: x\nChanges: y\nVerified: z"',
+      'git commit -am "fix: bulk all including dirty AGENTS.md" -m "Why: x\nChanges: y\nVerified: z"',
       'git commit -anm "wip"',
       'git commit -anm"bad msg"',
-      'git add ./ && git commit -m "fix(platform): bulk ./" -m "Why: x\nChanges: y\nVerified: z"',
-      'git add -u && git commit -m "fix(platform): bulk -u" -m "Why: x\nChanges: y\nVerified: z"',
+      'git add ./ && git commit -m "fix: bulk ./ with governance" -m "Why: x\nChanges: y\nVerified: z"',
+      'git add -u && git commit -m "fix: bulk -u with governance" -m "Why: x\nChanges: y\nVerified: z"',
       '/usr/bin/git commit --no-verify -m "wip"',
       '(git commit --no-verify -m "wip")',
     ];
@@ -827,7 +801,7 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
 
     const invalidAnsiCCases = [
       "git add src/admin/auth.mjs && git commit -m $'wip\\n\\nWhy: bad'",
-      "git add src/admin/auth.mjs && git commit -m $'harden(platform): wrong scope\\n\\nWhy: a\\nChanges: b\\nVerified: c'",
+      "git add src/admin/auth.mjs AGENTS.md && git commit -m $'harden: mix governance\\n\\nWhy: a\\nChanges: b\\nVerified: c'",
       "git add src/admin/auth.mjs && git commit -m $'harden(admin): it\\'s ok\\n\\nWhy: a\\nChanges: b\\nVerified: c' && git commit --no-verify -m 'wip'",
       "git commit -m \"$(echo $'it\\'s')\" --no-verify",
     ];
@@ -846,38 +820,19 @@ test('Contract 28: commit governance (Crash Early schema, module discovery, comm
     );
     assert.equal(ansiCTx?.[0]?.message, "harden(admin): it's ok\n\nWhy: a\t1");
 
-    execSync('git add src/platform/config.mjs src/admin/auth.mjs', { cwd: repo, stdio: 'ignore' });
+    execSync('git add src/platform/config.mjs AGENTS.md', { cwd: repo, stdio: 'ignore' });
     assert.equal(runShellPre('echo git commit').decision, 'allow');
     execSync('git reset', { cwd: repo, stdio: 'ignore' });
 
-    // P1-2 Import-first binding beats filename hijack & multi-domain imports stay in 'test' without filename fallback
-    fs.mkdirSync(path.join(repo, 'src/web'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'src/web/app.mjs'), 'export const web = 1;\n');
-    cfgObj.commit.modules.web = { paths: ['src/web/**'], risk: 'ui' };
-    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfgObj, null, 2)}\n`);
-    fs.writeFileSync(path.join(repo, 'src/platform/webhook.mjs'), 'export const hook = 1;\n');
-    fs.writeFileSync(
-      path.join(repo, 'test/webhook.test.mjs'),
-      "// import { web } from '../src/web/app.mjs';\nimport { hook } from '../src/platform/webhook.mjs';\nvoid hook;\n"
-    );
-    const webhookRes = runShellPre(
-      'git add src/platform/webhook.mjs test/webhook.test.mjs && git commit -m "fix(platform): verify webhook payload" -m "Why: ok\nChanges: hook+test\nVerified: ok"'
-    );
-    assert.equal(webhookRes.decision, 'allow', `expected webhook test bound by real import to platform, got ${JSON.stringify(webhookRes)}`);
-
+    // Multi-domain code + cross-cutting integration test commits together as one vertical slice
     fs.writeFileSync(
       path.join(repo, 'test/admin-and-platform.test.mjs'),
       "import { auth } from '../src/admin/auth.mjs';\nimport { X } from '../src/platform/config.mjs';\nvoid [auth, X];\n"
     );
-    const multiDomainTestMixed = runShellPre(
-      'git add src/admin/auth.mjs test/admin-and-platform.test.mjs && git commit -m "fix(admin): mix multi test" -m "Why: a\nChanges: b\nVerified: c"'
+    const sliceWithTest = runShellPre(
+      'git add src/admin/auth.mjs test/admin-and-platform.test.mjs && git commit -m "fix: update auth and integration test" -m "Why: vertical slice\nChanges: auth + test\nVerified: ok"'
     );
-    assert.equal(multiDomainTestMixed.decision, 'deny');
-    assert.match(multiDomainTestMixed.reason, /\[commit:mixed-modules\]/);
-    const multiDomainTestAlone = runShellPre(
-      'git add test/admin-and-platform.test.mjs && git commit -m "test(test): verify admin platform seam" -m "Why: a\nChanges: b\nVerified: c"'
-    );
-    assert.equal(multiDomainTestAlone.decision, 'allow', `expected multi-domain test stayed in test scope, got ${JSON.stringify(multiDomainTestAlone)}`);
+    assert.equal(sliceWithTest.decision, 'allow', `expected code + cross-domain test slice allowed, got ${JSON.stringify(sliceWithTest)}`);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
@@ -1397,18 +1352,6 @@ test('Contract 30: fleet scorecard aggregates boy-scout:hardcoding catches under
   assert.equal(hc.approvals, 1);
   assert.equal(hc.baseline.current, 14);
   assert.equal(hc.baseline.tightened, 2);
-
-  // Next.js App Router layout maps app/components/styles -> ui, lib -> lib, scripts -> scripts without core duplication
-  withTempDir(nextRepo => {
-    for (const d of ['app', 'components', 'lib', 'scripts', 'styles', 'docs']) {
-      fs.mkdirSync(path.join(nextRepo, d), { recursive: true });
-    }
-    const nextMods = detectCommitModules(nextRepo);
-    assert.deepEqual(nextMods.ui?.paths, ['app/**', 'components/**', 'styles/**']);
-    assert.deepEqual(nextMods.lib?.paths, ['lib/**']);
-    assert.deepEqual(nextMods.scripts?.paths, ['scripts/**']);
-    assert.equal(nextMods.core, undefined, 'scripts/** must not be duplicated into core');
-  });
 });
 
 test('Contract 31: SVG inline bloat guardrails, patterns[].message rendering, contextual SVG hints, and Gen-18 auto-upgrade', () => {

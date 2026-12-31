@@ -478,11 +478,8 @@ function handleAudit(root, flags, positional = []) {
 
 function handleCommitPlan(root, flags) {
   const plan = buildCommitPlanForRepo(root);
-  if (emitJsonOrOut(flags, plan, { batchCount: plan.batchCount, calibrated: plan.calibrated })) return;
+  if (emitJsonOrOut(flags, plan, { batchCount: plan.batchCount })) return;
   for (const line of formatCommitPlanText(plan)) console.log(line);
-  if (!plan.calibrated) {
-    console.log('[code-ratchet] Note: commit.modules is uncalibrated — run /ratchet to refine boundaries in .ratchet.json.');
-  }
 }
 
 function handleCommitGate(positional, flags) {

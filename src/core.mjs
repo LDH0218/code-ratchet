@@ -643,20 +643,6 @@ export function runCheck(root, options = {}) {
   if (!isStopHook) evaluateDocSync(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   evaluateBoundaries(m, config, filterRelSet, errors, tightenHints, options.skipWarnings ? null : warnings);
   evaluateLayout(m, config, errors, tightenHints, options.skipWarnings ? null : warnings);
-  const uncalibratedCommit =
-    !options.isHook &&
-    !options.skipWarnings &&
-    config.commit &&
-    typeof config.commit === 'object' &&
-    config.commit.mode !== 'off' &&
-    config.commit.calibrated !== true;
-  if (uncalibratedCommit) {
-    const modCount = Object.keys(config.commit.modules ?? {}).length;
-    warnings.push(
-      `[commit-calibration] .ratchet.json commit.modules (${modCount} auto-detected) is uncalibrated — ` +
-      "inspect repo docs/structure, refine commit.modules, set commit.calibrated = true, and run 'code-ratchet install --git-hook .'"
-    );
-  }
 
   // 6. Optional Tauri bidirectional IPC sync
   let ipcCount = 0;

@@ -501,13 +501,12 @@ function diffLayoutSection(oldRaw, newRaw, relaxations) {
 
 function resolveCommitModuleFlags(entry, baseMaxLines) {
   if (!entry || Array.isArray(entry) || !isPlainObject(entry)) {
-    return { exemptTooLarge: false, allowCutover: false, maxLines: baseMaxLines };
+    return { exemptTooLarge: false, maxLines: baseMaxLines };
   }
   const risk = typeof entry.risk === 'string' ? entry.risk : 'business';
   const defaultModMax = risk === 'ui' ? Math.round(baseMaxLines * 2) : baseMaxLines;
   return {
     exemptTooLarge: entry.exemptTooLarge ?? (risk === 'data' || risk === 'test'),
-    allowCutover: entry.allowCutover ?? (risk === 'shared'),
     maxLines: entry.maxLines !== undefined ? entry.maxLines : defaultModMax,
   };
 }
@@ -523,9 +522,6 @@ function diffCommitModules(
       const newFlags = resolveCommitModuleFlags(newEntry, oldBaseMax);
       diffBoolExemption(
         oldFlags.exemptTooLarge, newFlags.exemptTooLarge, false, `commit.modules.${name}.exemptTooLarge`, relaxations
-      );
-      diffBoolExemption(
-        oldFlags.allowCutover, newFlags.allowCutover, false, `commit.modules.${name}.allowCutover`, relaxations
       );
       diffCapNumber(oldFlags.maxLines, newFlags.maxLines, `commit.modules.${name}.maxLines`, relaxations);
     }
@@ -591,7 +587,6 @@ function diffCommitSection(oldRaw, newRaw, relaxations, newHasExtraChecks = fals
     return;
   }
   diffMode(o.mode, n.mode, 'strict', 'commit.mode', relaxations);
-  diffBoolGuard(o.calibrated, n.calibrated, false, 'commit.calibrated', relaxations);
   diffCapNumber(o.maxFiles, n.maxFiles, 'commit.maxFiles', relaxations, false, DEFAULT_COMMIT_MAX_FILES);
   diffCapNumber(o.maxLines, n.maxLines, 'commit.maxLines', relaxations, false, DEFAULT_COMMIT_MAX_LINES);
   diffBoolGuard(o.requireBody, n.requireBody, true, 'commit.requireBody', relaxations);
@@ -603,12 +598,13 @@ function diffCommitSection(oldRaw, newRaw, relaxations, newHasExtraChecks = fals
   }
   diffBoolGuard(o.requireOpsOnBreaking, n.requireOpsOnBreaking, false, 'commit.requireOpsOnBreaking', relaxations);
   diffBoolGuard(o.hardCutoverReminder, n.hardCutoverReminder, true, 'commit.hardCutoverReminder', relaxations);
-  diffExemptSet(o.allowMixedPaths, n.allowMixedPaths, 'commit.allowMixedPaths', relaxations);
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
   diffRequiredSet(o.opsPaths, n.opsPaths, 'commit.opsPaths', relaxations);
   const oldBaseMax = Number.isInteger(o.maxLines) ? o.maxLines : DEFAULT_COMMIT_MAX_LINES;
   const newBaseMax = Number.isInteger(n.maxLines) ? n.maxLines : DEFAULT_COMMIT_MAX_LINES;
-  if (o.calibrated === true) diffCommitModules(o.modules, n.modules, relaxations, oldBaseMax, newBaseMax);
+  if (isPlainObject(o.modules) || isPlainObject(n.modules)) {
+    diffCommitModules(o.modules, n.modules, relaxations, oldBaseMax, newBaseMax);
+  }
 }
 
 function normalizeBoyScout(val) {

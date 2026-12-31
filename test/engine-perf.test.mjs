@@ -659,14 +659,17 @@ test('P0 #1/#2/#3: extraChecks commit-gate trust/onCommit and config-diff bypass
     false
   );
 
-  // commit.calibrated true -> false blocked, first calibration false -> true allowed
+  // Legacy commit.calibrated cleanup allowed; removing stricter commit.modules.<mod>.maxLines still blocked
   assert.equal(
-    diff({ version: 1, commit: { mode: 'strict', calibrated: true } }, { version: 1, commit: { mode: 'strict', calibrated: false } }).allow,
-    false
+    diff({ version: 1, commit: { mode: 'strict', calibrated: true } }, { version: 1, commit: { mode: 'strict' } }).allow,
+    true
   );
   assert.equal(
-    diff({ version: 1, commit: { mode: 'strict', calibrated: false } }, { version: 1, commit: { mode: 'strict', calibrated: true } }).allow,
-    true
+    diff(
+      { version: 1, commit: { mode: 'strict', maxLines: 1000, modules: { core: { paths: ['src/**'], maxLines: 500 } } } },
+      { version: 1, commit: { mode: 'strict', maxLines: 1000 } }
+    ).allow,
+    false
   );
 
   // Stricter tierMaxLines / tierMaxScores deletion blocked; looser tier deletion allowed
