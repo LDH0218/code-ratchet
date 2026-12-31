@@ -3,7 +3,7 @@
 Zero-dependency architecture boundaries, topology audit & quality ratchet (`.ratchet.json`) for JS/TS, Python, Go, Rust & C/C++ across AI coding harnesses.
 
 ## Commands
-- Full verification (meta + SLA + unit tests): `npm test` (`npm run check:meta` · `npm run check:sla`)
+- Full verification (meta + SLA + unit tests): `npm test` (inner-loop fast subset: `npm run test:fast` · `npm run check:meta` · `npm run check:sla`)
 - Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief | --recast | --mine | --impact <files...>]`
 - Refresh local live-linked runtime & hooks: `node bin/code-ratchet.mjs install --all --link`
 
