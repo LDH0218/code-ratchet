@@ -14,6 +14,7 @@ import {
   CORE_PATH,
   PKG_ROOT,
   RECAST_PLAYBOOK_PATH,
+  VERIFY_PLAYBOOK_PATH,
   quoteCmdPath,
 } from './installer-templates.mjs';
 
@@ -317,6 +318,10 @@ function installCodexHarness(home, binPath) {
   writeTextAtomic(
     path.join(home, '.codex', 'skills', 'ratchet', 'recast-playbook.md'),
     fs.readFileSync(RECAST_PLAYBOOK_PATH, 'utf8')
+  );
+  writeTextAtomic(
+    path.join(home, '.codex', 'skills', 'ratchet', 'verify-playbook.md'),
+    fs.readFileSync(VERIFY_PLAYBOOK_PATH, 'utf8')
   );
   return { target: 'codex', path: cfgPath, slashCommand: '/ratchet', installed: true, note: 'Run /hooks once in Codex TUI to trust the hook.' };
 }

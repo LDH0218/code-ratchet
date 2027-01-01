@@ -1,6 +1,6 @@
 ---
 name: ratchet
-description: "Smart /ratchet entry point: check .ratchet.json regressions, triage architecture & P0-P3 debt, seal repeated mistakes, run Kernel Recast, mine REVIEW.md, approve exemptions, or inspect fleet status."
+description: "Smart /ratchet entry point: check .ratchet.json regressions, triage architecture & P0-P3 debt, create/maintain project E2E verification skills (verify-<app>) & audit test loops, seal repeated mistakes, run Kernel Recast, mine REVIEW.md, approve exemptions, or inspect fleet status."
 argument-hint: "[optional goal, or leave blank]"
 license: MIT
 ---
@@ -21,16 +21,16 @@ Locate the zero-dependency runner in order:
 
 - **Bare `/ratchet`**:
   1. Run **`check --debt`** in **ONE pass** (auto-initializes if needed, checks regressions, and reuses the same measurement to emit `[arch-triage]` + the P0–P3 debt board — never run `check` and `status --debt` back-to-back). Fix blocking errors first if red.
-  2. Inspect the top **`[arch-triage]`** verdict first and present **ONE unified menu**:
+  2. Inspect the top **`[arch-triage]`** verdict and **`[verify-skill:*]`** probe first and present **ONE unified menu**:
      - If **`ARCHITECTURE-FIRST`** or **`[recast-candidate]`**: immediately run `audit . --brief` (read **only** the Top 6–8 Must-Read Focal Files), cite concrete file/edge evidence, and offer **(A) Incremental Ratchet & `.ratchet.json` locks** vs. **(B) Kernel Recast (`audit . --recast`)** vs. **code debt only**.
-     - Otherwise (**`BALANCED`** / **`CLEAN-SKELETON`**): show the **P0–P3** ROI debt board and offer clear choices — **clean selected P0–P3 batches**, **run deep architecture review (`audit . --brief`)**, or **mine git bug history (`audit . --mine --split dev` → mechanical locks + 1-screen `REVIEW.md`)**.
-- **`/ratchet <natural-language intent>`** (e.g., pre-edit impact check, architecture review, bug mining, seal a repeated mistake / operator correction, recast, approve exemption, fleet status): jump straight to the matching workflow track below using the underlying 6 CLI commands (`check`, `status`, `audit [--brief|--recast|--impact|--mine]`, `approve`, `install`, `uninstall`).
+     - Otherwise (**`BALANCED`** / **`CLEAN-SKELETON`**): show the **P0–P3** ROI debt board and offer clear choices — **clean selected P0–P3 batches**, **run deep architecture review (`audit . --brief`)**, **mine git bug history (`audit . --mine --split dev` → mechanical locks + 1-screen `REVIEW.md`)**, or (when `[verify-skill:missing|index|stale]` fires) **create/maintain E2E verification skill (`verify-playbook.md` Mode A/B)** / **audit verification loop (Mode C)**.
+- **`/ratchet <natural-language intent>`** (e.g., pre-edit impact check, architecture review, bug mining, seal a repeated mistake / operator correction, create/maintain E2E verification skill, audit test/verification loop, recast, approve exemption, fleet status): jump straight to the matching workflow track below using the underlying 6 CLI commands (`check`, `status`, `audit [--brief|--recast|--impact|--mine]`, `approve`, `install`, `uninstall`) and bundled playbooks (`recast-playbook.md`, `verify-playbook.md`).
 
 ## 3-Stage Guardrail Split
 
 - **Design-time (before editing hubs/shared contracts)**: `code-ratchet audit [dir] --impact [files...]` surfaces reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests (Claude auto-injects session-once non-blocking `additionalContext`, and Antigravity delivers it via `PreInvocation` `injectSteps` on high-signal edits).
 - **Real-time (`PreToolUse` + `Stop`)**: enforces single-file & immediate cross-file hard guardrails (including `fragmentation` `maxParams`/`maxProps` signature bloat) with zero mid-work false positives.
-- **Commit-time (`commit-gate`)**: enforces vertical-slice atomic commits with change-kind isolation (referee/governance, dependency/lockfile, and privileged-ops files stay isolated from ordinary code; bulk pure `R100` renames stay isolated from behavior edits), cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once non-blocking prompts (`doc-sync`, `parity`, and `[refactor-hint]` when a near-cap file is also a recent churn hotspot). Pure `R100` renames and `refactor:` cross-file moves (`M->M` and `D->M`) offset double-counting under `commit.maxLines`.
+- **Commit-time (`commit-gate`)**: enforces vertical-slice atomic commits with change-kind isolation (referee/governance, dependency/lockfile, and privileged-ops files stay isolated from ordinary code; bulk pure `R100` renames stay isolated from behavior edits), cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once non-blocking prompts (`doc-sync`, `parity`, `[verify-skill:index|stale]`, and `[refactor-hint]` when a near-cap file is also a recent churn hotspot). Pure `R100` renames and `refactor:` cross-file moves (`M->M` and `D->M`) offset double-counting under `commit.maxLines`.
 
 ## Workflow Tracks
 
@@ -67,13 +67,18 @@ Locate the zero-dependency runner in order:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
    - On recurring drift (`>= 2` occurrences) or repeated operator corrections, immediately apply the 4-level escalation ladder above (Architecture/SSOT → Types → `.ratchet.json` `boundaries`/`layout`/`patterns[]` → contract tests), prove the new check catches the past mistake, and prune superseded prose rules.
+8. **E2E Verification Skill & Verification-Loop Audit (`verify-playbook.md`, on-demand)**:
+   - Load the bundled `verify-playbook.md` next to this `SKILL.md` only when triggered by user intent or `[verify-skill:missing|index|stale]` / `doc-sync` drift on `verify-*`:
+     - **Mode A (Create & Prove)**: On `[verify-skill:missing]` (after user confirms) or `/ratchet create verify skill`, generate `<skills>/verify-<app>/SKILL.md` + `features/README.md` + top 3–5 `features/*.md`, prove one mapped feature end to end live (evidence surviving cleanup), and commit `<skills>/verify-<app>/` separately (`referee` isolation).
+     - **Mode B (Maintain & Live Pass)**: On `[verify-skill:index|stale]` or `doc-sync` drift touching `verify-*`, reconcile index/recipes against source drift and run live feature passes without editing product code; commit skill updates separately.
+     - **Mode C (Lean / Fast / Robust Loop Audit)**: Strictly read-only empirical diagnosis of static checks, test suite speed/weeding, and visual/property/concurrency blind spots with a One-Page Scorecard and ROI roadmap.
 
 ## Core Red Lines & Escape Hatches
 
 - **Anti-fragmentation red line**: Never extract a single-caller helper/component passing `>= 5` params/props or create `*_helpers`/`*-parts`/`*-sections` files just to beat a line cap. Exempting a cohesive `COLD` file is good engineering; fragmenting cohesive code is not.
 - **SVG discipline (`[svg-inline-bloat]`)**: Keep static illustrations as standalone `.svg` files in `assets/` or `data/`; build dynamic SVG from data arrays + small primitives (`SvgFrame`, `Arrow`, `Label`) + `.map()` loops instead of bulky inline strings.
 - **Follow inline `FIX:` output** from `check` / `PreToolUse` for rule-specific fixes (for doc drift, fix stale refs or ask approval for `<!-- ratchet-ignore:doc-sync -->`).
-- **Opportunistic Simplification Menu (signal-gated, never silent scope creep)**: After finishing the user's primary task green, if `check`, `commit-gate`, or `audit . --brief` surfaced concrete tool data (`[yellow-zone]` high density, `[refactor-hint]` churn hotspot, sparse cross-folder back-edge, or `>= 2` repeated errors), append at most **3 numbered items** citing exact file(s), measured numbers, minimal split/cut scope, and the matching `.ratchet.json` lock to seal it permanently. Stay silent when no signal fired; do **not** refactor unprompted — execute selected numbers as separate `refactor:` Hard Cutover commits with locks attached.
+- **Opportunistic Simplification Menu (signal-gated, never silent scope creep)**: After finishing the user's primary task green, if `check`, `commit-gate`, or `audit . --brief` surfaced concrete tool data (`[yellow-zone]` high density, `[refactor-hint]` churn hotspot, `[verify-skill:index|stale]`, sparse cross-folder back-edge, or `>= 2` repeated errors), append at most **3 numbered items** citing exact file(s), measured numbers, minimal split/cut/maintenance scope, and the matching `.ratchet.json` lock (or separate Mode B verify-skill commit). Stay silent when no signal fired; do **not** refactor unprompted — execute selected numbers as separate `refactor:`/`docs(verify):` commits with locks attached.
 - **Human-approved directives** (never add silently; requires explicit approval + `code-ratchet approve`):
   - File header (first 10 lines): `// ratchet-max-lines: <N>` or `// ratchet-ignore-file`
   - Above function: `// ratchet-max-fn-lines: <N>` or `// ratchet-max-complexity: <N>`

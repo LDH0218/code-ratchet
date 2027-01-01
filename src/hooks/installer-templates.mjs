@@ -8,6 +8,7 @@ export const CORE_PATH = path.join(PKG_ROOT, 'src', 'core.mjs');
 const CMD_TEMPLATE_PATH = path.join(PKG_ROOT, 'commands', 'ratchet.md');
 const SKILL_TEMPLATE_PATH = path.join(PKG_ROOT, 'skills', 'ratchet', 'SKILL.md');
 export const RECAST_PLAYBOOK_PATH = path.join(PKG_ROOT, 'skills', 'ratchet', 'recast-playbook.md');
+export const VERIFY_PLAYBOOK_PATH = path.join(PKG_ROOT, 'skills', 'ratchet', 'verify-playbook.md');
 
 export function quoteCmdPath(p) {
   if (process.platform === 'win32') return `"${p.replace(/"/g, '\\"')}"`;
