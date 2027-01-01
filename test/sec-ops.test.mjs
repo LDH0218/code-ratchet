@@ -6,7 +6,9 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { LOCK_NAME, withConfigLock, writeConfigAtomic } from '../src/config-io.mjs';
-import { approveConfig, initConfig, maybeAutoEvolveRepo, relPath, runCheck, tightenConfig } from '../src/core.mjs';
+import {
+  CURRENT_ENGINE_GEN, approveConfig, initConfig, maybeAutoEvolveRepo, relPath, runCheck, tightenConfig,
+} from '../src/core.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { classifyToolchainConfigEdit } from '../src/guards/toolchain-config.mjs';
 import { checkAntiGaming, measureDirectiveBudget, recordApprovedConfig } from '../src/surgery.mjs';
@@ -1635,5 +1637,113 @@ test('approved auto-upgrade marker accepts exact official defaults on gen upgrad
     const preDirtyRes = runCheck(preDirty.repo, { readOnly: true });
     assert.equal(preDirtyRes.ok, false, 'pre-upgrade unapproved relaxation must remain blocked');
     assert.match(preDirtyRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+  });
+});
+
+test('P0 #1: forged future engineGen cannot bypass anti-gaming via copyApprovedOfficialDefaultCaps while valid gen upgrade passes', async () => {
+  await withTempDir(tmp => {
+    const setupRepo = (name, engineGen, overrides = {}) => {
+      const repo = path.join(tmp, name);
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\n');
+      initConfig(repo);
+      const cfgPath = path.join(repo, '.ratchet.json');
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfg.engineGen = engineGen;
+      Object.assign(cfg, overrides);
+      fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+      execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', `gen${engineGen} base`], { cwd: repo, stdio: 'ignore' });
+      return { repo, cfgPath, baseCfg: cfg };
+    };
+
+    const strictCaps = {
+      fileSize: { defaultMaxLines: 400, tierMaxLines: { '.ts': 400 }, roots: ['src'], exclude: [], maxLines: {} },
+      functionSize: { enabled: true, defaultMaxLines: 120, tierMaxLines: { '.tsx': 200, '.jsx': 200 }, maxLines: {} },
+      complexity: { enabled: true, defaultMaxScore: 20, tierMaxScores: { '.tsx': 40, '.jsx': 40 }, maxScores: {} },
+      commit: { mode: 'strict', maxFiles: 15, maxLines: 300 },
+      docSync: {
+        mode: 'error', maxAgentDocLines: 100, blockHandoff: true, checkScripts: true, checkPaths: true,
+        exclude: [], baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} },
+      },
+    };
+
+    // Positive 1: current-gen repo with strict custom caps forged to future engineGen (25 -> 26) + approveConfig must FAIL
+    const g25 = setupRepo('gen25-future-approve', CURRENT_ENGINE_GEN, strictCaps);
+    const futureCfg = structuredClone(g25.baseCfg);
+    futureCfg.engineGen = CURRENT_ENGINE_GEN + 1;
+    futureCfg.functionSize.defaultMaxLines = 200;
+    fs.writeFileSync(g25.cfgPath, `${JSON.stringify(futureCfg, null, 2)}\n`);
+    approveConfig(g25.repo);
+    const approveRes = runCheck(g25.repo, { readOnly: true });
+    assert.equal(approveRes.ok, false, 'forged future engineGen + approveConfig must be blocked');
+    assert.match(approveRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+
+    // Positive 2: direct recordApprovedConfig forging future engineGen (25 -> 26) on all official default caps must FAIL
+    const g25Direct = setupRepo('gen25-future-direct', CURRENT_ENGINE_GEN, strictCaps);
+    const forgedFuture = structuredClone(g25Direct.baseCfg);
+    forgedFuture.engineGen = CURRENT_ENGINE_GEN + 1;
+    forgedFuture.fileSize.defaultMaxLines = 1000;
+    forgedFuture.functionSize.defaultMaxLines = 200;
+    forgedFuture.complexity.defaultMaxScore = 40;
+    forgedFuture.commit.maxLines = 1000;
+    forgedFuture.docSync.maxAgentDocLines = 200;
+    recordApprovedConfig(g25Direct.repo, forgedFuture);
+    fs.writeFileSync(g25Direct.cfgPath, `${JSON.stringify(forgedFuture, null, 2)}\n`);
+    const directRes = runCheck(g25Direct.repo, { readOnly: true });
+    assert.equal(directRes.ok, false, 'direct forged future engineGen marker must be blocked');
+    assert.match(directRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+
+    // Positive 3: outdated gen (24) forged to future engineGen (26) must also FAIL (newGen !== CURRENT_ENGINE_GEN)
+    const g24To26 = setupRepo('gen24-to-26', CURRENT_ENGINE_GEN - 1, strictCaps);
+    const skipFuture = structuredClone(g24To26.baseCfg);
+    skipFuture.engineGen = CURRENT_ENGINE_GEN + 1;
+    skipFuture.functionSize.defaultMaxLines = 200;
+    recordApprovedConfig(g24To26.repo, skipFuture);
+    fs.writeFileSync(g24To26.cfgPath, `${JSON.stringify(skipFuture, null, 2)}\n`);
+    const skipFutureRes = runCheck(g24To26.repo, { readOnly: true });
+    assert.equal(skipFutureRes.ok, false, 'outdated gen forged to future gen must be blocked');
+    assert.match(skipFutureRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+
+    // Reverse 1: legitimate gen 24 -> 25 upgrade via maybeAutoEvolveRepo passes readOnly check
+    const g24Auto = setupRepo('gen24-auto-ok', CURRENT_ENGINE_GEN - 1, strictCaps);
+    const ev = maybeAutoEvolveRepo(g24Auto.repo);
+    assert.equal(ev.autoUpgraded, true);
+    const autoRes = runCheck(g24Auto.repo, { readOnly: true });
+    assert.equal(autoRes.ok, true, `legitimate gen 24->25 auto-upgrade must pass: ${autoRes.errors.join('; ')}`);
+
+    // Reverse 2: legitimate gen 24 -> 25 upgrade via approveConfig passes readOnly check
+    const g24Approve = setupRepo('gen24-approve-ok', CURRENT_ENGINE_GEN - 1, strictCaps);
+    const legit25 = structuredClone(g24Approve.baseCfg);
+    legit25.engineGen = CURRENT_ENGINE_GEN;
+    legit25.fileSize.defaultMaxLines = 1000;
+    legit25.functionSize.defaultMaxLines = 200;
+    legit25.complexity.defaultMaxScore = 40;
+    legit25.commit.maxLines = 1000;
+    legit25.docSync.maxAgentDocLines = 200;
+    fs.writeFileSync(g24Approve.cfgPath, `${JSON.stringify(legit25, null, 2)}\n`);
+    approveConfig(g24Approve.repo);
+    const legitApproveRes = runCheck(g24Approve.repo, { readOnly: true });
+    assert.equal(legitApproveRes.ok, true, `legitimate gen 24->25 approveConfig must pass: ${legitApproveRes.errors.join('; ')}`);
+
+    // Reverse 3: docSync.maxAgentDocLines === 0 on gen 24 must not be treated as < 200 by copyOfficialCap
+    const g24ZeroDoc = setupRepo('gen24-doc-zero', CURRENT_ENGINE_GEN - 1, {
+      docSync: {
+        mode: 'error', maxAgentDocLines: 0, blockHandoff: true, checkScripts: true, checkPaths: true,
+        exclude: [], baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} },
+      },
+    });
+    const markerWith200 = structuredClone(g24ZeroDoc.baseCfg);
+    markerWith200.engineGen = CURRENT_ENGINE_GEN;
+    markerWith200.docSync.maxAgentDocLines = 200;
+    recordApprovedConfig(g24ZeroDoc.repo, markerWith200);
+    const diskStillZero = structuredClone(g24ZeroDoc.baseCfg);
+    diskStillZero.engineGen = CURRENT_ENGINE_GEN;
+    fs.writeFileSync(g24ZeroDoc.cfgPath, `${JSON.stringify(diskStillZero, null, 2)}\n`);
+    const zeroDocRes = runCheck(g24ZeroDoc.repo, { readOnly: true });
+    assert.equal(zeroDocRes.ok, true, `docSync.maxAgentDocLines: 0 must not be overwritten by copyOfficialCap: ${zeroDocRes.errors.join('; ')}`);
   });
 });

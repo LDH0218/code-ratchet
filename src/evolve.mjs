@@ -37,9 +37,10 @@ function fillMissingGuardSections(config, detected, upgradedFields) {
   return flags;
 }
 
-function alignCapToDefault(section, key, defaultVal, upgradedFields, label) {
+function alignCapToDefault(section, key, defaultVal, upgradedFields, label, zeroDisables = false) {
   if (!section || typeof section !== 'object') return false;
   const cur = section[key];
+  if (zeroDisables && cur === 0) return false;
   if (cur === defaultVal) return false;
   if (typeof cur === 'number' && cur > defaultVal) return false;
   section[key] = defaultVal;
@@ -137,7 +138,10 @@ function refreshToCurrentGeneration(config, detected, deps, upgradedFields) {
       alignCapToDefault(config.commit, 'maxLines', DEFAULT_COMMIT_MAX_LINES, upgradedFields, 'commit.maxLines');
     }
     if (config.docSync && typeof config.docSync === 'object' && config.docSync.mode !== 'off') {
-      alignCapToDefault(config.docSync, 'maxAgentDocLines', DEFAULT_MAX_AGENT_DOC_LINES, upgradedFields, 'docSync.maxAgentDocLines');
+      alignCapToDefault(
+        config.docSync, 'maxAgentDocLines', DEFAULT_MAX_AGENT_DOC_LINES,
+        upgradedFields, 'docSync.maxAgentDocLines', true
+      );
     }
   }
 

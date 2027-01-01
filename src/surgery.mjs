@@ -16,6 +16,7 @@ import { stripCodeByLine } from './lexer.mjs';
 import { DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
 import { isIgnoredRelPath } from './repo-walk.mjs';
 import {
+  CURRENT_ENGINE_GEN,
   DEFAULT_MAX_COMPLEXITY,
   DEFAULT_MAX_FN_LINES,
   DEFAULT_MAX_LINES,
@@ -250,10 +251,11 @@ function copyApprovedBaselines(merged, approvedCfg) {
   else delete merged.directiveBudget;
 }
 
-function copyOfficialCap(mergedSec, approvedSec, capKey, officialVal) {
+function copyOfficialCap(mergedSec, approvedSec, capKey, officialVal, zeroDisables = false) {
   if (!isPlainObj(mergedSec) || !isPlainObj(approvedSec)) return;
   if (approvedSec[capKey] !== officialVal) return;
   const oldVal = mergedSec[capKey];
+  if (zeroDisables && oldVal === 0) return;
   if (oldVal === undefined || (typeof oldVal === 'number' && oldVal < officialVal)) {
     mergedSec[capKey] = officialVal;
   }
@@ -275,9 +277,16 @@ function copyOfficialTierCaps(mergedSec, approvedSec, tierKey, officialTiers) {
 }
 
 function copyApprovedOfficialDefaultCaps(merged, approvedCfg) {
-  const oldGen = Number(merged.engineGen ?? 1);
-  const newGen = Number(approvedCfg.engineGen ?? 1);
-  if (!Number.isFinite(oldGen) || !Number.isFinite(newGen) || oldGen >= newGen) return;
+  const oldGen = merged.engineGen ?? 1;
+  const newGen = approvedCfg.engineGen ?? 1;
+  if (
+    !Number.isInteger(oldGen) ||
+    !Number.isInteger(newGen) ||
+    oldGen >= CURRENT_ENGINE_GEN ||
+    newGen !== CURRENT_ENGINE_GEN
+  ) {
+    return;
+  }
   copyOfficialCap(merged.fileSize, approvedCfg.fileSize, 'defaultMaxLines', DEFAULT_MAX_LINES);
   copyOfficialTierCaps(merged.fileSize, approvedCfg.fileSize, 'tierMaxLines', DEFAULT_TIER_MAX_LINES);
   copyOfficialCap(merged.functionSize, approvedCfg.functionSize, 'defaultMaxLines', DEFAULT_MAX_FN_LINES);
@@ -285,7 +294,7 @@ function copyApprovedOfficialDefaultCaps(merged, approvedCfg) {
   copyOfficialCap(merged.complexity, approvedCfg.complexity, 'defaultMaxScore', DEFAULT_MAX_COMPLEXITY);
   copyOfficialTierCaps(merged.complexity, approvedCfg.complexity, 'tierMaxScores', DEFAULT_TIER_MAX_COMPLEXITY);
   copyOfficialCap(merged.commit, approvedCfg.commit, 'maxLines', DEFAULT_COMMIT_MAX_LINES);
-  copyOfficialCap(merged.docSync, approvedCfg.docSync, 'maxAgentDocLines', DEFAULT_MAX_AGENT_DOC_LINES);
+  copyOfficialCap(merged.docSync, approvedCfg.docSync, 'maxAgentDocLines', DEFAULT_MAX_AGENT_DOC_LINES, true);
 }
 
 function mergeApprovedBaselinesOntoHead(headRaw, approvedRaw) {

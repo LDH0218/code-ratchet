@@ -29,7 +29,7 @@ import {
   relPath, resolveContainedPath, resolveGitMergeBase, walkSourceFiles,
 } from './repo-walk.mjs';
 import {
-  DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
+  CURRENT_ENGINE_GEN, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
   defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile,
   isSizeExemptPath, matchesPathPattern,
 } from './rules.mjs';
@@ -44,14 +44,13 @@ import {
 import { evaluateTestIntegrity, measureTestIntegrity } from './guards/test-integrity.mjs';
 
 export {
-  CONFIG_NAME, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
+  CONFIG_NAME, CURRENT_ENGINE_GEN, DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES, DEFAULT_SIZE_EXCLUDES,
   LOCK_NAME, defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, isIgnoredRelPath,
   isSizeExemptPath, listGitChangedFilesSinceRef, listGitChangedRelFiles, listGitChangedRelFilesDetailed,
   matchesPathPattern, measureFunctionComplexity, parseFileDirectives, parseRatchetConfig, reconcileBudgets,
   relPath, resolveContainedPath, resolveGitMergeBase, walkSourceFiles, withConfigLock, writeConfigAtomic,
 };
 
-export const CURRENT_ENGINE_GEN = 25;
 export const DEFAULT_MAX_LINE_CHARS = 160;
 const MAX_SCANNED_FILE_BYTES = 2 * 1024 * 1024;
 

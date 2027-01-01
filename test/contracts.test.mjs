@@ -3521,3 +3521,66 @@ test('Contract 24: fleet diagnostics caches unchanged/dormant git repos, invalid
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('P1 #2: auto-upgrade preserves explicit docSync.maxAgentDocLines: 0 while aligning positive legacy defaults', () => {
+  const setupGen24DocRepo = (dir, maxAgentDocLines, agentDocLines) => {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(dir, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\n');
+    const docBody = ['# Agent Notes', ...Array.from({ length: agentDocLines - 1 }, (_, i) => `- rule ${i + 1}`)].join('\n');
+    fs.writeFileSync(path.join(dir, 'AGENTS.md'), `${docBody}\n`);
+    initConfig(dir);
+    const cfgPath = path.join(dir, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.engineGen = CURRENT_ENGINE_GEN - 1;
+    cfg.docSync = {
+      mode: 'error',
+      maxAgentDocLines,
+      blockHandoff: true,
+      checkScripts: true,
+      checkPaths: true,
+      exclude: [],
+      baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'gen24 docSync base'], { cwd: dir, stdio: 'ignore' });
+    return cfgPath;
+  };
+
+  withTempDir(tmp => {
+    // Positive: maxAgentDocLines: 0 (explicitly disabled) with 220-line AGENTS.md stays 0 and passes check
+    const zeroRepo = path.join(tmp, 'doc-zero');
+    const zeroCfgPath = setupGen24DocRepo(zeroRepo, 0, 220);
+    const evZero = maybeAutoEvolveRepo(zeroRepo);
+    assert.equal(evZero.autoUpgraded, true);
+    const upgradedZero = JSON.parse(fs.readFileSync(zeroCfgPath, 'utf8'));
+    assert.equal(upgradedZero.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(upgradedZero.docSync.maxAgentDocLines, 0, 'explicit docSync.maxAgentDocLines: 0 must not be overwritten');
+    const zeroCheck = runCheck(zeroRepo, { readOnly: true });
+    assert.equal(zeroCheck.ok, true, `upgraded repo with maxAgentDocLines: 0 must pass: ${zeroCheck.errors.join('; ')}`);
+
+    // Reverse 1: positive legacy default (150) aligns to official 200 and passes check
+    const legacyRepo = path.join(tmp, 'doc-150');
+    const legacyCfgPath = setupGen24DocRepo(legacyRepo, 150, 40);
+    const evLegacy = maybeAutoEvolveRepo(legacyRepo);
+    assert.equal(evLegacy.autoUpgraded, true);
+    const upgradedLegacy = JSON.parse(fs.readFileSync(legacyCfgPath, 'utf8'));
+    assert.equal(upgradedLegacy.engineGen, CURRENT_ENGINE_GEN);
+    assert.equal(upgradedLegacy.docSync.maxAgentDocLines, 200, 'legacy docSync.maxAgentDocLines: 150 must upgrade to 200');
+    const legacyCheck = runCheck(legacyRepo, { readOnly: true });
+    assert.equal(legacyCheck.ok, true, `upgraded repo with maxAgentDocLines 150->200 must pass: ${legacyCheck.errors.join('; ')}`);
+
+    // Reverse 2: custom higher cap (300) is preserved
+    const highRepo = path.join(tmp, 'doc-300');
+    const highCfgPath = setupGen24DocRepo(highRepo, 300, 220);
+    const evHigh = maybeAutoEvolveRepo(highRepo);
+    assert.equal(evHigh.autoUpgraded, true);
+    const upgradedHigh = JSON.parse(fs.readFileSync(highCfgPath, 'utf8'));
+    assert.equal(upgradedHigh.docSync.maxAgentDocLines, 300, 'custom higher docSync.maxAgentDocLines: 300 must be preserved');
+    assert.equal(runCheck(highRepo, { readOnly: true }).ok, true);
+  });
+});

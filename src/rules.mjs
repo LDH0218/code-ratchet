@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { getDefaultTestPathExcludes, getLanguageById, getTierCaps } from './languages/registry.mjs';
 
+export const CURRENT_ENGINE_GEN = 25;
 export const DEFAULT_MAX_LINES = 1000;
 export const DEFAULT_MAX_FN_LINES = 200;
 export const DEFAULT_MAX_COMPLEXITY = 40;
