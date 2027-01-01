@@ -1135,6 +1135,60 @@ test('dead-exports cache #9: invalidates on tsconfig paths & target topology cha
   });
 });
 
+test('dead-exports cache R2-#2: dotted extensionless tsconfig extends invalidates cache while unrelated json hits', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    const homeDir = path.join(sandbox, 'home');
+    fs.mkdirSync(path.join(repo, 'src', 'v1'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'v2'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), JSON.stringify({ extends: './tsconfig.base' }));
+    fs.writeFileSync(path.join(repo, 'tsconfig.base.json'), JSON.stringify({
+      compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['src/v1/*'] } },
+    }));
+    fs.writeFileSync(path.join(repo, 'unrelated.json'), JSON.stringify({ tag: 'v1' }));
+    fs.writeFileSync(path.join(repo, 'src', 'v1', 'mod.ts'), 'export const baseSym = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'v2', 'mod.ts'), 'export const baseSym = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), "import { baseSym } from '@lib/mod';\nconsole.log(baseSym);\n");
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.deadExports = { ...(cfg.deadExports ?? {}), enabled: true, mode: 'strict', baseline: {} };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    const corpusRels = ['src/app.ts', 'src/v1/mod.ts', 'src/v2/mod.ts'];
+    const sig1 = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels });
+    const first = runCheck(repo, { homeDir });
+    assert.ok(first.errors.some(e => e.includes('src/v2/mod.ts') && e.includes('baseSym')));
+    assert.ok(!first.errors.some(e => e.includes('src/v1/mod.ts') && e.includes('baseSym')));
+    assert.ok(loadDeadExportsGraphCache(repo, sig1, { homeDir }).entries.size > 0);
+
+    // Negative: editing an unreferenced sibling .json file must NOT change signature or miss cache
+    fs.writeFileSync(path.join(repo, 'unrelated.json'), JSON.stringify({ tag: 'v2-changed' }));
+    const sigAfterUnrelated = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels });
+    assert.equal(sigAfterUnrelated, sig1, 'unrelated sibling .json edit must not change cache signature');
+    assert.ok(
+      loadDeadExportsGraphCache(repo, sigAfterUnrelated, { homeDir }).entries.size > 0,
+      'unrelated sibling .json edit must keep persistent cache hit'
+    );
+
+    // Positive: editing tsconfig.base.json (referenced without .json suffix) must change signature and invalidate cache
+    fs.writeFileSync(path.join(repo, 'tsconfig.base.json'), JSON.stringify({
+      compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['src/v2/*'] } },
+    }));
+    const sigAfterBase = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels });
+    assert.notEqual(sigAfterBase, sig1, 'dotted extensionless tsconfig extends edit must change cache signature');
+    assert.equal(
+      loadDeadExportsGraphCache(repo, sigAfterBase, { homeDir }).entries.size,
+      0,
+      'cache loaded under new signature must miss old entries'
+    );
+    const afterBase = runCheck(repo, { homeDir });
+    assert.ok(afterBase.errors.some(e => e.includes('src/v1/mod.ts') && e.includes('baseSym')));
+    assert.ok(!afterBase.errors.some(e => e.includes('src/v2/mod.ts') && e.includes('baseSym')));
+  });
+});
+
 test('dead-exports cache #10 & #14: unbounded manifest returns null, symlink cache rejected, stale pruned, TTL cleaned', () => {
   // #10: > 64 unique basenames returns null; <= 64 caches array
   const makeManifest = n => Array.from({ length: n }, (_, i) => `mod_${i}.ts`).join('\n');

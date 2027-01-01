@@ -111,7 +111,7 @@ function extractTsExtendsSpecs(raw) {
 function resolveContainedConfigTarget(rootResolved, baseDir, spec) {
   if (!spec || (!spec.startsWith('./') && !spec.startsWith('../'))) return null;
   const rawAbs = path.resolve(baseDir, spec);
-  const candidates = path.extname(rawAbs) ? [rawAbs] : [rawAbs, `${rawAbs}.json`, path.join(rawAbs, 'tsconfig.json')];
+  const candidates = rawAbs.endsWith('.json') ? [rawAbs] : [rawAbs, `${rawAbs}.json`, path.join(rawAbs, 'tsconfig.json')];
   for (const cand of candidates) {
     const rel = path.relative(rootResolved, cand);
     if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
