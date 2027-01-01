@@ -6,23 +6,17 @@ import {
   GLOBAL_HARNESSES,
   detectInstalledHarnesses,
   installAllHarnesses,
-  installCopilotRepoHook,
   installGitHook,
-  uninstallCopilotRepoHook,
   uninstallGitHook,
   uninstallHarness,
 } from './installer.mjs';
 
 function resolveGlobalTargets(positional, flags) {
   const chosen = new Set();
-  if (flags.t3code || positional.includes('t3code')) {
-    chosen.add('claude');
-    chosen.add('codex');
-  }
   for (const name of GLOBAL_HARNESSES) {
     if (flags[name] || positional.includes(name)) chosen.add(name);
   }
-  const repoOnly = Boolean(flags['git-hook'] || flags.copilot || positional.includes('copilot'));
+  const repoOnly = Boolean(flags['git-hook']);
   if (flags.all || (chosen.size === 0 && !repoOnly)) {
     for (const item of detectInstalledHarnesses()) {
       if (item.detected) chosen.add(item.target);
@@ -32,29 +26,23 @@ function resolveGlobalTargets(positional, flags) {
 }
 
 function resolveUninstallTargets(positional, flags) {
-  const validPositional = new Set([...GLOBAL_HARNESSES, 't3code', 'copilot', 'git-hook']);
-  const hasRepoFlag = Boolean(
-    flags['git-hook'] || flags.copilot || positional.includes('copilot') || positional.includes('git-hook')
-  );
+  const validPositional = new Set([...GLOBAL_HARNESSES, 'git-hook']);
+  const hasRepoFlag = Boolean(flags['git-hook'] || positional.includes('git-hook'));
   for (const arg of positional.slice(1)) {
     if (validPositional.has(arg)) continue;
     if ((hasRepoFlag || flags.all) && fs.existsSync(arg) && fs.statSync(arg).isDirectory()) continue;
     throw makeContractError(
       'INVALID_ARGUMENT',
-      `Unknown uninstall target '${arg}'. Pass --all or a valid harness (e.g. --claude, --codex, --copilot, --git-hook).`
+      `Unknown uninstall target '${arg}'. Pass --all or a valid harness (e.g. --claude, --codex, --cursor, --antigravity, --git-hook).`
     );
   }
   if (flags.all) return GLOBAL_HARNESSES;
   const chosen = new Set(GLOBAL_HARNESSES.filter(name => flags[name] || positional.includes(name)));
-  if (flags.t3code || positional.includes('t3code')) {
-    chosen.add('claude');
-    chosen.add('codex');
-  }
   if (chosen.size > 0) return [...chosen];
   if (hasRepoFlag) return [];
   throw makeContractError(
     'INVALID_ARGUMENT',
-    'Specify --all or a target harness to uninstall (e.g. --claude, --codex, --copilot, --git-hook).'
+    'Specify --all or a target harness to uninstall (e.g. --claude, --codex, --cursor, --antigravity, --git-hook).'
   );
 }
 
@@ -64,7 +52,7 @@ function resolveUninstallTargets(positional, flags) {
 export function runInstallUninstallCommand(cmd, positional, flags) {
   if (cmd === 'install') {
     const repoArg = positional.find(
-      p => !GLOBAL_HARNESSES.includes(p) && p !== 'install' && p !== 'copilot' && p !== 't3code'
+      p => !GLOBAL_HARNESSES.includes(p) && p !== 'install'
     );
     const repo = path.resolve(repoArg ?? process.cwd());
     const linkOpt = flags.link ? true : flags.copy ? false : undefined;
@@ -72,13 +60,9 @@ export function runInstallUninstallCommand(cmd, positional, flags) {
       const res = installGitHook(repo, { link: linkOpt });
       console.log(`[code-ratchet] Installed Git pre-commit & commit-msg hooks -> ${res.path}`);
     }
-    if (flags.copilot || positional.includes('copilot')) {
-      const res = installCopilotRepoHook(repo, { link: linkOpt });
-      console.log(`[code-ratchet] Installed Copilot / VS Code Agent Stop hook -> ${res.path}`);
-    }
     const targets = resolveGlobalTargets(positional.slice(1), flags);
-    if (targets.length === 0 && !flags['git-hook'] && !flags.copilot && !positional.includes('copilot')) {
-      console.log('[code-ratchet] No local harnesses detected. Pass explicit flags like --claude, --opencode, or --codex.');
+    if (targets.length === 0 && !flags['git-hook']) {
+      console.log('[code-ratchet] No local harnesses detected. Pass explicit flags like --claude, --codex, --cursor, or --antigravity.');
       return;
     }
     const { installed, failed } = installAllHarnesses(targets, { link: linkOpt });
@@ -94,17 +78,13 @@ export function runInstallUninstallCommand(cmd, positional, flags) {
   }
 
   const repoArg = positional.find(
-    p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'copilot' && p !== 't3code' && p !== 'git-hook'
+    p => !GLOBAL_HARNESSES.includes(p) && p !== 'uninstall' && p !== 'git-hook'
   );
   const repo = path.resolve(repoArg ?? process.cwd());
   const list = resolveUninstallTargets(positional, flags);
   if (flags['git-hook'] || positional.includes('git-hook')) {
     const res = uninstallGitHook(repo);
     if (res.removed) console.log(`[code-ratchet] Removed Git pre-commit & commit-msg hooks (${res.path})`);
-  }
-  if (flags.copilot || positional.includes('copilot')) {
-    const res = uninstallCopilotRepoHook(repo);
-    if (res.removed) console.log(`[code-ratchet] Removed Copilot Stop hook (${res.path})`);
   }
   for (const target of list) {
     const res = uninstallHarness(target);

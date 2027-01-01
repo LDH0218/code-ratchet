@@ -66,7 +66,7 @@ function runStopHookScript(stdinText, args = [], cwd = os.tmpdir()) {
   });
 }
 
-test('commit-gate parity reminder: partial blocks once, retry passes, full group passes, combines with doc-sync, non-interactive downgrade & Windsurf', () => {
+test('commit-gate parity reminder: partial blocks once, retry passes, full group passes, combines with doc-sync & non-interactive downgrade', () => {
   withTempDir(repo => {
     initGitRepo(repo);
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -203,20 +203,7 @@ test('commit-gate parity reminder: partial blocks once, retry passes, full group
     assert.equal(JSON.parse(parityWarnEnv.stdout).decision, 'allow');
     assert.match(parityWarnEnv.stderr, /\[parity:ab-pair\]/);
 
-    // 5. Windsurf gate surfaces parityReminder once, then allows immediate retry
-    const windsurfPayload = JSON.stringify({
-      cwd: repo,
-      session_id: 'windsurf-parity-1',
-      agent_action_name: 'pre_run_command',
-      tool_info: { command_line: validCmd },
-    });
-    const wsFirst = evaluateHookResult(windsurfPayload, { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
-    assert.equal(wsFirst.exitCode, 2);
-    assert.match(wsFirst.stderr, /\[parity:ab-pair\]/);
-    const wsRetry = evaluateHookResult(windsurfPayload, { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
-    assert.equal(wsRetry.exitCode, 0);
-
-    // 6. Mixed downgrade: CODE_RATCHET_DOC_SYNC_REMINDER=error denies while CODE_RATCHET_PARITY_REMINDER=warn downgrades parity to stderr (not deny reason)
+    // 5. Mixed downgrade: CODE_RATCHET_DOC_SYNC_REMINDER=error denies while CODE_RATCHET_PARITY_REMINDER=warn downgrades parity to stderr (not deny reason)
     execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['checkout', '--', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
     fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 99;\n');

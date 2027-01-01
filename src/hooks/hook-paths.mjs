@@ -36,16 +36,10 @@ export const ALLOW_STDOUT_BY_HARNESS = Object.freeze({
   antigravity: '{}\n',
   claude: '',
   codex: '',
-  droid: '',
-  opencode: '{}\n',
   cursor: '{}\n',
-  cline: '{"cancel":false}\n',
-  copilot: '',
-  windsurf: '',
-  kiro: '',
 });
 
-export function collectExplicitPayloadDirs(payload) {
+function collectExplicitPayloadDirs(payload) {
   if (!payload || typeof payload !== 'object') return [];
   const raw = [
     payload.cwd,
@@ -76,49 +70,10 @@ export function findRatchetConfigDir(startDir) {
   }
 }
 
-function stripShellQuotes(raw) {
-  const s = String(raw ?? '').trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    return s.slice(1, -1);
-  }
-  return s;
-}
-
-function extractCommandTargetDirs(cmdLine, baseDirs = []) {
-  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return [];
-  const bases = baseDirs.length > 0 ? baseDirs : [process.cwd()];
-  const re = /(?:^|[;&|(\s])(cd|pushd)\s+("[^"]+"|'[^']+'|[^\s;&|()]+)|(?:\s|^)(-C|--work-tree)(?:\s+|=)("[^"]+"|'[^']+'|[^\s;&|()]+)/g;
-  const ops = [];
-  for (const m of cmdLine.matchAll(re)) {
-    const kind = m[1] ? 'cd' : 'git';
-    const raw = stripShellQuotes(m[2] ?? m[4] ?? '');
-    if (!raw || raw === '-' || raw.startsWith('$') || raw.startsWith('~')) continue;
-    ops.push({ kind, raw });
-  }
-  if (ops.length === 0) return [];
-  const resolved = new Set();
-  for (const base of bases) {
-    let cur = path.resolve(base);
-    for (const op of ops) {
-      const next = path.isAbsolute(op.raw) ? path.resolve(op.raw) : path.resolve(cur, op.raw);
-      resolved.add(next);
-      if (op.kind === 'cd') cur = next;
-    }
-  }
-  return [...resolved];
-}
-
-export function resolveRatchetTargetDirs(candidateDirs, harness, payload) {
-  const probeDirs = [...candidateDirs];
-  if (harness === 'windsurf') {
-    const cmdLine = payload?.tool_info?.command_line ?? payload?.tool_info?.command ?? payload?.command ?? '';
-    for (const dir of extractCommandTargetDirs(cmdLine, candidateDirs)) {
-      if (!probeDirs.includes(dir)) probeDirs.push(dir);
-    }
-  }
+export function resolveRatchetTargetDirs(candidateDirs) {
   const roots = [];
   const seen = new Set();
-  for (const dir of probeDirs) {
+  for (const dir of candidateDirs) {
     const found = findRatchetConfigDir(dir);
     if (found && !seen.has(found)) {
       seen.add(found);

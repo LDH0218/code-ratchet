@@ -5,7 +5,6 @@ import process from 'node:process';
 import { resolveGitDir } from '../env-paths.mjs';
 
 export const SESSIONS_DIR = 'code-ratchet-sessions';
-const RESERVED_SESSION_FILES = new Set(['cline-retries.json']);
 const REMINDERS_FILENAME = 'code-ratchet-reminders.json';
 const SESSION_VERSION = 1;
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
@@ -185,7 +184,7 @@ function loadAndPruneSessions(sessionsDir, now, ttlMs) {
       pruneFileIfExpired(full, now, maxAgeMs);
       continue;
     }
-    if (!entry.name.endsWith('.json') || RESERVED_SESSION_FILES.has(entry.name)) continue;
+    if (!entry.name.endsWith('.json')) continue;
     const parsed = readSessionFileSafe(full);
     if (!parsed || typeof parsed.updatedAt !== 'number' || now - parsed.updatedAt > ttlMs || !isSessionAlive(parsed)) {
       try {

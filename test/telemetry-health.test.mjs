@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { approveConfig, initConfig } from '../src/core.mjs';
+import { approveConfig, initConfig, runCheck } from '../src/core.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { collectFleetDiagnostics } from '../src/telemetry/fleet.mjs';
@@ -210,11 +210,6 @@ test('internalErrors: stop-hook and pre-edit-hook fail-open on malformed stdin a
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     assert.equal(readGlobalInternalErrors({ homeDir: fakeHome }).length, 2);
-
-    // OpenCode plugin template must include recordInternalError in fail-open catch
-    const ocRes = installHarness('opencode', { homeDir: path.join(tmp, 'oc-home') });
-    const ocSource = fs.readFileSync(ocRes.path, 'utf8');
-    assert.match(ocSource, /recordInternalError/);
   });
 });
 
@@ -1565,9 +1560,9 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.equal(agCard.rulesById.patterns.details.length, 0, 'anti-gaming:suppression must not leak into patterns');
 });
 
-test('P2-1: Windsurf commit-gate records invalid-config skip instead of commitGatePass, while valid config records normally', async () => {
+test('P2-1: pre-edit commit-gate records invalid-config skip instead of commitGatePass, while valid config records normally', async () => {
   await withTempDir(tmp => {
-    const badRepo = path.join(tmp, 'ws-bad');
+    const badRepo = path.join(tmp, 'cg-bad');
     initGitRepo(badRepo);
     fs.mkdirSync(path.join(badRepo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(badRepo, 'src', 'a.ts'), 'export const a = 1;\n');
@@ -1575,22 +1570,23 @@ test('P2-1: Windsurf commit-gate records invalid-config skip instead of commitGa
     execFileSync('git', ['add', '.'], { cwd: badRepo, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: badRepo, stdio: 'ignore' });
 
-    const badOut = evaluateHookResult(
+    const badOut = evaluatePreEditResult(
       JSON.stringify({
-        agent_action_name: 'pre_run_command',
+        hookEventName: 'PreToolUse',
         cwd: badRepo,
-        tool_info: { command_line: 'git commit -m "feat(src): test"' },
+        toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat(src): test"' } },
       }),
-      { harness: 'windsurf', disableAutoEvolve: true }
+      { harness: 'antigravity' }
     );
-    assert.equal(badOut.exitCode, 0);
+    assert.equal(JSON.parse(badOut.stdout).decision, 'allow');
     const badStats = readRepoStats(badRepo);
-    assert.equal(badStats.runs.commitGate, 1);
+    assert.equal(badStats.runs.preEdit, 1);
     assert.equal(badStats.skipReasons['invalid-config'], 1);
-    assert.equal(badStats.commitGatePass, 0, 'invalid-config Windsurf commit-gate must not increment commitGatePass');
+    assert.equal(badStats.preEditAllow, 0, 'invalid-config pre-edit commit-gate must not increment preEditAllow');
+    assert.equal(badStats.commitGatePass, 0, 'invalid-config pre-edit commit-gate must not increment commitGatePass');
 
-    // Negative / Normal case: valid config Windsurf commit-gate records commitGatePass / commitGateBlocked
-    const okRepo = path.join(tmp, 'ws-ok');
+    // Negative / Normal case: valid config pre-edit commit-gate records preEditAllow without invalid-config skip
+    const okRepo = path.join(tmp, 'cg-ok');
     initGitRepo(okRepo);
     fs.mkdirSync(path.join(okRepo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(okRepo, 'src', 'a.ts'), 'export const a = 1;\n');
@@ -1603,17 +1599,17 @@ test('P2-1: Windsurf commit-gate records invalid-config skip instead of commitGa
     execFileSync('git', ['commit', '-m', 'chore(src): init'], { cwd: okRepo, stdio: 'ignore' });
     fs.writeFileSync(path.join(okRepo, 'src', 'a.ts'), 'export const a = 2;\n');
     execFileSync('git', ['add', 'src/a.ts'], { cwd: okRepo, stdio: 'ignore' });
-    const okOut = evaluateHookResult(
+    const okOut = evaluatePreEditResult(
       JSON.stringify({
-        agent_action_name: 'pre_run_command',
+        hookEventName: 'PreToolUse',
         cwd: okRepo,
-        tool_info: { command_line: 'git commit -m "fix(src): update counter value"' },
+        toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "fix(src): update counter value"' } },
       }),
-      { harness: 'windsurf', disableAutoEvolve: true }
+      { harness: 'antigravity', runCheckFn: runCheck }
     );
-    assert.equal(okOut.exitCode, 0, `unexpected windsurf block: ${okOut.stderr}`);
+    assert.equal(JSON.parse(okOut.stdout).decision, 'allow', `unexpected block: ${okOut.stdout}`);
     const okStats = readRepoStats(okRepo);
-    assert.equal(okStats.commitGatePass, 1);
+    assert.equal(okStats.preEditAllow, 1);
     assert.equal(okStats.skipReasons?.['invalid-config'], undefined);
   });
 });

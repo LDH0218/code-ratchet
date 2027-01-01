@@ -23,7 +23,7 @@ function resolveFallbackHarness(payload) {
 }
 
 function emitAllow(harness) {
-  if (harness === 'antigravity' || harness === 'opencode') {
+  if (harness === 'antigravity') {
     process.stdout.write('{"decision":"allow"}\n');
   }
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
   CURRENT_ENGINE_GEN,
   LOCK_NAME,
@@ -23,16 +23,13 @@ import { detectHarness, evaluateHookResult } from '../src/hooks/hook.mjs';
 import {
   GLOBAL_HARNESSES,
   detectInstalledHarnesses,
-  installCopilotRepoHook,
   installGitHook,
   installHarness,
-  uninstallCopilotRepoHook,
   uninstallGitHook,
   uninstallHarness,
 } from '../src/hooks/installer.mjs';
 import {
   buildHookCommand,
-  buildPortableSlashCommandMarkdown,
   buildSlashCommandMarkdown,
 } from '../src/hooks/installer-templates.mjs';
 
@@ -90,7 +87,7 @@ test('polyglot init freezes legacy debt, blocks new violations, and respects Rus
   });
 });
 
-test('multi-harness adapter speaks Claude, Codex, Cursor, Cline, Copilot, Windsurf, and Antigravity protocols', () => {
+test('multi-harness adapter speaks Antigravity, Claude, Codex, and Cursor protocols', () => {
   withTempDir(repo => {
     execSync('git init', { cwd: repo, stdio: 'ignore' });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
@@ -125,86 +122,10 @@ test('multi-harness adapter speaks Claude, Codex, Cursor, Cline, Copilot, Windsu
       JSON.stringify({ workspace_roots: [repo], hook_event_name: 'stop', status: 'completed', loop_count: 0 })
     );
     assert.match(JSON.parse(cursor.stdout).followup_message, /ts-explicit-any/);
-
-    // 5. Cline PreToolUse: passes write_to_file, blocks attempt_completion
-    const clineWrite = evaluateHookResult(
-      JSON.stringify({ clineVersion: '3.36.0', workspaceRoots: [repo], toolName: 'write_to_file' })
-    );
-    assert.deepEqual(JSON.parse(clineWrite.stdout), { cancel: false });
-
-    const clineComplete = evaluateHookResult(
-      JSON.stringify({ clineVersion: '3.36.0', workspaceRoots: [repo], toolName: 'attempt_completion' })
-    );
-    const clineCompleteJson = JSON.parse(clineComplete.stdout);
-    assert.equal(clineCompleteJson.cancel, true);
-    assert.match(clineCompleteJson.errorMessage, /ts-explicit-any/);
-
-    // 6. GitHub Copilot / VS Code Agent Stop hook: exitCode 2 + stderr
-    const copilot = evaluateHookResult(JSON.stringify({ cwd: repo }), { harness: 'copilot' });
-    assert.equal(copilot.exitCode, 2);
-    assert.match(copilot.stderr, /ts-explicit-any/);
-
-    // 7. Windsurf Cascade pre_run_command: ignores npm test, blocks git commit
-    const wsTest = evaluateHookResult(
-      JSON.stringify({ cwd: repo, hook_event_name: 'pre_run_command', tool_info: { command_line: 'npm test' } })
-    );
-    assert.equal(wsTest.exitCode, 0);
-    const wsCommit = evaluateHookResult(
-      JSON.stringify({ cwd: repo, hook_event_name: 'pre_run_command', tool_info: { command_line: 'git commit -m "wip"' } })
-    );
-    assert.equal(wsCommit.exitCode, 2);
-    assert.match(wsCommit.stderr, /ts-explicit-any/);
   });
 });
 
-test('OpenCode native plugin prompts session on session.idle when regressions exist and stops after max retries', async () => {
-  await withTempDir(async tmp => {
-    const fakeHome = path.join(tmp, 'home');
-    const repo = path.join(tmp, 'repo');
-    fs.mkdirSync(repo, { recursive: true });
-    execSync('git init', { cwd: repo, stdio: 'ignore' });
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
-    initConfig(repo);
-    execSync('git add .', { cwd: repo, stdio: 'ignore' });
-    execSync('git -c user.name="t" -c user.email="t@t" commit -m "init"', { cwd: repo, stdio: 'ignore' });
-
-    const { path: pluginPath } = installHarness('opencode', { homeDir: fakeHome });
-    const mod = await import(pathToFileURL(pluginPath).href);
-    const prompts = [];
-    const pluginInstance = await mod.CodeRatchetPlugin({
-      directory: repo,
-      client: {
-        session: {
-          prompt: async req => {
-            prompts.push(req);
-          },
-        },
-      },
-    });
-
-    // Clean state -> 0 prompts
-    await pluginInstance.event({ event: { type: 'session.idle', properties: { sessionID: 's1' } } });
-    assert.equal(prompts.length, 0);
-
-    // Violating state -> prompts up to 2 times, then stops looping on 3rd
-    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a: any = 1;\n');
-    await pluginInstance.event({ event: { type: 'session.idle', properties: { sessionID: 's1' } } });
-    await pluginInstance.event({ event: { type: 'session.idle', properties: { sessionID: 's1' } } });
-    await pluginInstance.event({ event: { type: 'session.idle', properties: { sessionID: 's1' } } });
-    assert.equal(prompts.length, 2);
-    assert.equal(prompts[0].path.id, 's1');
-    assert.match(prompts[0].body.parts[0].text, /ts-explicit-any/);
-
-    // Corrupt .ratchet.json fails open without throwing or prompting
-    fs.writeFileSync(path.join(repo, '.ratchet.json'), '{broken json');
-    await pluginInstance.event({ event: { type: 'session.idle', properties: { sessionID: 's2' } } });
-    assert.equal(prompts.length, 2);
-  });
-});
-
-test('installer idempotently installs and cleanly uninstalls all 9 global harnesses + Copilot + Git hooks', () => {
+test('installer idempotently installs and cleanly uninstalls all 4 global harnesses + Git hooks and rejects removed targets', () => {
   withTempDir(fakeHome => {
     fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
     fs.writeFileSync(
@@ -213,12 +134,7 @@ test('installer idempotently installs and cleanly uninstalls all 9 global harnes
     );
     fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
     fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-5.4"\n');
-    fs.mkdirSync(path.join(fakeHome, '.config', 'opencode'), { recursive: true });
-    fs.mkdirSync(path.join(fakeHome, '.factory'), { recursive: true });
     fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
-    fs.mkdirSync(path.join(fakeHome, 'Documents', 'Cline'), { recursive: true });
-    fs.mkdirSync(path.join(fakeHome, '.codeium', 'windsurf'), { recursive: true });
-    fs.mkdirSync(path.join(fakeHome, '.kiro'), { recursive: true });
     fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
 
     for (const target of GLOBAL_HARNESSES) {
@@ -226,47 +142,47 @@ test('installer idempotently installs and cleanly uninstalls all 9 global harnes
       installHarness(target, { homeDir: fakeHome });
     }
 
+    const removedTargets = ['opencode', 'droid', 'cline', 'copilot', 'windsurf', 'kiro', 't3code', 'gemini'];
     const statuses = detectInstalledHarnesses({ homeDir: fakeHome });
-    assert.equal(statuses.length, 9);
-    assert.ok(!statuses.some(s => s.target === 'gemini'), 'Gemini CLI must not be present');
-    assert.ok(statuses.every(s => s.configured), 'All 9 global harnesses should be configured');
+    assert.deepEqual(statuses.map(s => s.target), ['claude', 'codex', 'cursor', 'antigravity']);
+    for (const removed of removedTargets) {
+      assert.ok(!statuses.some(s => s.target === removed), `${removed} must not be present`);
+      assert.throws(() => installHarness(removed, { homeDir: fakeHome }), /Unsupported global harness target/);
+      assert.throws(() => uninstallHarness(removed, { homeDir: fakeHome }), /Unsupported global harness target/);
+    }
+    assert.ok(statuses.every(s => s.configured), 'All 4 global harnesses should be configured');
 
     for (const target of GLOBAL_HARNESSES) {
       uninstallHarness(target, { homeDir: fakeHome });
     }
 
     const after = detectInstalledHarnesses({ homeDir: fakeHome });
-    assert.ok(after.every(s => !s.configured), 'All 9 global harnesses should be cleanly uninstalled');
+    assert.ok(after.every(s => !s.configured), 'All 4 global harnesses should be cleanly uninstalled');
 
     const repo = path.join(fakeHome, 'repo');
     fs.mkdirSync(repo, { recursive: true });
     execSync('git init', { cwd: repo, stdio: 'ignore' });
-    installCopilotRepoHook(repo, { homeDir: fakeHome });
     installGitHook(repo, { homeDir: fakeHome });
     const gitHookBody = fs.readFileSync(path.join(repo, '.git', 'hooks', 'pre-commit'), 'utf8');
     const commitMsgHookBody = fs.readFileSync(path.join(repo, '.git', 'hooks', 'commit-msg'), 'utf8');
     assert.ok(gitHookBody.includes('.code-ratchet'), 'Git pre-commit hook must reference managed runtime');
     assert.ok(commitMsgHookBody.includes('commit-gate commit-msg'), 'Git commit-msg hook must invoke commit-gate');
-    assert.ok(fs.existsSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json')));
-    assert.ok(fs.existsSync(path.join(repo, '.github', 'prompts', 'ratchet.prompt.md')));
     assert.ok(fs.existsSync(path.join(repo, '.git', 'hooks', 'pre-commit')));
     assert.ok(fs.existsSync(path.join(repo, '.git', 'hooks', 'commit-msg')));
-    uninstallCopilotRepoHook(repo);
     uninstallGitHook(repo);
-    assert.ok(!fs.existsSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json')));
-    assert.ok(!fs.existsSync(path.join(repo, '.github', 'prompts', 'ratchet.prompt.md')));
     assert.ok(!fs.existsSync(path.join(repo, '.git', 'hooks', 'pre-commit')));
     assert.ok(!fs.existsSync(path.join(repo, '.git', 'hooks', 'commit-msg')));
   });
 });
 
-test('detectHarness handles explicit overrides and payload signatures without gemini', () => {
+test('detectHarness handles explicit overrides and payload signatures for the 4 supported harnesses', () => {
   assert.equal(detectHarness({}, 'codex'), 'codex');
-  assert.equal(detectHarness({ clineVersion: '3.36.0' }), 'cline');
-  assert.equal(detectHarness({ hook_event_name: 'pre_run_command' }), 'windsurf');
   assert.equal(detectHarness({ hook_event_name: 'stop' }), 'cursor');
   assert.equal(detectHarness({ hook_event_name: 'Stop' }), 'claude');
   assert.equal(detectHarness({ continuationActive: false }), 'antigravity');
+  // Removed harness signatures must not resolve to removed names
+  assert.equal(detectHarness({ clineVersion: '3.36.0' }), 'antigravity');
+  assert.equal(detectHarness({ hook_event_name: 'pre_run_command' }), 'antigravity');
 });
 
 test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slash commands work end-to-end', async () => {
@@ -309,7 +225,6 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     const claudeRes = installHarness('claude', { homeDir: fakeHome });
     const codexRes = installHarness('codex', { homeDir: fakeHome });
     installHarness('cursor', { homeDir: fakeHome });
-    installHarness('opencode', { homeDir: fakeHome });
     assert.equal(claudeRes.slashCommand, '/ratchet');
     assert.equal(codexRes.slashCommand, '/ratchet');
     assert.match(fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8'), /matcher = "Edit\|Write\|MultiEdit\|apply_patch"/);
@@ -319,7 +234,6 @@ test('tiered caps, DTO/test exemptions, function-size ratchet, and /ratchet slas
     assert.ok(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'ratchet', 'SKILL.md')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.cursor', 'commands', 'ratchet.md')));
-    assert.ok(fs.existsSync(path.join(fakeHome, '.config', 'opencode', 'commands', 'ratchet.md')));
     uninstallHarness('claude', { homeDir: fakeHome });
     uninstallHarness('codex', { homeDir: fakeHome });
     assert.ok(!fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')));
@@ -859,17 +773,13 @@ test('file-size yellow-zone density warning surfaces in CLI check and commit-gat
 
 test('slash-command templates resolve verify-playbook.md path and buildHookCommand fast-routes session-start', () => {
   const localMd = buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
-  const portableMd = buildPortableSlashCommandMarkdown();
   const expectedLocal = path.resolve('/opt/code-ratchet', 'skills', 'ratchet', 'verify-playbook.md');
-  const expectedPortable = '$HOME/.code-ratchet/runtime/skills/ratchet/verify-playbook.md';
 
-  // Positive: resolved absolute / $HOME paths present
+  // Positive: resolved absolute path present
   assert.ok(localMd.includes(expectedLocal), `local slash-command must include ${expectedLocal}`);
-  assert.ok(portableMd.includes(expectedPortable), `portable slash-command must include ${expectedPortable}`);
 
   // Negative: bare unprefixed `skills/ratchet/verify-playbook.md` must not appear
   assert.equal(localMd.includes('`skills/ratchet/verify-playbook.md`'), false);
-  assert.equal(portableMd.includes('`skills/ratchet/verify-playbook.md`'), false);
 
   // Fast-route session-start to scripts/stop-hook.mjs; keep pre-edit routed to pre-edit-hook.mjs
   const repoBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');

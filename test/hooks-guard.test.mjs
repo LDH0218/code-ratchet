@@ -504,7 +504,7 @@ test('S-07 + Direction 1: case/symlink bypass, Codex apply_patch Move+projection
   });
 });
 
-test('B-02 + B-08 + O-07 + S-08 + E-02: Cline retry cap, quotepath=false, bypass stats parity, Windsurf order, Stop-hook tighten SLA', () => {
+test('B-08 + O-07 + S-08 + E-02: quotepath=false, bypass stats parity, pre-edit anti-bypass on clean tree, Stop-hook tighten SLA', () => {
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
@@ -525,21 +525,27 @@ test('B-02 + B-08 + O-07 + S-08 + E-02: Cline retry cap, quotepath=false, bypass
     const expanded = collectUnlinkedImportTargets(repo, new Set(['src/中文模块.mjs']));
     assert.ok(expanded.has('src/helper.mjs'), `expected Unicode path diff to find src/helper.mjs, got ${[...expanded]}`);
 
-    // 2. S-08 Windsurf: clean working tree + `git commit --amend --no-verify` is still blocked before activeTargets early return
+    // 2. S-08: clean working tree + `git commit --amend --no-verify` is still blocked via Antigravity pre-edit hook
     execFileSync('git', ['checkout', '--', 'src/中文模块.mjs'], { cwd: repo, stdio: 'ignore' });
-    const wsCleanBypass = evaluateHookResult(
-      JSON.stringify({ cwd: repo, hook_event_name: 'pre_run_command', tool_info: { command_line: 'git commit --amend --no-verify' } }),
-      { harness: 'windsurf' }
+    const cleanBypass = JSON.parse(
+      evaluatePreEditResult(
+        JSON.stringify({
+          cwd: repo,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'run_command', args: { CommandLine: 'git commit --amend --no-verify' } },
+        }),
+        { harness: 'antigravity' }
+      ).stdout
     );
-    assert.equal(wsCleanBypass.exitCode, 2);
-    assert.match(wsCleanBypass.stderr, /\[commit:anti-bypass\]/);
+    assert.equal(cleanBypass.decision, 'deny');
+    assert.match(cleanBypass.reason, /\[commit:anti-bypass\]/);
 
     // 3. O-07: getHookBypassReason distinguishes non-target vs retry-cap; prepareHookFastPath records retry-cap only
     assert.deepEqual(
       { bypassed: true, kind: 'non-target' },
       {
-        bypassed: getHookBypassReason('cline', { toolName: 'write_to_file' }).bypassed,
-        kind: getHookBypassReason('cline', { toolName: 'write_to_file' }).kind,
+        bypassed: getHookBypassReason('antigravity', { terminationReason: 'MAX_TOKENS' }).bypassed,
+        kind: getHookBypassReason('antigravity', { terminationReason: 'MAX_TOKENS' }).kind,
       }
     );
     assert.equal(getHookBypassReason('claude', { stop_hook_active: true }).kind, 'retry-cap');
@@ -549,28 +555,25 @@ test('B-02 + B-08 + O-07 + S-08 + E-02: Cline retry cap, quotepath=false, bypass
     // Introduce a violation for Stop-hook tests
     fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const bad: any = 1;\nexport const b2: any = 2;\nexport const b3: any = 3;\n');
 
-    // Non-target Cline write_to_file via stop-hook.mjs must NOT record hookBypassed
-    const wsNonTargetOut = runStopHookScript(
-      JSON.stringify({ clineVersion: '3.36.0', workspaceRoots: [repo], toolName: 'write_to_file' }),
-      ['--harness', 'cline'],
+    // Non-target Antigravity MAX_TOKENS via stop-hook.mjs must NOT record hookBypassed
+    const agyNonTargetOut = runStopHookScript(
+      JSON.stringify({ cwd: repo, terminationReason: 'MAX_TOKENS' }),
+      ['--harness', 'antigravity'],
       repo
     );
-    assert.deepEqual(JSON.parse(wsNonTargetOut), { cancel: false });
+    assert.deepEqual(JSON.parse(agyNonTargetOut), {});
     assert.equal(readRepoStats(repo)?.hookBypassed ?? 0, 0);
 
     // Retry-cap stop_hook_active via stop-hook.mjs MUST record hookBypassed
     runStopHookScript(JSON.stringify({ cwd: repo, hook_event_name: 'Stop', stop_hook_active: true }), ['--harness', 'claude'], repo);
     assert.equal(readRepoStats(repo)?.hookBypassed, 1);
 
-    // 4. B-02: Cline retry cap blocks twice then bypasses on 3rd attempt_completion
-    const clinePayload = JSON.stringify({ clineVersion: '3.36.0', workspaceRoots: [repo], toolName: 'attempt_completion', taskId: 't-1' });
-    const c1 = JSON.parse(evaluateHookResult(clinePayload, { harness: 'cline' }).stdout);
-    const c2 = JSON.parse(evaluateHookResult(clinePayload, { harness: 'cline' }).stdout);
-    const c3 = JSON.parse(evaluateHookResult(clinePayload, { harness: 'cline' }).stdout);
-    assert.equal(c1.cancel, true);
-    assert.equal(c2.cancel, true);
-    assert.equal(c3.cancel, false);
-    assert.equal(shouldBypassHook('cline', JSON.parse(clinePayload)), true);
+    // Cursor retry-cap via stop-hook.mjs MUST record hookBypassed
+    runStopHookScript(
+      JSON.stringify({ workspace_roots: [repo], hook_event_name: 'stop', status: 'completed', loop_count: 2 }),
+      ['--harness', 'cursor'],
+      repo
+    );
     assert.equal(readRepoStats(repo)?.hookBypassed, 2);
 
     // 5. E-02: Stop-hook auto-tighten tightens non-noUndef budgets without invoking external oxlint binary
@@ -1824,7 +1827,6 @@ test('PreInvocation P2 #1: expired queue/claim pruning cleans stale files withou
     const staleGitClaim = path.join(sessionsDir, 'pre-invocation-0123456789abcdef.ndjson.1234.deadbeef.claim');
     const freshGitQueue = path.join(sessionsDir, 'pre-invocation-fedcba9876543210.ndjson');
     const freshGitClaim = path.join(sessionsDir, 'pre-invocation-fedcba9876543210.ndjson.5678.cafebabe.claim');
-    const clineRetries = path.join(sessionsDir, 'cline-retries.json');
     const gitSymQueue = path.join(sessionsDir, 'pre-invocation-aaaaaaaaaaaaaaaa.ndjson');
     const gitSymClaim = path.join(sessionsDir, 'pre-invocation-bbbbbbbbbbbbbbbb.ndjson.9999.00001111.claim');
 
@@ -1832,7 +1834,6 @@ test('PreInvocation P2 #1: expired queue/claim pruning cleans stale files withou
     writeWithMtime(staleGitClaim, '{"v":1}\n', expiredClaimDate);
     writeWithMtime(freshGitQueue, '{"v":1}\n', freshQueueDate);
     writeWithMtime(freshGitClaim, '{"v":1}\n', freshClaimDate);
-    writeWithMtime(clineRetries, '{"t":1}\n', expiredQueueDate);
     fs.symlinkSync(externalTarget, gitSymQueue);
     fs.symlinkSync(externalTarget, gitSymClaim);
 
@@ -1842,7 +1843,6 @@ test('PreInvocation P2 #1: expired queue/claim pruning cleans stale files withou
     assert.equal(fs.existsSync(staleGitClaim), false, 'expired git pre-invocation .claim must be pruned');
     assert.equal(fs.existsSync(freshGitQueue), true, 'fresh git pre-invocation .ndjson must survive');
     assert.equal(fs.existsSync(freshGitClaim), true, 'fresh git pre-invocation .claim must survive');
-    assert.equal(fs.existsSync(clineRetries), true, 'cline-retries.json must survive');
     assert.equal(fs.lstatSync(gitSymQueue).isSymbolicLink(), true, 'symlinked .ndjson must not be removed');
     assert.equal(fs.lstatSync(gitSymClaim).isSymbolicLink(), true, 'symlinked .claim must not be removed');
     assert.equal(fs.readFileSync(externalTarget, 'utf8'), 'KEEP-EXTERNAL\n', 'symlink target must remain intact');
@@ -1894,7 +1894,7 @@ test('PreInvocation P2 #1: expired queue/claim pruning cleans stale files withou
   });
 });
 
-test('P0 #5: Cline retry-cap survives session pruning while expired/corrupt session files are still cleaned', () => {
+test('P0 #5: expired and corrupt session files are pruned during session touch', () => {
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const ok = 1;\n');
@@ -1902,8 +1902,6 @@ test('P0 #5: Cline retry-cap survives session pruning while expired/corrupt sess
     initConfig(repo);
     commitAll(repo, 'chore(core): init');
 
-    // Introduce a real violation so Cline attempt_completion blocks
-    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export function f() { try {} catch (e) {} }\n');
     const sessDir = path.join(repo, '.git', 'code-ratchet-sessions');
     fs.mkdirSync(sessDir, { recursive: true });
     const corruptFile = path.join(sessDir, 'corrupt-session.json');
@@ -1914,23 +1912,10 @@ test('P0 #5: Cline retry-cap survives session pruning while expired/corrupt sess
       JSON.stringify({ v: 1, id: 'expired', updatedAt: Date.now() - 60 * 60 * 1000, touchedFiles: ['src/a.ts'] })
     );
 
-    const payload = JSON.stringify({
-      hookName: 'PreToolUse',
-      toolName: 'attempt_completion',
-      conversationId: 'cline-conv-1',
-      workspaceRoots: [repo],
-    });
-    const r1 = JSON.parse(evaluateHookResult(payload, { harness: 'cline' }).stdout);
-    assert.equal(r1.cancel, true, '1st Cline attempt_completion must block');
-    const r2 = JSON.parse(evaluateHookResult(payload, { harness: 'cline' }).stdout);
-    assert.equal(r2.cancel, true, '2nd Cline attempt_completion must block');
-    const r3 = JSON.parse(evaluateHookResult(payload, { harness: 'cline' }).stdout);
-    assert.equal(r3.cancel, false, '3rd Cline attempt_completion must hit retry-cap and allow');
+    recordSessionTouch(repo, 'fresh-sess', ['src/a.ts']);
 
-    // Reverse: expired and corrupt ordinary session files were pruned, while cline-retries.json survived
     assert.equal(fs.existsSync(corruptFile), false, 'corrupt session file must be pruned');
     assert.equal(fs.existsSync(expiredFile), false, 'expired session file must be pruned');
-    assert.equal(fs.existsSync(path.join(sessDir, 'cline-retries.json')), true, 'cline-retries.json must not be deleted');
   });
 });
 
@@ -2158,7 +2143,7 @@ test('P1 #13: PreToolUse blocks ratchet-* inserted in existing block comment and
   });
 });
 
-test('Hook discovery: monorepo subdir Stop Hook, Windsurf cd/git -C, pre-edit CLI await, and Codex plugin matcher', () => {
+test('Hook discovery: monorepo subdir Stop Hook, pre-edit cd/git -C, pre-edit CLI await, and Codex plugin matcher', () => {
   withTempDir(tmp => {
     const parentDir = path.join(tmp, 'workspace');
     const repo = path.join(parentDir, 'mono-repo');
@@ -2192,26 +2177,28 @@ test('Hook discovery: monorepo subdir Stop Hook, Windsurf cd/git -C, pre-edit CL
     assert.equal(cliSub.status, 0);
     assert.equal(JSON.parse(cliSub.stdout).decision, 'block', `stop-hook.mjs from subdir must block, got ${cliSub.stdout}`);
 
-    // 2. Windsurf from parent directory (no .ratchet.json) executing cd/relative cd/git -C into repo blocks --no-verify
-    const windsurfCmds = [
+    // 2. Pre-edit hook from parent directory (no .ratchet.json) executing cd/relative cd/git -C into repo blocks --no-verify
+    const commitCmds = [
       `cd "${repo}" && git commit --no-verify -m "feat(web): sneak"`,
       'cd mono-repo && git commit --no-verify -m "feat(web): sneak rel"',
       `git -C "${repo}" commit --no-verify -m "feat(web): sneak -C"`,
     ];
-    for (const cmdLine of windsurfCmds) {
-      const wsPayload = JSON.stringify({
-        cwd: parentDir,
-        hook_event_name: 'pre_run_command',
-        tool_info: { command_line: cmdLine },
-      });
-      const wsCli = spawnSync(process.execPath, [STOP_HOOK_PATH, '--harness', 'windsurf'], {
-        input: wsPayload, encoding: 'utf8',
-      });
-      assert.equal(wsCli.status, 2, `Windsurf stop-hook.mjs must block '${cmdLine}', stderr=${wsCli.stderr}`);
-      assert.match(wsCli.stderr, /\[commit:anti-bypass\]/);
+    for (const cmdLine of commitCmds) {
+      const preOut = runPreEditScript(
+        JSON.stringify({
+          cwd: parentDir,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'run_command', args: { CommandLine: cmdLine } },
+        }),
+        ['--harness', 'antigravity'],
+        parentDir
+      );
+      const parsed = JSON.parse(preOut);
+      assert.equal(parsed.decision, 'deny', `pre-edit-hook.mjs must block '${cmdLine}', stdout=${preOut}`);
+      assert.match(parsed.reason, /\[commit:anti-bypass\]/);
     }
 
-    // 3. Reverse: unconfigured external dir fast-path allows for both Claude Stop Hook and Windsurf cd
+    // 3. Reverse: unconfigured external dir fast-path allows for both Claude Stop Hook and Antigravity pre-edit cd
     const extClaude = spawnSync(process.execPath, [STOP_HOOK_PATH, '--harness', 'claude'], {
       input: JSON.stringify({ cwd: externalDir, hook_event_name: 'Stop', stop_hook_active: false }),
       encoding: 'utf8',
@@ -2219,16 +2206,18 @@ test('Hook discovery: monorepo subdir Stop Hook, Windsurf cd/git -C, pre-edit CL
     assert.equal(extClaude.status, 0);
     assert.equal(extClaude.stdout, '');
 
-    const extWs = spawnSync(process.execPath, [STOP_HOOK_PATH, '--harness', 'windsurf'], {
-      input: JSON.stringify({
-        cwd: tmp,
-        hook_event_name: 'pre_run_command',
-        tool_info: { command_line: `cd "${externalDir}" && git commit --no-verify -m "wip"` },
-      }),
-      encoding: 'utf8',
-    });
-    assert.equal(extWs.status, 0);
-    assert.equal(extWs.stderr, '');
+    const extPreEdit = JSON.parse(
+      runPreEditScript(
+        JSON.stringify({
+          cwd: tmp,
+          hookEventName: 'PreToolUse',
+          toolCall: { name: 'run_command', args: { CommandLine: `cd "${externalDir}" && git commit --no-verify -m "wip"` } },
+        }),
+        ['--harness', 'antigravity'],
+        tmp
+      )
+    );
+    assert.equal(extPreEdit.decision, 'allow');
 
     // 4. bin/code-ratchet.mjs hook --event pre-edit awaits runPreEditCliFast cleanly
     const binPath = path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs');
@@ -3081,95 +3070,4 @@ test('CLI hook --event session-start and Antigravity camelCase SessionStart retu
     assert.equal(parsedStop.decision, 'continue');
     assert.match(parsedStop.reason, /src\/new\.ts/);
   });
-});
-
-test('Windsurf pre_run_command allows non-commit ANSI-C commands on dirty repos while blocking real git commit', () => {
-  withTempDir(tmp => {
-    const repo = path.join(tmp, 'repo');
-    const homeDir = path.join(tmp, 'home');
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    initGitRepo(repo);
-    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
-    initConfig(repo);
-    commitAll(repo, 'init');
-
-    // Dirty repo with a violation that Stop checks would block
-    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function bad() { try { return 1; } catch {} }\n');
-
-    // Positive: non-commit ANSI-C command must return allow immediately without running evaluateTargetRepo
-    const echoOut = evaluateHookResult(
-      JSON.stringify({
-        cwd: repo,
-        hook_event_name: 'pre_run_command',
-        tool_info: { command_line: "echo $'hello\\u0020world'" },
-      }),
-      { harness: 'windsurf', homeDir }
-    );
-    assert.equal(echoOut.exitCode, 0);
-    assert.equal(echoOut.stdout, '');
-    assert.equal(echoOut.stderr, '');
-
-    // Negative: real git commit on dirty repo with violation must still block with exitCode 2
-    const commitOut = evaluateHookResult(
-      JSON.stringify({
-        cwd: repo,
-        hook_event_name: 'pre_run_command',
-        tool_info: { command_line: 'git commit -m "feat: bad"' },
-      }),
-      { harness: 'windsurf', homeDir }
-    );
-    assert.equal(commitOut.exitCode, 2);
-    assert.match(commitOut.stderr, /ts-empty-catch/);
-  });
-});
-
-test('Windsurf pre_run_command enforces quality gates when commit.mode is off or omitted', () => {
-  const cases = [
-    { label: 'commit-mode-off', commitConfig: { mode: 'off' } },
-    { label: 'commit-omitted', commitConfig: undefined },
-  ];
-  for (const tc of cases) {
-    withTempDir(tmp => {
-      const repo = path.join(tmp, 'repo');
-      const homeDir = path.join(tmp, 'home');
-      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-      initGitRepo(repo);
-      fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
-      initConfig(repo);
-      const cfgPath = path.join(repo, '.ratchet.json');
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (tc.commitConfig === undefined) delete cfg.commit;
-      else cfg.commit = tc.commitConfig;
-      fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-      commitAll(repo, 'init');
-
-      // Dirty repo with a ts-empty-catch violation
-      fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function bad() { try { return 1; } catch {} }\n');
-
-      // Positive: real git commit must NOT bypass Stop quality checks even when commit-gate is off/omitted
-      const commitOut = evaluateHookResult(
-        JSON.stringify({
-          cwd: repo,
-          hook_event_name: 'pre_run_command',
-          tool_info: { command_line: 'git commit -m "feat: bad"' },
-        }),
-        { harness: 'windsurf', homeDir }
-      );
-      assert.equal(commitOut.exitCode, 2, `${tc.label}: git commit must be blocked`);
-      assert.match(commitOut.stderr, /ts-empty-catch/, `${tc.label}: stderr must report ts-empty-catch`);
-
-      // Reverse: non-commit ANSI-C command on the same dirty repo must still be allowed silently
-      const echoOut = evaluateHookResult(
-        JSON.stringify({
-          cwd: repo,
-          hook_event_name: 'pre_run_command',
-          tool_info: { command_line: "echo $'hello\\u0020world'" },
-        }),
-        { harness: 'windsurf', homeDir }
-      );
-      assert.equal(echoOut.exitCode, 0, `${tc.label}: echo must pass`);
-      assert.equal(echoOut.stdout, '', `${tc.label}: echo stdout must be empty`);
-      assert.equal(echoOut.stderr, '', `${tc.label}: echo stderr must be empty`);
-    });
-  }
 });

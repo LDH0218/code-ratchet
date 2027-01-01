@@ -43,12 +43,7 @@ const DEFAULT_CLI_LIMIT = 15;
 const GLOBAL_HARNESS_FLAGS = [
   'claude',
   'codex',
-  'opencode',
-  'droid',
   'cursor',
-  'cline',
-  'windsurf',
-  'kiro',
   'antigravity',
 ];
 const COMMAND_FLAGS = {
@@ -58,8 +53,8 @@ const COMMAND_FLAGS = {
   approve: new Set(['help', 'dry-run', 'verbose', 'json', 'out']),
   status: new Set(['help', 'all', 'fresh', 'repo-only', 'skip-extra', 'verbose', 'json', 'out', 'debt']),
   audit: new Set(['help', 'brief', 'recast', 'mine', 'impact', 'base', 'limit', 'since', 'split', 'verbose', 'json', 'out']),
-  install: new Set(['help', 'all', 'link', 'copy', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
-  uninstall: new Set(['help', 'all', 'git-hook', 'copilot', 't3code', ...GLOBAL_HARNESS_FLAGS]),
+  install: new Set(['help', 'all', 'link', 'copy', 'git-hook', ...GLOBAL_HARNESS_FLAGS]),
+  uninstall: new Set(['help', 'all', 'git-hook', ...GLOBAL_HARNESS_FLAGS]),
   'commit-plan': new Set(['help', 'json', 'out']),
   'commit-gate': new Set(['help', 'json']),
   hook: new Set(['help', 'harness', 'event']),
@@ -181,9 +176,7 @@ Usage:
                              --impact design-time blast radius & parity brief, --recast Kernel Recast dossier,
                              or --mine git bug-history exam
   code-ratchet install [--link] [options]
-                             Install/refresh hooks (--all | --claude | --codex | --t3code | --opencode |
-                             --droid | --cursor | --cline | --windsurf | --kiro | --antigravity |
-                             --copilot | --git-hook)
+                             Install/refresh hooks (--all | --claude | --codex | --cursor | --antigravity | --git-hook)
   code-ratchet uninstall [options]
                              Cleanly remove installed hooks
 
@@ -668,11 +661,10 @@ function emitHookFailOpenAllow(argv, flags) {
   const harness = HARNESS_NAMES.includes(norm) ? norm : 'antigravity';
   const event = typeof flags.event === 'string' ? flags.event : extractArgFlag(argv, 'event');
   if (event === 'pre-edit') {
-    if (harness === 'antigravity' || harness === 'opencode') process.stdout.write('{"decision":"allow"}\n');
+    if (harness === 'antigravity') process.stdout.write('{"decision":"allow"}\n');
     return;
   }
-  if (harness === 'cline') process.stdout.write('{"cancel":false}\n');
-  else if (harness === 'antigravity' || harness === 'opencode' || harness === 'cursor') process.stdout.write('{}\n');
+  if (harness === 'antigravity' || harness === 'cursor') process.stdout.write('{}\n');
 }
 
 export async function main(argv = process.argv.slice(2)) {

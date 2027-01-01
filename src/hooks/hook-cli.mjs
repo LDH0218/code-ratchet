@@ -33,10 +33,6 @@ function detectHarnessFast(payload, explicitHarness) {
     return norm;
   }
   if (!payload || typeof payload !== 'object') return 'antigravity';
-  if ('clineVersion' in payload || 'preToolUse' in payload || Array.isArray(payload.workspaceRoots)) return 'cline';
-  if (typeof payload.hook_event_name === 'string' && (payload.hook_event_name.includes('cascade') || payload.hook_event_name.startsWith('pre_'))) {
-    return 'windsurf';
-  }
   if (payload.hook_event_name === 'stop' || 'loop_count' in payload || Array.isArray(payload.workspace_roots)) return 'cursor';
   if ('terminationReason' in payload || 'continuationActive' in payload || Array.isArray(payload.workspacePaths)) return 'antigravity';
   if (payload.hook_event_name === 'Stop' || 'stop_hook_active' in payload) return 'claude';
@@ -101,7 +97,7 @@ async function prepareHookFastPath(explicitHarness, event, startMs, ctx) {
   const harness = detectHarnessFast(payload, explicitHarness);
   ctx.harness = harness;
   const candidateDirs = collectCandidateDirs(payload);
-  const targetDirs = resolveRatchetTargetDirs(candidateDirs, harness, payload);
+  const targetDirs = resolveRatchetTargetDirs(candidateDirs);
   ctx.fallbackRoot = targetDirs[0] ?? candidateDirs[0] ?? null;
   if (targetDirs.length === 0) {
     writeAllowStdout(harness);
@@ -115,7 +111,7 @@ async function prepareHookFastPath(explicitHarness, event, startMs, ctx) {
     return { raw };
   }
   const { getHookBypassReason } = await import('./hook-proto.mjs');
-  const bypass = getHookBypassReason(harness, payload, { dirs: targetDirs });
+  const bypass = getHookBypassReason(harness, payload);
   if (bypass.bypassed) {
     if (bypass.kind === 'retry-cap') {
       await recordFastPathRetryBypass(targetDirs, bypass.reason, startMs);

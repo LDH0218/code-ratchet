@@ -8,8 +8,6 @@ import {
   BIN_PATH,
   buildCodexSkillMarkdown,
   buildHookCommand,
-  buildOpenCodePluginSource,
-  buildPortableSlashCommandMarkdown,
   buildSlashCommandMarkdown,
   CORE_PATH,
   PKG_ROOT,
@@ -28,7 +26,7 @@ const PLUGIN_COPY_SKIP = new Set([
 ]);
 
 export const GLOBAL_HARNESSES = [
-  'claude', 'codex', 'opencode', 'droid', 'cursor', 'cline', 'windsurf', 'kiro', 'antigravity',
+  'claude', 'codex', 'cursor', 'antigravity',
 ];
 
 function writeExecutableAtomic(filePath, content) {
@@ -326,34 +324,6 @@ function installCodexHarness(home, binPath) {
   return { target: 'codex', path: cfgPath, slashCommand: '/ratchet', installed: true, note: 'Run /hooks once in Codex TUI to trust the hook.' };
 }
 
-function installClineHarness(home, binPath) {
-  const hookFile = path.join(home, 'Documents', 'Cline', 'Hooks', 'PreToolUse');
-  const existing = fs.existsSync(hookFile) ? fs.readFileSync(hookFile, 'utf8') : '';
-  if (existing && !existing.includes(MARKER)) {
-    throw new Error(
-      `Existing custom Cline PreToolUse hook found at ${hookFile}; chain '${buildHookCommand('cline', binPath)}' manually to avoid overwriting.`
-    );
-  }
-  if (existing && existing.includes(MARKER) && !existing.includes(BLOCK_START)) {
-    writeSlashCommandFile(path.join(home, 'Documents', 'Cline', 'Workflows', 'ratchet.md'), binPath);
-    return {
-      target: 'cline',
-      path: hookFile,
-      slashCommand: '/ratchet.md',
-      installed: true,
-      note: 'Existing custom Cline PreToolUse hook already references code-ratchet; preserved without overwriting.',
-    };
-  }
-  const cmdLine = `exec ${buildHookCommand('cline', binPath)}`;
-  if (existing.includes(BLOCK_START)) {
-    writeManagedGitHook(hookFile, cmdLine);
-  } else {
-    writeExecutableAtomic(hookFile, ['#!/usr/bin/env sh', BLOCK_START, cmdLine, BLOCK_END, ''].join('\n'));
-  }
-  writeSlashCommandFile(path.join(home, 'Documents', 'Cline', 'Workflows', 'ratchet.md'), binPath);
-  return { target: 'cline', path: hookFile, slashCommand: '/ratchet.md', installed: true };
-}
-
 function upsertClaudeHookEntry(data, key, matcher, command, timeout) {
   const { list } = stripManagedFromHookList(data.hooks[key]);
   list.push({ matcher, hooks: [{ type: 'command', command, timeout }] });
@@ -374,9 +344,9 @@ function installJsonStopHarness(target, cfgPath, hooksKey, entry, cmdFile, binPa
 
 export function installHarness(target, options = {}) {
   const home = options.homeDir ?? os.homedir();
-  const { binPath, corePath } =
+  const { binPath } =
     target === 'antigravity'
-      ? { binPath: options.binPath ?? BIN_PATH, corePath: options.corePath ?? CORE_PATH }
+      ? { binPath: options.binPath ?? BIN_PATH }
       : ensureManagedRuntime(home, options);
 
   if (target === 'antigravity') {
@@ -404,40 +374,11 @@ export function installHarness(target, options = {}) {
 
   if (target === 'codex') return installCodexHarness(home, binPath);
 
-  if (target === 'opencode') {
-    const pluginPath = path.join(home, '.config', 'opencode', 'plugins', 'code-ratchet.mjs');
-    writeTextAtomic(pluginPath, buildOpenCodePluginSource(corePath));
-    writeSlashCommandFile(path.join(home, '.config', 'opencode', 'commands', 'ratchet.md'), binPath);
-    return { target, path: pluginPath, slashCommand: '/ratchet', installed: true };
-  }
-  if (target === 'droid') {
-    return installJsonStopHarness(
-      target, path.join(home, '.factory', 'settings.json'), 'Stop',
-      { matcher: '*', hooks: [{ type: 'command', command: buildHookCommand('droid', binPath) }] },
-      path.join(home, '.factory', 'commands', 'ratchet.md'), binPath
-    );
-  }
-  if (target === 'kiro') {
-    const cfgPath = path.join(home, '.kiro', 'hooks', 'code-ratchet.json');
-    writeJsonAtomic(cfgPath, {
-      version: 'v1',
-      hooks: [{ name: 'code-ratchet', trigger: 'Stop', action: { type: 'command', command: buildHookCommand('kiro', binPath) } }],
-    });
-    return { target, path: cfgPath, installed: true };
-  }
   if (target === 'cursor') {
     return installJsonStopHarness(
       target, path.join(home, '.cursor', 'hooks.json'), 'stop',
       { command: buildHookCommand('cursor', binPath) },
       path.join(home, '.cursor', 'commands', 'ratchet.md'), binPath
-    );
-  }
-  if (target === 'cline') return installClineHarness(home, binPath);
-  if (target === 'windsurf') {
-    return installJsonStopHarness(
-      target, path.join(home, '.codeium', 'windsurf', 'hooks.json'), 'pre_run_command',
-      { command: buildHookCommand('windsurf', binPath), show_output: true },
-      path.join(home, '.codeium', 'windsurf', 'global_workflows', 'ratchet.md'), binPath
     );
   }
   throw new Error(`Unsupported global harness target: ${target}`);
@@ -476,19 +417,11 @@ function removeManagedStopEntries(cfgPath, keys = 'Stop') {
   return { path: cfgPath, removed: touched };
 }
 
-function removeFileAndResult(target, filePath) {
-  if (!fs.existsSync(filePath)) return { target, path: filePath, removed: false };
-  fs.rmSync(filePath, { force: true });
-  return { target, path: filePath, removed: true };
-}
-
 export function uninstallHarness(target, options = {}) {
   const home = options.homeDir ?? os.homedir();
   const jsonTargets = {
     claude: [['.claude', 'commands', 'ratchet.md'], ['.claude', 'settings.json'], ['Stop', 'PreToolUse']],
-    droid: [['.factory', 'commands', 'ratchet.md'], ['.factory', 'settings.json'], 'Stop'],
     cursor: [['.cursor', 'commands', 'ratchet.md'], ['.cursor', 'hooks.json'], 'stop'],
-    windsurf: [['.codeium', 'windsurf', 'global_workflows', 'ratchet.md'], ['.codeium', 'windsurf', 'hooks.json'], 'pre_run_command'],
   };
   if (jsonTargets[target]) {
     const [cmdSegs, cfgSegs, keys] = jsonTargets[target];
@@ -512,53 +445,7 @@ export function uninstallHarness(target, options = {}) {
     writeTextAtomic(cfgPath, cleaned ? `${cleaned}\n` : '');
     return { target, path: cfgPath, removed: true };
   }
-  if (target === 'opencode') {
-    fs.rmSync(path.join(home, '.config', 'opencode', 'commands', 'ratchet.md'), { force: true });
-    return removeFileAndResult(target, path.join(home, '.config', 'opencode', 'plugins', 'code-ratchet.mjs'));
-  }
-  if (target === 'kiro') return removeFileAndResult(target, path.join(home, '.kiro', 'hooks', 'code-ratchet.json'));
-  if (target === 'cline') {
-    fs.rmSync(path.join(home, 'Documents', 'Cline', 'Workflows', 'ratchet.md'), { force: true });
-    const hookFile = path.join(home, 'Documents', 'Cline', 'Hooks', 'PreToolUse');
-    if (!fs.existsSync(hookFile)) return { target, path: hookFile, removed: false };
-    if (fs.readFileSync(hookFile, 'utf8').includes(BLOCK_START)) {
-      removeManagedGitHook(hookFile);
-      return { target, path: hookFile, removed: true };
-    }
-    return { target, path: hookFile, removed: false };
-  }
   throw new Error(`Unsupported global harness target: ${target}`);
-}
-
-export function installCopilotRepoHook(repoRoot, options = {}) {
-  const home = options.homeDir ?? os.homedir();
-  const { binPath } = ensureManagedRuntime(home, options);
-  const cfgPath = path.join(repoRoot, '.github', 'hooks', 'code-ratchet.json');
-  const usePortable = !options.binPath;
-  const cmd = usePortable
-    ? 'node "$HOME/.code-ratchet/runtime/scripts/stop-hook.mjs" --harness copilot'
-    : buildHookCommand('copilot', binPath);
-  const winCmd = usePortable
-    ? 'node "$env:USERPROFILE\\.code-ratchet\\runtime\\scripts\\stop-hook.mjs" --harness copilot'
-    : cmd;
-  writeJsonAtomic(cfgPath, {
-    version: 1,
-    hooks: {
-      Stop: [{ type: 'command', command: cmd, windows: winCmd, timeout: 20 }],
-    },
-  });
-  const promptFile = path.join(repoRoot, '.github', 'prompts', 'ratchet.prompt.md');
-  const promptMd = usePortable ? buildPortableSlashCommandMarkdown() : buildSlashCommandMarkdown(binPath);
-  writeTextAtomic(promptFile, promptMd);
-  return { path: cfgPath, slashCommand: '/ratchet', installed: true };
-}
-
-export function uninstallCopilotRepoHook(repoRoot) {
-  fs.rmSync(path.join(repoRoot, '.github', 'prompts', 'ratchet.prompt.md'), { force: true });
-  const cfgPath = path.join(repoRoot, '.github', 'hooks', 'code-ratchet.json');
-  if (!fs.existsSync(cfgPath)) return { path: cfgPath, removed: false };
-  fs.rmSync(cfgPath, { force: true });
-  return { path: cfgPath, removed: true };
 }
 
 function writeManagedGitHook(hookFile, commandLine) {
@@ -626,12 +513,7 @@ export function detectInstalledHarnesses(options = {}) {
   const specs = [
     ['claude', ['.claude'], ['.claude', 'settings.json'], true],
     ['codex', ['.codex'], ['.codex', 'config.toml'], true],
-    ['opencode', [['.config', 'opencode'], ['.local', 'share', 'opencode']], ['.config', 'opencode', 'plugins', 'code-ratchet.mjs'], false],
-    ['droid', ['.factory'], ['.factory', 'settings.json'], true],
     ['cursor', ['.cursor'], ['.cursor', 'hooks.json'], true],
-    ['cline', ['Documents', 'Cline'], ['Documents', 'Cline', 'Hooks', 'PreToolUse'], true],
-    ['windsurf', ['.codeium', 'windsurf'], ['.codeium', 'windsurf', 'hooks.json'], true],
-    ['kiro', ['.kiro'], ['.kiro', 'hooks', 'code-ratchet.json'], false],
     ['antigravity', [['.gemini', 'antigravity'], ['.gemini', 'config']], ['.gemini', 'config', 'plugins', 'code-ratchet'], false],
   ];
   return specs.map(([target, detectRels, cfgRel, checkMarker]) => {

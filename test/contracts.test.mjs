@@ -324,6 +324,15 @@ test('Contract 4: minimalist 5-command CLI strict validation & auto-evolve/auto-
   const cliInvalidCases = [
     { name: 'unknown flag typo --dryrun on approve', argv: ['approve', '--dryrun'] },
     { name: 'forbidden --gemini flag', argv: ['install', '--gemini'] },
+    { name: 'removed --opencode flag', argv: ['install', '--opencode'] },
+    { name: 'removed --droid flag', argv: ['install', '--droid'] },
+    { name: 'removed --cline flag', argv: ['install', '--cline'] },
+    { name: 'removed --copilot flag', argv: ['install', '--copilot'] },
+    { name: 'removed --windsurf flag', argv: ['install', '--windsurf'] },
+    { name: 'removed --kiro flag', argv: ['install', '--kiro'] },
+    { name: 'removed --t3code alias on install', argv: ['install', '--t3code'] },
+    { name: 'removed --t3code alias on uninstall', argv: ['uninstall', '--t3code'] },
+    { name: 'removed --copilot flag on uninstall', argv: ['uninstall', '--copilot'] },
     { name: 'flag-after-value-flag --out --json', argv: ['check', '--out', '--json'] },
     { name: 'conflicting --link --copy on install', argv: ['install', '--claude', '--link', '--copy'] },
     { name: 'removed legacy command tighten', argv: ['tighten'] },
@@ -422,20 +431,29 @@ test('Contract 4: minimalist 5-command CLI strict validation & auto-evolve/auto-
     assert.equal(realApprove.dryRun, false);
     assert.equal(runCheck(root).ok, true);
 
-    // 6. uninstall --t3code removes only claude & codex without touching other harnesses
+    // 6. uninstall --t3code fails closed (exit 2) without removing claude, codex, or cursor
     const fakeHome = path.join(root, 'home');
     const env = { ...process.env, HOME: fakeHome };
     execFileSync(process.execPath, [CLI_PATH, 'install', '--claude', '--codex', '--cursor'], { env, stdio: 'ignore' });
-    execFileSync(process.execPath, [CLI_PATH, 'uninstall', '--t3code'], { env, stdio: 'ignore' });
-    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')), false);
-    assert.equal(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'ratchet', 'SKILL.md')), false);
+    let t3Err;
+    try {
+      execFileSync(process.execPath, [CLI_PATH, 'uninstall', '--t3code'], { env, stdio: 'ignore' });
+    } catch (err) {
+      t3Err = err;
+    }
+    assert.equal(t3Err?.status, 2, 'removed --t3code alias must exit 2');
+    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')), true);
+    assert.equal(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'ratchet', 'SKILL.md')), true);
     assert.equal(fs.existsSync(path.join(fakeHome, '.cursor', 'commands', 'ratchet.md')), true);
   });
 });
 
-test('Contract 5: 10-harness single protocol table, loop guards, and Crash-Early invalid harness', () => {
-  assert.equal(HARNESS_NAMES.length, 10);
-  assert.ok(!HARNESS_NAMES.includes('gemini'), 'gemini must never be in HARNESS_NAMES');
+test('Contract 5: 4-harness single protocol table, loop guards, and Crash-Early invalid harness', () => {
+  const removedHarnesses = ['opencode', 'droid', 'cline', 'copilot', 'windsurf', 'kiro', 't3code', 'gemini'];
+  assert.deepEqual([...HARNESS_NAMES], ['antigravity', 'claude', 'codex', 'cursor']);
+  for (const removed of removedHarnesses) {
+    assert.ok(!HARNESS_NAMES.includes(removed), `${removed} must never be in HARNESS_NAMES`);
+  }
   assert.deepEqual(Object.keys(HARNESS_PROTOCOLS), HARNESS_NAMES);
 
   const protocolMatrix = [
@@ -464,53 +482,11 @@ test('Contract 5: 10-harness single protocol table, loop guards, and Crash-Early
       passPayloads: [{ stop_hook_active: false }],
     },
     {
-      harness: 'droid',
-      allow: { stdout: '', stderr: '', exitCode: 0 },
-      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).decision === 'block',
-      bypassPayloads: [{ stop_hook_active: true }],
-      passPayloads: [{}],
-    },
-    {
-      harness: 'opencode',
-      allow: { stdout: '{}\n', stderr: '', exitCode: 0 },
-      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).decision === 'continue',
-      bypassPayloads: [{ stop_hook_active: true }],
-      passPayloads: [{}],
-    },
-    {
       harness: 'cursor',
       allow: { stdout: '{}\n', stderr: '', exitCode: 0 },
       blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).followup_message === 'blocked!',
       bypassPayloads: [{ status: 'aborted', loop_count: 0 }, { status: 'completed', loop_count: 2 }],
       passPayloads: [{ status: 'completed', loop_count: 1 }],
-    },
-    {
-      harness: 'cline',
-      allow: { stdout: '{"cancel":false}\n', stderr: '', exitCode: 0 },
-      blockCheck: r => r.exitCode === 0 && JSON.parse(r.stdout).cancel === true && JSON.parse(r.stdout).errorMessage === 'blocked!',
-      bypassPayloads: [{ toolName: 'write_to_file' }, { preToolUse: { toolName: 'read_file' } }],
-      passPayloads: [{ toolName: 'attempt_completion' }],
-    },
-    {
-      harness: 'copilot',
-      allow: { stdout: '', stderr: '', exitCode: 0 },
-      blockCheck: r => r.exitCode === 2 && r.stdout === '' && r.stderr === 'blocked!\n',
-      bypassPayloads: [{ stop_hook_active: true }],
-      passPayloads: [{}],
-    },
-    {
-      harness: 'windsurf',
-      allow: { stdout: '', stderr: '', exitCode: 0 },
-      blockCheck: r => r.exitCode === 2 && r.stdout === '' && r.stderr === 'blocked!\n',
-      bypassPayloads: [{ tool_info: { command_line: 'npm test' } }],
-      passPayloads: [{ tool_info: { command_line: 'git commit -m "ship"' } }],
-    },
-    {
-      harness: 'kiro',
-      allow: { stdout: '', stderr: '', exitCode: 0 },
-      blockCheck: r => r.exitCode === 2 && r.stdout === '' && r.stderr === 'blocked!\n',
-      bypassPayloads: [{ stop_hook_active: true }],
-      passPayloads: [{}],
     },
   ];
 
@@ -526,8 +502,8 @@ test('Contract 5: 10-harness single protocol table, loop guards, and Crash-Early
     }
   }
 
-  // Crash Early on invalid explicit harness across all protocol & CLI boundaries
-  for (const bad of ['gemini', 'unknown-ide', '  ']) {
+  // Crash Early on invalid or removed explicit harness across all protocol & CLI boundaries
+  for (const bad of [...removedHarnesses, 'unknown-ide', '  ']) {
     assert.throws(() => detectHarness({}, bad), err => err?.code === 'INVALID_ARGUMENT', `detectHarness(${bad})`);
     assert.throws(() => formatAllowResult(bad), err => err?.code === 'INVALID_ARGUMENT', `formatAllowResult(${bad})`);
     assert.throws(() => formatBlockResult(bad, 'x'), err => err?.code === 'INVALID_ARGUMENT', `formatBlockResult(${bad})`);

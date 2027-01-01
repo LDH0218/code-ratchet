@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { readValidatedConfig } from '../config-io.mjs';
-import { evaluatePreCommitCommand } from './commit-guard.mjs';
 import {
   CONFIG_NAME,
   listGitChangedRelFiles,
@@ -22,7 +21,6 @@ import {
   formatAllowResult,
   formatBlockResult,
   getHookBypassReason,
-  recordClineBlockResult,
   resolveRatchetTargetDirs,
   shouldBypassHook,
 } from './hook-proto.mjs';
@@ -190,55 +188,6 @@ function recordRetryCapBypass(candidateDirs, reason, startMs) {
   }
 }
 
-function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs, options, allErrors) {
-  const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
-  const explicitCwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? path.resolve(payload.cwd) : null;
-  const baseDir = explicitCwd ??
-    candidateDirs[0] ??
-    activeTargets[0]?.dir ??
-    targetDirs[0] ??
-    options.cwd ??
-    process.cwd();
-  const cg = evaluatePreCommitCommand(cmdLine, baseDir, {
-    runCheckFn: runCheck,
-    sessionId: extractSessionId(payload),
-    env: options.env,
-  });
-  if (cg.invalidConfig && cg.root) {
-    recordRunStats(cg.root, { source: 'commit-gate', skipped: true, skipReason: 'invalid-config' });
-    return true;
-  }
-  if (cmdLine && cg.hasCommit === false) {
-    return false;
-  }
-  if (cg.root) {
-    recordRunStats(cg.root, {
-      source: 'commit-gate',
-      blocked: cg.decision === 'deny' && cg.reasons.length > 0,
-      errors: cg.reasons,
-      touchedFiles: cg.stagedFiles ?? [],
-      docSyncReminder: cg.docSyncReminder?.kind ?? null,
-      docSyncTargets: cg.docSyncReminder?.targetDocs ?? [],
-      parityReminder: Boolean(cg.parityReminder),
-      parityTargets: cg.parityReminder?.groups?.flatMap(g => g.untouched ?? []) ?? [],
-    });
-  }
-  if (cg.verifySkillReminder?.message) {
-    console.error(cg.verifySkillReminder.message);
-  }
-  if (cg.testSyncReminder?.message) {
-    console.error(cg.testSyncReminder.message);
-  }
-  if (cg.decision === 'deny') {
-    if (cg.reasons.length > 0) allErrors.push(...cg.reasons);
-    else {
-      if (cg.docSyncReminder && !cg.docSyncReminder.downgraded) allErrors.push(cg.docSyncReminder.message);
-      if (cg.parityReminder && !cg.parityReminder.downgraded) allErrors.push(cg.parityReminder.message);
-    }
-  }
-  return true;
-}
-
 export function evaluateHookResult(rawStdin, options = {}) {
   if (options.harness !== undefined) detectHarness({}, options.harness);
   const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
@@ -255,8 +204,7 @@ export function evaluateHookResult(rawStdin, options = {}) {
 
   const harness = detectHarness(payload, options.harness);
   const candidateDirs = collectCandidateDirs(payload, options.cwd);
-  const targetDirs = resolveRatchetTargetDirs(candidateDirs, harness, payload);
-  const effectiveDirs = targetDirs.length > 0 ? targetDirs : candidateDirs;
+  const targetDirs = resolveRatchetTargetDirs(candidateDirs);
   const sessionId = extractSessionId(payload);
   const isSessionStart =
     options.event === 'session-start' ||
@@ -270,7 +218,7 @@ export function evaluateHookResult(rawStdin, options = {}) {
     }
     return formatAllowResult(harness);
   }
-  const bypass = getHookBypassReason(harness, payload, { dirs: effectiveDirs });
+  const bypass = getHookBypassReason(harness, payload);
   if (bypass.bypassed) {
     if (bypass.kind === 'retry-cap') recordRetryCapBypass(targetDirs, bypass.reason, startMs);
     return formatAllowResult(harness);
@@ -296,11 +244,7 @@ export function evaluateHookResult(rawStdin, options = {}) {
   }
 
   const allErrors = [];
-  if (harness === 'windsurf') {
-    const isCommit = evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs, options, allErrors);
-    if (!isCommit) return formatAllowResult(harness);
-  }
-  if (activeTargets.length === 0 && allErrors.length === 0) return formatAllowResult(harness);
+  if (activeTargets.length === 0) return formatAllowResult(harness);
 
   const diagNotes = [];
   const multiTarget = activeTargets.length > 1;
@@ -312,7 +256,6 @@ export function evaluateHookResult(rawStdin, options = {}) {
     if (out.diag) diagNotes.push(out.diag);
     allErrors.push(...out.errors);
   }
-  if (harness === 'cline') recordClineBlockResult(payload, effectiveDirs, allErrors.length > 0);
   if (allErrors.length === 0) {
     const allow = formatAllowResult(harness);
     return diagNotes.length > 0 ? { ...allow, stderr: `${allow.stderr}${diagNotes.join('\n')}\n` } : allow;

@@ -1,20 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { resolveGitDir } from '../env-paths.mjs';
 import {
-  RATCHET_CFG_FILE,
   collectCandidateDirs,
-  collectExplicitPayloadDirs,
   resolveRatchetTargetDirs,
 } from './hook-paths.mjs';
 
 export { collectCandidateDirs, resolveRatchetTargetDirs };
 
-const CLINE_RETRY_TTL_MS = 15 * 60 * 1000;
-const CLINE_RETRY_CAP = 2;
 const AUTO_PERMISSION_MODES = new Set(['auto', 'dontask', 'bypasspermissions']);
 
 export function isNonInteractiveEnv(env) {
@@ -43,77 +36,12 @@ const blockJsonDecision = decision => reason => ({
   stderr: '',
   exitCode: 0,
 });
-const blockExit2 = reason => ({ stdout: '', stderr: `${reason}\n`, exitCode: 2 });
 const NO_BYPASS = { bypassed: false, kind: null, reason: null };
 
 function bypassStopHookActiveInfo(payload) {
   return payload.stop_hook_active === true
     ? { bypassed: true, kind: 'retry-cap', reason: 'stop_hook_active' }
     : NO_BYPASS;
-}
-
-function resolveClineRetryStatePath(dirs) {
-  if (!Array.isArray(dirs) || dirs.length === 0) return null;
-  for (const dir of dirs) {
-    if (!fs.existsSync(path.join(dir, RATCHET_CFG_FILE))) continue;
-    const gitDir = resolveGitDir(dir);
-    if (gitDir) return path.join(gitDir, 'code-ratchet-sessions', 'cline-retries.json');
-    const hash = crypto.createHash('sha1').update(path.resolve(dir)).digest('hex').slice(0, 12);
-    return path.join(os.tmpdir(), `code-ratchet-cline-${hash}.json`);
-  }
-  const gitDir = resolveGitDir(dirs[0]);
-  if (gitDir) return path.join(gitDir, 'code-ratchet-sessions', 'cline-retries.json');
-  return null;
-}
-
-function extractClineRetryKey(payload) {
-  const raw = payload?.taskId ?? payload?.task_id ?? payload?.conversationId ?? payload?.sessionId ?? payload?.session_id ?? 'default';
-  return String(raw);
-}
-
-function readPrunedClineRetries(statePath, now) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    const next = {};
-    for (const [k, v] of Object.entries(parsed ?? {})) {
-      if (v && typeof v.count === 'number' && typeof v.updatedAt === 'number' && now - v.updatedAt <= CLINE_RETRY_TTL_MS) {
-        next[k] = v;
-      }
-    }
-    return next;
-  } catch {
-    return {};
-  }
-}
-
-function getClineRetryCount(payload, dirs) {
-  const targetDirs = Array.isArray(dirs) && dirs.length > 0 ? dirs : collectExplicitPayloadDirs(payload);
-  const statePath = resolveClineRetryStatePath(targetDirs);
-  if (!statePath) return 0;
-  const map = readPrunedClineRetries(statePath, Date.now());
-  return map[extractClineRetryKey(payload)]?.count ?? 0;
-}
-
-export function recordClineBlockResult(payload, dirs, blocked) {
-  const targetDirs = Array.isArray(dirs) && dirs.length > 0 ? dirs : collectExplicitPayloadDirs(payload);
-  const statePath = resolveClineRetryStatePath(targetDirs);
-  if (!statePath) return;
-  const now = Date.now();
-  const key = extractClineRetryKey(payload);
-  try {
-    fs.mkdirSync(path.dirname(statePath), { recursive: true });
-    const map = readPrunedClineRetries(statePath, now);
-    if (!blocked) {
-      delete map[key];
-    } else {
-      map[key] = { count: (map[key]?.count ?? 0) + 1, updatedAt: now };
-    }
-    const tmp = `${statePath}.${process.pid}.${now}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(map)}\n`, 'utf8');
-    fs.renameSync(tmp, statePath);
-  } catch {
-    /* fail-open on read-only state path */
-  }
 }
 
 export const HARNESS_PROTOCOLS = Object.freeze({
@@ -149,20 +77,6 @@ export const HARNESS_PROTOCOLS = Object.freeze({
     shouldBypass: payload => bypassStopHookActiveInfo(payload).bypassed,
     matchPayload: () => false,
   }),
-  droid: Object.freeze({
-    allow: allowEmpty,
-    block: blockJsonDecision('block'),
-    bypassInfo: bypassStopHookActiveInfo,
-    shouldBypass: payload => bypassStopHookActiveInfo(payload).bypassed,
-    matchPayload: () => false,
-  }),
-  opencode: Object.freeze({
-    allow: allowEmptyJson,
-    block: blockJsonDecision('continue'),
-    bypassInfo: bypassStopHookActiveInfo,
-    shouldBypass: payload => bypassStopHookActiveInfo(payload).bypassed,
-    matchPayload: () => false,
-  }),
   cursor: Object.freeze({
     allow: allowEmptyJson,
     block: reason => ({ stdout: `${JSON.stringify({ followup_message: reason })}\n`, stderr: '', exitCode: 0 }),
@@ -179,62 +93,11 @@ export const HARNESS_PROTOCOLS = Object.freeze({
     matchPayload: payload =>
       payload.hook_event_name === 'stop' || 'loop_count' in payload || Array.isArray(payload.workspace_roots),
   }),
-  cline: Object.freeze({
-    allow: () => ({ stdout: `${JSON.stringify({ cancel: false })}\n`, stderr: '', exitCode: 0 }),
-    block: reason => ({
-      stdout: `${JSON.stringify({ cancel: true, errorMessage: reason })}\n`,
-      stderr: '',
-      exitCode: 0,
-    }),
-    bypassInfo: (payload, options = {}) => {
-      const toolName = payload.toolName ?? payload.preToolUse?.toolName ?? payload.tool_call?.name ?? '';
-      if (toolName && toolName !== 'attempt_completion') {
-        return { bypassed: true, kind: 'non-target', reason: `toolName=${toolName}` };
-      }
-      if (getClineRetryCount(payload, options.dirs) >= CLINE_RETRY_CAP) {
-        return { bypassed: true, kind: 'retry-cap', reason: `cline attempt_completion retry cap >= ${CLINE_RETRY_CAP}` };
-      }
-      return NO_BYPASS;
-    },
-    shouldBypass: payload => HARNESS_PROTOCOLS.cline.bypassInfo(payload).bypassed,
-    matchPayload: payload =>
-      'clineVersion' in payload || 'preToolUse' in payload || Array.isArray(payload.workspaceRoots),
-  }),
-  copilot: Object.freeze({
-    allow: allowEmpty,
-    block: blockExit2,
-    bypassInfo: bypassStopHookActiveInfo,
-    shouldBypass: payload => bypassStopHookActiveInfo(payload).bypassed,
-    matchPayload: () => false,
-  }),
-  windsurf: Object.freeze({
-    allow: allowEmpty,
-    block: blockExit2,
-    bypassInfo: payload => {
-      const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
-      const normCmd = cmdLine.replace(/["'\\]/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ' ');
-      if (cmdLine && !cmdLine.includes("$'") && !/\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(normCmd)) {
-        return { bypassed: true, kind: 'non-target', reason: 'non-commit command' };
-      }
-      return NO_BYPASS;
-    },
-    shouldBypass: payload => HARNESS_PROTOCOLS.windsurf.bypassInfo(payload).bypassed,
-    matchPayload: payload =>
-      typeof payload.hook_event_name === 'string' &&
-      (payload.hook_event_name.includes('cascade') || payload.hook_event_name.startsWith('pre_')),
-  }),
-  kiro: Object.freeze({
-    allow: allowEmpty,
-    block: blockExit2,
-    bypassInfo: bypassStopHookActiveInfo,
-    shouldBypass: payload => bypassStopHookActiveInfo(payload).bypassed,
-    matchPayload: () => false,
-  }),
 });
 
 export const HARNESS_NAMES = Object.freeze(Object.keys(HARNESS_PROTOCOLS));
 
-const DETECT_ORDER = ['cline', 'windsurf', 'cursor', 'antigravity', 'claude'];
+const DETECT_ORDER = ['cursor', 'antigravity', 'claude'];
 
 function normalizeHarnessName(name) {
   if (typeof name !== 'string') throw makeInvalidHarnessError(name);
@@ -260,10 +123,10 @@ export function detectHarness(payload, explicitHarness) {
   return 'antigravity';
 }
 
-export function getHookBypassReason(harness, payload, options = {}) {
+export function getHookBypassReason(harness, payload) {
   const proto = getHarnessProtocol(harness);
   if (!payload || typeof payload !== 'object') return NO_BYPASS;
-  return proto.bypassInfo(payload, options);
+  return proto.bypassInfo(payload);
 }
 
 export function shouldBypassHook(harness, payload) {

@@ -1125,17 +1125,6 @@ test('P1 #4: ANSI-C $\'...\' quoting decodes \\u/\\U/\\c and skips fast regex sh
       const hookParsed = JSON.parse(hookStdout);
       assert.equal(hookParsed.decision, 'deny', `pre-edit-hook must deny: ${cmd}`);
       assert.match(hookParsed.reason, /\[commit:anti-bypass\]/);
-
-      // 3. hook-proto / windsurf path
-      const wsPayload = {
-        cwd: repo,
-        hook_event_name: 'pre_run_command',
-        tool_info: { command_line: cmd },
-      };
-      assert.equal(shouldBypassHook('windsurf', wsPayload), false, `windsurf must not bypass: ${cmd}`);
-      const wsRes = evaluateHookResult(JSON.stringify(wsPayload), { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
-      assert.equal(wsRes.exitCode, 2, `windsurf gate must block: ${cmd}`);
-      assert.match(wsRes.stderr, /\[commit:anti-bypass\]/);
     }
 
     // Reverse (anti-FP): harmless echo with $'...' and valid unicode commit message are both allowed

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { LOCK_NAME, withConfigLock, writeConfigAtomic } from '../src/config-io.mjs';
 import { approveConfig, initConfig, maybeAutoEvolveRepo, relPath, runCheck, tightenConfig } from '../src/core.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
@@ -13,7 +13,6 @@ import { checkAntiGaming, measureDirectiveBudget, recordApprovedConfig } from '.
 import {
   GLOBAL_HARNESSES,
   installAllHarnesses,
-  installCopilotRepoHook,
   installGitHook,
   installHarness,
   uninstallGitHook,
@@ -54,7 +53,7 @@ function initGitRepo(dir) {
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
 }
 
-test('O-01: uninstall guards against copilot/git/unknown positional args and never wipes global harnesses', async () => {
+test('O-01: uninstall guards against removed/unknown positional args and never wipes global harnesses', async () => {
   await withTempDir(tmp => {
     const fakeHome = path.join(tmp, 'home');
     const repo = path.join(tmp, 'repo');
@@ -63,20 +62,11 @@ test('O-01: uninstall guards against copilot/git/unknown positional args and nev
 
     installHarness('claude', { homeDir: fakeHome });
     installHarness('cursor', { homeDir: fakeHome });
-    installCopilotRepoHook(repo, { homeDir: fakeHome });
     assert.ok(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')));
     assert.ok(fs.existsSync(path.join(fakeHome, '.cursor', 'commands', 'ratchet.md')));
-    assert.ok(fs.existsSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json')));
 
-    // 1. uninstall copilot without --all removes only copilot repo files, leaves claude/cursor intact
-    const copilotRes = runCli(['uninstall', 'copilot'], { cwd: repo, env });
-    assert.equal(copilotRes.status, 0, copilotRes.stderr);
-    assert.equal(fs.existsSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json')), false);
-    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')), true);
-    assert.equal(fs.existsSync(path.join(fakeHome, '.cursor', 'commands', 'ratchet.md')), true);
-
-    // 2. uninstall git or typo positional arg crashes early (non-zero) and leaves global harnesses intact
-    for (const badArg of ['git', 'cluade', 'nonexistent-target']) {
+    // 1. uninstall removed targets, git, or typo positional arg crashes early (non-zero) and leaves global harnesses intact
+    for (const badArg of ['copilot', 't3code', 'opencode', 'droid', 'cline', 'windsurf', 'kiro', 'gemini', 'git', 'cluade', 'nonexistent-target']) {
       const badRes = runCli(['uninstall', badArg], { cwd: repo, env });
       assert.notEqual(badRes.status, 0, `uninstall ${badArg} must fail`);
       assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'commands', 'ratchet.md')), true);
@@ -132,8 +122,9 @@ test('B-02: CLI hook subcommand fails open with exit 0 and valid allow JSON', as
     const env = { ...process.env, CODE_RATCHET_HOME: path.join(tmp, 'home') };
     const cases = [
       { args: ['hook', '--harness', 'antigravity', '--bad-flag'], expectedStdout: '{}\n' },
+      { args: ['hook', '--harness', 'cursor', '--bad-flag'], expectedStdout: '{}\n' },
       { args: ['hook', '--harness', 'opencode', '--bad-flag'], expectedStdout: '{}\n' },
-      { args: ['hook', '--harness', 'cline', '--bad-flag'], expectedStdout: '{"cancel":false}\n' },
+      { args: ['hook', '--harness', 'cline', '--bad-flag'], expectedStdout: '{}\n' },
       { args: ['hook', '--harness', 'invalid-harness'], expectedStdout: '{}\n' },
       { args: ['hook', '--event', 'pre-edit', '--harness', 'antigravity', '--bad-flag'], expectedStdout: '{"decision":"allow"}\n' },
       { args: ['hook', '--harness', 'claude'], input: '{broken json', expectedStdout: '' },
@@ -188,50 +179,15 @@ test('E-01 + S-04 + O-02 + O-03 + O-09 + O-10: installer hardening and self-runt
     const hooksLines = codexToml.split('\n').filter(l => /^\s*hooks\s*=/.test(l));
     assert.deepEqual(hooksLines, ['hooks = true'], `expected single hooks = true line, got ${JSON.stringify(hooksLines)}`);
 
-    // O-03: installAllHarnesses isolates per-target failure (custom Cline hook does not abort others)
-    const clineHook = path.join(fakeHome, 'Documents', 'Cline', 'Hooks', 'PreToolUse');
-    fs.mkdirSync(path.dirname(clineHook), { recursive: true });
-    fs.writeFileSync(clineHook, '#!/usr/bin/env sh\necho "custom hook"\n');
-    const batchRes = installAllHarnesses(GLOBAL_HARNESSES, { homeDir: fakeHome });
+    // O-03: installAllHarnesses isolates per-target failure (invalid target does not abort others)
+    const batchRes = installAllHarnesses(['claude', 'opencode', 'cursor', 'codex', 'antigravity'], { homeDir: fakeHome });
     assert.equal(batchRes.failed.length, 1);
-    assert.equal(batchRes.failed[0].target, 'cline');
-    assert.equal(batchRes.installed.length, GLOBAL_HARNESSES.length - 1);
-
-    // O-09: installClineHarness & uninstallHarness('cline') preserve custom script lines outside managed block
-    const customChained = [
-      '#!/usr/bin/env sh',
-      'echo "user custom pre-check"',
-      '# >>> code-ratchet >>>',
-      'exec node /tmp/stop-hook.mjs --harness cline',
-      '# <<< code-ratchet <<<',
-      'echo "user custom post-check"',
-      '',
-    ].join('\n');
-    fs.writeFileSync(clineHook, customChained);
-    installHarness('cline', { homeDir: fakeHome });
-    const afterClineReinstall = fs.readFileSync(clineHook, 'utf8');
-    assert.ok(afterClineReinstall.includes('user custom pre-check'), 'installClineHarness must preserve pre-check');
-    assert.ok(afterClineReinstall.includes('user custom post-check'), 'installClineHarness must preserve post-check');
-    assert.ok(afterClineReinstall.includes('stop-hook.mjs'));
-
-    const clineUn = uninstallHarness('cline', { homeDir: fakeHome });
-    assert.equal(clineUn.removed, true);
-    const afterCline = fs.readFileSync(clineHook, 'utf8');
-    assert.ok(afterCline.includes('user custom pre-check'));
-    assert.ok(afterCline.includes('user custom post-check'));
-    assert.ok(!afterCline.includes('code-ratchet'));
-
-    // S-04 + O-09: Copilot repo hook uses portable $HOME path without leaking fakeHome
-    const repo = path.join(tmp, 'repo-with-$(echo pwned)');
-    initGitRepo(repo);
-    installCopilotRepoHook(repo, { homeDir: fakeHome });
-    const copilotJson = fs.readFileSync(path.join(repo, '.github', 'hooks', 'code-ratchet.json'), 'utf8');
-    const copilotPrompt = fs.readFileSync(path.join(repo, '.github', 'prompts', 'ratchet.prompt.md'), 'utf8');
-    assert.ok(!copilotJson.includes(fakeHome), 'Copilot hook JSON must not hardcode personal homeDir');
-    assert.ok(!copilotPrompt.includes(fakeHome), 'Copilot prompt must not hardcode personal homeDir');
-    assert.ok(copilotJson.includes('$HOME/.code-ratchet/runtime/scripts/stop-hook.mjs'));
+    assert.equal(batchRes.failed[0].target, 'opencode');
+    assert.equal(batchRes.installed.length, GLOBAL_HARNESSES.length);
 
     // S-04: installGitHook uses $(git rev-parse --show-toplevel) and single-quoted bin path
+    const repo = path.join(tmp, 'repo-with-$(echo pwned)');
+    initGitRepo(repo);
     const pwnMarker = path.join(tmp, 'pwned-by-shell');
     const evilBinDir = path.join(tmp, `bin-$(touch ${pwnMarker})`);
     fs.mkdirSync(evilBinDir, { recursive: true });
@@ -274,36 +230,6 @@ test('O-05: installGitHook and uninstallGitHook support git worktrees and core.h
     assert.ok(fs.existsSync(installHusky.path));
     assert.equal(uninstallGitHook(huskyRepo).removed, true);
     assert.equal(fs.existsSync(installHusky.path), false);
-  });
-});
-
-test('B-02 (OpenCode): OpenCode plugin event handler fails open on unexpected client error', async () => {
-  await withTempDir(async tmp => {
-    const fakeHome = path.join(tmp, 'home');
-    const repo = path.join(tmp, 'repo');
-    initGitRepo(repo);
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
-    initConfig(repo);
-    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
-    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a: any = 1;\n');
-
-    const { path: pluginPath } = installHarness('opencode', { homeDir: fakeHome });
-    const mod = await import(`${pathToFileURL(pluginPath).href}?t=${Date.now()}`);
-    const instance = await mod.CodeRatchetPlugin({
-      directory: repo,
-      client: {
-        session: {
-          prompt: async () => {
-            throw new Error('simulated RPC disconnect');
-          },
-        },
-      },
-    });
-    // Must not reject/throw into host event bus
-    await assert.doesNotReject(() => instance.event({ event: { type: 'session.idle', properties: { sessionID: 's1' } } }));
   });
 });
 
@@ -614,23 +540,12 @@ test('P1 #12: measureDirectiveBudget and checkAntiGaming safely skip missing and
   });
 });
 
-test('Installer hardening: Cline custom-chained preservation, symlink & 0600 mode preservation, grouped hook preservation, no-op uninstall', async () => {
+test('Installer hardening: symlink & 0600 mode preservation, grouped hook preservation, no-op uninstall', async () => {
   await withTempDir(tmp => {
     const fakeHome = path.join(tmp, 'home');
     fs.mkdirSync(fakeHome, { recursive: true });
 
-    // 1. Custom Cline hook that manually chains code-ratchet (has MARKER, no BLOCK_START) must NEVER be overwritten
-    const clineHook = path.join(fakeHome, 'Documents', 'Cline', 'Hooks', 'PreToolUse');
-    fs.mkdirSync(path.dirname(clineHook), { recursive: true });
-    const manualClineScript = '#!/usr/bin/env sh\necho "custom guard"\nnode /opt/code-ratchet/scripts/stop-hook.mjs --harness cline\n';
-    fs.writeFileSync(clineHook, manualClineScript, { mode: 0o755 });
-    const clineRes = installHarness('cline', { homeDir: fakeHome });
-    assert.equal(clineRes.installed, true);
-    assert.match(clineRes.note ?? '', /preserved without overwriting/i);
-    assert.equal(fs.readFileSync(clineHook, 'utf8'), manualClineScript, 'custom manually chained Cline hook must remain untouched');
-    assert.ok(fs.existsSync(path.join(fakeHome, 'Documents', 'Cline', 'Workflows', 'ratchet.md')));
-
-    // 2. writeTextAtomic preserves symlinks and 0600 permissions (never breaks dotfiles symlink or relaxes 0600 -> 0644)
+    // writeTextAtomic preserves symlinks and 0600 permissions (never breaks dotfiles symlink or relaxes 0600 -> 0644)
     const dotfilesDir = path.join(tmp, 'dotfiles');
     fs.mkdirSync(dotfilesDir, { recursive: true });
     const realClaudeSettings = path.join(dotfilesDir, 'claude-settings.json');
