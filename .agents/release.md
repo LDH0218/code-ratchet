@@ -23,7 +23,8 @@ Confirm the global runtime and plugin directories are real copy snapshots (not s
 ```bash
 test ! -L "$HOME/.code-ratchet/runtime" && test -d "$HOME/.code-ratchet/runtime"
 test ! -L "$HOME/.gemini/config/plugins/code-ratchet" && test -d "$HOME/.gemini/config/plugins/code-ratchet"
-node "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" --version
+node -e "console.log(JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8')).version)" "$HOME/.code-ratchet/runtime/package.json"
+node "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" status --repo-only
 ```
 
 ## 4. Advance `deployed/prod` Tag
