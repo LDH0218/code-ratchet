@@ -8,6 +8,9 @@ import { resolveCodeRatchetHomeDir } from '../env-paths.mjs';
 const BASELINE_VERSION = 1;
 const BASELINE_DIR_SEGMENTS = ['cache', 'stop-baselines'];
 const BASELINE_TTL_MS = 24 * 60 * 60 * 1000;
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
+const TOUCHES_SUFFIX = '.touches.ndjson';
+const TOUCHES_MAX_BYTES = 256 * 1024;
 const HUMAN_ACTION_ERROR_RE = /^(?:\[[^\]]+\]\s+)?\[anti-gaming\](?:\s|$)/;
 const ERROR_FILE_RE = /^\[[^\]]+\]\s+([^\s:]+):/;
 
@@ -30,13 +33,46 @@ function toRelPosix(root, filePath) {
   return rel.split(path.sep).join('/').replace(/^\.\//, '');
 }
 
-/** Resolve cache path strictly inside code-ratchet's own cache directory (never inside target repos). */
-function resolveStopBaselinePath(root, sessionId, options = {}) {
+/** Resolve snapshot and sidecar paths strictly inside code-ratchet's own cache directory (never inside target repos). */
+function resolveStopBaselineKey(root, sessionId, options = {}) {
   if (!root || !sessionId) return null;
   const cacheDir = path.join(resolveCodeRatchetHomeDir(options.homeDir), ...BASELINE_DIR_SEGMENTS);
   const realRoot = realpathSafe(root);
-  const fileName = `${shortHash(realRoot, 12)}_${shortHash(sessionId, 16)}.json`;
-  return path.join(cacheDir, fileName);
+  const sessionHash = shortHash(sessionId, 16);
+  const baseName = `${shortHash(realRoot, 12)}_${sessionHash}`;
+  return {
+    cacheDir,
+    realRoot,
+    sessionHash,
+    snapshotPath: path.join(cacheDir, `${baseName}.json`),
+    touchesPath: path.join(cacheDir, `${baseName}${TOUCHES_SUFFIX}`),
+  };
+}
+
+function unlinkFileSafe(filePath) {
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    /* fail-open cleanup race */
+  }
+}
+
+function isFreshTimestamp(ts, now) {
+  return Number.isFinite(now) && Number.isFinite(ts) && ts <= now + CLOCK_SKEW_MS && now - ts <= BASELINE_TTL_MS;
+}
+
+function appendLineNoFollow(filePath, line) {
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_APPEND |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(filePath, flags, 0o600);
+  try {
+    fs.writeFileSync(fd, line, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function computeRatchetConfigDigest(root) {
@@ -68,37 +104,102 @@ function extractErrorRelFile(err) {
   return m[1].replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
-function readSnapshotSafe(filePath) {
+function readSnapshotSafe(filePath, now, expectedRepo, expectedSessionHash) {
+  if (!Number.isFinite(now)) return null;
+  let st;
   try {
-    const st = fs.lstatSync(filePath);
-    if (!st.isFile() || st.isSymbolicLink()) return null;
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!parsed || parsed.v !== BASELINE_VERSION) return null;
-    return {
-      v: BASELINE_VERSION,
-      repo: typeof parsed.repo === 'string' ? parsed.repo : '',
-      sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : '',
-      source: parsed.source === 'session-start' || parsed.source === 'lazy-stop' ? parsed.source : 'pre-edit-only',
-      createdAt: Number.isFinite(parsed.createdAt) ? parsed.createdAt : 0,
-      updatedAt: Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
-      changedFiles: Array.isArray(parsed.changedFiles) ? parsed.changedFiles.filter(f => typeof f === 'string') : [],
-      configDigest: typeof parsed.configDigest === 'string' ? parsed.configDigest : null,
-      sessionTouchedFiles: Array.isArray(parsed.sessionTouchedFiles)
-        ? parsed.sessionTouchedFiles.filter(f => typeof f === 'string')
-        : [],
-      baselineIssueFingerprints: Array.isArray(parsed.baselineIssueFingerprints)
-        ? parsed.baselineIssueFingerprints.filter(f => typeof f === 'string')
-        : [],
-      notifiedHumanFingerprints: Array.isArray(parsed.notifiedHumanFingerprints)
-        ? parsed.notifiedHumanFingerprints.filter(f => typeof f === 'string')
-        : [],
-    };
+    st = fs.lstatSync(filePath);
   } catch {
     return null;
   }
+  if (!st.isFile() || st.isSymbolicLink()) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || parsed.v !== BASELINE_VERSION) return null;
+  if (!isFreshTimestamp(parsed.updatedAt, now)) {
+    unlinkFileSafe(filePath);
+    return null;
+  }
+  if (typeof parsed.repo !== 'string' || typeof parsed.sessionId !== 'string') return null;
+  if (expectedRepo !== undefined && parsed.repo !== expectedRepo) return null;
+  if (expectedSessionHash !== undefined && parsed.sessionId !== expectedSessionHash) return null;
+  return {
+    v: BASELINE_VERSION,
+    repo: parsed.repo,
+    sessionId: parsed.sessionId,
+    source: parsed.source === 'session-start' || parsed.source === 'lazy-stop' ? parsed.source : 'pre-edit-only',
+    createdAt: Number.isFinite(parsed.createdAt) ? parsed.createdAt : parsed.updatedAt,
+    updatedAt: parsed.updatedAt,
+    changedFiles: Array.isArray(parsed.changedFiles) ? parsed.changedFiles.filter(f => typeof f === 'string') : [],
+    configDigest: typeof parsed.configDigest === 'string' ? parsed.configDigest : null,
+    sessionTouchedFiles: Array.isArray(parsed.sessionTouchedFiles)
+      ? parsed.sessionTouchedFiles.filter(f => typeof f === 'string')
+      : [],
+    baselineIssueFingerprints: Array.isArray(parsed.baselineIssueFingerprints)
+      ? parsed.baselineIssueFingerprints.filter(f => typeof f === 'string')
+      : [],
+    notifiedHumanFingerprints: Array.isArray(parsed.notifiedHumanFingerprints)
+      ? parsed.notifiedHumanFingerprints.filter(f => typeof f === 'string')
+      : [],
+  };
+}
+
+function readStopSessionTouches(filePath, now, expectedRepo, expectedSessionHash) {
+  if (!Number.isFinite(now)) return [];
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch {
+    return [];
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return [];
+  if (!Number.isFinite(st.mtimeMs) || now - st.mtimeMs > BASELINE_TTL_MS || st.size > TOUCHES_MAX_BYTES) {
+    unlinkFileSafe(filePath);
+    return [];
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const files = new Set();
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!parsed || parsed.v !== BASELINE_VERSION) continue;
+    if (parsed.repo !== expectedRepo || parsed.sessionId !== expectedSessionHash) continue;
+    if (!isFreshTimestamp(parsed.at, now) || !Array.isArray(parsed.files)) continue;
+    for (const f of parsed.files) {
+      if (typeof f === 'string' && f) files.add(f);
+    }
+  }
+  return [...files].sort();
+}
+
+function mergeUniqueStrings(a, b) {
+  const out = new Set();
+  for (const item of a ?? []) {
+    if (typeof item === 'string' && item) out.add(item);
+  }
+  for (const item of b ?? []) {
+    if (typeof item === 'string' && item) out.add(item);
+  }
+  return [...out].sort();
 }
 
 function pruneExpiredBaselines(cacheDir, now) {
+  if (!Number.isFinite(now)) return;
   let entries;
   try {
     entries = fs.readdirSync(cacheDir, { withFileTypes: true });
@@ -106,11 +207,17 @@ function pruneExpiredBaselines(cacheDir, now) {
     return;
   }
   for (const ent of entries) {
-    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    if (!ent.isFile()) continue;
+    const isSnapshot = ent.name.endsWith('.json');
+    const isTouches = ent.name.endsWith(TOUCHES_SUFFIX);
+    if (!isSnapshot && !isTouches) continue;
     const full = path.join(cacheDir, ent.name);
     try {
       const st = fs.lstatSync(full);
-      if (st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs > BASELINE_TTL_MS) {
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      const expired = !Number.isFinite(st.mtimeMs) || now - st.mtimeMs > BASELINE_TTL_MS;
+      const oversize = isTouches && st.size > TOUCHES_MAX_BYTES;
+      if (expired || oversize) {
         fs.rmSync(full, { force: true });
       }
     } catch {
@@ -124,6 +231,12 @@ function writeSnapshotAtomic(filePath, snapshot) {
   const rand = crypto.randomBytes(4).toString('hex');
   const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${rand}.tmp`);
   try {
+    try {
+      const existing = fs.lstatSync(filePath);
+      if (!existing.isFile() || existing.isSymbolicLink()) return;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return;
+    }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     pruneExpiredBaselines(dir, snapshot.updatedAt);
     const fd = fs.openSync(tmp, 'wx', 0o600);
@@ -140,38 +253,45 @@ function writeSnapshotAtomic(filePath, snapshot) {
   }
 }
 
-function makeEmptySnapshot(root, sessionId, now) {
-  return {
-    v: BASELINE_VERSION,
-    repo: realpathSafe(root),
-    sessionId: shortHash(sessionId, 16),
-    source: 'pre-edit-only',
-    createdAt: now,
-    updatedAt: now,
-    changedFiles: [],
-    configDigest: null,
-    sessionTouchedFiles: [],
-    baselineIssueFingerprints: [],
-    notifiedHumanFingerprints: [],
-  };
-}
-
-/** Record files edited via PreToolUse in this session (including .ratchet.json) so lazy baselines stay accurate. */
+/** Record files edited via PreToolUse in this session (including .ratchet.json) via append-only NDJSON sidecar. */
 export function recordStopSessionTouch(root, sessionId, filePaths, options = {}) {
   if (!root || !sessionId || !Array.isArray(filePaths) || filePaths.length === 0) return;
-  const filePath = resolveStopBaselinePath(root, sessionId, options);
-  if (!filePath) return;
-  const rels = filePaths
-    .map(p => toRelPosix(root, p))
-    .filter(rel => rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  const key = resolveStopBaselineKey(root, sessionId, options);
+  if (!key) return;
+  const rels = [...new Set(
+    filePaths
+      .map(p => toRelPosix(root, p))
+      .filter(rel => rel && !rel.startsWith('..') && !path.isAbsolute(rel))
+  )].sort();
   if (rels.length === 0) return;
 
   const now = options.now ?? Date.now();
-  const existing = readSnapshotSafe(filePath) ?? makeEmptySnapshot(root, sessionId, now);
-  const touched = new Set([...existing.sessionTouchedFiles, ...rels]);
-  existing.sessionTouchedFiles = [...touched].sort();
-  existing.updatedAt = now;
-  writeSnapshotAtomic(filePath, existing);
+  if (!Number.isFinite(now)) return;
+  try {
+    fs.mkdirSync(key.cacheDir, { recursive: true, mode: 0o700 });
+    pruneExpiredBaselines(key.cacheDir, now);
+    try {
+      const st = fs.lstatSync(key.touchesPath);
+      if (!st.isFile() || st.isSymbolicLink()) return;
+      if (!Number.isFinite(st.mtimeMs) || now - st.mtimeMs > BASELINE_TTL_MS) {
+        unlinkFileSafe(key.touchesPath);
+      } else if (st.size >= TOUCHES_MAX_BYTES) {
+        return;
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return;
+    }
+    const record = {
+      v: BASELINE_VERSION,
+      repo: key.realRoot,
+      sessionId: key.sessionHash,
+      at: now,
+      files: rels,
+    };
+    appendLineNoFollow(key.touchesPath, `${JSON.stringify(record)}\n`);
+  } catch {
+    /* fail-open on read-only cache dir or symlink race */
+  }
 }
 
 /**
@@ -179,10 +299,13 @@ export function recordStopSessionTouch(root, sessionId, filePaths, options = {})
  */
 export function captureSessionStartBaseline(root, sessionId, changedRelSet, options = {}) {
   if (!root || !sessionId) return null;
-  const filePath = resolveStopBaselinePath(root, sessionId, options);
-  if (!filePath) return null;
+  const key = resolveStopBaselineKey(root, sessionId, options);
+  if (!key) return null;
   const now = options.now ?? Date.now();
-  const existing = readSnapshotSafe(filePath);
+  if (!Number.isFinite(now)) return null;
+  const existing = readSnapshotSafe(key.snapshotPath, now, key.realRoot, key.sessionHash);
+  const sidecarTouches = readStopSessionTouches(key.touchesPath, now, key.realRoot, key.sessionHash);
+  const sessionTouchedFiles = mergeUniqueStrings(existing?.sessionTouchedFiles, sidecarTouches);
   const changedFiles = changedRelSet ? [...changedRelSet].sort() : [];
   const configDigest = computeRatchetConfigDigest(root);
   let issueFingerprints = [];
@@ -203,23 +326,23 @@ export function captureSessionStartBaseline(root, sessionId, changedRelSet, opti
   }
   const snapshot = {
     v: BASELINE_VERSION,
-    repo: realpathSafe(root),
-    sessionId: shortHash(sessionId, 16),
+    repo: key.realRoot,
+    sessionId: key.sessionHash,
     source: 'session-start',
     createdAt: existing?.createdAt || now,
     updatedAt: now,
     changedFiles,
     configDigest,
-    sessionTouchedFiles: existing?.sessionTouchedFiles ?? [],
+    sessionTouchedFiles,
     baselineIssueFingerprints: issueFingerprints,
     notifiedHumanFingerprints: existing?.notifiedHumanFingerprints ?? [],
   };
-  writeSnapshotAtomic(filePath, snapshot);
+  writeSnapshotAtomic(key.snapshotPath, snapshot);
   return snapshot;
 }
 
-function buildLazyBaseline(root, sessionId, changedRelSet, currentErrors, existing, now) {
-  const touchedSet = new Set(existing?.sessionTouchedFiles ?? []);
+function buildLazyBaseline(root, sessionId, changedRelSet, currentErrors, existing, mergedTouches, now) {
+  const touchedSet = new Set(mergedTouches);
   const hasPreEdit = touchedSet.size > 0;
   const changedList = changedRelSet ? [...changedRelSet] : [];
   const baselineFiles = new Set();
@@ -262,19 +385,24 @@ export function filterStopHookErrors(root, sessionId, changedRelSet, currentErro
   if (!root || !sessionId) {
     return { blockingErrors: errors, suppressedBaseline: [], suppressedNotified: [], snapshot: null };
   }
-  const filePath = resolveStopBaselinePath(root, sessionId, options);
-  if (!filePath) {
+  const key = resolveStopBaselineKey(root, sessionId, options);
+  if (!key) {
     return { blockingErrors: errors, suppressedBaseline: [], suppressedNotified: [], snapshot: null };
   }
   const now = options.now ?? Date.now();
-  const existing = readSnapshotSafe(filePath);
+  if (!Number.isFinite(now)) {
+    return { blockingErrors: errors, suppressedBaseline: [], suppressedNotified: [], snapshot: null };
+  }
+  const existing = readSnapshotSafe(key.snapshotPath, now, key.realRoot, key.sessionHash);
+  const sidecarTouches = readStopSessionTouches(key.touchesPath, now, key.realRoot, key.sessionHash);
+  const mergedTouches = mergeUniqueStrings(existing?.sessionTouchedFiles, sidecarTouches);
   const needsInit = !existing || existing.source === 'pre-edit-only';
   const snapshot = needsInit
-    ? buildLazyBaseline(root, sessionId, changedRelSet, errors, existing, now)
-    : existing;
+    ? buildLazyBaseline(root, sessionId, changedRelSet, errors, existing, mergedTouches, now)
+    : { ...existing, sessionTouchedFiles: mergedTouches };
 
   if (errors.length === 0) {
-    if (needsInit) writeSnapshotAtomic(filePath, snapshot);
+    if (needsInit) writeSnapshotAtomic(key.snapshotPath, snapshot);
     return { blockingErrors: [], suppressedBaseline: [], suppressedNotified: [], snapshot };
   }
 
@@ -305,7 +433,7 @@ export function filterStopHookErrors(root, sessionId, changedRelSet, currentErro
   if (needsInit || notifiedChanged) {
     snapshot.notifiedHumanFingerprints = [...notifiedSet];
     snapshot.updatedAt = now;
-    writeSnapshotAtomic(filePath, snapshot);
+    writeSnapshotAtomic(key.snapshotPath, snapshot);
   }
 
   return { blockingErrors, suppressedBaseline, suppressedNotified, snapshot };

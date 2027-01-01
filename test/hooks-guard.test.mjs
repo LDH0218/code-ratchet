@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,7 @@ import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { evaluatePreEditResult } from '../src/hooks/pre-edit.mjs';
 import { enqueuePreInvocationBrief, evaluatePreInvocationResult } from '../src/hooks/pre-invocation.mjs';
 import { hasSessionReminderKey, recordSessionReminderKey, recordSessionTouch } from '../src/hooks/sessions.mjs';
+import { captureSessionStartBaseline, filterStopHookErrors, recordStopSessionTouch } from '../src/hooks/stop-baseline.mjs';
 import { readGlobalInternalErrors, readRepoStats } from '../src/telemetry/stats.mjs';
 import { parseErrorLocation } from '../src/telemetry/stats-outcomes.mjs';
 
@@ -2819,5 +2821,246 @@ test('Stop hook session baseline & once-only manual-review reminders (cache stay
     assert.ok(fs.readdirSync(cacheDir).some(f => f.endsWith('.json')));
     assert.equal(fs.existsSync(path.join(repo, '.git', 'stop-baselines')), false);
     assert.equal(fs.existsSync(path.join(repo, 'stop-baselines')), false);
+  });
+});
+
+test('stop-baseline rejects and unlinks expired, non-finite, and future snapshots while honoring valid TTL snapshots', () => {
+  withTempDir(tmp => {
+    const repo = path.join(tmp, 'repo');
+    const homeDir = path.join(tmp, 'home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
+    initConfig(repo);
+    commitAll(repo, 'init');
+
+    const now = 1_800_000_000_000;
+    const ttlMs = 24 * 60 * 60 * 1000;
+    const errMsg = '[ts-empty-catch] src/app.ts:1: empty catch';
+    const fp = crypto.createHash('sha256').update(errMsg).digest('hex').slice(0, 16);
+    const realRepo = (fs.realpathSync.native ?? fs.realpathSync)(repo);
+    const cacheDir = path.join(homeDir, '.code-ratchet', 'cache', 'stop-baselines');
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+
+    const snapPathFor = (sid) => {
+      const repoHash = crypto.createHash('sha256').update(realRepo).digest('hex').slice(0, 12);
+      const sidHash = crypto.createHash('sha256').update(sid).digest('hex').slice(0, 16);
+      return { path: path.join(cacheDir, `${repoHash}_${sidHash}.json`), sidHash };
+    };
+
+    const makeSnap = (sidHash, overrides = {}) => ({
+      v: 1,
+      repo: realRepo,
+      sessionId: sidHash,
+      source: 'session-start',
+      createdAt: now - 1000,
+      updatedAt: now - 1000,
+      changedFiles: ['src/app.ts'],
+      configDigest: null,
+      sessionTouchedFiles: [],
+      baselineIssueFingerprints: [fp],
+      notifiedHumanFingerprints: [],
+      ...overrides,
+    });
+
+    // Reject & unlink: expired, null updatedAt, non-finite string updatedAt, future beyond clock skew
+    const rejectCases = [
+      { label: 'expired', sid: 's-expired', updatedAt: now - ttlMs - 1000 },
+      { label: 'null', sid: 's-null', updatedAt: null },
+      { label: 'NaN-string', sid: 's-nan', updatedAt: 'NaN' },
+      { label: 'future', sid: 's-future', updatedAt: now + 10 * 60 * 1000 },
+    ];
+    for (const tc of rejectCases) {
+      const { path: snapPath, sidHash } = snapPathFor(tc.sid);
+      fs.writeFileSync(snapPath, `${JSON.stringify(makeSnap(sidHash, { updatedAt: tc.updatedAt }))}\n`);
+      const res = filterStopHookErrors(repo, tc.sid, new Set(['src/app.ts']), [errMsg], { homeDir, now });
+      assert.deepEqual(res.blockingErrors, [errMsg], `${tc.label} snapshot must not suppress errors`);
+      assert.equal(res.suppressedBaseline.length, 0, `${tc.label} snapshot must not populate suppressedBaseline`);
+      const rewritten = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+      assert.equal(rewritten.source, 'lazy-stop', `${tc.label} snapshot must be unlinked and replaced cleanly`);
+      assert.equal(rewritten.updatedAt, now);
+    }
+
+    // Mismatched repo/session hash -> rejected without suppressing errors, original file untouched when errors=[]
+    {
+      const { path: snapPath, sidHash } = snapPathFor('s-mismatch');
+      fs.writeFileSync(snapPath, `${JSON.stringify(makeSnap(sidHash, { repo: '/other/repo' }))}\n`);
+      const snap = captureSessionStartBaseline(repo, 's-mismatch', new Set(), { homeDir, now });
+      assert.equal(snap.repo, realRepo);
+      const { path: snapPath2, sidHash: sidHash2 } = snapPathFor('s-symlink');
+      const target = path.join(tmp, 'external.json');
+      const targetContent = `${JSON.stringify(makeSnap(sidHash2))}\n`;
+      fs.writeFileSync(target, targetContent);
+      fs.symlinkSync(target, snapPath2);
+      const symRes = filterStopHookErrors(repo, 's-symlink', new Set(['src/app.ts']), [errMsg], { homeDir, now });
+      assert.deepEqual(symRes.blockingErrors, [errMsg], 'symlink snapshot must be rejected');
+      assert.equal(fs.lstatSync(snapPath2).isSymbolicLink(), true, 'symlink itself must not be removed');
+      assert.equal(fs.readFileSync(target, 'utf8'), targetContent, 'symlink target must stay untouched');
+    }
+
+    // Reverse: valid TTL snapshots (recent past & within clock skew) still suppress baseline errors
+    for (const tc of [
+      { label: 'within-ttl', sid: 's-valid', updatedAt: now - 60_000 },
+      { label: 'within-skew', sid: 's-skew', updatedAt: now + 60_000 },
+    ]) {
+      const { path: snapPath, sidHash } = snapPathFor(tc.sid);
+      fs.writeFileSync(snapPath, `${JSON.stringify(makeSnap(sidHash, { updatedAt: tc.updatedAt }))}\n`);
+      const res = filterStopHookErrors(repo, tc.sid, new Set(['src/app.ts']), [errMsg], { homeDir, now });
+      assert.deepEqual(res.blockingErrors, [], `${tc.label} snapshot must suppress baseline issue`);
+      assert.deepEqual(res.suppressedBaseline, [errMsg]);
+    }
+
+    // Non-finite now fails closed without crashing
+    const nanNowRes = filterStopHookErrors(repo, 's-valid', new Set(['src/app.ts']), [errMsg], { homeDir, now: Number.NaN });
+    assert.deepEqual(nanNowRes.blockingErrors, [errMsg]);
+  });
+});
+
+test('recordStopSessionTouch appends concurrently without losing .ratchet.json and rejects symlink sidecars', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-hg-touch-'));
+  try {
+    const repo = path.join(tmp, 'repo');
+    const homeDir = path.join(tmp, 'home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
+    initConfig(repo);
+    commitAll(repo, 'init');
+
+    const realRepo = (fs.realpathSync.native ?? fs.realpathSync)(repo);
+    const cacheDir = path.join(homeDir, '.code-ratchet', 'cache', 'stop-baselines');
+    const moduleUrl = new URL('../src/hooks/stop-baseline.mjs', import.meta.url).href;
+    const runChild = (sid, relFile) =>
+      new Promise((resolve, reject) => {
+        const script = `import { recordStopSessionTouch } from ${JSON.stringify(moduleUrl)}; recordStopSessionTouch(${JSON.stringify(repo)}, ${JSON.stringify(sid)}, [${JSON.stringify(path.join(repo, relFile))}], { homeDir: ${JSON.stringify(homeDir)} });`;
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'ignore' });
+        child.on('error', reject);
+        child.on('exit', code => (code === 0 ? resolve() : reject(new Error(`child exited ${code}`))));
+      });
+
+    // Positive: concurrent edits to .ratchet.json and src/app.ts are both preserved
+    const sid = 'sess-concurrent';
+    await Promise.all([
+      runChild(sid, '.ratchet.json'),
+      runChild(sid, 'src/app.ts'),
+      runChild(sid, 'src/other.ts'),
+    ]);
+    const antiGamingErr = '[anti-gaming] .ratchet.json: fileSize.defaultMaxLines relaxed 1000 -> 1500';
+    const res = filterStopHookErrors(
+      repo,
+      sid,
+      new Set(['.ratchet.json', 'src/app.ts', 'src/other.ts']),
+      [antiGamingErr],
+      { homeDir }
+    );
+    assert.deepEqual(res.blockingErrors, [antiGamingErr], 'concurrent touch of .ratchet.json must not be swallowed');
+    assert.ok(res.snapshot.sessionTouchedFiles.includes('.ratchet.json'));
+    assert.ok(res.snapshot.sessionTouchedFiles.includes('src/app.ts'));
+    assert.ok(res.snapshot.sessionTouchedFiles.includes('src/other.ts'));
+
+    // Negative 1: untouched .ratchet.json is still suppressed by buildLazyBaseline
+    const untouchedRes = filterStopHookErrors(
+      repo,
+      'sess-untouched',
+      new Set(['.ratchet.json']),
+      [antiGamingErr],
+      { homeDir }
+    );
+    assert.deepEqual(untouchedRes.blockingErrors, []);
+    assert.deepEqual(untouchedRes.suppressedBaseline, [antiGamingErr]);
+
+    // Negative 2: symlink sidecar is safely rejected (target untouched, touches ignored)
+    const symSid = 'sess-symlink-sidecar';
+    const repoHash = crypto.createHash('sha256').update(realRepo).digest('hex').slice(0, 12);
+    const sidHash = crypto.createHash('sha256').update(symSid).digest('hex').slice(0, 16);
+    const sidecarPath = path.join(cacheDir, `${repoHash}_${sidHash}.touches.ndjson`);
+    const targetPath = path.join(tmp, 'victim.ndjson');
+    fs.writeFileSync(targetPath, 'SENTINEL\n');
+    fs.symlinkSync(targetPath, sidecarPath);
+    recordStopSessionTouch(repo, symSid, [path.join(repo, '.ratchet.json')], { homeDir });
+    assert.equal(fs.readFileSync(targetPath, 'utf8'), 'SENTINEL\n', 'symlink sidecar target must stay untouched');
+    const symRead = filterStopHookErrors(repo, symSid, new Set(['.ratchet.json']), [antiGamingErr], { homeDir });
+    assert.deepEqual(symRead.blockingErrors, [], 'symlink sidecar must be ignored when merging touches');
+
+    // Negative 3: expired sidecar record is ignored during merge
+    const expSid = 'sess-expired-sidecar';
+    const now = 1_800_000_000_000;
+    recordStopSessionTouch(repo, expSid, [path.join(repo, '.ratchet.json')], { homeDir, now: now - 25 * 3600 * 1000 });
+    const expRes = filterStopHookErrors(repo, expSid, new Set(['.ratchet.json']), [antiGamingErr], { homeDir, now });
+    assert.deepEqual(expRes.blockingErrors, [], 'expired touch sidecar record must not leak into lazy baseline');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI hook --event session-start and Antigravity camelCase SessionStart return {} and capture baseline snapshot', () => {
+  withTempDir(tmp => {
+    const repo = path.join(tmp, 'repo');
+    const homeDir = path.join(tmp, 'home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
+    initConfig(repo);
+    commitAll(repo, 'init');
+
+    // Dirty repo with pre-existing violation
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function bad() { try { return 1; } catch {} }\n');
+    const cliPath = path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs');
+    const env = { ...process.env, HOME: homeDir, CODE_RATCHET_HOME: homeDir };
+
+    // Positive 1: CLI hook --event session-start --harness antigravity with camelCase hookEventName
+    const cliOut = spawnSync(
+      process.execPath,
+      [cliPath, 'hook', '--event', 'session-start', '--harness', 'antigravity'],
+      {
+        cwd: repo,
+        env,
+        input: JSON.stringify({ cwd: repo, conversationId: 'c-agy-cli', hookEventName: 'SessionStart' }),
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(cliOut.status, 0, cliOut.stderr);
+    assert.equal(cliOut.stdout, '{}\n', 'Antigravity SessionStart must output strictly {}');
+
+    const cacheDir = path.join(homeDir, '.code-ratchet', 'cache', 'stop-baselines');
+    const snaps = fs.readdirSync(cacheDir).filter(f => f.endsWith('.json'));
+    assert.equal(snaps.length, 1);
+    const snap = JSON.parse(fs.readFileSync(path.join(cacheDir, snaps[0]), 'utf8'));
+    assert.equal(snap.source, 'session-start');
+    assert.ok(snap.baselineIssueFingerprints.length > 0, 'session-start snapshot must record pre-existing violation');
+
+    // Positive 2: evaluateHookResult recognizes camelCase hookEventName without options.event
+    const directOut = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'c-agy-direct', hookEventName: 'SessionStart' }),
+      { harness: 'antigravity', homeDir }
+    );
+    assert.equal(directOut.stdout, '{}\n');
+    assert.equal(directOut.exitCode, 0);
+    assert.equal(fs.readdirSync(cacheDir).filter(f => f.endsWith('.json')).length, 2);
+
+    // Positive 3: stop-hook.mjs fast path skips Stop bypass on SessionStart even with non-target terminationReason
+    const fastOut = spawnSync(
+      process.execPath,
+      [STOP_HOOK_PATH, '--harness', 'antigravity', '--event', 'session-start'],
+      {
+        cwd: repo,
+        env,
+        input: JSON.stringify({ cwd: repo, conversationId: 'c-agy-fast', hookEventName: 'SessionStart', terminationReason: 'OTHER' }),
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(fastOut.status, 0, fastOut.stderr);
+    assert.equal(fastOut.stdout, '{}\n');
+    assert.equal(fs.readdirSync(cacheDir).filter(f => f.endsWith('.json')).length, 3);
+
+    // Negative: Antigravity Stop still blocks a new regression introduced after SessionStart
+    fs.writeFileSync(path.join(repo, 'src', 'new.ts'), 'export function b() { try { return 2; } catch {} }\n');
+    const stopOut = evaluateHookResult(
+      JSON.stringify({ cwd: repo, conversationId: 'c-agy-cli', hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL' }),
+      { harness: 'antigravity', homeDir }
+    );
+    const parsedStop = JSON.parse(stopOut.stdout);
+    assert.equal(parsedStop.decision, 'continue');
+    assert.match(parsedStop.reason, /src\/new\.ts/);
   });
 });

@@ -254,7 +254,10 @@ export function evaluateHookResult(rawStdin, options = {}) {
   const targetDirs = resolveRatchetTargetDirs(candidateDirs, harness, payload);
   const effectiveDirs = targetDirs.length > 0 ? targetDirs : candidateDirs;
   const sessionId = extractSessionId(payload);
-  const isSessionStart = options.event === 'session-start' || payload.hook_event_name === 'SessionStart';
+  const isSessionStart =
+    options.event === 'session-start' ||
+    payload.hook_event_name === 'SessionStart' ||
+    payload.hookEventName === 'SessionStart';
   if (isSessionStart) {
     for (const dir of targetDirs) {
       const changed = listGitChangedRelFiles(dir);

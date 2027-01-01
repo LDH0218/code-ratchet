@@ -30,6 +30,11 @@ import {
   uninstallGitHook,
   uninstallHarness,
 } from '../src/hooks/installer.mjs';
+import {
+  buildHookCommand,
+  buildPortableSlashCommandMarkdown,
+  buildSlashCommandMarkdown,
+} from '../src/hooks/installer-templates.mjs';
 
 async function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-test-'));
@@ -850,4 +855,26 @@ test('file-size yellow-zone density warning surfaces in CLI check and commit-gat
       `Stop Hook must skip file-size yellow-zone warnings, got: ${stopRes.warnings.join('; ')}`
     );
   });
+});
+
+test('slash-command templates resolve verify-playbook.md path and buildHookCommand fast-routes session-start', () => {
+  const localMd = buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
+  const portableMd = buildPortableSlashCommandMarkdown();
+  const expectedLocal = path.resolve('/opt/code-ratchet', 'skills', 'ratchet', 'verify-playbook.md');
+  const expectedPortable = '$HOME/.code-ratchet/runtime/skills/ratchet/verify-playbook.md';
+
+  // Positive: resolved absolute / $HOME paths present
+  assert.ok(localMd.includes(expectedLocal), `local slash-command must include ${expectedLocal}`);
+  assert.ok(portableMd.includes(expectedPortable), `portable slash-command must include ${expectedPortable}`);
+
+  // Negative: bare unprefixed `skills/ratchet/verify-playbook.md` must not appear
+  assert.equal(localMd.includes('`skills/ratchet/verify-playbook.md`'), false);
+  assert.equal(portableMd.includes('`skills/ratchet/verify-playbook.md`'), false);
+
+  // Fast-route session-start to scripts/stop-hook.mjs; keep pre-edit routed to pre-edit-hook.mjs
+  const repoBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet.mjs');
+  const ssCmd = buildHookCommand('antigravity', repoBin, 'session-start');
+  assert.ok(ssCmd.includes('stop-hook.mjs') && ssCmd.includes('--event session-start'), `unexpected session-start cmd: ${ssCmd}`);
+  const preCmd = buildHookCommand('claude', repoBin, 'pre-edit');
+  assert.ok(preCmd.includes('pre-edit-hook.mjs') && !preCmd.includes('--event'), `unexpected pre-edit cmd: ${preCmd}`);
 });

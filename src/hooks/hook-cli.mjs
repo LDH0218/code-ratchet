@@ -89,7 +89,7 @@ async function recordFastPathRetryBypass(targetDirs, reason, startMs) {
   }
 }
 
-async function prepareHookFastPath(explicitHarness, startMs, ctx) {
+async function prepareHookFastPath(explicitHarness, event, startMs, ctx) {
   const stdinRes = readStdinBounded();
   if (stdinRes.oversized) {
     writeAllowStdout(ctx.harness);
@@ -107,6 +107,13 @@ async function prepareHookFastPath(explicitHarness, startMs, ctx) {
     writeAllowStdout(harness);
     return null;
   }
+  const isSessionStart =
+    event === 'session-start' ||
+    payload.hook_event_name === 'SessionStart' ||
+    payload.hookEventName === 'SessionStart';
+  if (isSessionStart) {
+    return { raw };
+  }
   const { getHookBypassReason } = await import('./hook-proto.mjs');
   const bypass = getHookBypassReason(harness, payload, { dirs: targetDirs });
   if (bypass.bypassed) {
@@ -123,7 +130,7 @@ export async function runHookCliFast(explicitHarness, options = {}) {
   const startMs = typeof options.startMs === 'number' ? options.startMs : performance.now();
   const ctx = { fallbackRoot: null, harness: resolveSafeFallbackHarness(explicitHarness) };
   try {
-    const prepared = await prepareHookFastPath(explicitHarness, startMs, ctx);
+    const prepared = await prepareHookFastPath(explicitHarness, options.event, startMs, ctx);
     if (!prepared) return;
     const { evaluateHookResult } = await import('./hook.mjs');
     const res = evaluateHookResult(prepared.raw, { harness: explicitHarness, startMs, event: options.event });

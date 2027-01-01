@@ -651,7 +651,7 @@ async function handleHookCommand(flags) {
     return;
   }
   const { runHookCliFast } = await import('../src/hooks/hook-cli.mjs');
-  await runHookCliFast(harnessArg);
+  await runHookCliFast(harnessArg, { event: typeof flags.event === 'string' ? flags.event : undefined });
 }
 
 function extractArgFlag(argv, name) {

@@ -21,9 +21,12 @@ export function buildHookCommand(harness, binPath = BIN_PATH, event = null) {
     const preHook = path.join(scriptsDir, 'pre-edit-hook.mjs');
     if (fs.existsSync(preHook)) return `node ${quoteCmdPath(preHook)} --harness ${harness}`;
   }
-  if (!event) {
+  if (!event || event === 'session-start') {
     const stopHook = path.join(scriptsDir, 'stop-hook.mjs');
-    if (fs.existsSync(stopHook)) return `node ${quoteCmdPath(stopHook)} --harness ${harness}`;
+    if (fs.existsSync(stopHook)) {
+      const ev = event ? ` --event ${event}` : '';
+      return `node ${quoteCmdPath(stopHook)} --harness ${harness}${ev}`;
+    }
   }
   const ev = event ? ` --event ${event}` : '';
   return `node ${quoteCmdPath(binPath)} hook${ev} --harness ${harness}`;
@@ -115,19 +118,24 @@ export default CodeRatchetPlugin;
 
 export function buildSlashCommandMarkdown(binPath) {
   const cmd = quoteCmdPath(binPath);
+  const verifyPlaybook = path.resolve(path.dirname(binPath), '..', 'skills', 'ratchet', 'verify-playbook.md');
   const template = fs.readFileSync(CMD_TEMPLATE_PATH, 'utf8');
   const directBash = [
     '```bash',
     `node ${cmd} \${ARGUMENTS:-check}`,
     '```',
   ].join('\n');
-  return template.replace(/```bash[\s\S]*?```/, directBash);
+  return template
+    .replace(/```bash[\s\S]*?```/, directBash)
+    .replaceAll('skills/ratchet/verify-playbook.md', verifyPlaybook);
 }
 
 export function buildPortableSlashCommandMarkdown() {
   const template = fs.readFileSync(CMD_TEMPLATE_PATH, 'utf8');
   const portableBash = '```bash\nnode "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" ${ARGUMENTS:-check}\n```';
-  return template.replace(/```bash[\s\S]*?```/, portableBash);
+  return template
+    .replace(/```bash[\s\S]*?```/, portableBash)
+    .replaceAll('skills/ratchet/verify-playbook.md', '$HOME/.code-ratchet/runtime/skills/ratchet/verify-playbook.md');
 }
 
 export function buildCodexSkillMarkdown(binPath) {
