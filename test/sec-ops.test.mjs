@@ -7,8 +7,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LOCK_NAME, withConfigLock, writeConfigAtomic } from '../src/config-io.mjs';
 import { approveConfig, initConfig, maybeAutoEvolveRepo, relPath, runCheck, tightenConfig } from '../src/core.mjs';
+import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { classifyToolchainConfigEdit } from '../src/guards/toolchain-config.mjs';
-import { checkAntiGaming, measureDirectiveBudget } from '../src/surgery.mjs';
+import { checkAntiGaming, measureDirectiveBudget, recordApprovedConfig } from '../src/surgery.mjs';
 import {
   GLOBAL_HARNESSES,
   installAllHarnesses,
@@ -1502,6 +1503,54 @@ test('toolchain-config allows narrowing path-ignore globs while blocking new/esc
   // Ruff rule-code ignore list must NOT treat prefixes as path globs
   const ruffAddCode = '[lint]\nexclude = ["generated/**"]\nignore = ["E501", "E501/sub"]\n';
   assert.equal(classifyToolchainConfigEdit('ruff.toml', ruffOld, ruffAddCode).allow, false);
+
+  // [tool.mypy] exclude is a Python regex (not a path glob): regex alternation must fail closed
+  const mypyOld = '[tool.mypy]\nexclude = ["build/"]\n';
+  assert.equal(classifyToolchainConfigEdit('pyproject.toml', mypyOld, '[tool.mypy]\nexclude = ["build/|.*"]\n').allow, false);
+  // [tool.pyright] exclude IS a path glob: legitimate directory narrowing stays allowed
+  const pyrightOld = '[tool.pyright]\nexclude = ["build/"]\n';
+  assert.equal(classifyToolchainConfigEdit('pyproject.toml', pyrightOld, '[tool.pyright]\nexclude = ["build/generated/"]\n').allow, true);
+
+  // Brace expansion, pipe alternation, or embedded '..' in path globs must fail closed across all tools
+  const escapeTargets = [
+    ['.eslintrc.json', { ignorePatterns: ['dist/**'] }, { ignorePatterns: ['dist/{a,../src/**}'] }],
+    ['.eslintrc.json', { ignorePatterns: ['dist/**'] }, { ignorePatterns: ['dist/a|b'] }],
+    ['biome.json', { files: { ignore: ['dist/**'] } }, { files: { ignore: ['dist/{a,../src/**}'] } }],
+    ['tsconfig.json', { compilerOptions: { strict: true }, exclude: ['dist/**'] }, { compilerOptions: { strict: true }, exclude: ['dist/{a,../src/**}'] }],
+  ];
+  for (const [file, oldObj, newObj] of escapeTargets) {
+    assert.equal(
+      classifyToolchainConfigEdit(file, JSON.stringify(oldObj), JSON.stringify(newObj)).allow,
+      false,
+      `must block brace/pipe escape in ${file}`
+    );
+  }
+  assert.equal(
+    classifyToolchainConfigEdit('ruff.toml', '[lint]\nexclude = ["dist/**"]\n', '[lint]\nexclude = ["dist/{a,../src/**}"]\n').allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit('ruff.toml', '[lint]\nexclude = ["dist/**"]\n', '[lint]\nexclude = ["dist/foo..bar/**"]\n').allow,
+    false
+  );
+
+  // Reverse: legitimate dist/** -> dist/legacy/** narrowing stays allowed across all tools
+  const narrowTargets = [
+    ['.eslintrc.json', { ignorePatterns: ['dist/**'] }, { ignorePatterns: ['dist/legacy/**'] }],
+    ['biome.json', { files: { ignore: ['dist/**'] } }, { files: { ignore: ['dist/legacy/**'] } }],
+    ['tsconfig.json', { compilerOptions: { strict: true }, exclude: ['dist/**'] }, { compilerOptions: { strict: true }, exclude: ['dist/legacy/**'] }],
+  ];
+  for (const [file, oldObj, newObj] of narrowTargets) {
+    assert.equal(
+      classifyToolchainConfigEdit(file, JSON.stringify(oldObj), JSON.stringify(newObj)).allow,
+      true,
+      `must allow legitimate narrowing in ${file}`
+    );
+  }
+  assert.equal(
+    classifyToolchainConfigEdit('ruff.toml', '[lint]\nexclude = ["dist/**"]\n', '[lint]\nexclude = ["dist/legacy/**"]\n').allow,
+    true
+  );
 });
 
 test('approved auto-upgrade marker survives unrelated code commits until .ratchet.json itself changes in git', async () => {
@@ -1571,5 +1620,95 @@ test('approved auto-upgrade marker survives unrelated code commits until .ratche
     const afterRatchetCommit = runCheck(repo, { readOnly: true });
     assert.equal(afterRatchetCommit.ok, false, 'marker must be invalidated once a commit touches .ratchet.json');
     assert.match(afterRatchetCommit.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+  });
+});
+
+test('config-diff guards commit.allowMixedPaths and allows explicit default verifySkill declarations', () => {
+  const diff = (oldObj, newObj) => classifyRatchetConfigEdit(JSON.stringify(oldObj), JSON.stringify(newObj));
+
+  // #1 Positive: adding or widening commit.allowMixedPaths triggers [anti-gaming]
+  const baseCommit = { version: 1, commit: { mode: 'strict', maxFiles: 15, maxLines: 1000, allowMixedPaths: ['.ratchet.json'] } };
+  const wildcardBypass = diff(baseCommit, { ...baseCommit, commit: { ...baseCommit.commit, allowMixedPaths: ['.ratchet.json', '**'] } });
+  assert.equal(wildcardBypass.allow, false);
+  assert.ok(wildcardBypass.relaxations.some(r => r.includes('commit.allowMixedPaths')));
+
+  const addedFromEmpty = diff(
+    { version: 1, commit: { mode: 'strict' } },
+    { version: 1, commit: { mode: 'strict', allowMixedPaths: ['**'] } }
+  );
+  assert.equal(addedFromEmpty.allow, false);
+
+  const invalidType = diff(baseCommit, { ...baseCommit, commit: { ...baseCommit.commit, allowMixedPaths: '**' } });
+  assert.equal(invalidType.allow, false);
+
+  // #1 Reverse: narrowing or removing existing allowMixedPaths entries is allowed
+  const withExtra = { version: 1, commit: { mode: 'strict', allowMixedPaths: ['.ratchet.json', 'docs/**'] } };
+  assert.equal(diff(withExtra, { version: 1, commit: { mode: 'strict', allowMixedPaths: ['.ratchet.json'] } }).allow, true);
+  assert.equal(diff(withExtra, { version: 1, commit: { mode: 'strict', allowMixedPaths: [] } }).allow, true);
+  assert.equal(diff(withExtra, { version: 1, commit: { mode: 'strict' } }).allow, true);
+
+  // #3 Positive: explicitly declaring default verifySkill settings must not be falsely blocked
+  const noVerify = { version: 1 };
+  for (const val of ['warn', true, { mode: 'warn' }, { mode: 'warn', staleCommitThreshold: 2 }]) {
+    const res = diff(noVerify, { version: 1, verifySkill: val });
+    assert.equal(res.allow, true, `default verifySkill ${JSON.stringify(val)} must pass: ${res.relaxations.join('; ')}`);
+  }
+
+  // #3 Reverse: disabling verifySkill or raising staleCommitThreshold above default 3 must fail closed
+  for (const val of ['off', false, { enabled: false }, { staleCommitThreshold: 10 }]) {
+    const res = diff(noVerify, { version: 1, verifySkill: val });
+    assert.equal(res.allow, false, `weakened verifySkill ${JSON.stringify(val)} must be blocked`);
+  }
+  // Removing an explicitly tightened threshold must still be blocked
+  assert.equal(
+    diff({ version: 1, verifySkill: { mode: 'warn', staleCommitThreshold: 2 } }, { version: 1, verifySkill: { mode: 'warn' } }).allow,
+    false
+  );
+});
+
+test('approved auto-upgrade marker accepts exact gen-21 functionSize 180->200 while rejecting tampering and gen-22+', async () => {
+  await withTempDir(tmp => {
+    const setupRepo = (name, engineGen, fnCap) => {
+      const repo = path.join(tmp, name);
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\n');
+      initConfig(repo);
+      const cfgPath = path.join(repo, '.ratchet.json');
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfg.engineGen = engineGen;
+      cfg.functionSize = { enabled: true, defaultMaxLines: fnCap, tierMaxLines: { '.tsx': 300, '.jsx': 300 }, maxLines: {} };
+      fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+      execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', `gen${engineGen} base`], { cwd: repo, stdio: 'ignore' });
+      return { repo, cfgPath, baseCfg: cfg };
+    };
+
+    // Positive: clean gen-21 (180 -> 200) auto-upgrade passes readOnly check and commit-gate
+    const g21 = setupRepo('gen21-ok', 21, 180);
+    const ev = maybeAutoEvolveRepo(g21.repo);
+    assert.equal(ev.autoUpgraded, true);
+    const upgraded = JSON.parse(fs.readFileSync(g21.cfgPath, 'utf8'));
+    assert.equal(upgraded.functionSize.defaultMaxLines, 200);
+    assert.equal(runCheck(g21.repo, { readOnly: true }).ok, true);
+
+    // Reverse 1: tampering gen-21 180 -> 250 must remain blocked even after auto-upgrade marker exists
+    const tampered = structuredClone(upgraded);
+    tampered.functionSize.defaultMaxLines = 250;
+    fs.writeFileSync(g21.cfgPath, `${JSON.stringify(tampered, null, 2)}\n`);
+    assert.equal(runCheck(g21.repo, { readOnly: true }).ok, false);
+
+    // Reverse 2: gen-22 repo must NOT bless 180 -> 200 even if an approved gen-25 marker claims 200
+    const g22 = setupRepo('gen22-block', 22, 180);
+    const forged25 = structuredClone(g22.baseCfg);
+    forged25.engineGen = 25;
+    forged25.functionSize.defaultMaxLines = 200;
+    recordApprovedConfig(g22.repo, forged25);
+    fs.writeFileSync(g22.cfgPath, `${JSON.stringify(forged25, null, 2)}\n`);
+    const g22Check = runCheck(g22.repo, { readOnly: true });
+    assert.equal(g22Check.ok, false, 'gen-22+ 180->200 must remain blocked');
+    assert.match(g22Check.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
   });
 });

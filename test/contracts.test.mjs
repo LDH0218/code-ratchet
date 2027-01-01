@@ -2735,7 +2735,7 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
 
     // 1. test-only-export stays in P3 Review (not P0 zero-risk), >5 warnings roll up cleanly, and template ${...} refs are accurately preserved
-    const warnCheck = runCheck(repo, { readonly: true });
+    const warnCheck = runCheck(repo, { readOnly: true });
     assert.equal(warnCheck.ok, true);
     const testOnlyWarns = warnCheck.warnings.filter(w => w.includes('[test-only-export]'));
     assert.equal(testOnlyWarns.length, 1);
@@ -2758,7 +2758,7 @@ test('Contract 18: test-only-export P0 detection, placeholder & custom pattern s
     // Switching deadExports.testOnlyMode = 'error' turns test-only-export into hard failures
     cfg.deadExports.testOnlyMode = 'error';
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-    const errCheck = runCheck(repo, { readonly: true });
+    const errCheck = runCheck(repo, { readOnly: true });
     assert.equal(errCheck.ok, false);
     assert.ok(errCheck.errors.some(e => /\[dead-exports\] src\/prod\.ts:.*'testOnlyCompatFn'.*only referenced in tests\/prod\.test\.ts/.test(e)));
     assert.ok(errCheck.errors.some(e => /\[dead-exports\] src\/prod\.ts:.*'internalTestedFn'.*only referenced in tests\/prod\.test\.ts/.test(e)));
@@ -2996,7 +2996,7 @@ test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isol
       path.join(repo, 'src', 'legacy.ts'),
       `${mkFn('legacyMonolith', 210)}\nexport function tinyHelper(x: number) { return x + 2; }\n`
     );
-    assert.equal(runCheck(repo, { readonly: true }).ok, false);
+    assert.equal(runCheck(repo, { readOnly: true }).ok, false);
     git('checkout', '--', 'src/legacy.ts', 'src/clean.ts', '.ratchet.json');
 
     // 2. Same-name methods in same file: editing Beta.render() must NOT falsely flag untouched oversized Alpha.render()
@@ -3144,7 +3144,7 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
     assert.equal(up.config.testIntegrity.baseline['tests/test_calc.py'], 1);
     assert.equal(up.config.testIntegrity.baseline['src/lib.rs'], 1);
     assert.equal(up.config.testIntegrity.baseline['tests/calc_test.go'], 1);
-    assert.equal(runCheck(repo, { readonly: true }).ok, true);
+    assert.equal(runCheck(repo, { readOnly: true }).ok, true);
 
     const debt = analyzeDebt(repo);
     assert.equal(debt.tiers.P0.items.filter(i => i.kind === 'test-skip').length, 4);

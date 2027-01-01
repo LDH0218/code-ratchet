@@ -52,7 +52,7 @@ function normalizePathIgnorePattern(raw) {
   const trimmed = raw.trim().replace(/\\/g, '/');
   if (!trimmed || trimmed.startsWith('!')) return null;
   const stripped = trimmed.replace(/^(?:\.\/)+/, '');
-  if (!stripped || /(?:^|\/)\.\.(?:\/|$)/.test(stripped)) return null;
+  if (!stripped || stripped.includes('..') || /[{}|]/.test(stripped)) return null;
   return stripped;
 }
 
@@ -685,7 +685,9 @@ function diffPyTomlStrictness(rel, oldRaw, newRaw, relaxations) {
     }
     diffPyrightTypeCheckingMode(sec, o.strings.typeCheckingMode, n.strings.typeCheckingMode, relaxations);
     for (const k of [...PY_LIST_EXEMPT_KEYS, 'per-file-ignores']) {
-      diffAddedExempts(o.lists[k], n.lists[k], `${sec}.${k}`, relaxations, { isPathGlob: PY_PATH_EXEMPT_KEYS.has(k) });
+      diffAddedExempts(o.lists[k], n.lists[k], `${sec}.${k}`, relaxations, {
+        isPathGlob: sec !== 'mypy' && PY_PATH_EXEMPT_KEYS.has(k),
+      });
     }
   }
 }

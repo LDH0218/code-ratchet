@@ -524,7 +524,7 @@ test('Arch Contract 6: JS/TS monorepo workspace resolution (@scope/pkg + subpath
         ],
       },
     }));
-    const check = runCheck(repo, { readonly: true });
+    const check = runCheck(repo, { readOnly: true });
     assert.equal(check.ok, false, 'boundaries must catch cross-package @mono/storage and @mono/contracts/user imports');
     assert.ok(check.errors.some(e => e.includes('web-no-storage')), `got: ${check.errors.join('\n')}`);
     assert.ok(check.errors.some(e => e.includes('web-no-user-subpath')), `got: ${check.errors.join('\n')}`);

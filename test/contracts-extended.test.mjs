@@ -515,7 +515,7 @@ test('Contract 27: .ratchet.json PreToolUse anti-gaming ask, test-only-export wa
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     cfg.deadExports.baseline = { 'src/api.ts': ['A2', 'A3', 'A4', 'internal2', 'internal3'] };
     fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-    const inlineChk = runCheck(repo, { readonly: true });
+    const inlineChk = runCheck(repo, { readOnly: true });
     const inlineWarns = inlineChk.warnings.filter(w => w.includes('[test-only-export]'));
     assert.equal(inlineWarns.length, 2);
     assert.ok(inlineWarns.some(w => /src\/api\.ts:.*'A1'.*referenced only in tests\/api\.test\.ts/.test(w)));

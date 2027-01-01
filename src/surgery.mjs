@@ -244,7 +244,9 @@ function copyApprovedBaselines(merged, approvedCfg) {
 function copyApprovedGen25DefaultCapUpgrades(merged, approvedCfg) {
   if (Number(merged.engineGen ?? 1) >= 25 || Number(approvedCfg.engineGen ?? 1) < 25) return;
   if (isPlainObj(merged.functionSize) && isPlainObj(approvedCfg.functionSize)) {
-    if (merged.functionSize.defaultMaxLines === 150 && approvedCfg.functionSize.defaultMaxLines === DEFAULT_MAX_FN_LINES) {
+    const oldFnCap = merged.functionSize.defaultMaxLines;
+    const isPreGen22FnUpgrade = Number(merged.engineGen ?? 1) < 22 && oldFnCap === 180;
+    if ((oldFnCap === 150 || isPreGen22FnUpgrade) && approvedCfg.functionSize.defaultMaxLines === DEFAULT_MAX_FN_LINES) {
       merged.functionSize.defaultMaxLines = DEFAULT_MAX_FN_LINES;
     }
     if (isPlainObj(merged.functionSize.tierMaxLines) && isPlainObj(approvedCfg.functionSize.tierMaxLines)) {
