@@ -16,13 +16,7 @@ Load this skill when modifying hook adapters (`src/hooks/hook.mjs`, `src/hooks/p
 | `antigravity` | `Stop` (`hooks.json`) | `{}` (`exit 0`) | `{"decision":"continue","reason":"..."}` (`exit 0`) | `terminationReason !== 'NO_TOOL_CALL'` or `continuationActive && executionNum >= 2` |
 | `claude` | `Stop` (`hooks/hooks.json` / `~/.claude/settings.json`) | empty (`exit 0`) | `{"decision":"block","reason":"..."}` (`exit 0`) | `stop_hook_active === true` |
 | `codex` | `Stop` (`hooks/hooks.json` / `~/.codex/config.toml`) | empty (`exit 0`) | `{"decision":"block","reason":"..."}` (`exit 0`) | `stop_hook_active === true` |
-| `droid` | `Stop` (`~/.factory/settings.json`) | empty (`exit 0`) | `{"decision":"block","reason":"..."}` (`exit 0`) | `stop_hook_active === true` |
-| `opencode` | `session.idle` (`~/.config/opencode/plugins/code-ratchet.mjs`) | no-op | `client.session.prompt(...)` | Per-session `retries >= 2` |
 | `cursor` | `stop` (`~/.cursor/hooks.json`) | `{}` (`exit 0`) | `{"followup_message":"..."}` (`exit 0`) | `status !== 'completed'` or `loop_count >= 2` |
-| `cline` | `PreToolUse` (`~/Documents/Cline/Hooks/PreToolUse`) | `{"cancel":false}` | `{"cancel":true,"errorMessage":"..."}` | Only gates `toolName === 'attempt_completion'` |
-| `copilot` | `Stop` (`.github/hooks/code-ratchet.json`) | empty (`exit 0`) | `stderr` + `exit 2` | `stop_hook_active === true` |
-| `windsurf` | `pre_run_command` (`~/.codeium/windsurf/hooks.json`) | empty (`exit 0`) | `stderr` + `exit 2` | Only gates commands matching `\bgit\s+commit\b` |
-| `kiro` | `Stop` (`~/.kiro/hooks/code-ratchet.json`) | empty (`exit 0`) | `stderr` + `exit 2` | `stop_hook_active === true` |
 
 ### PreToolUse Write-Gate (`scripts/pre-edit-hook.mjs`, `src/hooks/pre-edit.mjs`)
 
