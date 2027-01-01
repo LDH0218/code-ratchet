@@ -15,12 +15,12 @@ const BUILD_OUTPUT_DIRS = new Set([
 ]);
 const ROOT_DOC_RE = /^(?:README(?:\.[A-Za-z0-9_-]+)?|AGENTS|CLAUDE|GEMINI|CONTRIBUTING|ARCHITECTURE|HANDOFF)\.md$/i;
 const AGENT_CONTEXT_DOC_RE = /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI)\.md$/i;
-const AGENT_DIR_DOC_RE = /^(?:\.(?:agents|claude)\/(?:skills|rules|commands)|\.cursor\/rules|skills|commands)\/.+\.(?:md|mdc)$/i;
+const AGENT_DIR_DOC_RE = /^(?:\.(?:agents|claude|cursor)\/(?:skills|rules|commands)|skills|commands)\/.+\.(?:md|mdc)$/i;
 const HANDOFF_DOC_RE = /(?:^|\/)HANDOFF\.md$/i;
 const AGENT_SCAN_DIRS = [
   '.agents/skills', '.agents/rules', '.agents/commands',
   '.claude/skills', '.claude/rules', '.claude/commands',
-  '.cursor/rules', 'skills', 'commands',
+  '.cursor/skills', '.cursor/rules', 'skills', 'commands',
 ];
 const NESTED_AGENT_FILENAMES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'HANDOFF.md'];
 const MONOREPO_CONTAINER_DIRS = new Set(['packages', 'apps', 'services', 'libs', 'modules', 'crates']);

@@ -220,6 +220,9 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs,
       parityTargets: cg.parityReminder?.groups?.flatMap(g => g.untouched ?? []) ?? [],
     });
   }
+  if (cg.verifySkillReminder?.message) {
+    console.error(cg.verifySkillReminder.message);
+  }
   if (cg.decision === 'deny') {
     if (cg.reasons.length > 0) allErrors.push(...cg.reasons);
     else {

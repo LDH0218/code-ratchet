@@ -5,6 +5,7 @@ import { churnHeatRank, getFileChurnMeta, measureGitChurn } from './churn.mjs';
 import { readValidatedConfig } from '../config-io.mjs';
 import { CONFIG_NAME, measureConfig, resolveContainedPath } from '../core.mjs';
 import { collectP0P1Debt } from './debt-collectors.mjs';
+import { analyzeVerifySkillHealth } from '../guards/verify-skill.mjs';
 import { getStylesheetExts } from '../languages/registry.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile } from '../rules.mjs';
 import { suggestFileSplit, suggestFunctionSplit } from '../surgery.mjs';
@@ -345,6 +346,7 @@ export function analyzeDebt(root, options = {}) {
   };
   const allItems = [...sortedP0Items, ...p1Items, ...p2Items, ...p3Items];
   const arch = options.skipArch ? null : analyzeArchitecture(resolvedRoot, { config, lexCache: m.lexCache ?? null });
+  const verifySkill = options.skipVerifySkill ? null : analyzeVerifySkillHealth(resolvedRoot, { config });
   return {
     enabled: true, root: resolvedRoot, totalItems: allItems.length,
     frozenTotal: allItems.filter(i => i.source === 'frozen').length,
@@ -352,6 +354,7 @@ export function analyzeDebt(root, options = {}) {
     staleCount: allItems.filter(i => i.stale).length,
     churn: { available: churn.available, windowDays: churn.windowDays },
     ...(arch ? { arch } : {}),
+    ...(verifySkill ? { verifySkill } : {}),
     summary: `total=${allItems.length} (P0=${sortedP0Items.length}, P1=${p1Items.length}, P2=${p2Items.length}, P3=${p3Items.length})`,
     tiers,
   };

@@ -495,7 +495,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
     }
     const denyParts = [];
     const warnParts = [];
-    for (const rem of [commitGate.docSyncReminder, commitGate.parityReminder, commitGate.hardCutoverReminder]) {
+    for (const rem of [commitGate.docSyncReminder, commitGate.parityReminder, commitGate.hardCutoverReminder, commitGate.verifySkillReminder]) {
       if (!rem) continue;
       if (rem.downgraded) warnParts.push(rem.message);
       else denyParts.push(rem.message);
@@ -524,6 +524,7 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   if (commitGate.docSyncReminder) warnParts.push(commitGate.docSyncReminder.message);
   if (commitGate.parityReminder) warnParts.push(commitGate.parityReminder.message);
   if (commitGate.hardCutoverReminder) warnParts.push(commitGate.hardCutoverReminder.message);
+  if (commitGate.verifySkillReminder) warnParts.push(commitGate.verifySkillReminder.message);
   return warnParts.length > 0 ? { ...allow, stderr: `${allow.stderr ?? ''}${warnParts.join('\n')}\n` } : allow;
 }
 

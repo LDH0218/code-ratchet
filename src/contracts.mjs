@@ -419,6 +419,21 @@ function validateParityGroupFiles(files, label) {
   }
 }
 
+const VERIFY_SKILL_KNOWN_KEYS = new Set(['mode', 'enabled', 'staleCommitThreshold']);
+
+function validateVerifySkillSection(verifySkill, prefix) {
+  const label = `${prefix}.verifySkill`;
+  if (typeof verifySkill === 'boolean') return;
+  if (typeof verifySkill === 'string') return assertModeEnum(verifySkill, label, ['off', 'warn']);
+  assertPlainObject(verifySkill, label);
+  assertKnownKeys(verifySkill, VERIFY_SKILL_KNOWN_KEYS, label);
+  if (verifySkill.mode !== undefined) assertModeEnum(verifySkill.mode, `${label}.mode`, ['off', 'warn']);
+  assertOptionalBool(verifySkill.enabled, `${label}.enabled`);
+  if (verifySkill.staleCommitThreshold !== undefined) {
+    assertPositiveInt(verifySkill.staleCommitThreshold, `${label}.staleCommitThreshold`);
+  }
+}
+
 function validateParitySection(parity, prefix) {
   const label = `${prefix}.parity`;
   assertPlainObject(parity, label);
@@ -496,6 +511,7 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['syncIo', validateSyncIoSection],
     ['noUndef', validateNoUndefSection],
     ['docSync', validateDocSyncSection],
+    ['verifySkill', validateVerifySkillSection],
     ['parity', validateParitySection],
     ['boundaries', validateBoundariesSection],
     ['layout', validateLayoutSection],

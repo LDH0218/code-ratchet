@@ -26,7 +26,7 @@ const KNOWN_TOP_KEYS = new Set([
   'fileSize', 'functionSize', 'complexity', 'patterns', 'extraChecks',
   'tauriIpc', 'deadExports', 'thinShim', 'placeholder', 'duplicateCode',
   'fragmentation', 'boyScout', 'testIntegrity', 'hardcoding', 'syncIo',
-  'noUndef', 'docSync', 'parity', 'boundaries', 'layout', 'commit', 'directiveBudget',
+  'noUndef', 'docSync', 'verifySkill', 'parity', 'boundaries', 'layout', 'commit', 'directiveBudget',
 ]);
 
 const isPlainObject = val => val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -732,6 +732,10 @@ const GUARD_SPECS = [
     boolGuards: [['blockHandoff', true], ['checkScripts', true], ['checkPaths', true]],
     exemptSets: ['exclude'], baseline: 'docSync',
   }],
+  ['verifySkill', {
+    hasEnabled: true, hasMode: true, trueMode: 'warn', defaultMode: 'warn',
+    caps: [['staleCommitThreshold', 3]],
+  }],
 ];
 
 function diffDirectiveBudget(oldMap, newMap, relaxations) {
@@ -829,7 +833,10 @@ export function classifyRatchetConfigEdit(oldRaw, newRaw) {
     relaxations.push('modifying tauriIpc');
   }
   for (const [name, spec] of GUARD_SPECS) {
-    diffStandardGuardSection(name, oldCfg[name], newCfg[name], spec, relaxations);
+    const oldVal = name === 'verifySkill' && oldCfg[name] === undefined && newCfg[name] !== undefined
+      ? { mode: 'warn', enabled: true, staleCommitThreshold: 3 }
+      : oldCfg[name];
+    diffStandardGuardSection(name, oldVal, newCfg[name], spec, relaxations);
   }
   diffBoyScoutSection(oldCfg.boyScout, newCfg.boyScout, relaxations);
   diffParitySection(oldCfg.parity, newCfg.parity, relaxations);

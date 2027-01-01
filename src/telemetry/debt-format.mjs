@@ -1,4 +1,5 @@
 import { formatArchTriageLines } from '../arch/index.mjs';
+import { formatVerifySkillLines } from '../guards/verify-skill.mjs';
 
 const DEBT_TIER_ORDER = ['P0', 'P1', 'P2', 'P3'];
 
@@ -98,6 +99,9 @@ export function formatDebtReport(report, options = {}) {
   const lines = [];
   if (report.arch) {
     lines.push(...formatArchTriageLines(report.arch, options));
+  }
+  if (report.verifySkill) {
+    lines.push(...formatVerifySkillLines(report.verifySkill));
   }
   lines.push(
     `[code-ratchet] ROI Debt Report (P0 highest -> P3 review): ${report.summary} [frozen=${report.frozenTotal}, yellow-zone=${report.yellowZoneTotal}]`
