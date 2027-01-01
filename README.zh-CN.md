@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.svg" alt="code-ratchet logo" width="68" height="68" />
   <h1>code-ratchet（代码棘轮）</h1>
-  <p><strong>零依赖、毫秒级的架构依赖边界与代码质量棘轮（专注 JS/TS · Python · Go · Rust · C/C++）—— 用物理护栏拦住 AI 把代码库越写越烂。</strong></p>
+  <p><strong>零依赖、毫秒级的架构依赖边界与代码质量棘轮（专注 JS/TS · Python · Rust · C/C++）—— 用物理护栏拦住 AI 把代码库越写越烂。</strong></p>
   <p>
     <a href="./README.md">English</a> ·
     <a href="#三十秒上手">三十秒上手</a> ·
@@ -10,7 +10,7 @@
     <a href="#真实对标实测与工具链分工">对标实测</a> ·
     <a href="#已适配的-ai-harness">支持工具</a>
   </p>
-  <p><code>0 第三方依赖</code> · <code>Node ≥ 18</code> · <code>JS/TS · Python · Go · Rust · C/C++</code> · <code>4 大 AI Harness + Git</code> · <code>MIT</code></p>
+  <p><code>0 第三方依赖</code> · <code>Node ≥ 18</code> · <code>JS/TS · Python · Rust · C/C++</code> · <code>4 大 AI Harness + Git</code> · <code>MIT</code></p>
 </div>
 
 ---
@@ -34,7 +34,7 @@
 
 - **用物理护栏对抗 Context Rot**：把分层边界、模块封装、标准库/IO 禁令与体积复杂度上限从 `AGENTS.md`/`CLAUDE.md` 挪进可执行的 `.ratchet.json`，省下宝贵上下文窗口，并在写盘前与收工时刚性执行。
 - **老债原地冻结，新债零容忍，变干净自动锁紧**：首次运行将存量超大文件、复杂函数、越界依赖、循环依赖、转发壳、重复函数与反模式拍快照冻结入 `.ratchet.json`。老代码不动永远绿灯；任何新增腐化当场打回；清掉一点旧债，基线自动永久压低。
-- **零依赖专注 5 门核心语言与 4 大 AI Harness + Git**：纯 Node `≥ 18` 离线运行，深度支持 **JS/TS、Python、Go、Rust、C/C++**，原生适配 **Claude Code**、**Codex CLI**、**Cursor**、**Antigravity** 与 **Git `pre-commit` / `commit-msg`**，自带循环防呆，绝不卡死会话。
+- **零依赖专注 4 门核心语言与 4 大 AI Harness + Git**：纯 Node `≥ 18` 离线运行，深度支持 **JS/TS、Python、Rust、C/C++**，原生适配 **Claude Code**、**Codex CLI**、**Cursor**、**Antigravity** 与 **Git `pre-commit` / `commit-msg`**，自带循环防呆，绝不卡死会话。
 
 ---
 
@@ -125,17 +125,17 @@ jobs:
 | 护栏 | 拦截什么问题 | 老仓基线 | 说明 |
 | :--- | :--- | :---: | :--- |
 | **`pre-edit`（`PreToolUse`）** | 在 Antigravity / Claude Code / Codex（`Edit\|Write\|MultiEdit\|apply_patch`）落盘**之前**：拦截 `protectedPaths`（如 `migrations/**`）、净增 `> 5L` 突破文件上限（附 `surgical split hint`）、单文件新增 `boundaries` / `encapsulate` / 直连 1 跳 `denyTransitive` 越界（即便目标文件尚未创建，同时放行已有基线边）、新增 `fragmentation` 形参/Props 膨胀（`maxParams`/`maxProps`）、`placeholder`、`test-integrity` 永真/空测试/`.only`、单文件 `hardcoding`、非样式 `patterns`、`nested-button`、`*ForTest(s)` 后门与 `git commit` 越界；对 `.ratchet.json` 做**语义 JSON diff**（收紧上限/加 `boundaries` 或 `parity`/收基线静默放行，仅在放宽门禁、新增 `ratchet-*` 豁免或跳过测试时弹 `ask` / Codex `deny` 并点明放宽字段） | 自动冻结 | 边界预检 `< 1 ms`；删代码缩行数（`delta <= 0`）与 `<= 5L` 小幅过渡立即放行（Delete-First）；在 Auto / 无头模式（`permission_mode` 为 `auto`/`dontAsk`/`bypassPermissions` 或 `CODE_RATCHET_NON_INTERACTIVE=1`）下，反作弊 `ask` 自动升级为 `deny`（fail-closed）；Claude Code 放行高信号文件时自动注入每会话一次非阻断 `additionalContext` 影响面简报；支持多会话隔离 |
-| **`boundaries`** | 架构依赖边界与循环依赖棘轮（覆盖 JS/TS 含 `.jsx`/`.tsx`/`.mjs`/`.cjs`、Python、Go、Rust、C/C++）：支持 `from`/`fromNot` → `deny`/`allow`/`denyTransitive`（多跳传递污点追踪）、`encapsulate` 模块门面锁、`(*)`/`$1` 同级隔离、`re:`（同时匹配目标路径与原始导入）、标准库/IO 禁用及防九头蛇假回归的 Tarjan SCC `noCycles`（`>= 3` 节点大环通过 `baseline.sccs` 包络单调收紧，默认 `ignoreTypeImports: true`，Go 按包目录聚合） | 自动冻结（`baseline`） | `PreToolUse`（`< 1 ms`）+ v5 缓存 `Stop Hook`（热跑 `~2.4 ms`）；拆环收敛自动锁紧零打地鼠误报；`status --debt` **P1** 自动聚簇提示大环与 Top 枢纽；`init` 自动识别分层目录并生成预设 |
-| **`deadExports`** | **Gen-21 轻量导入图** JS/TS 死导出检测（精准捕获死桶文件再导出与同名符号碰撞，同时尊重 `package.json` 入口、`import * as ns` 与 `export *`）+ 保守模式 Python（`.py`）、Rust（`.rs`，支持 `format!("{IDENT}")` 捕获识别）与 Go（`.go`） | 自动冻结 | 区分生产调用与测试调用（`[test-only-export]`）；自动豁免 Next.js 路由、`components/ui/`、`index.*`、配置文件、`.d.ts`、`bin/*`，以及 Python 装饰器/`scripts/`/`__main__`、Rust FFI/过程宏/`#[cfg(test)]`/`lib.rs`、Go 方法接收器/`cmd/**` |
-| **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳，覆盖 JS/TS 及保守模式 Python、Rust、Go | 自动冻结 | 仅追踪仓内导入 + 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）、DI 注入、装饰器处理器、FFI 导出或 Go 接收器方法 |
-| **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Go `panic("TODO")`、Python `raise NotImplementedError("TODO")`、空导出桩 —— 同步覆盖生产代码与 `tests/` | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 辅助函数；不误报字符串字面量 |
-| **`testIntegrity`** | 防测试篡改（JS/TS、Python、Rust `#[cfg(test)]`、Go）：拦截新增 `.skip` / `#[ignore]` / `t.Skip` / `@pytest.mark.skip`、`.only`、永真断言与空测试体 | 自动冻结 | `PreToolUse` 对新增跳过弹 `ask`，对 `.only`/永真/空测试直接 `deny` |
-| **`duplicateCode`** | 跨文件改名复制粘贴的重复函数（Baker Type-2 归一化哈希，`>= 10` 行、`>= 40` tokens） | 自动冻结 | 5 门核心语言通用；借助 `.git/code-ratchet.cache.json` + 锚点词预筛保持毫秒级速度 |
+| **`boundaries`** | 架构依赖边界与循环依赖棘轮（覆盖 JS/TS 含 `.jsx`/`.tsx`/`.mjs`/`.cjs`、Python、Rust、C/C++）：支持 `from`/`fromNot` → `deny`/`allow`/`denyTransitive`（多跳传递污点追踪）、`encapsulate` 模块门面锁、`(*)`/`$1` 同级隔离、`re:`（同时匹配目标路径与原始导入）、标准库/IO 禁用及防九头蛇假回归的 Tarjan SCC `noCycles`（`>= 3` 节点大环通过 `baseline.sccs` 包络单调收紧，默认 `ignoreTypeImports: true`） | 自动冻结（`baseline`） | `PreToolUse`（`< 1 ms`）+ v5 缓存 `Stop Hook`（热跑 `~2.4 ms`）；拆环收敛自动锁紧零打地鼠误报；`status --debt` **P1** 自动聚簇提示大环与 Top 枢纽；`init` 自动识别分层目录并生成预设 |
+| **`deadExports`** | **Gen-21 轻量导入图** JS/TS 死导出检测（精准捕获死桶文件再导出与同名符号碰撞，同时尊重 `package.json` 入口、`import * as ns` 与 `export *`）+ 保守模式 Python（`.py`）与 Rust（`.rs`，支持 `format!("{IDENT}")` 捕获识别） | 自动冻结 | 区分生产调用与测试调用（`[test-only-export]`）；自动豁免 Next.js 路由、`components/ui/`、`index.*`、配置文件、`.d.ts`、`bin/*`，以及 Python 装饰器/`scripts/`/`__main__` 与 Rust FFI/过程宏/`#[cfg(test)]`/`lib.rs` |
+| **`thinShim`** | 新增的 1 行跨仓内模块纯形参透传转发壳，覆盖 JS/TS 及保守模式 Python 与 Rust | 自动冻结 | 仅追踪仓内导入 + 纯形参透传，不误伤第三方库包装（如 `cn -> twMerge`）、DI 注入、装饰器处理器或 FFI 导出 |
+| **`placeholder`** | 偷懒省略注释（`// ... existing code ...`）、`throw new Error("TODO")`、Rust `todo!()`/`unimplemented!()`、Python `raise NotImplementedError("TODO")`、空导出桩 —— 同步覆盖生产代码与 `tests/` | 自动冻结 | 自动跳过 Rust `#[cfg(test)]` 与 `noop` 辅助函数；不误报字符串字面量 |
+| **`testIntegrity`** | 防测试篡改（JS/TS、Python、Rust `#[cfg(test)]`）：拦截新增 `.skip` / `#[ignore]` / `@pytest.mark.skip`、`.only`、永真断言与空测试体 | 自动冻结 | `PreToolUse` 对新增跳过弹 `ask`，对 `.only`/永真/空测试直接 `deny` |
+| **`duplicateCode`** | 跨文件改名复制粘贴的重复函数（Baker Type-2 归一化哈希，`>= 10` 行、`>= 40` tokens） | 自动冻结 | 4 门核心语言通用；借助 `.git/code-ratchet.cache.json` + 锚点词预筛保持毫秒级速度 |
 | **`fragmentation`** | 反强行拆碎门禁：拦截形参/Props 膨胀（`> 7` 参数 / `> 12` 解构 Props）与单调用方 `*_helpers` / `*-parts` / `*-sections` 伴生文件 | 自动冻结 | `maxParams`/`maxProps` 在实时期（`PreToolUse` + `Stop`）即时拦截，`companionWarn` 延后至 `commit-gate`/CLI；自动豁免 `self`/`this`、构造器与 `next/dynamic` / `React.lazy` 懒加载拆包 |
 | **`hardcoding`** | 个人目录路径（`/Users/...`）、固定 `localhost:PORT`、分级静默环境变量兜底（拦截密钥/端点/URL/模型字面量，放行 `PORT`/`TIMEOUT_MS`/`LOG_LEVEL` 等运行调参默认值）与跨文件 env/URL/模型名/配置路径漂移 | 自动冻结 | 倒逼静态常量归拢单一模块、环境配置收口到单一 Crash-Early 入口；自动跳过 `node:test`/`vitest`/`pytest` 测试脚本 |
 | **`docSync`** | 失效的仓库路径引用、失效 `package.json` 脚本名、静态 `HANDOFF.md` 文件以及臃肿的根目录 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`（`> 200L`） | 自动冻结 | 确定性尊重 `config.ignore`、`.gitignore`（含 `!` 取反）及 `dist/`/`build/` 等构建产物目录 |
-| **`anti-gaming`** | 对比 Git `HEAD`（传入 `--base <ref>` 时对比 `merge-base`）拦截 AI 偷加 `ratchet-*` 豁免及净新增语言/Linter 抑制注释（`@ts-ignore`、`@ts-nocheck`、生产 `@ts-expect-error`、`eslint-disable`、`oxlint-disable`、`biome-ignore`、`# type: ignore`、`# noqa`、`# nosec`、`//nolint`、Rust `#[allow(warnings\|clippy::*\|dead_code\|unused*)]`、`NOLINT`），并对 `.ratchet.json` 与静态检查配置（`tsconfig*.json`、`.eslintrc.json`、`oxlintrc.json`、`biome.json(c)`、`ruff.toml`、`pyproject.toml`）做语义防暗降检查 | Git `HEAD` / `--base` + `approve` | 杜绝 AI 暗中松绑门禁或静音静态检查，同时自动冻结存量、不误伤 `package.json` 装依赖、坏配置修复及测试 `@ts-expect-error` |
-| **体积、复杂度 & `boyScout`** | 深模块上限（`.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts/.vue/.svelte/.css/.scss/.c/.cpp/.h` **1000 行**、`.rs/.go/.py` **1100 行**）、函数 **200 行**（JSX **300 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 净增回退、大幅改写（`> 5L` 或 `>= 10%` 函数体）或触及历史硬编码行硬拦截；零增量小改与无关行清理降级为 `[yellow-zone]` 温和提醒（`"boyScout": false` 可关闭） |
+| **`anti-gaming`** | 对比 Git `HEAD`（传入 `--base <ref>` 时对比 `merge-base`）拦截 AI 偷加 `ratchet-*` 豁免及净新增语言/Linter 抑制注释（`@ts-ignore`、`@ts-nocheck`、生产 `@ts-expect-error`、`eslint-disable`、`oxlint-disable`、`biome-ignore`、`# type: ignore`、`# noqa`、`# nosec`、Rust `#[allow(warnings\|clippy::*\|dead_code\|unused*)]`、`NOLINT`），并对 `.ratchet.json` 与静态检查配置（`tsconfig*.json`、`.eslintrc.json`、`oxlintrc.json`、`biome.json(c)`、`ruff.toml`、`pyproject.toml`）做语义防暗降检查 | Git `HEAD` / `--base` + `approve` | 杜绝 AI 暗中松绑门禁或静音静态检查，同时自动冻结存量、不误伤 `package.json` 装依赖、坏配置修复及测试 `@ts-expect-error` |
+| **体积、复杂度 & `boyScout`** | 深模块上限（`.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts/.vue/.svelte/.css/.scss/.c/.cpp/.h` **1000 行**、`.rs/.py` **1100 行**）、函数 **200 行**（JSX **300 行**）、认知复杂度 **40**（JSX **65**） | 自动冻结 + 主动退阶 | 净增回退、大幅改写（`> 5L` 或 `>= 10%` 函数体）或触及历史硬编码行硬拦截；零增量小改与无关行清理降级为 `[yellow-zone]` 温和提醒（`"boyScout": false` 可关闭） |
 | **`syncIo` & `noUndef`** | 拦截 JS/TS `async` 函数体内同步阻塞调用（`syncIo`）；无 TS `checkJs` 的 JS/ESM 仓库零配置调用 `oxlint` 查 `no-undef`（`noUndef`） | 自动冻结 | 均支持存量基线冻结与逐行豁免；未安装 `oxlint` 时优雅跳过 |
 | **`parity`** | `.ratchet.json` 中声明的同源联动文件组（如双语 README、镜像模板、多端清单） | 配置（`mode`） | 设计期由 `audit --impact` 与 Claude `additionalContext` 提前提示；提交期 `commit-gate` 在仅暂存部分成员时按模式执行：`warn` 触发每会话一次防遗忘提醒（`CODE_RATCHET_NON_INTERACTIVE=1` 降级为警告），`error` 在 PreToolUse 与 git `pre-commit` 硬拦截（`[commit:parity]`；删减或放宽联动组受 `config-diff` 保护） |
 | **`commit` & `extraChecks`** | 按变更性质隔离的原子提交门禁（`commit-plan`、`pre-commit`、`commit-msg`）+ 挂载自定义极速项目命令（`extraChecks`，支持 `extensions`/`onHook` 过滤） | 配置 / 退出码 | 放行普通跨目录垂直切片提交（`<scope>` 可选），同时硬隔离裁判/治理（`.ratchet.json`、`AGENTS.md`、`REVIEW.md`、`.agents/skills/**`）、依赖锁文件与特权运维（`ops/vps/**`、`systemd/**`、`allowed_signers`）；拦截 `--no-verify`、混杂隔离文件或超限的全量 `git add -A`/`.` 与搬家混杂业务逻辑（`[commit:mixed-refactor]`）；测试文件、样式表（`.css/.scss/.sass/.less`）与数据资源默认豁免 `maxLines`（默认 **1000 行**），纯 `R100` `git mv` 豁免 `maxFiles`；支持可选 `opsPaths` / `requireOpsOnBreaking`（强制 `OPS: <前置动作\|none>`） |
@@ -161,7 +161,7 @@ jobs:
         "id": "domain-pure",
         "from": "src/domain/**",
         "fromNot": ["src/domain/fixtures/**"],
-        "deny": ["src/infra/**", "node:fs", "fs", "pathlib", "os/exec", "std::fs", "fstream", "stdio.h", "sys/socket.h"],
+        "deny": ["src/infra/**", "node:fs", "fs", "pathlib", "std::fs", "fstream", "stdio.h", "sys/socket.h"],
         "message": "保持领域层纯净，请从外层注入 IO 接口。"
       },
       {
@@ -189,7 +189,7 @@ jobs:
 }
 ```
 
-- **两阶段拦截**：`PreToolUse` 在落盘前 **`< 1 ms`** 拦截新增单文件越界、`encapsulate` 跨模块深层导入及直连 1 跳 `denyTransitive`（即便目标文件尚未创建，同时放行已有基线边）；`Stop Hook` 与 `check` 借助 v5 `.git/` 导入边缓存（**热跑 `~2.4 ms`**）执行全图 `denyTransitive` 最短路 BFS（以稳定 `from ~~> target` 基线键冻结）与防九头蛇假回归的 Tarjan SCC 环检测（默认 `noCycles.ignoreTypeImports: true`，Go 按包目录聚合，`>= 3` 节点大环以 `baseline.sccs` 单调收紧，拆环释放文件不会因水下老环浮出而误判回归）。
+- **两阶段拦截**：`PreToolUse` 在落盘前 **`< 1 ms`** 拦截新增单文件越界、`encapsulate` 跨模块深层导入及直连 1 跳 `denyTransitive`（即便目标文件尚未创建，同时放行已有基线边）；`Stop Hook` 与 `check` 借助 v5 `.git/` 导入边缓存（**热跑 `~2.4 ms`**）执行全图 `denyTransitive` 最短路 BFS（以稳定 `from ~~> target` 基线键冻结）与防九头蛇假回归的 Tarjan SCC 环检测（默认 `noCycles.ignoreTypeImports: true`，`>= 3` 节点大环以 `baseline.sccs` 单调收紧，拆环释放文件不会因水下老环浮出而误判回归）。
 - **智能精简初始化、根目录裸文件名与 P1 债单**：`code-ratchet init` 按实际检测到的语言生成精简 `.ratchet.json`，并在检测到顶层 `core`/`domain`/`engine` + 外层目录、Next.js `lib` + `app`/`components` 或工作区嵌套分层（`crates/*/src`、`packages/*/src`、`scripts/*`）时自动生成分层预设并冻结存量边；对扁平仓库保持零噪音。带源码后缀的根目录裸文件名（如 `content.js`、`content-*.js`）无需 `path:` 前缀即可直接匹配仓内根文件（同时兼容 `highlight.js` 等外部包，并对易混淆的根目录非代码裸名给出 `[boundaries:config-warn]` 提示）。清理后自动收紧基线，历史越界与环依赖统一汇总在 `status --debt` **P1**。
 - **行级逃生阀**：`// ratchet-ignore:boundaries` 或 `// ratchet-ignore:boundaries:<ruleId>`（受 `anti-gaming` 保护，需人工 `code-ratchet approve` 签批）。
 
@@ -214,16 +214,15 @@ jobs:
 
 ---
 
-## 支持语言（专注 5 门核心语言）
+## 支持语言（专注 4 门核心语言）
 
-严格收敛为 **JS/TS、Python、Go、Rust、C/C++** 5 门核心语言 —— 基于统一零依赖语言适配器注册表，配合注释/字符串感知词法扫描与按需懒加载项目清单（`tsconfig.json`、`package.json`、`pyproject.toml`、`go.mod`、`Cargo.toml`）：
+严格收敛为 **JS/TS、Python、Rust、C/C++** 4 门核心语言 —— 基于统一零依赖语言适配器注册表，配合注释/字符串感知词法扫描与按需懒加载项目清单（`tsconfig.json`、`package.json`、`pyproject.toml`、`Cargo.toml`）：
 
 | 语言 | 开箱深度支持的能力 |
 | :--- | :--- |
 | **JS / TS**（`.js`/`.jsx`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.mts`/`.cts`） | `boundaries`（`tsconfig` `paths`/`baseUrl`/3 层 `extends`、`package.json` `#imports`、`node:*` 内置模块）、**Gen-21 导入图 `deadExports`**（死桶文件再导出、同名碰撞、`package.json` 入口）、`thinShim`、`syncIo`、`noUndef`、`fragmentation`、`hardcoding`、`docSync`、`svg-inline-bloat`、`testIntegrity`、`ts-explicit-any`、`ts-empty-catch`、`nestedButton` |
 | **Python** | `boundaries`（`pyproject.toml` 源码根、相对 `.`/`..` 导入、标准库；自动跳过 `site-packages`、`dist-packages`、`*-venv` 与含 `pyvenv.cfg` 的虚拟环境）、保守模式 `deadExports` 与 `thinShim`（豁免装饰器、`scripts/`、`__main__` 及非 `__all__` 局部辅助）、`python-bare-except`、`python-bare-type-ignore`、`placeholder`、`testIntegrity`、`duplicateCode` |
 | **Rust** | `boundaries`（`Cargo.toml` 与 Workspace 成员 crate 含自定义 `[lib] name`、`mod` 含 `#[path]` 父模块 `super::` 追踪、递归 `use` 树、**无 `use` 的内联全限定 `std::`/`crate::`/`super::`/workspace 路径**、`super::` → `mod.rs` 与 Rust 2018 相对 `pub use`，遇 `#[cfg(test)]` 自动停手）、保守模式 `deadExports`（支持 `format!("{IDENT}")` 捕获识别）与 `thinShim`、`rust-unwrap`、`rust-silent-discard`、`todo!()`/`unimplemented!()`、`testIntegrity` |
-| **Go** | `boundaries`（`go.mod` 模块映射、按包目录聚合 Tarjan 环检测、Go 标准库）、保守模式 `deadExports` 与 `thinShim`（豁免方法接收器、`//export`、`main.go`、`cmd/**`）、`go-panic`、`placeholder`、`testIntegrity`、`duplicateCode` |
 | **C / C++** | **1000 行**文件上限（`.c/.cc/.cpp/.cxx/.h/.hpp`）、函数体积与认知复杂度、`cpp-empty-catch`（支持 `/* intentional */` 块注释豁免）、`boundaries`（`#include "..."` 本地/未创建头文件与 `#include <...>` C/C++/POSIX/Windows 标准库如 `fstream`、`stdio.h`、`sys/socket.h`）、`placeholder`、`duplicateCode` |
 | **全栈通用** | 分级文件/函数上限、认知复杂度、`boyScout` 退阶、`placeholder`、`testIntegrity`、`duplicateCode`、`hardcoding`、`docSync`、`long-line`（逻辑文件 `> 160` 字符）、`commit` 变更性质隔离与体积护栏及自定义 `.ratchet.json` `patterns` / `extraChecks` |
 
