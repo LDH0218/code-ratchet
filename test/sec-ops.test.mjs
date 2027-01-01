@@ -1086,21 +1086,20 @@ test('Workstream #1 verifier fixes: antiGaming self-disable bypass, hardcoding b
     assert.equal(overRes.ok, false, 'approve must not allow raising official default 150 -> 201');
     assert.match(overRes.errors.join('\n'), /functionSize\.defaultMaxLines/);
 
-    // Negative 2: raising a stricter custom cap (120 -> 200) is still blocked even after approveConfig
+    // Negative 2: same-gen (25 -> 25) cap raise (120 -> 200) is still blocked even after approveConfig
     execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });
     fs.rmSync(path.join(resolveGitDir(mkRepo), 'code-ratchet-approved.json'), { force: true });
-    const strictCustomBase = structuredClone(gen24Base);
-    strictCustomBase.functionSize.defaultMaxLines = 120;
-    fs.writeFileSync(mkCfgPath, `${JSON.stringify(strictCustomBase, null, 2)}\n`);
-    commitAll(mkRepo, 'stricter custom 120 base');
-    const raiseCustom = structuredClone(strictCustomBase);
-    raiseCustom.engineGen = 25;
-    raiseCustom.functionSize.defaultMaxLines = 200;
-    fs.writeFileSync(mkCfgPath, `${JSON.stringify(raiseCustom, null, 2)}\n`);
+    const sameGenStrictBase = structuredClone(gen25Cfg);
+    sameGenStrictBase.functionSize.defaultMaxLines = 120;
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(sameGenStrictBase, null, 2)}\n`);
+    commitAll(mkRepo, 'same-gen stricter custom 120 base');
+    const raiseSameGen = structuredClone(sameGenStrictBase);
+    raiseSameGen.functionSize.defaultMaxLines = 200;
+    fs.writeFileSync(mkCfgPath, `${JSON.stringify(raiseSameGen, null, 2)}\n`);
     approveConfig(mkRepo);
-    const raiseCustomRes = runCheck(mkRepo, { readOnly: true });
-    assert.equal(raiseCustomRes.ok, false, 'approve must not allow raising stricter custom cap 120 -> 200');
-    assert.match(raiseCustomRes.errors.join('\n'), /functionSize\.defaultMaxLines/);
+    const raiseSameGenRes = runCheck(mkRepo, { readOnly: true });
+    assert.equal(raiseSameGenRes.ok, false, 'approve must not allow same-gen cap raise 120 -> 200');
+    assert.match(raiseSameGenRes.errors.join('\n'), /functionSize\.defaultMaxLines/);
 
     // Clean slate + stale lifecycle after tightenConfig lowers an approved watermark on same HEAD
     execFileSync('git', ['checkout', '--', '.'], { cwd: mkRepo, stdio: 'ignore' });
@@ -1581,7 +1580,7 @@ test('config-diff guards commit.allowMixedPaths and allows explicit default veri
   );
 });
 
-test('approved auto-upgrade marker accepts exact gen-21 functionSize 180->200 while rejecting tampering and gen-22+', async () => {
+test('approved auto-upgrade marker accepts exact official defaults on gen upgrade while blocking same-gen, non-default, and pre-upgrade tampering', async () => {
   await withTempDir(tmp => {
     const setupRepo = (name, engineGen, fnCap) => {
       const repo = path.join(tmp, name);
@@ -1601,7 +1600,7 @@ test('approved auto-upgrade marker accepts exact gen-21 functionSize 180->200 wh
       return { repo, cfgPath, baseCfg: cfg };
     };
 
-    // Positive: clean gen-21 (180 -> 200) auto-upgrade passes readOnly check and commit-gate
+    // Positive: clean gen-21 (180 -> 200 official default) auto-upgrade passes readOnly check
     const g21 = setupRepo('gen21-ok', 21, 180);
     const ev = maybeAutoEvolveRepo(g21.repo);
     assert.equal(ev.autoUpgraded, true);
@@ -1609,21 +1608,32 @@ test('approved auto-upgrade marker accepts exact gen-21 functionSize 180->200 wh
     assert.equal(upgraded.functionSize.defaultMaxLines, 200);
     assert.equal(runCheck(g21.repo, { readOnly: true }).ok, true);
 
-    // Reverse 1: tampering gen-21 180 -> 250 must remain blocked even after auto-upgrade marker exists
+    // Reverse 1: tampering to non-official default (250) stays blocked even after auto-upgrade marker exists
     const tampered = structuredClone(upgraded);
     tampered.functionSize.defaultMaxLines = 250;
     fs.writeFileSync(g21.cfgPath, `${JSON.stringify(tampered, null, 2)}\n`);
-    assert.equal(runCheck(g21.repo, { readOnly: true }).ok, false);
+    const tamperedRes = runCheck(g21.repo, { readOnly: true });
+    assert.equal(tamperedRes.ok, false);
+    assert.match(tamperedRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
 
-    // Reverse 2: gen-22 repo must NOT bless 180 -> 200 even if an approved gen-25 marker claims 200
-    const g22 = setupRepo('gen22-block', 22, 180);
-    const forged25 = structuredClone(g22.baseCfg);
-    forged25.engineGen = 25;
+    // Reverse 2: same-gen (25 -> 25) must NOT bless 180 -> 200 even if an approved marker claims 200
+    const g25 = setupRepo('gen25-same-block', 25, 180);
+    const forged25 = structuredClone(g25.baseCfg);
     forged25.functionSize.defaultMaxLines = 200;
-    recordApprovedConfig(g22.repo, forged25);
-    fs.writeFileSync(g22.cfgPath, `${JSON.stringify(forged25, null, 2)}\n`);
-    const g22Check = runCheck(g22.repo, { readOnly: true });
-    assert.equal(g22Check.ok, false, 'gen-22+ 180->200 must remain blocked');
-    assert.match(g22Check.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+    recordApprovedConfig(g25.repo, forged25);
+    fs.writeFileSync(g25.cfgPath, `${JSON.stringify(forged25, null, 2)}\n`);
+    const g25Check = runCheck(g25.repo, { readOnly: true });
+    assert.equal(g25Check.ok, false, 'same-gen 180->200 must remain blocked');
+    assert.match(g25Check.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+
+    // Reverse 3: pre-upgrade unapproved relaxation (180 -> 250 before auto-upgrade) must NOT be laundered
+    const preDirty = setupRepo('gen21-pre-dirty', 21, 180);
+    const unapproved = structuredClone(preDirty.baseCfg);
+    unapproved.functionSize.defaultMaxLines = 250;
+    fs.writeFileSync(preDirty.cfgPath, `${JSON.stringify(unapproved, null, 2)}\n`);
+    maybeAutoEvolveRepo(preDirty.repo);
+    const preDirtyRes = runCheck(preDirty.repo, { readOnly: true });
+    assert.equal(preDirtyRes.ok, false, 'pre-upgrade unapproved relaxation must remain blocked');
+    assert.match(preDirtyRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
   });
 });

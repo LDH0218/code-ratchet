@@ -1,7 +1,6 @@
 import { skipBalancedDelim } from './builtin-web.mjs';
 
-export const LEGACY_RUST_SILENT_DISCARD_PATTERN = '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)';
-export const RUST_SILENT_DISCARD_PATTERN =
+const RUST_SILENT_DISCARD_PATTERN =
   '(?<=^|[;{])\\s*let\\s+_\\s*=(?!=)(?!.*\\.(?:send|try_send|send_replace)\\s*\\()';
 
 const RUST_TEST_STOP_SOURCE = '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)';

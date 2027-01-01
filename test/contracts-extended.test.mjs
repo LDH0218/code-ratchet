@@ -1801,19 +1801,6 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:path] .cursor/rules/style.mdc') && e.includes('src/missing-cursor-ref.ts')));
     assert.ok(optionBErrCheck.errors.some(e => e.includes('[doc-sync:bloat] packages/web/AGENTS.md: 211 lines > max 200 lines')));
 
-    // Gen 23 -> Gen 25 auto-upgrade freezes clean legacy doc drift/bloat while leaving dirty doc regressions unmasked
-    execSync('git add Makefile scripts/ok-tool.mjs README.md AGENTS.md test/real.test.ts .agents/skills/release/SKILL.md packages/web/AGENTS.md && git -c user.name="t" -c user.email="t@t" commit -qm gen23-legacy', { cwd: repo });
-    const gen23Cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    gen23Cfg.engineGen = 23;
-    delete gen23Cfg.docSync.baseline.bloat;
-    fs.writeFileSync(cfgPath, `${JSON.stringify(gen23Cfg, null, 2)}\n`);
-    const up24 = evolveRepoConfig(repo);
-    assert.equal(up24.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(up24.docSync.baseline.paths['.agents/skills/release/SKILL.md'], 2);
-    assert.equal(up24.docSync.baseline.scripts['.agents/skills/release/SKILL.md'], 1);
-    assert.equal(up24.docSync.baseline.bloat['packages/web/AGENTS.md'], 211);
-    assert.equal(up24.docSync.baseline.paths['.cursor/rules/style.mdc'], undefined, 'dirty doc must not be frozen on Gen 24 upgrade');
-
     // Restore clean Agent docs & tighten before testing commit-gate reverse-ref & entry reminders
     fs.writeFileSync(path.join(repo, '.agents', 'skills', 'release', 'SKILL.md'), '# Release\nVerify `src/real.ts`.\n');
     fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'style.mdc'), 'Follow `src/real.ts` style.\n');

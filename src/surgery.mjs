@@ -15,7 +15,16 @@ import { classifyToolchainConfigEdit, isToolchainConfigFile } from './guards/too
 import { stripCodeByLine } from './lexer.mjs';
 import { DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
 import { isIgnoredRelPath } from './repo-walk.mjs';
-import { DEFAULT_MAX_FN_LINES, defaultComplexityCapForFile, isTestFilePath } from './rules.mjs';
+import {
+  DEFAULT_MAX_COMPLEXITY,
+  DEFAULT_MAX_FN_LINES,
+  DEFAULT_MAX_LINES,
+  DEFAULT_TIER_MAX_COMPLEXITY,
+  DEFAULT_TIER_MAX_FN_LINES,
+  DEFAULT_TIER_MAX_LINES,
+  defaultComplexityCapForFile,
+  isTestFilePath,
+} from './rules.mjs';
 import { formatDuplicateWarnings } from './guards/slop.mjs';
 import { formatTestIntegrityWarnings } from './guards/test-integrity.mjs';
 
@@ -241,32 +250,42 @@ function copyApprovedBaselines(merged, approvedCfg) {
   else delete merged.directiveBudget;
 }
 
-function copyApprovedGen25DefaultCapUpgrades(merged, approvedCfg) {
-  if (Number(merged.engineGen ?? 1) >= 25 || Number(approvedCfg.engineGen ?? 1) < 25) return;
-  if (isPlainObj(merged.functionSize) && isPlainObj(approvedCfg.functionSize)) {
-    const oldFnCap = merged.functionSize.defaultMaxLines;
-    const isPreGen22FnUpgrade = Number(merged.engineGen ?? 1) < 22 && oldFnCap === 180;
-    if ((oldFnCap === 150 || isPreGen22FnUpgrade) && approvedCfg.functionSize.defaultMaxLines === DEFAULT_MAX_FN_LINES) {
-      merged.functionSize.defaultMaxLines = DEFAULT_MAX_FN_LINES;
-    }
-    if (isPlainObj(merged.functionSize.tierMaxLines) && isPlainObj(approvedCfg.functionSize.tierMaxLines)) {
-      for (const ext of ['.tsx', '.jsx']) {
-        if (merged.functionSize.tierMaxLines[ext] === 250 && approvedCfg.functionSize.tierMaxLines[ext] === 300) {
-          merged.functionSize.tierMaxLines[ext] = 300;
-        }
-      }
+function copyOfficialCap(mergedSec, approvedSec, capKey, officialVal) {
+  if (!isPlainObj(mergedSec) || !isPlainObj(approvedSec)) return;
+  if (approvedSec[capKey] !== officialVal) return;
+  const oldVal = mergedSec[capKey];
+  if (oldVal === undefined || (typeof oldVal === 'number' && oldVal < officialVal)) {
+    mergedSec[capKey] = officialVal;
+  }
+}
+
+function copyOfficialTierCaps(mergedSec, approvedSec, tierKey, officialTiers) {
+  if (!isPlainObj(mergedSec) || !isPlainObj(approvedSec?.[tierKey])) return;
+  const target = isPlainObj(mergedSec[tierKey]) ? structuredClone(mergedSec[tierKey]) : {};
+  let mutated = false;
+  for (const [ext, val] of Object.entries(approvedSec[tierKey])) {
+    if (!Object.hasOwn(officialTiers, ext) || val !== officialTiers[ext]) continue;
+    const oldVal = target[ext];
+    if (oldVal === undefined || (typeof oldVal === 'number' && oldVal < val)) {
+      target[ext] = val;
+      mutated = true;
     }
   }
-  if (isPlainObj(merged.commit) && isPlainObj(approvedCfg.commit)) {
-    if (merged.commit.maxLines === 800 && approvedCfg.commit.maxLines === DEFAULT_COMMIT_MAX_LINES) {
-      merged.commit.maxLines = DEFAULT_COMMIT_MAX_LINES;
-    }
-  }
-  if (isPlainObj(merged.docSync) && isPlainObj(approvedCfg.docSync)) {
-    if (merged.docSync.maxAgentDocLines === 150 && approvedCfg.docSync.maxAgentDocLines === DEFAULT_MAX_AGENT_DOC_LINES) {
-      merged.docSync.maxAgentDocLines = DEFAULT_MAX_AGENT_DOC_LINES;
-    }
-  }
+  if (mutated) mergedSec[tierKey] = target;
+}
+
+function copyApprovedOfficialDefaultCaps(merged, approvedCfg) {
+  const oldGen = Number(merged.engineGen ?? 1);
+  const newGen = Number(approvedCfg.engineGen ?? 1);
+  if (!Number.isFinite(oldGen) || !Number.isFinite(newGen) || oldGen >= newGen) return;
+  copyOfficialCap(merged.fileSize, approvedCfg.fileSize, 'defaultMaxLines', DEFAULT_MAX_LINES);
+  copyOfficialTierCaps(merged.fileSize, approvedCfg.fileSize, 'tierMaxLines', DEFAULT_TIER_MAX_LINES);
+  copyOfficialCap(merged.functionSize, approvedCfg.functionSize, 'defaultMaxLines', DEFAULT_MAX_FN_LINES);
+  copyOfficialTierCaps(merged.functionSize, approvedCfg.functionSize, 'tierMaxLines', DEFAULT_TIER_MAX_FN_LINES);
+  copyOfficialCap(merged.complexity, approvedCfg.complexity, 'defaultMaxScore', DEFAULT_MAX_COMPLEXITY);
+  copyOfficialTierCaps(merged.complexity, approvedCfg.complexity, 'tierMaxScores', DEFAULT_TIER_MAX_COMPLEXITY);
+  copyOfficialCap(merged.commit, approvedCfg.commit, 'maxLines', DEFAULT_COMMIT_MAX_LINES);
+  copyOfficialCap(merged.docSync, approvedCfg.docSync, 'maxAgentDocLines', DEFAULT_MAX_AGENT_DOC_LINES);
 }
 
 function mergeApprovedBaselinesOntoHead(headRaw, approvedRaw) {
@@ -277,7 +296,7 @@ function mergeApprovedBaselinesOntoHead(headRaw, approvedRaw) {
     if (!isPlainObj(headCfg) || !isPlainObj(approvedCfg)) return headRaw;
     const merged = structuredClone(headCfg);
     copyApprovedBaselines(merged, approvedCfg);
-    copyApprovedGen25DefaultCapUpgrades(merged, approvedCfg);
+    copyApprovedOfficialDefaultCaps(merged, approvedCfg);
     return JSON.stringify(merged);
   } catch {
     return headRaw;

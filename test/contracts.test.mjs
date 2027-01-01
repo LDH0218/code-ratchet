@@ -1226,7 +1226,7 @@ test('Contract 9: Rust raw strings do not pollute function/complexity scans & St
   });
 });
 
-test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrated caps (1000L/200L/strict), gen-6/22/25 upgrade, and restrained Stop hook', () => {
+test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrated caps (1000L/200L/strict), one-step refresh, and restrained Stop hook', () => {
   assert.equal(DEFAULT_MAX_FN_LINES, 200);
   const emptyDebt = analyzeDebt(os.tmpdir());
   assert.equal(emptyDebt.tiers.P0.roi, 'highest');
@@ -1234,130 +1234,64 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
 
   const mkLines = (prefix, count) => Array.from({ length: count }, (_, i) => `  const ${prefix}_${i} = ${i};`).join('\n');
 
-  // 1. Legacy engineGen=5 upgrade: dead-only -> strict & fn cap 160 -> 150 freezes 155L fn, freezes dead export, blocks >150L regressions
-  withTempDir(repo => {
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    const legacy155Fn = `export function legacyMidFn() {\n${mkLines('mid', 202)}\n  return mid_0;\n}\n`;
-    fs.writeFileSync(
-      path.join(repo, 'src', 'legacy.ts'),
-      `export function localOnlyLegacy() { return 1; }\nexport function usedEntry() { return localOnlyLegacy(); }\n${legacy155Fn}`
-    );
-    fs.writeFileSync(path.join(repo, 'src', 'main.ts'), "import { usedEntry, legacyMidFn } from './legacy';\nusedEntry();\nlegacyMidFn();\n");
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      JSON.stringify({
+  // 1. One-step refresh: any outdated engineGen (10 / 21 / 24) jumps straight to CURRENT_ENGINE_GEN,
+  //    fills missing built-in sections, aligns default caps, preserves custom roots/ignore/boundaries & existing baselines.
+  for (const oldGen of [10, 21, 24]) {
+    withTempDir(repo => {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(repo, 'src', 'deep.ts'),
+        `${Array.from({ length: 1005 }, (_, i) => `const d_${i} = ${i};`).join('\n')}\nexport const deadLegacy = 1;\nexport const d0 = d_0;\n`
+      );
+      fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { d0 } from './deep';\n");
+      const legacyCfg = {
         version: 1,
-        engineGen: 5,
+        engineGen: oldGen,
         roots: ['src'],
-        fileSize: { defaultMaxLines: 600, maxLines: {} },
-        functionSize: { enabled: true, defaultMaxLines: 160, maxLines: {} },
-        deadExports: { enabled: true, mode: 'dead-only', ignore: [], baseline: {} },
-        patterns: [],
-      }, null, 2)
-    );
-
-    const up = { config: evolveRepoConfig(repo) };
-    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(up.config.deadExports.mode, 'strict');
-    assert.equal(up.config.functionSize.defaultMaxLines, 200);
-    assert.deepEqual(up.config.deadExports.baseline['src/legacy.ts'], ['localOnlyLegacy']);
-    assert.equal(up.config.functionSize.maxLines['src/legacy.ts::legacyMidFn'], 205);
-    assert.equal(runCheck(repo).ok, true, 'upgraded legacy repo must pass without breaking');
-
-    // Newly added 206-line function is blocked under new 200L default
-    fs.writeFileSync(path.join(repo, 'src', 'fresh.ts'), `export function tooLongNew() {\n${mkLines('n', 204)}\n  return n_0;\n}\n`);
-    fs.appendFileSync(path.join(repo, 'src', 'main.ts'), "import { tooLongNew } from './fresh';\ntooLongNew();\n");
-    const blocked = runCheck(repo);
-    assert.equal(blocked.ok, false);
-    assert.ok(blocked.errors.some(e => e.includes('[function-size] src/fresh.ts::tooLongNew')));
-  });
-
-  // 1b. Gen 21 -> Gen 22 deep-module calibration: raises exact 700/750 -> 1000 (releasing 820L file), lowers 180 -> 150 & .tsx 300 -> 250 (freezing clean legacy fns)
-  withTempDir(repo => {
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(
-      path.join(repo, 'src', 'deep.ts'),
-      `${Array.from({ length: 815 }, (_, i) => `const d_${i} = ${i};`).join('\n')}\nexport function mid165() {\n${mkLines('m', 162)}\n  return d_0 + m_0;\n}\n`
-    );
-    fs.writeFileSync(
-      path.join(repo, 'src', 'Panel.tsx'),
-      `export function Panel() {\n${mkLines('p', 266)}\n  return <div>{p_0}</div>;\n}\n`
-    );
-    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { mid165 } from './deep';\nexport { Panel } from './Panel';\n");
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      JSON.stringify({
-        version: 1,
-        engineGen: 21,
-        roots: ['src'],
-        extensions: ['.ts', '.tsx'],
-        fileSize: { defaultMaxLines: 800, tierMaxLines: { '.ts': 700, '.tsx': 750 }, maxLines: { 'src/deep.ts': 982 } },
-        functionSize: { enabled: true, defaultMaxLines: 180, tierMaxLines: { '.tsx': 300 }, maxLines: {} },
-        complexity: { enabled: true, defaultMaxScore: 40, tierMaxScores: { '.tsx': 65 }, maxScores: {} },
-        patterns: [],
-      }, null, 2)
-    );
-    const up22 = evolveRepoConfig(repo);
-    assert.equal(up22.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(up22.fileSize.defaultMaxLines, 1000);
-    assert.equal(up22.fileSize.tierMaxLines['.ts'], 1000);
-    assert.equal(up22.fileSize.tierMaxLines['.tsx'], 1000);
-    assert.deepEqual(up22.fileSize.maxLines, {}, '982L file under new 1000L cap must release cleanly from baseline');
-    assert.equal(up22.functionSize.defaultMaxLines, 200);
-    assert.equal(up22.functionSize.tierMaxLines['.tsx'], 300);
-    assert.deepEqual(up22.functionSize.maxLines, {}, '165L/269L fns under Gen 25 relaxed 200L/300L caps must release cleanly');
-    assert.equal(runCheck(repo).ok, true, 'Gen 21 -> 25 auto-upgrade must pass non-destructively');
-  });
-
-  // 1c. Gen 24 -> Gen 25 auto-upgrade relaxes exact old defaults (150/250/800/150) without touching stricter custom caps
-  withTempDir(repo => {
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      JSON.stringify({
-        version: 1,
-        engineGen: 24,
-        roots: ['src'],
-        extensions: ['.ts', '.tsx'],
-        fileSize: { defaultMaxLines: 1000, maxLines: {} },
+        extensions: ['.ts', '.tsx', '.jsx'],
+        ignore: ['custom-vendor'],
+        fileSize: { defaultMaxLines: 800, tierMaxLines: { '.ts': 700, '.tsx': 750 }, maxLines: { 'src/deep.ts': 1010 } },
         functionSize: { enabled: true, defaultMaxLines: 150, tierMaxLines: { '.tsx': 250, '.jsx': 250 }, maxLines: {} },
-        commit: { mode: 'strict', maxLines: 800, maxFiles: 15 },
-        docSync: { mode: 'error', maxAgentDocLines: 150 },
+        complexity: { enabled: true, defaultMaxScore: 20, tierMaxScores: { '.tsx': 40, '.jsx': 40 }, maxScores: {} },
+        deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: { 'src/deep.ts': ['deadLegacy'] } },
+        boundaries: { mode: 'error', noCycles: true, rules: [], baseline: { edges: {}, cycles: [] } },
+        commit: { mode: 'strict', maxFiles: 15, maxLines: 800 },
+        docSync: { mode: 'error', maxAgentDocLines: 150, blockHandoff: true, checkScripts: true, checkPaths: true, exclude: [], baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} } },
         patterns: [],
-      }, null, 2)
-    );
-    const relaxed = evolveRepoConfig(repo);
-    assert.equal(relaxed.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(relaxed.functionSize.defaultMaxLines, 200);
-    assert.deepEqual(relaxed.functionSize.tierMaxLines, { '.tsx': 300, '.jsx': 300 });
-    assert.equal(relaxed.commit.maxLines, 1000);
-    assert.equal(relaxed.docSync.maxAgentDocLines, 200);
+      };
+      fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(legacyCfg, null, 2)}\n`);
+      execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', `gen${oldGen} base`], { cwd: repo, stdio: 'ignore' });
 
-    // Reverse boundary: stricter custom caps MUST be preserved untouched
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      JSON.stringify({
-        version: 1,
-        engineGen: 24,
-        roots: ['src'],
-        extensions: ['.ts', '.tsx'],
-        fileSize: { defaultMaxLines: 1000, maxLines: {} },
-        functionSize: { enabled: true, defaultMaxLines: 120, tierMaxLines: { '.tsx': 220 }, maxLines: {} },
-        commit: { mode: 'strict', maxLines: 600, maxFiles: 15 },
-        docSync: { mode: 'error', maxAgentDocLines: 35 },
-        patterns: [],
-      }, null, 2)
-    );
-    const kept = evolveRepoConfig(repo);
-    assert.equal(kept.functionSize.defaultMaxLines, 120);
-    assert.deepEqual(kept.functionSize.tierMaxLines, { '.tsx': 220 });
-    assert.equal(kept.commit.maxLines, 600);
-    assert.equal(kept.docSync.maxAgentDocLines, 35);
-  });
+      const ev = maybeAutoEvolveRepo(repo);
+      assert.equal(ev.autoUpgraded, true, `gen${oldGen} should auto-upgrade`);
+      const up = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+      assert.equal(up.engineGen, CURRENT_ENGINE_GEN);
+      assert.equal(up.fileSize.defaultMaxLines, 1000);
+      assert.deepEqual(up.fileSize.tierMaxLines, { '.ts': 1000, '.tsx': 1000 });
+      assert.equal(up.functionSize.defaultMaxLines, 200);
+      assert.deepEqual(up.functionSize.tierMaxLines, { '.tsx': 300, '.jsx': 300 });
+      assert.equal(up.complexity.defaultMaxScore, 40);
+      assert.deepEqual(up.complexity.tierMaxScores, { '.tsx': 65, '.jsx': 65 });
+      assert.equal(up.commit.maxLines, 1000);
+      assert.equal(up.docSync.maxAgentDocLines, 200);
+      assert.deepEqual(up.roots, ['src']);
+      assert.deepEqual(up.ignore, ['custom-vendor']);
+      assert.deepEqual(up.boundaries, legacyCfg.boundaries);
+      assert.equal(up.fileSize.maxLines['src/deep.ts'], 1008);
+      assert.deepEqual(up.deadExports.baseline['src/deep.ts'], ['deadLegacy']);
+      assert.ok(up.placeholder && up.hardcoding && up.fragmentation && up.testIntegrity && up.duplicateCode);
+      assert.equal(runCheck(repo, { readOnly: true }).ok, true, `gen${oldGen} one-step refresh must pass check`);
+
+      // Reverse: same-gen re-run never triggers upgrade or mutates custom caps
+      const second = maybeAutoEvolveRepo(repo);
+      assert.equal(second.autoUpgraded, false);
+    });
+  }
 
   // 2. Full P0-P3 ROI debt report (frozen + yellow-zone + surgical split/fn hints + stylesheet review + CLI --debt/--json + restrained Stop hook)
   withTempDir(repo => {
@@ -1545,7 +1479,7 @@ test('Contract 10: ROI-tiered debt analyzer (P0-P3), CLI --debt/--json, calibrat
   });
 });
 
-test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, shadcn components/ui & generated* glob excludes, and gen-7 auto-migration', () => {
+test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, and shadcn components/ui & generated* glob excludes', () => {
   // 1. Glob & substring path matcher boundary matrix
   const pathCases = [
     ['src/components/ui/card.tsx', 'components/ui/**', true],
@@ -1644,57 +1578,7 @@ test('Contract 11: JSX/TSX tiered fn/complexity caps, long-line JSX exemption, s
     assert.ok(blocked.errors.some(e => e.includes('[long-line] src/logic.ts')));
   });
 
-  // 4. Legacy engineGen=6 -> engineGen=7 auto-migration cleans fake TSX long-line, TSX fn/complexity, shadcn, and generated* debt
-  withTempDir(repo => {
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.mkdirSync(path.join(repo, 'src', 'components', 'ui'), { recursive: true });
-    fs.mkdirSync(path.join(repo, 'src', 'templates', 'generated_v2'), { recursive: true });
-    fs.writeFileSync(
-      path.join(repo, 'src', 'View.tsx'),
-      `export function View() {\n${mkLines('v', 155)}\n  return <div className="${'px-2 py-1 text-sm '.repeat(12)}" />;\n}\n`
-    );
-    fs.writeFileSync(path.join(repo, 'src', 'index.ts'), "export { View } from './View';\n");
-    fs.writeFileSync(path.join(repo, 'src', 'components', 'ui', 'dialog.tsx'), 'export function DialogTrigger() { return null; }\n');
-    const pyBody = Array.from({ length: 150 }, (_, i) => `    v_${i} = ${i}`).join('\n');
-    fs.writeFileSync(path.join(repo, 'src', 'templates', 'generated_v2', 'q.py'), `def tmpl():\n${pyBody}\n    return v_0\n`);
-
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      JSON.stringify({
-        version: 1,
-        engineGen: 6,
-        roots: ['src'],
-        extensions: ['.ts', '.tsx', '.py'],
-        fileSize: { defaultMaxLines: 600, tierMaxLines: { '.tsx': 450, '.ts': 600, '.py': 900 }, exclude: ['/generated/'], maxLines: {} },
-        functionSize: { enabled: true, defaultMaxLines: 120, maxLines: { 'src/View.tsx::View': 159, 'src/templates/generated_v2/q.py::tmpl': 152 } },
-        complexity: { enabled: true, defaultMaxScore: 20, maxScores: {} },
-        deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: { 'src/components/ui/dialog.tsx': ['DialogTrigger'] } },
-        patterns: [
-          { id: 'long-line', extensions: ['.ts', '.tsx', '.py'], pattern: '^.{161,}$', budget: { 'src/View.tsx': 1 } },
-        ],
-      }, null, 2)
-    );
-
-    const up = { config: evolveRepoConfig(repo) };
-    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(up.config.fileSize.tierMaxLines['.tsx'], 1000);
-    assert.equal(up.config.fileSize.tierMaxLines['.ts'], 1000);
-    assert.equal(up.config.fileSize.tierMaxLines['.py'], 1100);
-    assert.equal(up.config.functionSize.defaultMaxLines, 200);
-    assert.equal(up.config.functionSize.tierMaxLines['.tsx'], 300);
-    assert.equal(up.config.complexity.defaultMaxScore, 40);
-    assert.equal(up.config.complexity.tierMaxScores['.tsx'], 65);
-    assert.equal(up.config.fragmentation.mode, 'error');
-    assert.ok(up.config.fileSize.exclude.includes('/generated*/'));
-    const longRule = up.config.patterns.find(p => p.id === 'long-line');
-    assert.ok(!longRule.extensions.includes('.tsx'));
-    assert.deepEqual(longRule.budget, {});
-    assert.deepEqual(up.config.functionSize.maxLines, {});
-    assert.deepEqual(up.config.deadExports.baseline, {});
-    assert.equal(runCheck(repo).ok, true);
-  });
-
-  // 5. Rust silent-discard exempts channel send/try_send while blocking real I/O discard; test-only .py does not activate Python rules
+  // 4. Rust silent-discard exempts channel send/try_send while blocking real I/O discard; test-only .py does not activate Python rules
   withTempDir(repo => {
     fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[package]\nname = "demo"\n');
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -2058,7 +1942,7 @@ test('Contract 13: anti-fragmentation counter-metrics (prop/param bloat + single
   });
 });
 
-test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, and lazy code-split exemption', () => {
+test('Contract 14: .mts/.cts single-source guardrails and lazy code-split exemption', () => {
   // 1. Fresh repo with .mts/.cts: deadExports, ref corpus, .d.mts/.d.cts exempt, fn scan (typed arrow), patterns, 700L cap, lazy split
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -2113,60 +1997,7 @@ test('Contract 14: .mts/.cts single-source guardrails, Gen-10 migration freeze, 
     assert.ok(reg.errors.some(e => e.includes('[ts-empty-catch]') && e.includes('src/legacy.cts')));
   });
 
-  // 2. Existing engineGen=9 repo with pre-existing .mts/.cts debt auto-upgrades to Gen 10, freezes legacy .mts/.cts debt, and blocks new regressions
-  withTempDir(repo => {
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.writeFileSync(
-      path.join(repo, 'src', 'old-script.mts'),
-      'export function oldDeadMts(val: any) {\n  try { return val; } catch {}\n}\n'
-    );
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      JSON.stringify(
-        {
-          version: 1,
-          engineGen: 9,
-          roots: ['src'],
-          extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
-          fileSize: { defaultMaxLines: 800, tierMaxLines: { '.ts': 700, '.tsx': 750 }, exclude: ['.d.ts'], maxLines: {} },
-          functionSize: { enabled: true, defaultMaxLines: 180, maxLines: {} },
-          complexity: { enabled: true, defaultMaxScore: 40, maxScores: {} },
-          deadExports: { enabled: true, mode: 'strict', ignore: [], baseline: {} },
-          thinShim: { mode: 'error', exclude: [], ignore: [], baseline: {} },
-          placeholder: { enabled: true, exclude: [], baseline: {} },
-          duplicateCode: { mode: 'error', minLines: 10, minTokens: 40, exclude: [], baseline: [] },
-          fragmentation: { mode: 'error', maxParams: 7, maxProps: 12, companionWarn: true, exclude: [], baseline: {} },
-          patterns: [
-            { id: 'ts-explicit-any', roots: ['src'], extensions: ['.ts', '.tsx'], exclude: ['.d.ts'], pattern: '(?::\\s*any\\b|\\bas\\s+any\\b)', budget: {} },
-            { id: 'ts-empty-catch', roots: ['src'], extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'], exclude: [], pattern: '\\bcatch\\s*\\{\\s*\\}', budget: {} },
-          ],
-        },
-        null,
-        2
-      )
-    );
-
-    const up = { config: evolveRepoConfig(repo) };
-    assert.equal(up.config.engineGen, CURRENT_ENGINE_GEN);
-    assert.ok(up.config.extensions.includes('.mts') && up.config.extensions.includes('.cts'));
-    assert.equal(up.config.fileSize.tierMaxLines['.mts'], 1000);
-    assert.ok(up.config.fileSize.exclude.includes('.d.mts') && up.config.fileSize.exclude.includes('.d.cts'));
-    assert.deepEqual(up.config.deadExports.baseline['src/old-script.mts'], ['oldDeadMts']);
-    assert.equal(up.config.patterns.find(p => p.id === 'ts-explicit-any').budget['src/old-script.mts'], 1);
-    assert.equal(up.config.patterns.find(p => p.id === 'ts-empty-catch').budget['src/old-script.mts'], 1);
-
-    assert.equal(runCheck(repo).ok, true, 'Gen-10 upgrade must freeze existing .mts debt without breaking check');
-
-    // New dead export or any in .mts after upgrade must be blocked
-    fs.appendFileSync(path.join(repo, 'src', 'old-script.mts'), '\nexport function brandNewDeadMts(x: any) { return x; }\n');
-    const afterReg = runCheck(repo);
-    assert.equal(afterReg.ok, false);
-    assert.ok(afterReg.errors.some(e => e.includes('[dead-exports]') && e.includes('brandNewDeadMts')));
-    assert.ok(afterReg.errors.some(e => e.includes('[ts-explicit-any]') && e.includes('src/old-script.mts')));
-  });
-
-  // 3. Real-world calibration: size-bound companion split exempt, TS options bag != React props, long-line skips prompt/SVG template prose
+  // 2. Real-world calibration: size-bound companion split exempt, TS options bag != React props, long-line skips prompt/SVG template prose
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');

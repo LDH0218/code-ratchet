@@ -5,9 +5,7 @@ import { makeContractError } from './contracts.mjs';
 import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
 import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './guards/fragmentation.mjs';
 import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES } from './guards/hardcoding.mjs';
-import {
-  buildSystemsPatterns, LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN,
-} from './languages/builtin-systems.mjs';
+import { buildSystemsPatterns } from './languages/builtin-systems.mjs';
 import { buildWebPatterns } from './languages/builtin-web.mjs';
 import {
   detectProjectLanguages, getDefaultTestPathExcludes, getLanguageByExt, getLanguageById,
@@ -18,8 +16,6 @@ import {
   DEFAULT_TIER_MAX_COMPLEXITY, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_LINES,
   isTestFilePath, JS_TS_EXTS, TS_DECL_EXCLUDES, TS_ONLY_EXTS,
 } from './rules.mjs';
-
-export { LEGACY_RUST_SILENT_DISCARD_PATTERN, RUST_SILENT_DISCARD_PATTERN };
 
 export const DEFAULT_COMMIT_MAX_FILES = 15;
 export const DEFAULT_COMMIT_MAX_LINES = 1000;

@@ -27,7 +27,7 @@ import { measureSlopAndDuplicates, scanPlaceholdersInFile } from '../src/guards/
 import { measureSyncIo } from '../src/guards/sync-io.mjs';
 import { measureFragmentation } from '../src/guards/fragmentation.mjs';
 import {
-  CURRENT_ENGINE_GEN, maybeAutoEvolveRepo, relPath, runCheck, walkSourceFiles, isSizeExemptPath,
+  relPath, runCheck, walkSourceFiles, isSizeExemptPath,
 } from '../src/core.mjs';
 
 function withTempDir(fn) {
@@ -826,60 +826,6 @@ test('E-05 + B-13 + E-12: sync-io pre-filter, intersection/multiline return type
     assert.equal(fragRes.companionSplits.length, 1);
     assert.equal(fragRes.companionSplits[0].file, 'src/math_helpers.ts');
     assert.equal(fragRes.companionSplits[0].caller, 'src/math.ts');
-  });
-});
-
-test('Gen 16 -> 17 upgrade freezes newly-unmasked clean legacy functions without freezing dirty regressions', () => {
-  withTempDir(repo => {
-    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-
-    const body200 = Array.from({ length: 205 }, (_, i) => `  const v${i} = ${i};`).join('\n');
-    const cleanLegacy = [
-      'export function legacyMultiline(',
-      '  opts: {',
-      '    flag: boolean;',
-      '  }',
-      ') {',
-      body200,
-      '  return opts.flag ? v0 : v1;',
-      '}',
-    ].join('\n');
-    fs.writeFileSync(path.join(repo, 'src', 'legacy.ts'), `${cleanLegacy}\n`);
-    fs.writeFileSync(path.join(repo, 'src', 'main.ts'), "import { legacyMultiline } from './legacy';\nlegacyMultiline({ flag: true });\n");
-    fs.writeFileSync(
-      path.join(repo, '.ratchet.json'),
-      `${JSON.stringify({
-        version: 1,
-        engineGen: 16,
-        roots: ['src'],
-        fileSize: { defaultMaxLines: 700, maxLines: {} },
-        functionSize: { enabled: true, defaultMaxLines: 180, maxLines: {} },
-        complexity: { enabled: true, defaultMaxScore: 40, maxScores: {} },
-        patterns: [],
-      }, null, 2)}\n`
-    );
-    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', 'init gen16'], { cwd: repo, stdio: 'ignore' });
-
-    // Add a dirty uncommitted 200-line regression before Gen 16 -> 17 auto-upgrade runs
-    const dirtyNew = `export function brandNewDirty() {\n${body200}\n  return v0;\n}\n`;
-    fs.writeFileSync(path.join(repo, 'src', 'dirty.ts'), dirtyNew);
-
-    const evolved = maybeAutoEvolveRepo(repo);
-    assert.equal(evolved.autoUpgraded, true);
-    const cfgAfter = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
-    assert.equal(cfgAfter.engineGen, CURRENT_ENGINE_GEN);
-    assert.ok(cfgAfter.functionSize.maxLines['src/legacy.ts::legacyMultiline'] >= 200, 'clean unmasked legacy fn must be frozen');
-    assert.equal(cfgAfter.functionSize.maxLines['src/dirty.ts::brandNewDirty'], undefined, 'dirty new fn must NOT be frozen');
-
-    const chk = runCheck(repo, { readOnly: true });
-    assert.equal(chk.ok, false);
-    assert.ok(chk.errors.some(e => e.includes('src/dirty.ts::brandNewDirty')));
-    assert.ok(!chk.errors.some(e => e.includes('src/legacy.ts::legacyMultiline')));
   });
 });
 

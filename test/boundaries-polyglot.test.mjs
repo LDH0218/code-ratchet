@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  CURRENT_ENGINE_GEN, approveConfig, initConfig, maybeAutoEvolveRepo, maybeAutoTightenAfterPass,
+  approveConfig, initConfig, maybeAutoTightenAfterPass,
   parseRatchetConfig, reconcileBudgets, runCheck, tightenConfig,
 } from '../src/core.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
@@ -597,7 +597,7 @@ test('Contract 36: Polyglot deadExports & thinShim Conservative Matrix', () => {
   });
 });
 
-test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-Tamper, Gen 23 & re: raw)', async () => {
+test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-Tamper & re: raw)', async () => {
   // 1. Pure SCC primitive (public summarizeTarjanSccs boundary)
   const { summarizeTarjanSccs } = await import('../src/arch/scc.mjs');
   const adj = new Map([
@@ -816,39 +816,7 @@ test('Contract 41: SCC Envelope Ratchet (Hydra-Proof Shrink/Split, Schema, Anti-
     assert.equal(res.allow, expectAllow, `${name}: expected allow=${expectAllow}, relaxations=${JSON.stringify(res.relaxations)}`);
   }
 
-  // 6. engineGen 22 -> 23 auto-upgrade seeds baseline.sccs for clean 3+ node SCCs only (skips dirty SCCs)
-  withTempDir(repo => {
-    initGitRepo(repo);
-    writeFiles(repo, {
-      'src/a.ts': "import { b } from './b';\nexport const a = b;\n",
-      'src/b.ts': "import { c } from './c';\nexport const b = c;\n",
-      'src/c.ts': "import { a } from './a';\nexport const c = a;\n",
-      'src/x.ts': "import { y } from './y';\nexport const x = y;\n",
-      'src/y.ts': "import { z } from './z';\nexport const y = z;\n",
-      'src/z.ts': "import { x } from './x';\nexport const z = x;\n",
-    });
-    writeConfig(repo, makeBoundaryConfig({
-      mode: 'error', noCycles: true, rules: [],
-      baseline: {
-        edges: {},
-        cycles: ['src/a.ts -> src/b.ts -> src/c.ts -> src/a.ts', 'src/x.ts -> src/y.ts -> src/z.ts -> src/x.ts'],
-      },
-    }, { engineGen: 22, extensions: ['.ts'] }));
-    commitAll(repo);
-
-    // Dirty one node in the x/y/z SCC so only clean a/b/c SCC should be seeded
-    writeFiles(repo, { 'src/x.ts': "import { y } from './y';\nexport const x = y + 1;\n" });
-    const evolved = maybeAutoEvolveRepo(repo);
-    assert.equal(evolved.autoUpgraded, true);
-    const upCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
-    assert.equal(upCfg.engineGen, CURRENT_ENGINE_GEN);
-    assert.equal(CURRENT_ENGINE_GEN, 25);
-    assert.deepEqual(upCfg.boundaries.baseline.sccs, [
-      { nodes: ['src/a.ts', 'src/b.ts', 'src/c.ts'], edges: 3 },
-    ]);
-  });
-
-  // 7. re: boundary pattern matches both edge.target AND edge.raw (direct + transitive)
+  // 6. re: boundary pattern matches both edge.target AND edge.raw (direct + transitive)
   withTempDir(repo => {
     writeFiles(repo, {
       'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@secret/*': ['src/secret/*'] } } }),
