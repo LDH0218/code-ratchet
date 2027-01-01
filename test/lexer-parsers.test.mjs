@@ -21,6 +21,7 @@ import { isInRoots, matchesPathPattern } from '../src/rules.mjs';
 import { reconcileBudgets } from '../src/reconcile.mjs';
 import { parseFileDirectives, parseRatchetConfig } from '../src/contracts.mjs';
 import { extractNamedExports, measureDeadExportsAndShims } from '../src/guards/dead-exports.mjs';
+import { collectDocSyncReminder } from '../src/guards/doc-sync.mjs';
 import { evaluatePreEditHardcoding, measureHardcoding } from '../src/guards/hardcoding.mjs';
 import { measureSlopAndDuplicates, scanPlaceholdersInFile } from '../src/guards/slop.mjs';
 import { measureSyncIo } from '../src/guards/sync-io.mjs';
@@ -991,4 +992,57 @@ test('P1 #1: isSigTypeBrace aligns regex literals and template interpolation wit
   ].join('\n');
   const hits = scanPlaceholdersInFile(slopSrc, '.ts', scanFunctions(slopSrc, '.ts'));
   assert.deepEqual(hits.map(h => h.detail), ["empty body in 'stub'"]);
+});
+
+test('test-integrity #17: Rust #[rstest] with struct literal attributes catches empty/no-assert and passes real assert', () => {
+  const rsCode = [
+    '#[cfg(test)]',
+    'mod tests {',
+    '    #[rstest]',
+    '    #[case(Cfg { a: 1 })]',
+    '    fn empty_struct_case(#[case] c: Cfg) {}',
+    '',
+    '    #[rstest]',
+    '    #[case(Cfg {',
+    '        a: 1,',
+    '    })]',
+    '    fn no_assert_multiline_struct_case(#[case] c: Cfg) { let _x = c.a + 1; }',
+    '',
+    '    #[rstest]',
+    '    #[case(Cfg { a: 1 })]',
+    '    fn valid_struct_case(#[case] c: Cfg) { assert_eq!(c.a, 1); }',
+    '}',
+  ].join('\n');
+
+  const res = scanTestIntegrityInFile(rsCode, '.rs', null, null, { config: true, isTestFile: false });
+  assert.deepEqual(res.hits.map(h => ({ kind: h.kind, line: h.line })), [{ kind: 'empty-test', line: 3 }]);
+  assert.deepEqual(res.warnings.map(w => w.line), [7]);
+});
+
+test('doc-sync:ref #15: detects unstaged export deletion (commit -a) and ignores comment/string fake exports', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    const apiPath = path.join(repo, 'src', 'api.ts');
+    fs.writeFileSync(apiPath, 'export const keep = 1;\nexport const dropMe = 2;\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agent\n\nSee `src/api.ts` for exports.\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    const cfg = { docSync: { mode: 'error', checkPaths: true } };
+
+    // Reverse: adding fake export inside block comment / string literal must NOT trigger doc-sync:ref
+    fs.writeFileSync(
+      apiPath,
+      'export const keep = 1;\nexport const dropMe = 2;\n/* export const fakeComment = 3; */\nconst s = "export const fakeStr = 4;";\nvoid s;\n'
+    );
+    assert.equal(collectDocSyncReminder(new Set(['src/api.ts']), cfg, repo), null);
+
+    // Positive: unstaged working-tree export deletion (index still equals HEAD) MUST trigger doc-sync:ref
+    fs.writeFileSync(apiPath, 'export const keep = 1;\n');
+    const reminder = collectDocSyncReminder(new Set(['src/api.ts']), cfg, repo);
+    assert.ok(reminder && reminder.kind === 'ref', `expected doc-sync:ref reminder, got ${JSON.stringify(reminder)}`);
+  });
 });

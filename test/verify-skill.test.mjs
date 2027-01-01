@@ -87,7 +87,10 @@ test('verify-skill probe: pure library stays silent (not-applicable) while runna
     assert.equal(appHealth.recommendedAction, 'create');
     assert.ok(appHealth.surfaces.includes('app') || appHealth.surfaces.includes('web'));
     const appDebt = analyzeDebt(appDir, { skipArch: true });
-    assert.ok(formatDebtReport(appDebt).join('\n').includes('[verify-skill:missing]'));
+    const appDebtText = formatDebtReport(appDebt).join('\n');
+    assert.ok(appDebtText.includes('[verify-skill:missing]'));
+    assert.ok(appDebtText.includes('$HOME/.code-ratchet/runtime/skills/ratchet/verify-playbook.md'));
+    assert.ok(appDebtText.includes('skills/ratchet/verify-playbook.md'));
 
     // Missing verify skill must never nag during commits
     assert.equal(collectVerifySkillReminder(appDir, [{ file: 'src/routes/home.mjs', status: 'A' }]), null);
@@ -252,15 +255,90 @@ test('verifySkill config contract validation, anti-gaming diff, and Codex playbo
   );
   assert.equal(raised.allow, false);
 
-  // Isolated temp homeDir for installer bundling test
+    // Isolated temp homeDir for installer bundling test
   const fakeHome = makeTempDir('ratchet-vs-home-');
   try {
-    installHarness('codex', { homeDir: fakeHome, mode: 'copy' });
+    const installed = installHarness('codex', { homeDir: fakeHome, link: false });
+    assert.equal(installed.installed, true);
+    const runtimeDir = path.join(fakeHome, '.code-ratchet', 'runtime');
+    assert.ok(fs.existsSync(runtimeDir) && !fs.lstatSync(runtimeDir).isSymbolicLink(), 'link: false must copy runtime without symlink');
     const codexVerifyPlaybook = path.join(fakeHome, '.codex', 'skills', 'ratchet', 'verify-playbook.md');
     assert.ok(fs.existsSync(codexVerifyPlaybook), 'Codex install must bundle verify-playbook.md inside skills/ratchet/');
     const text = fs.readFileSync(codexVerifyPlaybook, 'utf8');
     assert.ok(text.includes('Mode A') && text.includes('Mode B') && text.includes('Mode C'));
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('verify-skill #16: angle-bracket links with titles, non-link markdown zones, monorepo .git & test/doc commit filter', () => {
+  const mono = makeTempDir('ratchet-vs-mono-');
+  try {
+    initGitRepo(mono);
+    const pkgDir = path.join(mono, 'packages', 'web');
+    writeFiles(mono, {
+      'packages/web/package.json': JSON.stringify({ name: 'web', scripts: { dev: 'vite' } }),
+      'packages/web/app/server.mjs': 'export function start() { return 1; }\n',
+      'packages/web/.agents/skills/verify-web/SKILL.md': VALID_SKILL_MD,
+      'packages/web/.agents/skills/verify-web/features/README.md': [
+        '# Features',
+        '',
+        '- [Login](<login.md> "Login flow")',
+        '- [Quoted code](`./ghost-inline.md`)',
+        '- Inline prose `[Fake](./ghost-inline-link.md)`',
+        '',
+        '```md',
+        '- [Fenced](./ghost-fenced.md)',
+        '```',
+        '',
+        '<!-- [Commented](./ghost-comment.md) -->',
+      ].join('\n'),
+      'packages/web/.agents/skills/verify-web/features/login.md': '# Login\n',
+    });
+    git(mono, ['add', '.']);
+    git(mono, ['commit', '-m', 'chore: init monorepo web verify skill']);
+
+    // Reverse: angle-bracket link with title + code/comment links must stay ok
+    assert.equal(analyzeVerifySkillHealth(pkgDir).status, 'ok');
+
+    // Positive: real dead link still triggers index-drift
+    writeFiles(mono, {
+      'packages/web/.agents/skills/verify-web/features/README.md':
+        `${fs.readFileSync(path.join(pkgDir, '.agents/skills/verify-web/features/README.md'), 'utf8')}\n- [Broken](<missing.md> "Missing")\n`,
+    });
+    const badLinkHealth = analyzeVerifySkillHealth(pkgDir, { skipGit: true });
+    assert.equal(badLinkHealth.status, 'index-drift');
+    assert.deepEqual(badLinkHealth.skills[0].indexIssues.deadLinks, ['missing.md']);
+
+    // Restore README cleanly
+    writeFiles(mono, {
+      'packages/web/.agents/skills/verify-web/features/README.md': '# Features\n\n- [Login](<login.md> "Login flow")\n',
+    });
+    git(mono, ['add', '.']);
+    git(mono, ['commit', '-m', 'chore: restore verify-web README']);
+
+    // Reverse: 4 commits under app/ touching only docs/tests must NOT count as stale
+    for (let i = 1; i <= 4; i++) {
+      writeFiles(mono, {
+        'packages/web/app/README.md': `# App doc v${i}\n`,
+        'packages/web/app/server.test.mjs': `export const t = ${i};\n`,
+      });
+      git(mono, ['add', '.']);
+      git(mono, ['commit', '-m', `docs(app): update doc/test ${i}`]);
+    }
+    const afterDocsOnly = analyzeVerifySkillHealth(pkgDir);
+    assert.equal(afterDocsOnly.status, 'ok', `test/doc commits must not mark verify-skill stale: ${JSON.stringify(afterDocsOnly.issues)}`);
+
+    // Positive: real entrypoint commits in monorepo subpackage (without its own .git) trigger stale
+    for (let i = 1; i <= 3; i++) {
+      writeFiles(mono, { 'packages/web/app/server.mjs': `export function start() { return ${i + 1}; }\n` });
+      git(mono, ['add', '.']);
+      git(mono, ['commit', '-m', `feat(app): bump server ${i}`]);
+    }
+    const afterEntryCommits = analyzeVerifySkillHealth(pkgDir);
+    assert.equal(afterEntryCommits.status, 'stale');
+    assert.equal(afterEntryCommits.skills[0].staleness.entrypointCommits, 3);
+  } finally {
+    fs.rmSync(mono, { recursive: true, force: true });
   }
 });

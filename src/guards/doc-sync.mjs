@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
+import { stripCodeByLine } from '../lexer.mjs';
 import { hasPyvenvMarker, isPythonEnvDirName } from '../repo-walk.mjs';
 import { matchesPathPattern } from '../rules.mjs';
 
@@ -776,9 +777,9 @@ const STRUCT_EXPORT_PATTERNS = [
   /^(?:async\s+)?(?:def|class)\s+([A-Za-z_][\w]*)/gm,
 ];
 
-function extractPublicExportNames(content) {
+function extractPublicExportNames(content, ext = '') {
   const names = new Set();
-  const text = String(content ?? '');
+  const text = stripCodeByLine(String(content ?? ''), ext).join('\n');
   for (const re of STRUCT_EXPORT_PATTERNS) {
     re.lastIndex = 0;
     for (const m of text.matchAll(re)) {
@@ -857,10 +858,12 @@ function hasStructuralChangeForDocRef(root, rel, deletedOrRenamed) {
   if (!fs.existsSync(abs)) return true;
   const headText = readGitShowSafe(root, `HEAD:${rel}`);
   if (headText === null) return false;
-  const curText = readGitShowSafe(root, `:${rel}`) ?? readDocTextSafe(abs);
+  const indexText = readGitShowSafe(root, `:${rel}`);
+  const curText = indexText === null || indexText === headText ? readDocTextSafe(abs) : indexText;
   if (curText === null) return false;
   if (headText === curText) return false;
-  return !setsEqual(extractPublicExportNames(headText), extractPublicExportNames(curText));
+  const ext = path.extname(rel);
+  return !setsEqual(extractPublicExportNames(headText, ext), extractPublicExportNames(curText, ext));
 }
 
 function collectReverseRefMatches(root, config, docCfg, docFiles, changedRelSet) {

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveGitDir } from '../env-paths.mjs';
 
 const VERIFY_SKILL_ROOTS = [
   '.agents/skills',
@@ -36,6 +37,8 @@ const ENTRYPOINT_PATH_RE =
 const TEST_OR_DOC_PATH_RE =
   /(?:^|\/)(?:__tests__|tests?|spec|docs?|assets?|\.agents|\.claude|\.cursor|\.pi|skills)\/|(?:\.test|\.spec|_test)\.[^/]+$|\.(?:md|mdx|txt|png|jpe?g|svg|webp|ico|lock|json|yaml|yml|toml)$/i;
 const MD_LINK_RE = /!?\[[^\]]*\]\(([^)\n]+)\)/g;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+const HTML_COMMENT_OR_INLINE_CODE_RE = /<!--[\s\S]*?-->|(`+)([^`\n]+?)\1/g;
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
 function toPosix(p) {
@@ -196,11 +199,43 @@ function hasValidSkillFrontmatter(content) {
   return /^\s*name\s*:\s*\S+/m.test(body) && /^\s*description\s*:\s*\S+/m.test(body);
 }
 
+function stripMarkdownNonLinkZones(content) {
+  const lines = String(content ?? '').split('\n');
+  let fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = line.match(FENCE_RE);
+    if (m) {
+      if (!fence) {
+        fence = { ch: m[1][0], len: m[1].length };
+        lines[i] = '';
+        continue;
+      }
+      if (m[1][0] === fence.ch && m[1].length >= fence.len && /^\s*$/.test(line.slice(m[0].length))) {
+        fence = null;
+        lines[i] = '';
+        continue;
+      }
+    }
+    if (fence) lines[i] = '';
+  }
+  return lines.join('\n').replace(HTML_COMMENT_OR_INLINE_CODE_RE, ' ');
+}
+
 function extractRelativeMdLinks(content) {
   const links = [];
+  const cleaned = stripMarkdownNonLinkZones(content);
   MD_LINK_RE.lastIndex = 0;
-  for (const m of content.matchAll(MD_LINK_RE)) {
-    const raw = String(m[1] ?? '').trim().replace(/^<|>$/g, '').split(/\s+/)[0] ?? '';
+  for (const m of cleaned.matchAll(MD_LINK_RE)) {
+    const trimmed = String(m[1] ?? '').trim();
+    let raw = '';
+    if (trimmed.startsWith('<')) {
+      const closeIdx = trimmed.indexOf('>');
+      if (closeIdx === -1) continue;
+      raw = trimmed.slice(1, closeIdx).trim();
+    } else {
+      raw = trimmed.split(/\s+/)[0] ?? '';
+    }
     if (!raw || raw.startsWith('#') || /^[a-z][a-z0-9+.-]*:/i.test(raw)) continue;
     const clean = raw.split('#')[0].split('?')[0];
     if (!clean) continue;
@@ -286,11 +321,46 @@ function isEntrypointPath(relPath, surface = null) {
   return false;
 }
 
+function hasEnclosingGitDir(root) {
+  let dir = path.resolve(root);
+  while (true) {
+    if (resolveGitDir(dir)) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+function countEntrypointCommits(commitLogOut, skillDirRel, surface) {
+  if (!commitLogOut) return 0;
+  let count = 0;
+  let inCommit = false;
+  let matchedEntrypoint = false;
+  const commitPrefix = '__COMMIT__';
+  for (const rawLine of commitLogOut.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith(commitPrefix)) {
+      if (inCommit && matchedEntrypoint) count++;
+      inCommit = true;
+      matchedEntrypoint = false;
+      continue;
+    }
+    if (!inCommit || matchedEntrypoint) continue;
+    const rel = toPosix(line);
+    if (!rel.startsWith(`${skillDirRel}/`) && isEntrypointPath(rel, surface)) {
+      matchedEntrypoint = true;
+    }
+  }
+  if (inCommit && matchedEntrypoint) count++;
+  return count;
+}
+
 function measureVerifySkillStaleness(root, skillDirRel, surface, options = {}) {
   const threshold = Number.isInteger(options.staleCommitThreshold) && options.staleCommitThreshold >= 1
     ? options.staleCommitThreshold
     : DEFAULT_STALE_COMMIT_THRESHOLD;
-  if (!fs.existsSync(path.join(root, '.git'))) {
+  if (!hasEnclosingGitDir(root)) {
     return { gitAvailable: false, committed: false, lastCommit: null, newEntrypointFiles: [], entrypointCommits: 0, stale: false };
   }
   const lastLog = runGitSafe(root, ['log', '-n', '1', '--format=%H', '--', skillDirRel]);
@@ -302,7 +372,7 @@ function measureVerifySkillStaleness(root, skillDirRel, surface, options = {}) {
     return { gitAvailable: true, committed: false, lastCommit: null, newEntrypointFiles: [], entrypointCommits: 0, stale: false };
   }
 
-  const diffOut = runGitSafe(root, ['diff', '--name-only', '--diff-filter=A', `${lastCommit}..HEAD`]);
+  const diffOut = runGitSafe(root, ['diff', '--name-only', '--relative', '--diff-filter=A', `${lastCommit}..HEAD`]);
   const newEntrypointFiles = (diffOut ?? '')
     .split('\n')
     .map(l => toPosix(l.trim()))
@@ -312,9 +382,13 @@ function measureVerifySkillStaleness(root, skillDirRel, surface, options = {}) {
   const targets = [...new Set([...(surface.entrypointDirs ?? []), ...(surface.entrypointFiles ?? [])])];
   let entrypointCommits = 0;
   if (targets.length > 0) {
-    const commitOut = runGitSafe(root, ['log', '--format=%H', '-n', String(Math.max(threshold + 5, 20)), `${lastCommit}..HEAD`, '--', ...targets]);
+    const scanCap = String(Math.max(threshold * 10, 50));
+    const commitOut = runGitSafe(
+      root,
+      ['log', '--format=__COMMIT__%H', '--name-only', '--relative', '-n', scanCap, `${lastCommit}..HEAD`, '--', ...targets]
+    );
     if (commitOut !== null) {
-      entrypointCommits = commitOut.split('\n').map(l => l.trim()).filter(Boolean).length;
+      entrypointCommits = countEntrypointCommits(commitOut, skillDirRel, surface);
     }
   }
 
@@ -457,7 +531,7 @@ export function formatVerifySkillLines(health) {
   if (health.status === 'missing') {
     return [
       `  [verify-skill:missing] Runnable surface (${health.surfaces.join(', ')}) has no verify-<app> E2E skill — ` +
-      'run /ratchet to generate & prove one (bundled skills/ratchet/verify-playbook.md Mode A)',
+      'run /ratchet to generate & prove one ($HOME/.code-ratchet/runtime/skills/ratchet/verify-playbook.md or bundled skills/ratchet/verify-playbook.md Mode A)',
     ];
   }
   const tag = health.status === 'index-drift' ? 'verify-skill:index' : 'verify-skill:stale';

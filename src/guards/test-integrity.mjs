@@ -276,26 +276,63 @@ function extractPythonTestBody(codeLines, startIdx, indent) {
   return chunks.join('\n');
 }
 
+function scanRustAttrLine(seg, attrDepth) {
+  let depth = attrDepth;
+  let badTokenOutsideAttr = false;
+  for (let c = 0; c < seg.length; c++) {
+    const ch = seg[c];
+    if (depth === 0) {
+      if (ch === '#' && seg[c + 1] === '[') { depth = 1; c++; continue; }
+      if (ch === ';' || ch === '{' || ch === '}') badTokenOutsideAttr = true;
+    } else if (ch === '[') {
+      depth++;
+    } else if (ch === ']') {
+      depth--;
+    }
+  }
+  return { depth, badTokenOutsideAttr };
+}
+
+function hasBadRustTokenBackward(prev, closeDepth) {
+  let depth = closeDepth;
+  let bad = false;
+  for (let c = prev.length - 1; c >= 0; c--) {
+    const ch = prev[c];
+    if (ch === ']') { depth++; continue; }
+    if (ch === '[') { depth = Math.max(0, depth - 1); continue; }
+    if (depth === 0 && (ch === ';' || ch === '{' || ch === '}')) bad = true;
+  }
+  return { depth, bad };
+}
+
 function extractRustTestBlock(codeLines, i) {
   let hasShouldPanic = RUST_SHOULD_PANIC_RE.test(codeLines[i] ?? '');
+  let backDepth = 0;
   for (let p = i - 1; p >= Math.max(0, i - 8); p--) {
     const prev = (codeLines[p] ?? '').trim();
     if (!prev) continue;
-    if (/[;{}]/.test(prev) || RUST_TEST_ATTR_RE.test(prev) || RUST_FN_DECL_RE.test(prev)) break;
+    const scan = hasBadRustTokenBackward(prev, backDepth);
+    backDepth = scan.depth;
+    if (scan.bad || (backDepth === 0 && (RUST_TEST_ATTR_RE.test(prev) || RUST_FN_DECL_RE.test(prev)))) break;
     if (RUST_SHOULD_PANIC_RE.test(prev)) hasShouldPanic = true;
   }
+  let attrDepth = scanRustAttrLine(codeLines[i] ?? '', 0).depth;
   const limit = Math.min(codeLines.length, i + 20);
   for (let k = i + 1; k < limit; k++) {
     const seg = codeLines[k] ?? '';
     const trimmed = seg.trim();
     if (!trimmed) continue;
-    if (RUST_TEST_ATTR_RE.test(seg)) return null;
-    if (RUST_SHOULD_PANIC_RE.test(seg)) { hasShouldPanic = true; continue; }
-    if (RUST_FN_DECL_RE.test(seg)) {
-      const body = extractBraceBodySpan(codeLines, k, false)?.body ?? null;
-      return body === null ? null : { body, hasShouldPanic };
+    if (attrDepth === 0) {
+      if (RUST_TEST_ATTR_RE.test(seg)) return null;
+      if (RUST_SHOULD_PANIC_RE.test(seg)) hasShouldPanic = true;
+      if (RUST_FN_DECL_RE.test(seg)) {
+        const body = extractBraceBodySpan(codeLines, k, false)?.body ?? null;
+        return body === null ? null : { body, hasShouldPanic };
+      }
     }
-    if (/[;{}]/.test(trimmed)) return null;
+    const scan = scanRustAttrLine(seg, attrDepth);
+    attrDepth = scan.depth;
+    if (scan.badTokenOutsideAttr) return null;
   }
   return null;
 }

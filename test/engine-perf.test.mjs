@@ -26,6 +26,12 @@ import { parseRatchetConfig } from '../src/contracts.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
 import { readRepoStats, recordRunStats } from '../src/telemetry/stats.mjs';
 import { checkTauriIpcWithHelpers } from '../src/guards/tauri-ipc.mjs';
+import {
+  computeDeadExportsCacheSig,
+  extractManifestBasenames,
+  loadDeadExportsGraphCache,
+  saveDeadExportsGraphCache,
+} from '../src/guards/dead-exports-cache.mjs';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-ratchet-ep-'));
@@ -1065,4 +1071,147 @@ test('dead-exports incremental cache: persists under plugin home, honors readOnl
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
+});
+
+test('dead-exports cache #9: invalidates on tsconfig paths & target topology changes while keeping unchanged cache hits', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    const homeDir = path.join(sandbox, 'home');
+    fs.mkdirSync(path.join(repo, 'src', 'v1'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'v2'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'sub', 'helper'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['src/v1/*'] } },
+    }));
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'cache-topo', type: 'module' }));
+    fs.writeFileSync(path.join(repo, 'src', 'v1', 'mod.ts'), 'export const targetSym = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'v2', 'mod.ts'), 'export const targetSym = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'sub', 'helper', 'index.ts'), 'export const helperFn = () => 1;\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.ts'),
+      "import { targetSym } from '@lib/mod';\nimport { helperFn } from './sub/helper';\nconsole.log(targetSym, helperFn());\n"
+    );
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.deadExports = { ...(cfg.deadExports ?? {}), enabled: true, mode: 'strict', baseline: {} };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+    // Reverse boundary: unchanged config + corpus produce identical signature and hit persistent cache
+    const corpusRels = ['src/app.ts', 'src/sub/helper/index.ts', 'src/v1/mod.ts', 'src/v2/mod.ts'];
+    const sig1 = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels });
+    const sig2 = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels });
+    assert.equal(sig1, sig2, 'unchanged config & corpus must keep stable cache signature');
+
+    const first = runCheck(repo, { homeDir });
+    assert.ok(first.errors.some(e => e.includes('src/v2/mod.ts') && e.includes('targetSym')));
+    assert.ok(!first.errors.some(e => e.includes('src/v1/mod.ts') && e.includes('targetSym')));
+    assert.ok(!first.errors.some(e => e.includes('helperFn')));
+    const loadedHit = loadDeadExportsGraphCache(repo, sig1, { homeDir });
+    assert.ok(loadedHit.entries.size > 0, 'persistent cache must hit when config & corpus are unchanged');
+
+    // Positive 1: same-size tsconfig.json paths redirect without touching app.ts invalidates cache
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['src/v2/*'] } },
+    }));
+    const sigAfterTs = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels });
+    assert.notEqual(sigAfterTs, sig1, 'tsconfig.json change must invalidate cache signature');
+    const afterTs = runCheck(repo, { homeDir });
+    assert.ok(afterTs.errors.some(e => e.includes('src/v1/mod.ts') && e.includes('targetSym')));
+    assert.ok(!afterTs.errors.some(e => e.includes('src/v2/mod.ts') && e.includes('targetSym')));
+
+    // Positive 2: package.json change invalidates cache signature
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'cache-topo', type: 'module', imports: { '#x': './src/v2/mod.ts' } }));
+    const sigAfterPkg = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels });
+    assert.notEqual(sigAfterPkg, sigAfterTs, 'package.json change must invalidate cache signature');
+
+    // Positive 3: refactoring helper/index.ts -> helper.ts without touching app.ts invalidates cache
+    fs.rmSync(path.join(repo, 'src', 'sub', 'helper', 'index.ts'));
+    fs.rmdirSync(path.join(repo, 'src', 'sub', 'helper'));
+    fs.writeFileSync(path.join(repo, 'src', 'sub', 'helper.ts'), 'export const helperFn = () => 1;\n');
+    const afterRefactor = runCheck(repo, { homeDir });
+    assert.ok(!afterRefactor.errors.some(e => e.includes('helperFn')), 'refactor helper/index.ts -> helper.ts must not false-report dead-exports');
+  });
+});
+
+test('dead-exports cache #10 & #14: unbounded manifest returns null, symlink cache rejected, stale pruned, TTL cleaned', () => {
+  // #10: > 64 unique basenames returns null; <= 64 caches array
+  const makeManifest = n => Array.from({ length: n }, (_, i) => `mod_${i}.ts`).join('\n');
+  assert.equal(extractManifestBasenames(makeManifest(70)), null, 'manifest with 70 unique basenames must return null');
+  const smallList = extractManifestBasenames(makeManifest(64));
+  assert.ok(Array.isArray(smallList) && smallList.length === 64, 'manifest with 64 unique basenames must cache array');
+
+  withTempDir(sandbox => {
+    // Integration check for #10: 70th dynamically loaded module must NOT false-report dead-exports
+    const repo = path.join(sandbox, 'dyn-repo');
+    const homeDir = path.join(sandbox, 'dyn-home');
+    fs.mkdirSync(path.join(repo, 'src', 'mods'), { recursive: true });
+    initGitRepo(repo);
+    const mapLines = [];
+    for (let i = 0; i < 70; i++) {
+      fs.writeFileSync(path.join(repo, 'src', 'mods', `m${i}.ts`), `export const modSym${i} = ${i};\n`);
+      mapLines.push(`  m${i}: ['m${i}.ts', 'modSym${i}'],`);
+    }
+    fs.writeFileSync(
+      path.join(repo, 'src', 'loader.ts'),
+      `export const manifest = {\n${mapLines.join('\n')}\n};\nexport async function loadMod(name: string) { return import(\`./mods/\${name}\`); }\n`
+    );
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), "import { loadMod } from './loader';\nvoid loadMod('m69');\n");
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.deadExports = { ...(cfg.deadExports ?? {}), enabled: true, mode: 'strict', baseline: {} };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    const dynRes = runCheck(repo, { homeDir });
+    assert.ok(!dynRes.errors.some(e => e.includes('modSym69')), `70th dynamic module must not false-report: ${dynRes.errors.join('; ')}`);
+
+    // #14: symlink directory & symlink leaf file fail-open without penetrating write
+    const victimDir = path.join(sandbox, 'victim-dir');
+    fs.mkdirSync(victimDir, { recursive: true });
+    const symHomeDir = path.join(sandbox, 'sym-home');
+    fs.mkdirSync(path.join(symHomeDir, '.code-ratchet', 'cache'), { recursive: true });
+    fs.symlinkSync(victimDir, path.join(symHomeDir, '.code-ratchet', 'cache', 'dead-exports'));
+    const symDirStore = loadDeadExportsGraphCache(repo, 'sig-sym-dir', { homeDir: symHomeDir });
+    symDirStore.entries.set('src/app.ts', { stamp: '1:10', isTest: false, hasParse: true, bindings: null, basenames: null });
+    symDirStore.dirty = true;
+    saveDeadExportsGraphCache(symDirStore, new Set(['src/app.ts']));
+    assert.deepEqual(fs.readdirSync(victimDir), [], 'must never write through symlinked cache directory');
+
+    const symFileHome = path.join(sandbox, 'sym-file-home');
+    const symFileStore0 = loadDeadExportsGraphCache(repo, 'sig-sym-file', { homeDir: symFileHome });
+    const victimFile = path.join(sandbox, 'victim.json');
+    fs.writeFileSync(victimFile, 'DO_NOT_TOUCH');
+    fs.mkdirSync(path.dirname(symFileStore0.filePath), { recursive: true });
+    fs.symlinkSync(victimFile, symFileStore0.filePath);
+    symFileStore0.entries.set('src/app.ts', { stamp: '1:10', isTest: false, hasParse: true, bindings: null, basenames: null });
+    symFileStore0.dirty = true;
+    saveDeadExportsGraphCache(symFileStore0, new Set(['src/app.ts']));
+    assert.equal(fs.readFileSync(victimFile, 'utf8'), 'DO_NOT_TOUCH', 'must never overwrite symlinked cache file');
+    assert.equal(loadDeadExportsGraphCache(repo, 'sig-sym-file', { homeDir: symFileHome }).entries.size, 0);
+
+    // #14: prune stale deleted entries before MAX_CACHE_ENTRIES so new file persists + expire >7d cache files
+    const pruneHome = path.join(sandbox, 'prune-home');
+    const store = loadDeadExportsGraphCache(repo, 'sig-prune', { homeDir: pruneHome });
+    const staleFile = path.join(path.dirname(store.filePath), 'stale-old.json');
+    const freshFile = path.join(path.dirname(store.filePath), 'fresh-other.json');
+    fs.mkdirSync(path.dirname(store.filePath), { recursive: true });
+    fs.writeFileSync(staleFile, '{}');
+    fs.writeFileSync(freshFile, '{}');
+    const eightDaysAgo = new Date(Date.now() - 8 * 86400_000);
+    fs.utimesSync(staleFile, eightDaysAgo, eightDaysAgo);
+
+    for (let i = 0; i < 5005; i++) {
+      store.entries.set(`src/deleted_${i}.ts`, { stamp: '1:1', isTest: false, hasParse: true, bindings: null, basenames: null });
+    }
+    store.entries.set('src/new.ts', { stamp: '2:20', isTest: false, hasParse: true, bindings: null, basenames: ['a.ts'] });
+    store.dirty = true;
+    saveDeadExportsGraphCache(store, new Set(['src/new.ts']));
+
+    const reloaded = loadDeadExportsGraphCache(repo, 'sig-prune', { homeDir: pruneHome });
+    assert.equal(reloaded.entries.has('src/new.ts'), true, 'new active file must persist after pruning stale entries');
+    assert.equal(reloaded.entries.has('src/deleted_0.ts'), false, 'deleted entry must be pruned');
+    assert.equal(fs.existsSync(staleFile), false, 'expired >7d cache file must be cleaned up');
+    assert.equal(fs.existsSync(freshFile), true, 'fresh sibling cache file must be preserved');
+  });
 });

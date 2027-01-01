@@ -532,7 +532,9 @@ function scanDeadExportTargets(root, deadCfg, options, cache) {
     return { currentDeadExports: {}, deadExportDetails: {}, localOnlyExports: [], testOnlyExports: [] };
   }
   const corpusFiles = walkReferenceCorpus(root, allRoots, ignore, relPath, corpusExts);
-  const sig = computeDeadExportsCacheSig(options.aliases, options.graphPrecision);
+  const corpusRels = corpusFiles.map(f => relPath(root, f));
+  const corpusRelSet = new Set(corpusRels);
+  const sig = computeDeadExportsCacheSig(options.aliases, options.graphPrecision, { root, corpusRels });
   const sharedStore = options.deadExportsCache?.get(root);
   const ownsStore = !sharedStore || sharedStore.sig !== sig;
   const graphCache = ownsStore
@@ -558,7 +560,7 @@ function scanDeadExportTargets(root, deadCfg, options, cache) {
   } else {
     runTokenPass(candidateByName);
   }
-  saveDeadExportsGraphCache(graphCache);
+  saveDeadExportsGraphCache(graphCache, corpusRelSet);
   return classifyDeadExports(exportsByFile, candidateByName, deadCfg, cache, testRefByKey);
 }
 
