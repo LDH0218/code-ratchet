@@ -63,13 +63,17 @@ const pluginHooks = readJson('hooks/hooks.json');
 assert.ok(Array.isArray(rootHooks['code-ratchet']?.Stop), 'hooks.json must define code-ratchet.Stop');
 assert.ok(Array.isArray(rootHooks['code-ratchet']?.PreToolUse), 'hooks.json must define code-ratchet.PreToolUse');
 assert.ok(Array.isArray(rootHooks['code-ratchet']?.PreInvocation), 'hooks.json must define code-ratchet.PreInvocation');
+assert.ok(Array.isArray(rootHooks['code-ratchet']?.SessionStart), 'hooks.json must define code-ratchet.SessionStart');
 assert.ok(Array.isArray(pluginHooks.hooks?.Stop), 'hooks/hooks.json must define hooks.Stop');
 assert.ok(Array.isArray(pluginHooks.hooks?.PreToolUse), 'hooks/hooks.json must define hooks.PreToolUse');
+assert.ok(Array.isArray(pluginHooks.hooks?.SessionStart), 'hooks/hooks.json must define hooks.SessionStart');
 verifyHookScriptPaths(rootHooks['code-ratchet'].Stop, 'hooks.json:Stop');
 verifyHookScriptPaths(rootHooks['code-ratchet'].PreToolUse, 'hooks.json:PreToolUse');
 verifyHookScriptPaths(rootHooks['code-ratchet'].PreInvocation, 'hooks.json:PreInvocation');
+verifyHookScriptPaths(rootHooks['code-ratchet'].SessionStart, 'hooks.json:SessionStart');
 verifyHookScriptPaths(pluginHooks.hooks.Stop, 'hooks/hooks.json:Stop');
 verifyHookScriptPaths(pluginHooks.hooks.PreToolUse, 'hooks/hooks.json:PreToolUse');
+verifyHookScriptPaths(pluginHooks.hooks.SessionStart, 'hooks/hooks.json:SessionStart');
 
 const marketplaceRel = '.agents/plugins/marketplace.json';
 if (fs.existsSync(path.join(ROOT, marketplaceRel))) {
