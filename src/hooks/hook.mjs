@@ -223,6 +223,9 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs,
   if (cg.verifySkillReminder?.message) {
     console.error(cg.verifySkillReminder.message);
   }
+  if (cg.testSyncReminder?.message) {
+    console.error(cg.testSyncReminder.message);
+  }
   if (cg.decision === 'deny') {
     if (cg.reasons.length > 0) allErrors.push(...cg.reasons);
     else {

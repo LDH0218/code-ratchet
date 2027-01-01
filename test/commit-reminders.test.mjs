@@ -592,3 +592,110 @@ test('commit-gate matches spaced yellow-zone paths, ignores non-file warnings, a
     }
   });
 });
+
+test('commit-gate [test-sync]: advisory session-once reminder on feat/fix without test edits, silent on boundaries', () => {
+  withTempDir(repo => {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'billing.mjs'), 'export function charge(n) {\n  return n;\n}\n');
+    fs.writeFileSync(path.join(repo, 'test', 'billing.test.mjs'), 'export const ok = true;\n');
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1,
+      roots: ['src'],
+      extensions: ['.mjs'],
+      commit: { mode: 'strict', requireBody: true, hardCutoverReminder: false },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'chore: init'], { cwd: repo, stdio: 'ignore' });
+
+    // 1. Tiny 2-line fix stays silent (<10 changed lines on existing file)
+    fs.writeFileSync(path.join(repo, 'src', 'billing.mjs'), 'export function charge(n) {\n  return n + 1;\n}\n');
+    execFileSync('git', ['add', 'src/billing.mjs'], { cwd: repo, stdio: 'ignore' });
+    const tinyCmd = 'git commit -m "fix(billing): adjust rounding" -m "Why: fix\nChanges: +1\nVerified: ok"';
+    const tinyRes = evaluatePreCommitCommand(tinyCmd, repo, { sessionId: 'sess-ts-tiny', env: {} });
+    assert.equal(tinyRes.decision, 'allow');
+    assert.equal(tinyRes.testSyncReminder, null);
+
+    // 2. Non-trivial fix (>=10 lines) with 0 test edits triggers advisory [test-sync] citing companion test once per session
+    const bigBody = Array.from({ length: 14 }, (_, i) => `  if (n === ${i}) return ${i * 2};`).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'billing.mjs'), `export function charge(n) {\n${bigBody}\n  return n;\n}\n`);
+    execFileSync('git', ['add', 'src/billing.mjs'], { cwd: repo, stdio: 'ignore' });
+    const featCmd = 'git commit -m "feat(billing): add tiered pricing" -m "Why: tiers\nChanges: billing.mjs\nVerified: ok"';
+    const first = evaluatePreCommitCommand(featCmd, repo, { sessionId: 'sess-ts-1', env: {} });
+    assert.equal(first.decision, 'allow', '[test-sync] must remain non-blocking');
+    assert.equal(first.testSyncReminder?.kind, 'test-sync');
+    assert.match(first.testSyncReminder?.message ?? '', /\[test-sync\].*test\/billing\.test\.mjs/);
+
+    // Same session dedupes silently
+    const second = evaluatePreCommitCommand(featCmd, repo, { sessionId: 'sess-ts-1', env: {} });
+    assert.equal(second.testSyncReminder, null);
+
+    // Non-behavior commit type (refactor) stays silent
+    const refCmd = 'git commit -m "refactor(billing): reorganize branches" -m "Why: cleanup\nChanges: billing.mjs\nVerified: ok"';
+    const refRes = evaluatePreCommitCommand(refCmd, repo, { sessionId: 'sess-ts-ref', env: {} });
+    assert.equal(refRes.testSyncReminder, null);
+
+    // Env kill-switch suppresses reminder
+    const envOff = evaluatePreCommitCommand(featCmd, repo, {
+      sessionId: 'sess-ts-envoff',
+      env: { CODE_RATCHET_TEST_SYNC_REMINDER: 'off' },
+    });
+    assert.equal(envOff.testSyncReminder, null);
+
+    // PreToolUse shell hook delivers [test-sync] on stderr while allowing commit
+    const hookOut = evaluatePreEditResult(JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      session_id: 'sess-ts-hook',
+      cwd: repo,
+      tool_name: 'Bash',
+      tool_input: { command: featCmd },
+    }), { harness: 'claude', cwd: repo, env: {} });
+    assert.match(hookOut.stderr ?? '', /\[test-sync\]/);
+
+    // Native git commit-msg gate surfaces warning when commit message is valid
+    const msgFile = path.join(repo, '.git', 'COMMIT_EDITMSG');
+    fs.writeFileSync(msgFile, 'fix(billing): handle negative tiers\n\nWhy: edge case\nChanges: billing.mjs\nVerified: manual\n');
+    const msgGate = runCommitGate('commit-msg', repo, msgFile, { sessionId: 'sess-ts-msg', env: {} });
+    assert.equal(msgGate.ok, true);
+    assert.ok(msgGate.warnings.some(w => w.includes('[test-sync]')));
+
+    // 3. Staging a test file clears [test-sync] completely
+    fs.writeFileSync(path.join(repo, 'test', 'billing.test.mjs'), 'export const ok = true;\nexport const tiered = true;\n');
+    execFileSync('git', ['add', 'test/billing.test.mjs'], { cwd: repo, stdio: 'ignore' });
+    const withTest = evaluatePreCommitCommand(featCmd, repo, { sessionId: 'sess-ts-withtest', env: {} });
+    assert.equal(withTest.testSyncReminder, null);
+  });
+
+  // 4. Repo with ZERO tests stays completely silent
+  withTempDir(noTestRepo => {
+    execFileSync('git', ['init', '-q'], { cwd: noTestRepo });
+    fs.mkdirSync(path.join(noTestRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(noTestRepo, 'src', 'app.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(noTestRepo, '.ratchet.json'), JSON.stringify({
+      version: 1, roots: ['src'], extensions: ['.mjs'], commit: { mode: 'strict', requireBody: true },
+    }, null, 2));
+    execFileSync('git', ['add', '.'], { cwd: noTestRepo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'chore: init'], { cwd: noTestRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(noTestRepo, 'src', 'new-feature.mjs'), 'export function run() { return 42; }\n');
+    execFileSync('git', ['add', 'src/new-feature.mjs'], { cwd: noTestRepo, stdio: 'ignore' });
+    const res = evaluatePreCommitCommand(
+      'git commit -m "feat(app): add run helper" -m "Why: new\nChanges: new-feature.mjs\nVerified: manual"',
+      noTestRepo,
+      { sessionId: 'sess-ts-notests', env: {} }
+    );
+    assert.equal(res.testSyncReminder, null);
+  });
+
+  // 5. Config contract & anti-gaming diff coverage for commit.testSyncReminder
+  assert.ok(parseRatchetConfig({ version: 1, commit: { mode: 'strict', testSyncReminder: false } }));
+  assert.throws(
+    () => parseRatchetConfig({ version: 1, commit: { mode: 'strict', testSyncReminder: 'no' } }),
+    err => err?.code === 'VALIDATION_ERROR'
+  );
+  const diff = classifyRatchetConfigEdit(
+    JSON.stringify({ version: 1, commit: { mode: 'strict' } }),
+    JSON.stringify({ version: 1, commit: { mode: 'strict', testSyncReminder: false } })
+  );
+  assert.equal(diff.allow, false);
+});

@@ -598,6 +598,7 @@ function diffCommitSection(oldRaw, newRaw, relaxations, newHasExtraChecks = fals
   }
   diffBoolGuard(o.requireOpsOnBreaking, n.requireOpsOnBreaking, false, 'commit.requireOpsOnBreaking', relaxations);
   diffBoolGuard(o.hardCutoverReminder, n.hardCutoverReminder, true, 'commit.hardCutoverReminder', relaxations);
+  diffBoolGuard(o.testSyncReminder, n.testSyncReminder, true, 'commit.testSyncReminder', relaxations);
   diffExemptSet(o.tooLargeExclude, n.tooLargeExclude, 'commit.tooLargeExclude', relaxations);
   diffRequiredSet(o.opsPaths, n.opsPaths, 'commit.opsPaths', relaxations);
   const oldBaseMax = Number.isInteger(o.maxLines) ? o.maxLines : DEFAULT_COMMIT_MAX_LINES;

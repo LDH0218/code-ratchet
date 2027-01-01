@@ -302,7 +302,7 @@ function validateCommitSection(commit, prefix) {
   if (commit.mode !== undefined) assertModeEnum(commit.mode, `${label}.mode`, VALID_COMMIT_MODES);
   for (const k of [
     'calibrated', 'requireBody', 'blockNoVerify', 'blockBulkAddCommit',
-    'runExtraChecks', 'requireOpsOnBreaking', 'hardCutoverReminder',
+    'runExtraChecks', 'requireOpsOnBreaking', 'hardCutoverReminder', 'testSyncReminder',
   ]) {
     assertOptionalBool(commit[k], `${label}.${k}`);
   }

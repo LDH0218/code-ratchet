@@ -7,6 +7,7 @@ import { analyzeChurnHotspots } from '../arch/churn.mjs';
 import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import { collectHardCutoverReminder } from '../guards/hard-cutover.mjs';
 import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.mjs';
+import { collectTestSyncReminder } from '../guards/test-sync.mjs';
 import { collectVerifySkillReminder } from '../guards/verify-skill.mjs';
 import { collectUnlinkedImportTargets, isNonInteractiveEnv } from './hook-proto.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
@@ -579,6 +580,25 @@ function resolveCommitHardCutoverReminder(root, stagedEntries, config, sessionId
   };
 }
 
+function resolveCommitTestSyncReminder(root, stagedEntries, config, sessionId, commitType) {
+  if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return null;
+  const reminder = collectTestSyncReminder(stagedEntries, config, root, { commitType });
+  if (!reminder) return null;
+  const dedupScope = sessionId || 'commit-gate-default';
+  const parts = ['commit-test-sync', reminder.commitType, ...reminder.files.map(f => `${f}@${statFileStamp(root, f)}`)];
+  const key = crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+  if (hasSessionReminderKey(root, dedupScope, key)) return null;
+  recordSessionReminderKey(root, dedupScope, key);
+  return { ...reminder, downgraded: true };
+}
+
+function appendCommitMsgTestSyncWarning(root, rawMsg, stagedInfo, config, deps, warnings) {
+  if (shouldDisableReminder(deps.env, 'CODE_RATCHET_TEST_SYNC_REMINDER')) return;
+  const hdr = extractHeaderMetaFromMessage(rawMsg);
+  const tsRem = resolveCommitTestSyncReminder(root, stagedInfo, config, deps.sessionId ?? null, hdr?.type ?? null);
+  if (tsRem) warnings.push(tsRem.message);
+}
+
 function resolveCommitVerifySkillReminder(root, stagedEntries, config, sessionId) {
   if (!Array.isArray(stagedEntries) || stagedEntries.length === 0) return null;
   const reminder = collectVerifySkillReminder(root, stagedEntries, config);
@@ -669,6 +689,7 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
     const disableHardCutover = shouldDisableReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
     const downgradeHardCutover = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
     const disableVerifySkill = shouldDisableReminder(deps.env, 'CODE_RATCHET_VERIFY_SKILL_REMINDER');
+    const disableTestSync = shouldDisableReminder(deps.env, 'CODE_RATCHET_TEST_SYNC_REMINDER');
     const docSyncReminder = disableDocSync
       ? null
       : resolveCommitDocSyncReminder(
@@ -691,7 +712,10 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
     const verifySkillReminder = disableVerifySkill
       ? null
       : resolveCommitVerifySkillReminder(root, stagedList, config, deps.sessionId ?? null);
-    if (docSyncReminder || parityReminder || hardCutoverReminder || verifySkillReminder) {
+    const testSyncReminder = disableTestSync
+      ? null
+      : resolveCommitTestSyncReminder(root, stagedList, config, deps.sessionId ?? null, repoState.cutoverReminderMeta.commitType);
+    if (docSyncReminder || parityReminder || hardCutoverReminder || verifySkillReminder || testSyncReminder) {
       const shouldDeny =
         (Boolean(docSyncReminder) && !downgradeDocSync) ||
         (Boolean(parityReminder) && !downgradeParity) ||
@@ -705,6 +729,7 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
         parityReminder,
         hardCutoverReminder,
         verifySkillReminder,
+        testSyncReminder,
       };
     }
   }
@@ -720,6 +745,7 @@ function emptyPreCommitResult(decision, reasons = [], root = null, extra = null)
     parityReminder: null,
     hardCutoverReminder: null,
     verifySkillReminder: null,
+    testSyncReminder: null,
     ...(extra ?? {}),
   };
 }
@@ -886,6 +912,7 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
     const stagedInfo = getStagedFilesInfo(root);
     stagedRelFiles = stagedInfo.map(s => s.file).filter(Boolean);
     errors = validateCommitMessage(rawMsg, stagedInfo, commitCfg, root, { warnings });
+    if (errors.length === 0) appendCommitMsgTestSyncWarning(root, rawMsg, stagedInfo, config, deps, warnings);
   } else {
     throw new Error(`Unsupported commit-gate stage '${stage}' (expected 'pre-commit' or 'commit-msg')`);
   }
