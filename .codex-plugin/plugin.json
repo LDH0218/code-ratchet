@@ -1,7 +1,7 @@
 {
   "name": "ratchet",
   "version": "1.8.0",
-  "description": "Zero-dependency architecture boundaries & quality ratchet (.ratchet.json) for JS/TS, Python, Go, Rust & C/C++ AI coding.",
+  "description": "Zero-dependency architecture boundaries & quality ratchet (.ratchet.json) for JS/TS, Python, Go, Rust & C/C++ across Claude Code, Codex CLI, Cursor, Antigravity & Git.",
   "author": {
     "name": "juzi",
     "url": "https://github.com/LDH0218"
