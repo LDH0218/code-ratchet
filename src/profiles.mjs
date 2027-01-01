@@ -40,7 +40,6 @@ const LANG_SIZE_EXCLUDES = {
     ...TS_DECL_EXCLUDES,
   ],
   rust: ['_tests.rs', 'tests.rs', '_test.rs', 'dto.rs', 'schema.rs'],
-  go: ['_test.go', 'dto.go'],
   python: ['_test.py', '/test_', 'dto.py'],
   'c-cpp': ['_test.c', '_test.cc', '_test.cpp', '_test.cxx'],
 };
@@ -131,7 +130,6 @@ function detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts)
   const hasTauri =
     fs.existsSync(tauriLibPath) && fs.readFileSync(tauriLibPath, 'utf8').includes('tauri::generate_handler!');
   const hasRust = detectedIds.has('rust') || hasTauri;
-  const hasGo = detectedIds.has('go');
   const hasPython = detectedIds.has('python');
   const hasCCpp = detectedIds.has('c-cpp');
   const hasVue = detectedIds.has('vue') || hasAnyExt(allFiles, ['.vue']);
@@ -145,7 +143,6 @@ function detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts)
   if (hasSvelte) activeLangIds.add('svelte');
   if (hasCss) activeLangIds.add('css');
   if (hasRust) activeLangIds.add('rust');
-  if (hasGo) activeLangIds.add('go');
   if (hasPython) activeLangIds.add('python');
   if (hasCCpp) activeLangIds.add('c-cpp');
 
@@ -163,12 +160,12 @@ function detectStackContext(root, allFiles, nonExemptFiles, allDeps, markupExts)
     stackTags: [...tagSet],
     activeLangIds,
     hasJsOrTs,
-    hasSymbolGuardLang: hasJsOrTs || hasPython || hasRust || hasGo,
+    hasSymbolGuardLang: hasJsOrTs || hasPython || hasRust,
     hasMarkup,
     hasTauri,
     flags: {
       hasTailwind, hasCss, hasMarkup, hasTs, hasJsOrTs,
-      hasRust, hasGo, hasPython, hasCCpp,
+      hasRust, hasPython, hasCCpp,
     },
   };
 }

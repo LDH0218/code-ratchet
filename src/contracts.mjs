@@ -866,10 +866,6 @@ export function parseToolSuppressions(content, ext = '', options = {}) {
       k => PY_FILE_WIDE_RE.test(k)
     );
   }
-  if (lowerExt === '.go') {
-    if (!content.includes('nolint')) return empty;
-    return scanCommentToolSuppressions(content.split('\n'), '.go', [/\bnolint\b/g], null);
-  }
   if (lowerExt === '.rs') {
     if (isTest || !/\ballow\s*\(/.test(content)) return empty;
     return scanRustToolSuppressions(content.split('\n'));

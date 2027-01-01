@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseFileDirectives } from '../contracts.mjs';
-import { extractFileImports, isKnownCCppStdlib, isKnownGoStdlib, normalizeNodeBuiltin } from '../imports/index.mjs';
+import { extractFileImports, isKnownCCppStdlib, normalizeNodeBuiltin } from '../imports/index.mjs';
 import { scanFileLex } from '../lexer.mjs';
 import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
@@ -18,7 +18,7 @@ const REGEX_CACHE_MAX = 512;
 
 const MANIFEST_FILES = [
   'tsconfig.json', 'tsconfig.base.json', 'jsconfig.json',
-  'package.json', 'pnpm-workspace.yaml', 'pyproject.toml', 'go.mod', 'Cargo.toml',
+  'package.json', 'pnpm-workspace.yaml', 'pyproject.toml', 'Cargo.toml',
 ];
 const SCOPED_NPM_RE = /^@[A-Za-z0-9._-]+\//;
 const POSIX_HEADER_PREFIX_RE = /^(?:sys|arpa|netinet)\//;
@@ -26,7 +26,7 @@ const BOUNDARY_IGNORE_RE = /\bratchet-ignore:boundaries(?::([^\s,;*)]+)|(?![A-Za
 
 export const IMPORT_EXTS = [
   '.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx',
-  '.vue', '.svelte', '.py', '.go', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
+  '.vue', '.svelte', '.py', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
 ];
 export const IMPORT_EXT_SET = new Set(IMPORT_EXTS);
 
@@ -34,7 +34,7 @@ const regexCache = new Map();
 const globRegexCache = new Map();
 
 const escapeRegex = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-export const nodeKeyForRel = rel => (rel.endsWith('.go') ? path.posix.dirname(rel) : rel);
+export const nodeKeyForRel = rel => rel;
 
 function getCached(map, key, factory) {
   let val = map.get(key);
@@ -117,14 +117,14 @@ export function isAmbiguousBareRootPattern(rawPat) {
   if (!rawPat || rawPat.startsWith('re:') || rawPat.startsWith('ext:') || rawPat.startsWith('path:')) return false;
   if (rawPat.startsWith('node:') || rawPat.startsWith('@') || rawPat.includes('/') || rawPat.includes('*')) return false;
   if (rawPat.includes('::') || rawPat.includes('$') || isBareSourceFilePattern(rawPat)) return false;
-  return normalizeNodeBuiltin(rawPat) === null && !isKnownGoStdlib(rawPat) && !isKnownCCppStdlib(rawPat);
+  return normalizeNodeBuiltin(rawPat) === null && !isKnownCCppStdlib(rawPat);
 }
 
 function isExternalPattern(pat) {
   if (pat.startsWith('node:') || pat.includes('::') || SCOPED_NPM_RE.test(pat) || POSIX_HEADER_PREFIX_RE.test(pat)) {
     return true;
   }
-  if (normalizeNodeBuiltin(pat) !== null || isKnownGoStdlib(pat) || isKnownCCppStdlib(pat)) return true;
+  if (normalizeNodeBuiltin(pat) !== null || isKnownCCppStdlib(pat)) return true;
   return !pat.includes('/') && !pat.includes('*');
 }
 

@@ -24,7 +24,7 @@ export { DEFAULT_TIER_MAX_LINES, DEFAULT_TIER_MAX_FN_LINES, DEFAULT_TIER_MAX_COM
 const TEST_PATH_EXCLUDES = getDefaultTestPathExcludes();
 
 const NON_TEST_SIZE_EXCLUDES = [
-  'dto.rs', 'dto.ts', 'dto.mts', 'dto.cts', 'dto.py', 'dto.go',
+  'dto.rs', 'dto.ts', 'dto.mts', 'dto.cts', 'dto.py',
   'contracts.ts', 'contracts.mts', 'contracts.cts', 'schema.ts', 'schema.mts', 'schema.cts',
   'schema.rs', 'types.ts', 'types.mts', 'types.cts',
   ...TS_DECL_EXCLUDES, '.gen.', '.pb.', '_generated.', '/generated*/', '/migrations/',

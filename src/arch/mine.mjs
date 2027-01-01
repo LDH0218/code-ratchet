@@ -20,7 +20,7 @@ const ZERO_SHA = '0000000000000000000000000000000000000000';
 
 const PROD_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts',
-  '.py', '.rs', '.go', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
+  '.py', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
   '.java', '.kt', '.swift', '.rb', '.php', '.cs', '.vue', '.svelte',
   '.sql', '.graphql', '.proto', '.css', '.scss',
   '.sh', '.bash', '.zsh', '.ps1', '.service', '.timer', '.conf',
@@ -29,7 +29,7 @@ const PROD_EXTS = new Set([
 const NON_PROD_BASENAMES = new Set([
   '.ratchet.json', 'hooks.json', 'plugin.json', 'package.json', 'cargo.toml',
   'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock',
-  'cargo.lock', 'poetry.lock', 'uv.lock', 'pipfile.lock', 'go.sum', 'gemfile.lock',
+  'cargo.lock', 'poetry.lock', 'uv.lock', 'pipfile.lock', 'gemfile.lock',
   'composer.lock', 'flake.lock', 'package.resolved', 'biome.json',
   '.gitignore', '.gitattributes', '.editorconfig', '.npmrc',
 ]);

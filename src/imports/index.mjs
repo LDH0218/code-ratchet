@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { extractCCppImports, isKnownCCppStdlib } from './c-cpp.mjs';
-import { extractGoImports, isKnownGoStdlib } from './go.mjs';
 import { extractJsTsImports, listJsTsWorkspacePackageDirs, normalizeNodeBuiltin } from './js-ts.mjs';
 import { extractPythonImports } from './python.mjs';
 import { extractRustImports } from './rust.mjs';
@@ -215,7 +214,6 @@ export function createProjectResolver(root, options = {}) {
       jsTsWorkspace: undefined,
       jsTsWorkspaceDirs: undefined,
       python: undefined,
-      go: new Map(),
       rust: new Map(),
       rustWorkspace: undefined,
       cCpp: undefined,
@@ -237,9 +235,6 @@ export function extractFileImports(content, rel, ext, resolver, precomputedLex =
   if (normExt === '.py') {
     return extractPythonImports(content, normRel, normExt, resolver, precomputedLex);
   }
-  if (normExt === '.go') {
-    return extractGoImports(content, normRel, normExt, resolver, precomputedLex);
-  }
   if (normExt === '.rs') {
     return extractRustImports(content, normRel, normExt, resolver, precomputedLex);
   }
@@ -249,4 +244,4 @@ export function extractFileImports(content, rel, ext, resolver, precomputedLex =
   return [];
 }
 
-export { isKnownCCppStdlib, isKnownGoStdlib, listJsTsWorkspacePackageDirs, normalizeNodeBuiltin };
+export { isKnownCCppStdlib, listJsTsWorkspacePackageDirs, normalizeNodeBuiltin };

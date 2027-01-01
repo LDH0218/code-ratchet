@@ -17,7 +17,7 @@ const SECONDS_PER_DAY = 86400;
 const FIX_SUBJECT_RE = /^(?:fix|bugfix|hotfix|harden)(?:\([^)]*\))?!?:\s+/i;
 const CODE_EXTS = new Set([
   '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
-  '.py', '.rs', '.go', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
+  '.py', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
   '.vue', '.svelte',
 ]);
 

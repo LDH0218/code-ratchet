@@ -2,21 +2,15 @@ import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
 import { findMatchingDelim, scanFileLex, stripCodeByLine } from '../lexer.mjs';
 
-export const POLYGLOT_EXTRA_SYMBOL_EXTS = ['.py', '.rs', '.go'];
+export const POLYGLOT_EXTRA_SYMBOL_EXTS = ['.py', '.rs'];
 
 const PY_EXEMPT = new Set('__init__.py __main__.py conftest.py setup.py manage.py wsgi.py asgi.py cli.py main.py app.py'.split(' '));
 const RS_EXEMPT = new Set(['lib.rs', 'main.rs', 'mod.rs', 'build.rs', 'tests.rs']);
-const GO_EXEMPT = new Set(['main.go', 'doc.go']);
 const PY_STDLIB = new Set((
   '__future__ abc argparse asyncio base64 bisect collections concurrent configparser contextlib copy csv dataclasses datetime decimal enum ' +
   'errno fnmatch fractions functools gc getpass glob hashlib heapq http importlib inspect io itertools json logging math multiprocessing ' +
   'operator os pathlib pickle platform pprint queue random re shutil signal socket sqlite3 stat statistics string struct subprocess sys ' +
   'tempfile textwrap threading time traceback types typing typing_extensions unittest urllib uuid warnings weakref'
-).split(' '));
-const GO_STDLIB = new Set((
-  'archive bufio bytes cmp compress container context crypto database debug embed encoding errors expvar flag fmt go hash html image ' +
-  'index io iter log maps math mime net os path plugin reflect regexp runtime slices sort strconv strings structs sync syscall testing ' +
-  'text time unicode unique unsafe weak'
 ).split(' '));
 
 const IDENT_RE = /^[A-Za-z_]\w*$/;
@@ -34,10 +28,6 @@ const RUST_PUB_DECL_RE = new RegExp(
   'const(?!\\s+fn\\b))\\s+([A-Za-z_]\\w*)(?![A-Za-z0-9_])',
 );
 const RUST_PUB_FN_RE = /^pub(?:\s*\(\s*crate\s*\))?\s+((?:(?:const|async|unsafe)\s+)*)fn\s+([A-Za-z_]\w*)\s*(?=[<(])/;
-const GO_FUNC_RE = /^func\s+([A-Z][A-Za-z0-9_]*)\s*(?:\[|\()/;
-const GO_TYPE_RE = /^type\s+([A-Z][A-Za-z0-9_]*)(?=\s|\[|$)/;
-const GO_SKIP_PREFIX_RE = /^(?:Test|Benchmark|Example|Fuzz)/;
-const GO_STD_IFACE = new Set('String Error ServeHTTP MarshalJSON UnmarshalJSON Close Read Write'.split(' '));
 
 function isPolyglotExemptPath(rel, ext, isDeadExport = false) {
   const norm = String(rel ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
@@ -49,7 +39,7 @@ function isPolyglotExemptPath(rel, ext, isDeadExport = false) {
   if (extLower === '.rs') {
     return RS_EXEMPT.has(lower) || lower.endsWith('_test.rs') || lower.endsWith('_tests.rs') || /(?:^|\/)bin\/[^/]+\.rs$/i.test(norm);
   }
-  return extLower === '.go' && (GO_EXEMPT.has(lower) || lower.endsWith('_test.go') || norm.startsWith('cmd/') || norm.includes('/cmd/'));
+  return false;
 }
 export function isPolyglotDeadExportExemptPath(rel, ext) { return isPolyglotExemptPath(rel, ext, true); }
 export function isPolyglotThinShimExemptPath(rel, ext) { return isPolyglotExemptPath(rel, ext, false); }
@@ -400,90 +390,8 @@ function scanRustThinShims(content, directives, _precomputedStripped, precompute
   return shims;
 }
 
-// --- Go ---
-function walkGoTopLevel(codeLines, commentLines, onTopLine) {
-  let depth = 0;
-  for (let i = 0; i < codeLines.length; i++) {
-    const cleaned = codeLines[i] ?? '', trimmed = cleaned.trim();
-    if (trimmed && depth === 0) {
-      let hasDir = false;
-      for (let j = i - 1; commentLines && j >= 0; j--) {
-        if ((codeLines[j] ?? '').trim()) break;
-        const c = (commentLines[j] ?? '').trim();
-        if (!c) break;
-        if (/^\/\/(?:export\b|go:)/.test(c)) { hasDir = true; break; }
-      }
-      if (!hasDir) onTopLine(trimmed, i);
-    }
-    depth = updateDepth(cleaned, depth, '{', '}');
-  }
-}
-function parseGoImportSpec(specLine, out) {
-  const m = specLine.trim().match(/^(?:([A-Za-z_]\w*|\.|_)\s+)?(["`])([^"`]+)\2/);
-  if (!m || m[1] === '_' || m[1] === '.') return;
-  const slashIdx = m[3].indexOf('/');
-  if (slashIdx === -1 || (!m[3].slice(0, slashIdx).includes('.') && GO_STDLIB.has(m[3].slice(0, slashIdx)))) return;
-  if (m[1]) { out.add(m[1]); return; }
-  const segs = m[3].split('/').filter(Boolean);
-  let leaf = segs[segs.length - 1];
-  if (/^v\d+$/.test(leaf) && segs.length >= 2) leaf = segs[segs.length - 2];
-  if (IDENT_RE.test(leaf)) out.add(leaf);
-}
-function extractGoLocalPackages(codeLines, strLines) {
-  const pkgs = new Set();
-  for (let i = 0; i < codeLines.length; i++) {
-    const trimmed = (codeLines[i] ?? '').trim();
-    if (!/^import\b/.test(trimmed)) continue;
-    if (!/^import\s*\(/.test(trimmed)) { parseGoImportSpec((strLines[i] ?? '').trim().slice(6), pkgs); continue; }
-    if (trimmed.includes(')')) {
-      const s = strLines[i] ?? '', o = s.indexOf('('), c = s.indexOf(')', o + 1);
-      if (o !== -1 && c !== -1) parseGoImportSpec(s.slice(o + 1, c), pkgs);
-    } else while (++i < codeLines.length && !(codeLines[i] ?? '').trim().startsWith(')')) parseGoImportSpec(strLines[i] ?? '', pkgs);
-  }
-  return pkgs;
-}
-function parseGoParams(paramText) {
-  const raw = splitNonEmptyList(paramText), entries = [];
-  if (raw.length === 0) return [];
-  for (const part of raw) {
-    const m = part.trim().match(/^([A-Za-z_]\w*)(?:\s+([\s\S]+))?$/);
-    if (!m || m[1] === '_') return null;
-    const typeSpec = (m[2] ?? '').trim();
-    entries.push({ name: m[1], hasType: Boolean(typeSpec), variadic: typeSpec.startsWith('...') });
-  }
-  return entries[entries.length - 1].hasType ? entries.map(e => (e.variadic ? `${e.name}...` : e.name)) : null;
-}
-function extractGoExports(content, directives, precomputedStripped, precomputedLex) {
-  const lex = precomputedLex ?? (content.includes('//export') || content.includes('//go:') ? scanFileLex(content, '.go') : null);
-  const byName = new Map();
-  walkGoTopLevel(lex?.codeLines ?? precomputedStripped ?? stripCodeByLine(content, '.go'), lex?.commentLines ?? null, (trimmed, i) => {
-    const m = trimmed.match(GO_FUNC_RE) || trimmed.match(GO_TYPE_RE);
-    if (m && !GO_SKIP_PREFIX_RE.test(m[1]) && !GO_STD_IFACE.has(m[1]) && !isIgnored(directives, i + 1, 'dead-exports')) {
-      recordExport(byName, m[1], i + 1);
-    }
-  });
-  return [...byName.values()];
-}
-function scanGoThinShims(content, directives, _precomputedStripped, precomputedLex) {
-  const lex = precomputedLex ?? scanFileLex(content, '.go'), importedPkgs = extractGoLocalPackages(lex.codeLines, lex.codeWithStringsLines);
-  if (importedPkgs.size === 0) return [];
-  const shims = [];
-  walkGoTopLevel(lex.codeLines, lex.commentLines, (trimmed, i) => {
-    const m = trimmed.match(/^func\s+([A-Z][A-Za-z0-9_]*)\s*\(/);
-    if (!m || GO_SKIP_PREFIX_RE.test(m[1]) || GO_STD_IFACE.has(m[1]) || isIgnored(directives, i + 1, 'thin-shim')) return;
-    const parsed = extractBraceFnBody(lex.codeLines, lex.codeWithStringsLines, i, m[1], parseGoParams, false);
-    if (!parsed || parsed.body.includes('\n')) return;
-    const target = matchPassthroughCall(
-      parsed.body.replace(/^return\s+/, '').trim(), parsed.strText, /^(([A-Za-z_]\w*)\.[A-Za-z_]\w*)\s*\(/,
-      parsed.params, (_t, cm) => importedPkgs.has(cm[2]),
-    );
-    if (target) shims.push({ name: m[1], target, line: i + 1 });
-  });
-  return shims;
-}
-
-const EXPORT_HANDLERS = { '.py': extractPythonExports, '.rs': extractRustExports, '.go': extractGoExports };
-const SHIM_HANDLERS = { '.py': scanPythonThinShims, '.rs': scanRustThinShims, '.go': scanGoThinShims };
+const EXPORT_HANDLERS = { '.py': extractPythonExports, '.rs': extractRustExports };
+const SHIM_HANDLERS = { '.py': scanPythonThinShims, '.rs': scanRustThinShims };
 
 function runPolyglot(handlers, content, ext, precomputedDirectives, precomputedStripped, precomputedLex) {
   const extLower = String(ext ?? '').toLowerCase(), handler = content ? handlers[extLower] : null;

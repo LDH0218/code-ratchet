@@ -8,7 +8,6 @@ const RUST_TEST_STOP_SOURCE = '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)'
 const RUST_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
 
 const RUST_FN_RE = /^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/;
-const GO_FN_RE = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
 const MAX_CCPP_SIG_LEN = 4096;
 
 const CCPP_ABORT_CHARS = new Set(['=', ';', '{', '}', ',']);
@@ -141,20 +140,6 @@ function buildRustPatterns(ctx) {
   ];
 }
 
-function buildGoPatterns(ctx) {
-  return [
-    {
-      id: 'go-panic',
-      description: 'Disallow new panic() in Go business logic (return error instead)',
-      roots: ctx.roots ?? ['.'],
-      extensions: ['.go'],
-      exclude: ['_test.go', 'cmd/'],
-      pattern: '\\bpanic\\s*\\(',
-      budget: {},
-    },
-  ];
-}
-
 function buildPythonPatterns(ctx) {
   const roots = ctx.roots ?? ['.'];
   return [
@@ -196,7 +181,6 @@ function buildCCppPatterns(ctx) {
 export function buildSystemsPatterns(ctx) {
   const patterns = [];
   if (ctx.hasRust) patterns.push(...buildRustPatterns(ctx));
-  if (ctx.hasGo) patterns.push(...buildGoPatterns(ctx));
   if (ctx.hasPython) patterns.push(...buildPythonPatterns(ctx));
   if (ctx.hasCCpp) patterns.push(...buildCCppPatterns(ctx));
   return patterns;
@@ -248,31 +232,6 @@ export const BUILTIN_SYSTEMS_LANGUAGES = [
     codeOnlyPatternIds: ['rust-unwrap', 'rust-silent-discard'],
     detect: { manifestFiles: ['Cargo.toml', 'src-tauri/src/lib.rs'] },
     buildPatterns: buildRustPatterns,
-  },
-  {
-    id: 'go',
-    extensions: ['.go'],
-    includeInDefaultSource: true,
-    isLogic: true,
-    lex: {
-      hashComment: false,
-      sqlComment: false,
-      regexLiterals: false,
-      tripleQuotes: false,
-      rustRawStrings: false,
-      tickEscapes: false,
-      templateInterpolation: false,
-    },
-    caps: { maxLines: 1100 },
-    fnStyle: 'brace',
-    maxFnBraceDepth: 1,
-    detectFnName: trimmed => trimmed.match(GO_FN_RE)?.[1] ?? null,
-    complexityStyle: 'brace',
-    questionIsTernary: false,
-    testPathExcludes: ['_test.go'],
-    codeOnlyPatternIds: ['go-panic'],
-    detect: { manifestFiles: ['go.mod'] },
-    buildPatterns: buildGoPatterns,
   },
   {
     id: 'python',

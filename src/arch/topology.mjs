@@ -18,7 +18,7 @@ const ONE_MIB = 1024 * 1024;
 
 const CODE_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.vue', '.svelte',
-  '.py', '.rs', '.go', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp', '.swift', '.kt', '.java',
+  '.py', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp', '.swift', '.kt', '.java',
 ]);
 const STRUCTURED_DATA_EXTS = new Set(['.json', '.jsonl', '.ndjson', '.csv', '.tsv', '.yaml', '.yml', '.toml', '.xml']);
 const DOC_TEXT_EXTS = new Set(['.md', '.mdx', '.txt', '.rst', '.pdf', '.html']);

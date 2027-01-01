@@ -575,7 +575,7 @@ function suggestModuleName(fnNames, ext) {
   }
   const ranked = [...tokenCounts.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
   const stem = ranked.slice(0, 2).map(([t]) => t).join('-') || 'extracted-helpers';
-  const sep = ext === '.py' || ext === '.rs' || ext === '.go' ? stem.replace(/-/g, '_') : stem;
+  const sep = ext === '.py' || ext === '.rs' ? stem.replace(/-/g, '_') : stem;
   return `${sep}${ext}`;
 }
 

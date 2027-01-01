@@ -10,7 +10,7 @@ import {
 } from './rules.mjs';
 import { measureDirectiveBudget, syncApprovedConfigOnAutoUpgrade } from './surgery.mjs';
 
-const GEN20_POLYGLOT_SYMBOL_EXTS = new Set(['.py', '.rs', '.go']);
+const GEN20_POLYGLOT_SYMBOL_EXTS = new Set(['.py', '.rs']);
 const GEN20_NEW_FN_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']);
 const GEN21_JS_TS_EXTS = new Set(JS_TS_EXTS);
 
@@ -124,7 +124,7 @@ function bumpExactTierValues(tiers, oldVal, newVal, keys) {
 function upgradeGen8AntiFragmentation(config, prevEngineGen, deps, upgradedFields) {
   if (prevEngineGen >= 8) return;
   const uiChanged = bumpExactTierValues(config.fileSize?.tierMaxLines, 450, 650, ['.tsx', '.jsx', '.vue', '.svelte']);
-  const sysChanged = bumpExactTierValues(config.fileSize?.tierMaxLines, 900, 1100, ['.rs', '.go', '.py']);
+  const sysChanged = bumpExactTierValues(config.fileSize?.tierMaxLines, 900, 1100, ['.rs', '.py']);
   if (uiChanged || sysChanged) upgradedFields.push('fileSize.tierMaxLines');
 
   if (config.functionSize?.defaultMaxLines === 120) {

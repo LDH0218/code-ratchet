@@ -94,7 +94,7 @@ function computeVerdict(findings) {
 }
 
 /**
- * Run a full read-only architectural topology + 5-language dependency-graph audit.
+ * Run a full read-only architectural topology + 4-language dependency-graph audit.
  * Works on any repository (with or without .ratchet.json). Active CLI only — never called from Stop Hook.
  */
 export function analyzeArchitecture(root, options = {}) {
