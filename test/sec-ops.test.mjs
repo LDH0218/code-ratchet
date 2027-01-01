@@ -1450,3 +1450,126 @@ test('auto-upgrade gen 24->25 exact defaults passes anti-gaming without launderi
     assert.match(preTamperRes.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*fileSize\.maxLines/);
   });
 });
+
+test('toolchain-config allows narrowing path-ignore globs while blocking new/escaping/negated ignores', () => {
+  const oxOld = JSON.stringify({
+    ignorePatterns: ['admin-web/**', 'data/**', 'node_modules/**'],
+    categories: { correctness: 'off' },
+  });
+  // Positive: narrowing admin-web/** -> admin-web/dist/** (real onchain-intelligence case) is stricter, not weakening
+  const oxNarrow = JSON.stringify({
+    ignorePatterns: ['admin-web/dist/**', 'data/**', 'node_modules/**'],
+    categories: { correctness: 'error' },
+  });
+  assert.equal(classifyToolchainConfigEdit('.oxlintrc.json', oxOld, oxNarrow).allow, true);
+
+  // Positive: tsconfig.exclude and ruff.toml exclude also recognize strict directory narrowing
+  const tsOld = JSON.stringify({ compilerOptions: { strict: true }, exclude: ['packages/web/', './legacy/**'] });
+  const tsNarrow = JSON.stringify({ compilerOptions: { strict: true }, exclude: ['packages/web/dist/**', 'legacy/old.ts'] });
+  assert.equal(classifyToolchainConfigEdit('tsconfig.json', tsOld, tsNarrow).allow, true);
+
+  const ruffOld = '[lint]\nexclude = ["generated/**"]\nignore = ["E501"]\n';
+  const ruffNarrow = '[lint]\nexclude = ["generated/v1/**"]\nignore = ["E501"]\n';
+  assert.equal(classifyToolchainConfigEdit('ruff.toml', ruffOld, ruffNarrow).allow, true);
+
+  // Negatives: sibling prefix, path traversal, unanchored **/, single-star /*, negation present, or new ruff rule code
+  const oxNegCases = [
+    ['admin-web-v2/**', 'data/**', 'node_modules/**'],
+    ['admin-web/../src/**', 'data/**', 'node_modules/**'],
+    ['**/admin-web/dist/**', 'data/**', 'node_modules/**'],
+    ['!admin-web/dist/**', 'admin-web/dist/**', 'data/**', 'node_modules/**'],
+    ['src/generated/**', 'data/**', 'node_modules/**'],
+  ];
+  for (const ignorePatterns of oxNegCases) {
+    const res = classifyToolchainConfigEdit('.oxlintrc.json', oxOld, JSON.stringify({ ignorePatterns }));
+    assert.equal(res.allow, false, `must block non-subset ignorePatterns: ${JSON.stringify(ignorePatterns)}`);
+  }
+
+  // Single-star wildcard (admin-web/*) only covers 1 level and must NOT bless deep admin-web/dist/**
+  const oxSingleStar = JSON.stringify({ ignorePatterns: ['admin-web/*'] });
+  assert.equal(
+    classifyToolchainConfigEdit('.oxlintrc.json', oxSingleStar, JSON.stringify({ ignorePatterns: ['admin-web/dist/**'] })).allow,
+    false
+  );
+
+  // Presence of a negation entry in old ignorePatterns disables subset narrowing (fail-closed)
+  const oxWithNeg = JSON.stringify({ ignorePatterns: ['admin-web/**', '!admin-web/dist/**'] });
+  assert.equal(
+    classifyToolchainConfigEdit('.oxlintrc.json', oxWithNeg, JSON.stringify({ ignorePatterns: ['admin-web/dist/**'] })).allow,
+    false
+  );
+
+  // Ruff rule-code ignore list must NOT treat prefixes as path globs
+  const ruffAddCode = '[lint]\nexclude = ["generated/**"]\nignore = ["E501", "E501/sub"]\n';
+  assert.equal(classifyToolchainConfigEdit('ruff.toml', ruffOld, ruffAddCode).allow, false);
+});
+
+test('approved auto-upgrade marker survives unrelated code commits until .ratchet.json itself changes in git', async () => {
+  await withTempDir(tmp => {
+    const repo = path.join(tmp, 'gen24-atomic-chain');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\n');
+    initConfig(repo);
+
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const gen24Base = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    gen24Base.engineGen = 24;
+    gen24Base.functionSize = { enabled: true, defaultMaxLines: 150, tierMaxLines: { '.tsx': 250, '.jsx': 250 }, maxLines: {} };
+    gen24Base.commit = { mode: 'strict', maxFiles: 15, maxLines: 800 };
+    gen24Base.docSync = {
+      mode: 'error', maxAgentDocLines: 150, blockHandoff: true, checkScripts: true, checkPaths: true, exclude: [],
+      baseline: { paths: {}, scripts: {}, handoff: {}, bloat: {} },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(gen24Base, null, 2)}\n`);
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'gen24 base'], { cwd: repo, stdio: 'ignore' });
+
+    // Auto-upgrade gen 24 -> 25 writes approved marker on baseHead
+    const ev = maybeAutoEvolveRepo(repo);
+    assert.equal(ev.autoUpgraded, true);
+
+    // Atomic commit #1: commit unrelated code file without touching .ratchet.json (HEAD advances)
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const add = (a: number, b: number): number => a + b;\nexport const sub = (a: number, b: number): number => a - b;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'main.ts'), 'import { add, sub } from "./app.ts";\nconsole.log(add(1, 2), sub(3, 1));\n');
+    execFileSync('git', ['add', 'src/app.ts', 'src/main.ts'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat(src): add sub helper and entrypoint'], { cwd: repo, stdio: 'ignore' });
+
+    // Positive: .ratchet.json is still untouched in git since baseHead, so auto-upgrade marker stays valid
+    const afterCodeCommit = runCheck(repo, { readOnly: true });
+    assert.equal(
+      afterCodeCommit.ok,
+      true,
+      `auto-upgrade marker must survive unrelated code commit: ${afterCodeCommit.errors.join('; ')}`
+    );
+    const cgRatchet = runCheck(repo, {
+      changedOnly: true,
+      changedRelSet: new Set(['.ratchet.json']),
+      isHook: true,
+      isCommitGate: true,
+    });
+    assert.equal(cgRatchet.ok, true, `commit-gate for .ratchet.json must pass after unrelated commit: ${cgRatchet.errors.join('; ')}`);
+
+    // Negative 1: post-upgrade manual raise (200 -> 201) on advanced HEAD is still blocked
+    const upgraded = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const postTamper = structuredClone(upgraded);
+    postTamper.functionSize.defaultMaxLines = 201;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(postTamper, null, 2)}\n`);
+    assert.equal(runCheck(repo, { readOnly: true }).ok, false, 'manual 200->201 raise must remain blocked');
+
+    // Negative 2: once ANY commit touches .ratchet.json (even reverting back to gen24), the old marker is invalidated
+    fs.writeFileSync(cfgPath, `${JSON.stringify(gen24Base, null, 2)}\n`);
+    const touchedGen24 = structuredClone(gen24Base);
+    touchedGen24.ignore = ['dist'];
+    fs.writeFileSync(cfgPath, `${JSON.stringify(touchedGen24, null, 2)}\n`);
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore(ratchet): touch ratchet config'], { cwd: repo, stdio: 'ignore' });
+    // Now restore upgraded gen25 content on disk without re-approving -> must be rejected
+    fs.writeFileSync(cfgPath, `${JSON.stringify(upgraded, null, 2)}\n`);
+    const afterRatchetCommit = runCheck(repo, { readOnly: true });
+    assert.equal(afterRatchetCommit.ok, false, 'marker must be invalidated once a commit touches .ratchet.json');
+    assert.match(afterRatchetCommit.errors.join('\n'), /\[anti-gaming\] \.ratchet\.json.*functionSize\.defaultMaxLines/);
+  });
+});

@@ -44,10 +44,56 @@ export function isToolchainConfigFile(rel) {
   return getToolchainConfigKind(rel) !== null;
 }
 
-function diffAddedExempts(oldArr, newArr, label, relaxations) {
+const GLOB_META_RE = /[*?[\]{}]/;
+const PY_PATH_EXEMPT_KEYS = new Set(['exclude', 'extend-exclude']);
+
+function normalizePathIgnorePattern(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed.startsWith('!')) return null;
+  const stripped = trimmed.replace(/^(?:\.\/)+/, '');
+  if (!stripped || /(?:^|\/)\.\.(?:\/|$)/.test(stripped)) return null;
+  return stripped;
+}
+
+function compileOldPathIgnoreMatchers(oldList) {
+  if (oldList.some(item => typeof item === 'string' && item.trim().startsWith('!'))) return null;
+  const matchers = [];
+  for (const raw of oldList) {
+    const norm = normalizePathIgnorePattern(raw);
+    if (!norm) continue;
+    const anchored = norm.startsWith('/');
+    const body = anchored ? norm.slice(1) : norm;
+    let recursivePrefix = null;
+    if (body.endsWith('/**')) {
+      const candidate = body.slice(0, -3).replace(/\/+$/, '');
+      if (candidate && !GLOB_META_RE.test(candidate)) recursivePrefix = candidate;
+    } else if (body.endsWith('/')) {
+      const candidate = body.replace(/\/+$/, '');
+      if (candidate && !GLOB_META_RE.test(candidate)) recursivePrefix = candidate;
+    }
+    matchers.push({ norm, anchored, recursivePrefix });
+  }
+  return matchers;
+}
+
+function isCoveredByOldPathIgnore(item, matchers) {
+  if (!matchers || matchers.length === 0) return false;
+  const norm = normalizePathIgnorePattern(item);
+  if (!norm) return false;
+  const anchored = norm.startsWith('/');
+  const body = anchored ? norm.slice(1) : norm;
+  return matchers.some(m => (
+    m.norm === norm || (m.recursivePrefix !== null && m.anchored === anchored && body.startsWith(`${m.recursivePrefix}/`))
+  ));
+}
+
+function diffAddedExempts(oldArr, newArr, label, relaxations, { isPathGlob = false } = {}) {
   if (!Array.isArray(newArr)) return;
-  const oSet = new Set(Array.isArray(oldArr) ? oldArr : []);
-  const added = newArr.filter(item => !oSet.has(item));
+  const oldList = Array.isArray(oldArr) ? oldArr : [];
+  const oSet = new Set(oldList);
+  const pathMatchers = isPathGlob ? compileOldPathIgnoreMatchers(oldList) : null;
+  const added = newArr.filter(item => !oSet.has(item) && !(isPathGlob && isCoveredByOldPathIgnore(item, pathMatchers)));
   if (added.length > 0) relaxations.push(`adding to ${label} (${added.slice(0, 2).join(', ')})`);
 }
 
@@ -175,7 +221,7 @@ function diffTsconfigStrictness(oldCfg, newCfg, relaxations) {
   }
   diffTsScopeField(oldCfg, newCfg, 'include', 'files', relaxations);
   diffTsScopeField(oldCfg, newCfg, 'files', 'include', relaxations);
-  diffAddedExempts(oldCfg.exclude, newCfg.exclude, 'tsconfig.exclude', relaxations);
+  diffAddedExempts(oldCfg.exclude, newCfg.exclude, 'tsconfig.exclude', relaxations, { isPathGlob: true });
 }
 
 function normalizeLinterRuleSeverity(val) {
@@ -357,8 +403,8 @@ function diffJsonLinterStrictness(oldCfg, newCfg, relaxations) {
   diffSeverityMap(topOldRules, collectLinterRulesMap(newCfg), 'rule', relaxations);
   diffSeverityMap(collectSeverityObjectMap(oldCfg.categories), collectSeverityObjectMap(newCfg.categories), 'category', relaxations);
   diffLinterOverrides(oldCfg.overrides, newCfg.overrides, topOldRules, relaxations);
-  diffAddedExempts(oldCfg.ignorePatterns, newCfg.ignorePatterns, 'ignorePatterns', relaxations);
-  diffAddedExempts(oldCfg.files?.ignore, newCfg.files?.ignore, 'files.ignore', relaxations);
+  diffAddedExempts(oldCfg.ignorePatterns, newCfg.ignorePatterns, 'ignorePatterns', relaxations, { isPathGlob: true });
+  diffAddedExempts(oldCfg.files?.ignore, newCfg.files?.ignore, 'files.ignore', relaxations, { isPathGlob: true });
 }
 
 function stripTomlComment(line) {
@@ -639,7 +685,7 @@ function diffPyTomlStrictness(rel, oldRaw, newRaw, relaxations) {
     }
     diffPyrightTypeCheckingMode(sec, o.strings.typeCheckingMode, n.strings.typeCheckingMode, relaxations);
     for (const k of [...PY_LIST_EXEMPT_KEYS, 'per-file-ignores']) {
-      diffAddedExempts(o.lists[k], n.lists[k], `${sec}.${k}`, relaxations);
+      diffAddedExempts(o.lists[k], n.lists[k], `${sec}.${k}`, relaxations, { isPathGlob: PY_PATH_EXEMPT_KEYS.has(k) });
     }
   }
 }

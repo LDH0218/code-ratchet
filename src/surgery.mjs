@@ -282,6 +282,25 @@ function mergeApprovedBaselinesOntoHead(headRaw, approvedRaw) {
   }
 }
 
+function isRatchetConfigUntouchedSince(root, baseHead) {
+  if (!GIT_SHA_RE.test(baseHead)) return false;
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', baseHead, 'HEAD'], {
+      cwd: root,
+      stdio: ['ignore', 'ignore', 'ignore'],
+      timeout: 2000,
+    });
+    const touched = execFileSync(
+      'git',
+      ['log', '--format=%H', '-n', '1', `${baseHead}..HEAD`, '--', CONFIG_NAME],
+      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }
+    ).trim();
+    return touched.length === 0;
+  } catch {
+    return false;
+  }
+}
+
 function readApprovedRatchetRaw(root, baseRef) {
   if (baseRef !== 'HEAD') return null;
   const gitDir = resolveGitDir(root);
@@ -293,7 +312,9 @@ function readApprovedRatchetRaw(root, baseRef) {
     const data = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
     if (data?.v !== 1 || typeof data.approvedRaw !== 'string' || typeof data.baseHead !== 'string') return null;
     const headSha = readGitHeadSha(root);
-    return headSha && headSha === data.baseHead ? data.approvedRaw : null;
+    if (!headSha) return null;
+    if (headSha === data.baseHead) return data.approvedRaw;
+    return isRatchetConfigUntouchedSince(root, data.baseHead) ? data.approvedRaw : null;
   } catch {
     return null;
   }
