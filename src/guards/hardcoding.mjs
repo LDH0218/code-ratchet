@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getChangedLineSetForFile, getHeadRatchetConfig, resolveBoyScoutConfig } from './boy-scout.mjs';
+import {
+  getChangedLineSetForFile, getHeadRatchetConfig, isBoyScoutExcluded, resolveBoyScoutConfig,
+} from './boy-scout.mjs';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
 import { scanFileLex, stripCommentsByLine } from '../lexer.mjs';
 import {
@@ -682,9 +684,10 @@ function evaluateHardcodingFiles(m, hcCfg, scopeSet, step, errors, tightenHints)
       tightenHints.push(`hardcoding · ${file} reduced to ${hits.length} (baseline ${allowed})`);
       continue;
     }
+    const fileBoyEnabled = step.boyEnabled && !step.isExcluded?.(file);
     const req = checkHardcodingStepDown(
-      hits.length, allowed, step.boyEnabled && step.changedRelSet?.has(file) ? step.getHeadCfg()?.hardcoding?.baseline?.files?.[file] : 0,
-      step.boyEnabled, Boolean(step.changedRelSet?.has(file))
+      hits.length, allowed, fileBoyEnabled && step.changedRelSet?.has(file) ? step.getHeadCfg()?.hardcoding?.baseline?.files?.[file] : 0,
+      fileBoyEnabled, Boolean(step.changedRelSet?.has(file))
     );
     if (req) {
       const changedLines = step.getChangedLines(file);
@@ -736,7 +739,9 @@ function evaluateHardcodingSpread(m, hcCfg, scopeSet, step, errors, tightenHints
       tightenHints.push(`hardcoding-spread ${key} reduced to ${detail.count} files (baseline ${allowed})`);
       continue;
     }
-    const touchedFiles = step.boyEnabled && step.changedRelSet ? detail.files.filter(f => step.changedRelSet.has(f)) : [];
+    const touchedFiles = step.boyEnabled && step.changedRelSet
+      ? detail.files.filter(f => step.changedRelSet.has(f) && !step.isExcluded?.(f))
+      : [];
     const req = checkHardcodingStepDown(
       detail.count, allowed, touchedFiles.length > 0 ? step.getHeadCfg()?.hardcoding?.baseline?.spread?.[key] : 0,
       step.boyEnabled, touchedFiles.length > 0
@@ -786,6 +791,7 @@ export function evaluateHardcoding(m, config, scopeSet, errors, tightenHints, st
   const baseRef = stepCtx.baseRef ?? 'HEAD';
   const step = {
     boyEnabled: Boolean(boyCfg.enabled),
+    isExcluded: rel => isBoyScoutExcluded(rel, boyCfg),
     skipNumeric,
     changedRelSet: stepCtx.changedRelSet ?? null,
     getHeadCfg: () => (stepCtx.root && stepCtx.headCache ? getHeadRatchetConfig(stepCtx.root, stepCtx.headCache, baseRef) : null),

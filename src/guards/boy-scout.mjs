@@ -4,6 +4,7 @@ import path from 'node:path';
 import { measureFunctionComplexity } from './complexity.mjs';
 import { parseFileDirectives } from '../contracts.mjs';
 import { stripCodeByLine } from '../lexer.mjs';
+import { matchesPathPattern } from '../rules.mjs';
 
 const DEFAULT_STEP_DOWN_LINES = 10;
 const DEFAULT_STEP_DOWN_COMPLEXITY = 2;
@@ -12,16 +13,32 @@ export const SMALL_ZERO_DELTA_MAX_RATIO = 0.1;
 
 export function resolveBoyScoutConfig(raw) {
   if (raw === undefined || raw === null) {
-    return { enabled: true, stepDownLines: DEFAULT_STEP_DOWN_LINES, stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY };
+    return {
+      enabled: true,
+      stepDownLines: DEFAULT_STEP_DOWN_LINES,
+      stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY,
+      exclude: [],
+    };
   }
   if (typeof raw === 'boolean') {
-    return { enabled: raw, stepDownLines: DEFAULT_STEP_DOWN_LINES, stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY };
+    return {
+      enabled: raw,
+      stepDownLines: DEFAULT_STEP_DOWN_LINES,
+      stepDownComplexity: DEFAULT_STEP_DOWN_COMPLEXITY,
+      exclude: [],
+    };
   }
   return {
     enabled: raw.enabled !== false,
     stepDownLines: raw.stepDownLines ?? DEFAULT_STEP_DOWN_LINES,
     stepDownComplexity: raw.stepDownComplexity ?? DEFAULT_STEP_DOWN_COMPLEXITY,
+    exclude: Array.isArray(raw.exclude) ? raw.exclude : [],
   };
+}
+
+export function isBoyScoutExcluded(relFile, boyCfg) {
+  if (!relFile || !Array.isArray(boyCfg?.exclude) || boyCfg.exclude.length === 0) return false;
+  return boyCfg.exclude.some(ex => matchesPathPattern(relFile, ex));
 }
 
 function sliceFnBody(lines, fn) {

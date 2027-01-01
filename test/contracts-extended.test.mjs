@@ -2626,3 +2626,101 @@ test('commit.hardCutoverReminder enforces boolean schema and anti-gaming config-
     assert.equal(res.allow, true, `expected allow for ${JSON.stringify(oldCommit)} -> ${JSON.stringify(newCommit)}: ${res.relaxations.join('; ')}`);
   }
 });
+
+test('boyScout.exclude validates schema and exempts vendored paths from step-down without weakening hard caps', () => {
+  // 1. Schema validation: reject non-array or non-string exclude entries; accept string[]
+  assert.throws(
+    () => parseRatchetConfig({ version: 1, boyScout: { exclude: 'src/vps_kit/**' } }),
+    /boyScout\.exclude/
+  );
+  assert.throws(
+    () => parseRatchetConfig({ version: 1, boyScout: { exclude: [123] } }),
+    /boyScout\.exclude/
+  );
+  const valid = parseRatchetConfig({ version: 1, boyScout: { exclude: ['src/vps_kit/**'] } });
+  assert.deepEqual(valid.boyScout.exclude, ['src/vps_kit/**']);
+
+  // 2. Runtime behavior across function-size, complexity, hardcoding-file, and hardcoding-spread
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ratchet-boyscout-exclude-'));
+  const git = (dir, args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  try {
+    const repo = path.join(sandbox, 'repo');
+    fs.mkdirSync(path.join(repo, 'src', 'vps_kit'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
+
+    const makeComplexFn = (name, extraBranches = 0, padLines = 0) => {
+      const branches = Array.from({ length: 12 + extraBranches }, (_, i) => `  if (x === ${i}) return ${i};`);
+      const pad = Array.from({ length: padLines }, (_, i) => `  const p${i} = ${i}; void p${i};`);
+      return [`export function ${name}(x: number) {`, ...branches, ...pad, '  return -1;', '}', ''].join('\n');
+    };
+
+    const vendorFile = path.join(repo, 'src', 'vps_kit', 'lib.ts');
+    const appFile = path.join(repo, 'src', 'app.ts');
+    const vendorHard = path.join(repo, 'src', 'vps_kit', 'hc.ts');
+    const appHard = path.join(repo, 'src', 'app_hc.ts');
+    fs.writeFileSync(vendorFile, makeComplexFn('vendoredHeavy', 0, 12));
+    fs.writeFileSync(appFile, makeComplexFn('appHeavy', 0, 12));
+    fs.writeFileSync(vendorHard, "export const u = 'http://localhost:4100';\nexport const s = process.env.SHARED_API_KEY;\n");
+    fs.writeFileSync(appHard, 'export const s = process.env.SHARED_API_KEY;\n');
+
+    git(repo, ['init']);
+    git(repo, ['config', 'user.email', 't@t.local']);
+    git(repo, ['config', 'user.name', 'T']);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.functionSize.defaultMaxLines = 20;
+    cfg.functionSize.maxLines = {
+      'src/vps_kit/lib.ts::vendoredHeavy': 30,
+      'src/app.ts::appHeavy': 30,
+    };
+    cfg.complexity.defaultMaxScore = 8;
+    cfg.complexity.maxScores = {
+      'src/vps_kit/lib.ts::vendoredHeavy': 13,
+      'src/app.ts::appHeavy': 13,
+    };
+    cfg.boyScout = { enabled: true, exclude: ['src/vps_kit/**'] };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'baseline with vendored and app legacy debt']);
+
+    // Positive: touching excluded vendored files (>10% body lines & debt line) skips boy-scout errors & warnings
+    const editSixPadLines = text => text
+      .replace('const p0 = 0; void p0;', 'const p0 = 100; void p0;')
+      .replace('const p1 = 1; void p1;', 'const p1 = 101; void p1;')
+      .replace('const p2 = 2; void p2;', 'const p2 = 102; void p2;')
+      .replace('const p3 = 3; void p3;', 'const p3 = 103; void p3;')
+      .replace('const p4 = 4; void p4;', 'const p4 = 104; void p4;')
+      .replace('const p5 = 5; void p5;', 'const p5 = 105; void p5;');
+    fs.writeFileSync(vendorFile, editSixPadLines(makeComplexFn('vendoredHeavy', 0, 12)));
+    fs.writeFileSync(vendorHard, "export const u = 'http://localhost:4101';\nexport const s = String(process.env.SHARED_API_KEY);\n");
+    const vendorTouch = runCheck(repo, { changedOnly: true });
+    assert.equal(vendorTouch.ok, true, `excluded vendor touch must not trigger boy-scout: ${vendorTouch.errors.join('; ')}`);
+    assert.equal(vendorTouch.warnings.some(w => /\[boy-scout/.test(w) && w.includes('src/vps_kit/')), false);
+
+    // Negative A: excluded vendor file exceeding hard watermark still hard-fails function-size / complexity / hardcoding
+    fs.writeFileSync(vendorFile, makeComplexFn('vendoredHeavy', 10, 20));
+    fs.writeFileSync(vendorHard, "export const u = 'http://localhost:4101';\nexport const u2 = 'http://localhost:4102';\nexport const s = process.env.SHARED_API_KEY;\n");
+    const vendorCapHit = runCheck(repo, { changedOnly: true });
+    assert.equal(vendorCapHit.ok, false);
+    assert.ok(vendorCapHit.errors.some(e => e.includes('[function-size] src/vps_kit/lib.ts::vendoredHeavy')));
+    assert.ok(vendorCapHit.errors.some(e => e.includes('[complexity] src/vps_kit/lib.ts::vendoredHeavy')));
+    assert.ok(vendorCapHit.errors.some(e => e.includes('[hardcoding] src/vps_kit/hc.ts')));
+
+    // Restore vendor files cleanly
+    fs.writeFileSync(vendorFile, makeComplexFn('vendoredHeavy', 0, 12));
+    fs.writeFileSync(vendorHard, "export const u = 'http://localhost:4100';\nexport const s = process.env.SHARED_API_KEY;\n");
+
+    // Negative B: non-excluded app files still trigger boy-scout function-size, complexity, and shared hardcoding spread
+    // Change >10% of body lines so small zero-delta downgrade does not apply
+    fs.writeFileSync(appFile, editSixPadLines(makeComplexFn('appHeavy', 0, 12)));
+    fs.writeFileSync(appHard, 'export const s = String(process.env.SHARED_API_KEY);\n');
+    const appTouch = runCheck(repo, { changedOnly: true });
+    assert.equal(appTouch.ok, false);
+    assert.ok(appTouch.errors.some(e => e.includes('[boy-scout:function-size] src/app.ts::appHeavy')), `got: ${appTouch.errors.join('; ')}`);
+    assert.ok(appTouch.errors.some(e => e.includes('[boy-scout:complexity] src/app.ts::appHeavy')), `got: ${appTouch.errors.join('; ')}`);
+    assert.ok(appTouch.errors.some(e => e.includes('[boy-scout:hardcoding] src/app_hc.ts')), `got: ${appTouch.errors.join('; ')}`);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

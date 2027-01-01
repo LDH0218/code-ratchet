@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { CONFIG_NAME } from './config-io.mjs';
 import { classifyRatchetConfigEdit } from './config-diff.mjs';
 import { resolveGitDir } from './env-paths.mjs';
-import { resolveBoyScoutConfig } from './guards/boy-scout.mjs';
+import { isBoyScoutExcluded, resolveBoyScoutConfig } from './guards/boy-scout.mjs';
 import { parseFileDirectives, parseToolSuppressions } from './contracts.mjs';
 import { DEFAULT_MAX_AGENT_DOC_LINES } from './guards/doc-sync.mjs';
 import { formatDeadExportAndShimWarnings } from './guards/dead-exports.mjs';
@@ -743,7 +743,14 @@ function collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, change
       if (isWatermarked && !changedRelSet?.has(file)) continue;
       const defaultCap = defaultFnCapForFileFn(file, config.functionSize);
       const cap = m.customFnCaps?.[fnKey] ?? config.functionSize.maxLines?.[fnKey] ?? defaultCap;
-      if (boyCfg.enabled && config.functionSize.maxLines?.[fnKey] && !m.customFnCaps?.[fnKey] && lines > defaultCap && lines <= cap) {
+      if (
+        boyCfg.enabled &&
+        !isBoyScoutExcluded(file, boyCfg) &&
+        config.functionSize.maxLines?.[fnKey] &&
+        !m.customFnCaps?.[fnKey] &&
+        lines > defaultCap &&
+        lines <= cap
+      ) {
         const pct = Math.round((lines / cap) * 100);
         warnings.push(
           `[yellow-zone] [boy-scout] fn ${fnKey}: ${lines}L vs default ${defaultCap}L (watermark ${cap}L, ${pct}%) — extract a phase while touching this file`
@@ -760,7 +767,7 @@ function collectFnAndComplexityWarnings(m, config, defaultFnCapForFileFn, change
   if (!boyCfg.enabled || !config.complexity || config.complexity.enabled === false) return;
   for (const [fnKey, watermark] of Object.entries(config.complexity.maxScores ?? {})) {
     const [file] = fnKey.split('::');
-    if (!changedRelSet?.has(file) || m.customComplexityCaps?.[fnKey]) continue;
+    if (!changedRelSet?.has(file) || isBoyScoutExcluded(file, boyCfg) || m.customComplexityCaps?.[fnKey]) continue;
     const score = m.allComplexity?.[fnKey];
     const defaultComp = defaultComplexityCapForFile(file, config.complexity);
     if (score && score > defaultComp && score <= watermark) {

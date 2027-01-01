@@ -251,6 +251,7 @@ function validateBoyScoutSection(boyScout, prefix) {
   if (boyScout.stepDownComplexity !== undefined) {
     assertPositiveInt(boyScout.stepDownComplexity, `${label}.stepDownComplexity`);
   }
+  if (boyScout.exclude !== undefined) assertStringArray(boyScout.exclude, `${label}.exclude`);
 }
 
 function validateTestIntegritySection(ti, prefix) {

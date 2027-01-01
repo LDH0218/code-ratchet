@@ -664,6 +664,9 @@ test('Cut #4: .ratchet.json PreToolUse semantic diff allows tightening/calibrati
       ['lower boyScout stepDown floors (B1b)', clone(c => {
         c.boyScout = { enabled: true, stepDownLines: 0, stepDownComplexity: 0 };
       }), /stepDown/],
+      ['add boyScout.exclude (B1c)', clone(c => {
+        c.boyScout = { enabled: true, exclude: ['src/a.ts'] };
+      }), /boyScout\.exclude/],
       ['raise directiveBudget maxFnCap (B2a)', clone(c => { c.directiveBudget['src/a.ts'].maxFnCap = 9999; }), /maxFnCap/],
       ['add unset directiveBudget inlineIgnores (B2b)', clone(c => { c.directiveBudget['src/a.ts'].inlineIgnores = 50; }), /inlineIgnores/],
       ['weaken syncIo.scope runtime -> async (B3)', clone(c => { c.syncIo.scope = 'async'; }), /syncIo\.scope/],

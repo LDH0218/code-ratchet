@@ -4,7 +4,8 @@ import path from 'node:path';
 import { execSync } from 'node:child_process';
 import {
   SMALL_ZERO_DELTA_MAX_LINES, SMALL_ZERO_DELTA_MAX_RATIO,
-  computeStepDownRequirement, getFnTouchEntry, getHeadFnMetric, getHeadRatchetConfig, getTouchedFnMapForFile,
+  computeStepDownRequirement, getFnTouchEntry, getHeadFnMetric, getHeadRatchetConfig,
+  getTouchedFnMapForFile, isBoyScoutExcluded,
 } from './guards/boy-scout.mjs';
 import { defaultCapForFile, defaultComplexityCapForFile, defaultFnCapForFile, matchesPathPattern } from './rules.mjs';
 import { hasExplicitCodeRatchetHome, isEphemeralTmpRepo, resolveCodeRatchetHomeDir } from './env-paths.mjs';
@@ -107,7 +108,8 @@ export function fileMatchesRule(rel, rule) {
 
 function checkLegacyFnStepDown(item, stepCtx) {
   const { root, boyCfg, changedRelSet, scanFunctions, headCache, baseRef = 'HEAD' } = stepCtx;
-  if (!boyCfg?.enabled || !changedRelSet?.has(item.relFile) || !item.watermark || item.customCap) return null;
+  if (!boyCfg?.enabled || isBoyScoutExcluded(item.relFile, boyCfg)) return null;
+  if (!changedRelSet?.has(item.relFile) || !item.watermark || item.customCap) return null;
   if (!scanFunctions || !headCache) return null;
   const touchedMap = getTouchedFnMapForFile(root, item.relFile, scanFunctions, null, item.fnsInFile, headCache, baseRef);
   if (!touchedMap) return null;
