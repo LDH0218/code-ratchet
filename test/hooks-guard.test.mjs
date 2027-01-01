@@ -3064,3 +3064,43 @@ test('CLI hook --event session-start and Antigravity camelCase SessionStart retu
     assert.match(parsedStop.reason, /src\/new\.ts/);
   });
 });
+
+test('Windsurf pre_run_command allows non-commit ANSI-C commands on dirty repos while blocking real git commit', () => {
+  withTempDir(tmp => {
+    const repo = path.join(tmp, 'repo');
+    const homeDir = path.join(tmp, 'home');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
+    initConfig(repo);
+    commitAll(repo, 'init');
+
+    // Dirty repo with a violation that Stop checks would block
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function bad() { try { return 1; } catch {} }\n');
+
+    // Positive: non-commit ANSI-C command must return allow immediately without running evaluateTargetRepo
+    const echoOut = evaluateHookResult(
+      JSON.stringify({
+        cwd: repo,
+        hook_event_name: 'pre_run_command',
+        tool_info: { command_line: "echo $'hello\\u0020world'" },
+      }),
+      { harness: 'windsurf', homeDir }
+    );
+    assert.equal(echoOut.exitCode, 0);
+    assert.equal(echoOut.stdout, '');
+    assert.equal(echoOut.stderr, '');
+
+    // Negative: real git commit on dirty repo with violation must still block with exitCode 2
+    const commitOut = evaluateHookResult(
+      JSON.stringify({
+        cwd: repo,
+        hook_event_name: 'pre_run_command',
+        tool_info: { command_line: 'git commit -m "feat: bad"' },
+      }),
+      { harness: 'windsurf', homeDir }
+    );
+    assert.equal(commitOut.exitCode, 2);
+    assert.match(commitOut.stderr, /ts-empty-catch/);
+  });
+});

@@ -206,7 +206,10 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs,
   });
   if (cg.invalidConfig && cg.root) {
     recordRunStats(cg.root, { source: 'commit-gate', skipped: true, skipReason: 'invalid-config' });
-    return;
+    return true;
+  }
+  if (!cg.root && cg.decision === 'allow' && !cg.invalidConfig) {
+    return false;
   }
   if (cg.root) {
     recordRunStats(cg.root, {
@@ -233,6 +236,7 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs,
       if (cg.parityReminder && !cg.parityReminder.downgraded) allErrors.push(cg.parityReminder.message);
     }
   }
+  return true;
 }
 
 export function evaluateHookResult(rawStdin, options = {}) {
@@ -292,7 +296,10 @@ export function evaluateHookResult(rawStdin, options = {}) {
   }
 
   const allErrors = [];
-  if (harness === 'windsurf') evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs, options, allErrors);
+  if (harness === 'windsurf') {
+    const isCommit = evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs, options, allErrors);
+    if (!isCommit) return formatAllowResult(harness);
+  }
   if (activeTargets.length === 0 && allErrors.length === 0) return formatAllowResult(harness);
 
   const diagNotes = [];
