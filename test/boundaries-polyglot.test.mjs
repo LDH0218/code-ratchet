@@ -52,7 +52,7 @@ function assertErrors(errors, expect = [], forbid = [], label = '') {
 function makeBoundaryConfig(boundaries, overrides = {}) {
   return {
     version: 1, roots: overrides.roots ?? ['src'],
-    extensions: overrides.extensions ?? ['.ts', '.py', '.go', '.rs', '.c', '.cpp', '.h', '.hpp'], ignore: [],
+    extensions: overrides.extensions ?? ['.ts', '.py', '.rs', '.c', '.cpp', '.h', '.hpp'], ignore: [],
     fileSize: { defaultMaxLines: 800, maxLines: {} },
     functionSize: { enabled: false, defaultMaxLines: 180, maxLines: {} },
     complexity: { enabled: false, defaultMaxScore: 40, maxScores: {} },
@@ -70,7 +70,7 @@ function makeNestedIfBody(depth = 9, leaf = 'n += 1;') {
 const makeLongBody = (lines = 185, stmt = 'n += 1;') => Array.from({ length: lines }, () => `  ${stmt}`).join('\n');
 
 test('Contract 33: Language Adapter Registry & Polyglot Patterns', async () => {
-  const { createLanguageRegistry, getLanguageByExt, getDefaultSourceExts, getTierCaps } =
+  const { createLanguageRegistry, getLanguageByExt, getLanguageById, getDefaultSourceExts, getTierCaps } =
     await import('../src/languages/registry.mjs');
 
   const badAdapters = [
@@ -88,15 +88,21 @@ test('Contract 33: Language Adapter Registry & Polyglot Patterns', async () => {
   }
 
   const defaultExts = getDefaultSourceExts();
-  for (const ext of ['.ts', '.tsx', '.py', '.rs', '.go', '.c', '.cpp', '.h', '.hpp']) {
+  for (const ext of ['.ts', '.tsx', '.py', '.rs', '.c', '.cpp', '.h', '.hpp']) {
     assert.ok(defaultExts.includes(ext), `defaultExts should include ${ext}`);
   }
-  for (const ext of ['.java', '.kt', '.cs', '.swift', '.dart', '.sh', '.sql', '.html']) {
+  for (const ext of ['.go', '.java', '.kt', '.cs', '.swift', '.dart', '.sh', '.sql', '.html']) {
     assert.ok(!defaultExts.includes(ext), `defaultExts should exclude ${ext}`);
   }
-  for (const dropped of ['.java', '.kt', '.cs', '.swift', '.dart']) {
+  for (const dropped of ['.go', '.java', '.kt', '.cs', '.swift', '.dart']) {
     assert.equal(getLanguageByExt(dropped), null, `dropped ext ${dropped} must return null`);
   }
+  assert.equal(getLanguageById('go'), null, 'go language adapter must not be registered');
+  const legacyCfg = parseRatchetConfig({
+    ...makeBoundaryConfig(undefined, { extensions: ['.ts', '.go'] }),
+    fileSize: { defaultMaxLines: 800, tierMaxLines: { '.go': 1100 }, exclude: ['_test.go'], maxLines: {} },
+  });
+  assert.ok(legacyCfg.extensions.includes('.go'), 'historical .ratchet.json with ".go" must still load cleanly');
   const tierCaps = getTierCaps();
   for (const ext of ['.c', '.cc', '.cpp', '.cxx', '.h', '.hpp']) {
     assert.equal(getLanguageByExt(ext)?.id, 'c-cpp');
@@ -230,30 +236,6 @@ test('Contract 34: Polyglot Static Imports & boundaries Rule Engine + Crash Earl
       forbid: [/doc_only\.py/, /logic\.py:[23]\b/],
     },
     {
-      name: 'Go go.mod prefix matches internal/infra & internal/infra/** + os/exec stdlib deny',
-      roots: ['internal'],
-      files: {
-        'go.mod': 'module example.com/demo\n\ngo 1.22\n',
-        'internal/infra/store.go': 'package infra\nfunc Save() {}\n',
-        'internal/core/calc.go': 'package core\nimport (\n  "example.com/demo/internal/infra"\n  "os/exec"\n)\n' +
-          'func Run() { infra.Save(); _ = exec.Command("true") }\n',
-      },
-      boundaries: {
-        mode: 'error',
-        rules: [
-          { id: 'go-exact', from: 'internal/core/**', deny: ['internal/infra'] },
-          { id: 'go-glob', from: 'internal/core/**', deny: ['internal/infra/**'] },
-          { id: 'go-exec', from: 'internal/core/**', deny: ['os/exec'] },
-        ],
-      },
-      expectOk: false,
-      expect: [
-        /\[boundaries:go-exact\] internal\/core\/calc\.go:3 -> internal\/infra/,
-        /\[boundaries:go-glob\] internal\/core\/calc\.go:3 -> internal\/infra/,
-        /\[boundaries:go-exec\] internal\/core\/calc\.go:4 -> os\/exec/,
-      ],
-    },
-    {
       name: 'Rust Cargo.toml nested use crate::{...}, mod, std::fs deny & #[cfg(test)] ignored',
       files: {
         'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
@@ -380,7 +362,7 @@ test('Contract 35: Two-Stage Hooks, Tarjan Cycles, Ratchet Tighten, P1 Debt & Au
     assert.match(denied.reason, /\[pre-edit:boundaries:core-no-infra\].*src\/core\/legacy\.ts/);
   });
 
-  // 2. Stop Hook & runCheck: TS 3-file cycle + Go cross-package cycle (and same-package Go non-cycle)
+  // 2. Stop Hook & runCheck: TS 3-file cycle & C/C++ header cycle
   const cycleCases = [
     {
       name: 'TS cross-file cycle a -> b -> c -> a',
@@ -392,19 +374,6 @@ test('Contract 35: Two-Stage Hooks, Tarjan Cycles, Ratchet Tighten, P1 Debt & Au
       },
       closeCycle: { 'src/c.ts': "import { a } from './a';\nexport const c = a + 1;\n" },
       expectCycle: /\[boundaries:cycle\].*src\/a\.ts -> src\/b\.ts -> src\/c\.ts -> src\/a\.ts/,
-    },
-    {
-      name: 'Go cross-package cycle pkgA -> pkgB -> pkgA (same-package non-cycle passes)',
-      roots: ['internal'], extensions: ['.go'],
-      seed: {
-        'go.mod': 'module example.com/cyc\n\ngo 1.22\n',
-        'internal/same/one.go': 'package same\nfunc One() int { return Two() }\n',
-        'internal/same/two.go': 'package same\nfunc Two() int { return 1 }\n',
-        'internal/pkga/a.go': 'package pkga\nimport "example.com/cyc/internal/pkgb"\nfunc A() int { return pkgb.B() }\n',
-        'internal/pkgb/b.go': 'package pkgb\nfunc B() int { return 1 }\n',
-      },
-      closeCycle: { 'internal/pkgb/b.go': 'package pkgb\nimport "example.com/cyc/internal/pkga"\nfunc B() int { return pkga.A() }\n' },
-      expectCycle: /\[boundaries:cycle\].*internal\/pkga -> internal\/pkgb -> internal\/pkga/,
     },
     {
       name: 'C/C++ header cycle src/a.h -> src/b.h -> src/a.h',
@@ -590,22 +559,6 @@ test('Contract 36: Polyglot deadExports & thinShim Conservative Matrix', () => {
         /\[thin-shim\] src\/service\.rs:\d+ 'shim_compute'/,
       ],
       forbid: [/API_URL/, /tauri_cmd/, /c_abi_hook/, /test_only_helper/, /crate_root_api/, /lib\.rs/],
-    },
-    {
-      name: 'Go dead exported func & forwarding shim; exempts receiver methods, //export, main.go, cmd/',
-      roots: ['.'], extensions: ['.go'],
-      files: {
-        'go.mod': 'module example.com/demo\n\ngo 1.22\n',
-        'internal/core/core.go': 'package core\nfunc RealAdd(a int, b int) int { return a + b }\n',
-        'internal/svc/svc.go': 'package svc\nimport "example.com/demo/internal/core"\nfunc UnusedGoFn(x int) int { return x + 1 }\n' +
-          'func ShimAdd(a int, b int) int { return core.RealAdd(a, b) }\ntype Svc struct{}\nfunc (s *Svc) Foo() int { return 1 }\n' +
-          '//export CgoCallback\nfunc CgoCallback() int { return 2 }\n',
-        'main.go': 'package main\nimport ("example.com/demo/internal/core"; "example.com/demo/internal/svc")\n' +
-          'func MainHelper() int { var _ svc.Svc; return svc.ShimAdd(1, 2) + core.RealAdd(3, 4) }\n',
-        'cmd/tool/cli.go': 'package main\nfunc CmdEntry() int { return 7 }\n',
-      },
-      expect: [/\[dead-exports\] internal\/svc\/svc\.go:\d+ 'UnusedGoFn'/, /\[thin-shim\] internal\/svc\/svc\.go:\d+ 'ShimAdd'/],
-      forbid: [/Foo/, /CgoCallback/, /MainHelper/, /main\.go/, /CmdEntry/, /cmd\/tool\/cli\.go/],
     },
   ];
 

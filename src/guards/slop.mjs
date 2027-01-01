@@ -20,10 +20,6 @@ const PLACEHOLDER_THROW_RE =
 const PLACEHOLDER_THROW_TEST_RE =
   /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bfixme\b)/i;
 const RUST_TODO_RE = /\b(?:todo|unimplemented)!\s*\(/;
-const GO_TODO_PANIC_RE =
-  /\bpanic\s*\(\s*["'`][^"'`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bstub\b)/i;
-const GO_TODO_PANIC_TEST_RE =
-  /\bpanic\s*\(\s*["'`][^"'`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b)/i;
 const PY_TODO_RAISE_RE =
   /\braise\s+NotImplementedError\s*\(\s*['"][^'"]*(?:\btodo\b|\bplaceholder\b|\bstub\b|\bfixme\b)/i;
 const PY_TODO_RAISE_TEST_RE =
@@ -149,10 +145,6 @@ function extractBraceFunctionBody(bodyLines, ext, rawBodyLines = null) {
 
 function detectCodePlaceholderOnLine(raw, code, ext, isTestFile = false) {
   if (ext === '.rs') return RUST_TODO_RE.test(code) ? 'rust-todo-macro' : null;
-  if (ext === '.go') {
-    const re = isTestFile ? GO_TODO_PANIC_TEST_RE : GO_TODO_PANIC_RE;
-    return re.test(raw) && /\bpanic\s*\(/.test(code) ? 'go-todo-panic' : null;
-  }
   if (ext === '.py') {
     const re = isTestFile ? PY_TODO_RAISE_TEST_RE : PY_TODO_RAISE_RE;
     return re.test(raw) && /\braise\b/.test(code) ? 'py-todo-raise' : null;

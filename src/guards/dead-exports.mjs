@@ -608,7 +608,6 @@ export function measureDeadExportsAndShims(root, config, options) {
 
 const LOCAL_ONLY_FIX_BY_EXT = {
   '.rs': "drop 'pub' to keep it private",
-  '.go': 'unexport (rename to lowercase) to keep it private',
   '.py': "remove from '__all__' or prefix with '_' to keep it private",
 };
 const localOnlyFixForFile = file => LOCAL_ONLY_FIX_BY_EXT[path.extname(file).toLowerCase()] ?? "drop 'export' to keep it private";

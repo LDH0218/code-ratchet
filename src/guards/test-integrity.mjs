@@ -8,7 +8,7 @@ import {
 } from '../rules.mjs';
 
 const JS_TS_EXT_SET = new Set(JS_TS_EXTS);
-const TEST_INTEGRITY_EXT_SET = new Set([...JS_TS_EXTS, '.py', '.rs', '.go']);
+const TEST_INTEGRITY_EXT_SET = new Set([...JS_TS_EXTS, '.py', '.rs']);
 const RUST_TEST_START_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
 
 const JS_FOCUSED_RE = /\b(?:test|it|describe|suite)\s*\.\s*only\b/;
@@ -21,7 +21,6 @@ const PY_CONST_SKIP_RE = new RegExp(
 );
 const PY_DISABLED_RE = /(?:^\s*@(?:pytest\.mark\.(?:skip|skipif|xfail)|unittest\.skip)\b|\b(?:pytest\.skip|self\.skipTest)\s*\()/;
 const RUST_DISABLED_RE = /#\[ignore(?:\s*=|\s*\])/;
-const GO_DISABLED_RE = /\bt\.Skip(?:f|Now)?\s*\(/;
 
 const TAUTOLOGY_PATTERNS = {
   js: [
@@ -41,11 +40,9 @@ const TAUTOLOGY_PATTERNS = {
     /\bassert!\s*\(\s*true\s*\)/,
     /\bassert_eq!\s*\(\s*(true|false|1|0)\s*,\s*\1\s*\)/,
   ],
-  '.go': [],
 };
 
 const JS_TEST_CALL_RE = /^\s*(?:test|it)\s*\(/;
-const GO_TEST_FN_RE = /^\s*func\s+Test\w*\s*\(/;
 const RUST_TEST_ATTR_RE = /^\s*#\[(?:[\w:]+::)?(?:test|rstest)\b/;
 const RUST_SHOULD_PANIC_RE = /^\s*#\[[^\]]*\bshould_panic\b/;
 const RUST_FN_DECL_RE = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_]\w*/;
@@ -53,7 +50,7 @@ const PY_TEST_DEF_RE = /^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(/;
 
 const ASSERT_CUE_RE = new RegExp(
   '\\b(?:(?:debug_|prop_)?assert(?:_\\w+)?|expect|should|verify|check|rejects|throws|fail|panic|matches|' +
-    't\\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|pytest\\.(?:raises|warns|fail))\\b',
+    'pytest\\.(?:raises|warns|fail))\\b',
   'i'
 );
 const CAMEL_ASSERT_CUE_RE = /\bassert[A-Z]\w*\b/;
@@ -114,7 +111,6 @@ function detectDisabledOnLine(line, ext) {
     return null;
   }
   if (ext === '.rs' && RUST_DISABLED_RE.test(line)) return { category: 'disabled', kind: 'disabled-test' };
-  if (ext === '.go' && GO_DISABLED_RE.test(line)) return { category: 'disabled', kind: 'disabled-test' };
   return null;
 }
 
@@ -344,8 +340,6 @@ function inspectBlockAtLine(codeLines, i, ext, tiCfg, hits, warnings) {
   let attrAsserts = false;
   if (JS_TS_EXT_SET.has(ext) && JS_TEST_CALL_RE.test(line)) {
     body = extractBraceBodySpan(codeLines, i, true)?.body ?? null;
-  } else if (ext === '.go' && GO_TEST_FN_RE.test(line)) {
-    body = extractBraceBodySpan(codeLines, i, false)?.body ?? null;
   } else if (ext === '.rs' && RUST_TEST_ATTR_RE.test(line)) {
     const rsBlock = extractRustTestBlock(codeLines, i);
     if (rsBlock) { body = rsBlock.body; attrAsserts = rsBlock.hasShouldPanic; }

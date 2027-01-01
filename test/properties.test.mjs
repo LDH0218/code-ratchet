@@ -51,15 +51,15 @@ function makeFakeDirectiveToken(rng) {
 
 test('Property 1 (R2): polyglot lexer preserves line counts, never crashes, and blocks string directive spoofing', () => {
   const rng = createRng(DEFAULT_SEED ^ 0x1111);
-  const exts = ['.js', '.ts', '.tsx', '.rs', '.py', '.go', '.cpp'];
+  const exts = ['.js', '.ts', '.tsx', '.rs', '.py', '.cpp'];
   const tokens = [
     'const x = 1;', 'fn foo() {}', 'def bar(): pass', 'return a / b;', '/[a-z]+\\//gi',
     '// line comment', '/* block */', '/* nested /* ok */', '# py comment',
     '"str"', "'single'", '`tpl ${1 + 2}`', 'r#"rust raw"#', 'r##"a "# b"##',
-    '"""py\nmulti"""', '`go\nraw`', '\\"', "\\'", '\\n', '{', '}', '(', ')', '<!-- html -->', '\n',
+    '"""py\nmulti"""', '\\"', "\\'", '\\n', '{', '}', '(', ')', '<!-- html -->', '\n',
   ];
 
-  // 1a. 1,500 random hostile token soups across 7 extensions: line-count preservation & crash freedom
+  // 1a. 1,500 random hostile token soups across 6 extensions: line-count preservation & crash freedom
   for (let run = 0; run < 1500; run++) {
     const ext = rng.pick(exts);
     const len = rng.int(1, 28);
@@ -84,7 +84,6 @@ test('Property 1 (R2): polyglot lexer preserves line counts, never crashes, and 
     { ext: '.js', wrap: payload => `const tpl = \`/* ${payload} */\`;\n` },
     { ext: '.rs', wrap: payload => `const S: &str = r#"// ${payload}"#;\n` },
     { ext: '.py', wrap: payload => `MSG = "# ${payload}"\n` },
-    { ext: '.go', wrap: payload => `var s = \`// ${payload}\`\n` },
   ];
   for (let run = 0; run < 500; run++) {
     const { ext, wrap } = rng.pick(stringWrappers);

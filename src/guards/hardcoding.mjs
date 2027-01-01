@@ -84,7 +84,6 @@ const PY_ENV_FALLBACK_RE = new RegExp(
 const RUST_ENV_READ_RE = /(?:(?:std::)?env::var(?:_os)?|option_env!)\s*\(\s*"([A-Z][A-Z0-9_]*)"\s*\)/g;
 const RUST_ENV_FALLBACK_HEAD_RE = /(?:std::)?env::var\s*\(\s*"([A-Z][A-Z0-9_]*)"\s*\)\s*\.unwrap_or(?:_else)?\s*\(/g;
 const RUST_FALLBACK_VAL_RE = /"([^"\\\n]+)"|\b(\d+(?:\.\d+)?)\b/;
-const GO_ENV_READ_RE = /os\.(?:Getenv|LookupEnv)\s*\(\s*"([A-Z][A-Z0-9_]*)"\s*\)/g;
 
 function langFamilyForExt(ext) {
   if (JS_FAMILY_EXTS.has(ext)) return 'js';
@@ -299,7 +298,7 @@ function detectEnvFallbacksOnLine(line, ext, lineNum, rel, hcCfg, hits) {
   }
 }
 
-const ENV_READ_BY_EXT = { '.py': PY_ENV_READ_RE, '.rs': RUST_ENV_READ_RE, '.go': GO_ENV_READ_RE };
+const ENV_READ_BY_EXT = { '.py': PY_ENV_READ_RE, '.rs': RUST_ENV_READ_RE };
 
 function collectEnvReadsOnLine(line, ext, lineNum, rel, ignoreList, spreadMap) {
   const re = JS_FAMILY_EXTS.has(ext) ? JS_ENV_ACCESS_RE : ENV_READ_BY_EXT[ext];
@@ -622,7 +621,6 @@ export function measureHardcoding(root, config, options) {
 const USER_PATH_HINT = {
   '.py': 'Path.home() / ..., os.environ[...]',
   '.rs': 'std::env::var("HOME")',
-  '.go': 'os.UserHomeDir()',
 };
 const CRASH_IDIOM = { '.py': "os.environ['VAR']", '.rs': 'env::var("VAR")?' };
 

@@ -742,7 +742,7 @@ test('anti-gaming: polyglot tool suppressions ratchet vs HEAD/approve with zero 
     const cfgPath = path.join(repo, '.ratchet.json');
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     cfg.roots = ['src'];
-    cfg.extensions = ['.ts', '.py', '.go', '.rs', '.cpp'];
+    cfg.extensions = ['.ts', '.py', '.rs', '.cpp'];
     cfg.fileSize.roots = ['src'];
     cfg.deadExports = { enabled: false };
     cfg.commit = 'off';
@@ -802,15 +802,14 @@ test('anti-gaming: polyglot tool suppressions ratchet vs HEAD/approve with zero 
     assert.equal(checkTs.ok, false);
     assert.ok(checkTs.errors.some(e => e.includes('[anti-gaming:suppression]') && e.includes('src/app.ts')));
 
-    // Positive 2: Polyglot suppressions (Python, Go, Rust prod, C++) all caught in runCheck
+    // Positive 2: Polyglot suppressions (Python, Rust prod, C++) all caught in runCheck
     fs.writeFileSync(path.join(repo, 'src', 'worker.py'), 'def run() -> int:\n    return "x"  # type: ignore\n');
-    fs.writeFileSync(path.join(repo, 'src', 'svc.go'), 'package svc\nfunc Run() int { return 1 } // nolint:errcheck\n');
     fs.writeFileSync(rustPath, '#[allow(clippy::all)]\npub fn FfiCall() -> i32 { 2 }\n');
     fs.writeFileSync(path.join(repo, 'src', 'native.cpp'), '// NOLINTNEXTLINE\nint calc() { return 1; }\n');
 
     const polyCheck = runCheck(repo, { skipExtraChecks: true });
     assert.equal(polyCheck.ok, false);
-    for (const rel of ['src/app.ts', 'src/worker.py', 'src/svc.go', 'src/lib.rs', 'src/native.cpp']) {
+    for (const rel of ['src/app.ts', 'src/worker.py', 'src/lib.rs', 'src/native.cpp']) {
       assert.ok(
         polyCheck.errors.some(e => e.includes('[anti-gaming:suppression]') && e.includes(rel)),
         `expected suppression error for ${rel}, got: ${polyCheck.errors.join(' | ')}`

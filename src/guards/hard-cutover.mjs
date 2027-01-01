@@ -4,7 +4,7 @@ import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 
 const DEFAULT_SOURCE_EXTS = new Set([
   '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
-  '.py', '.go', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
+  '.py', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
 ]);
 
 const SINGLE_FILE_MIN_ADDED = 20;

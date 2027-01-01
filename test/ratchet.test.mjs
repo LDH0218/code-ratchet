@@ -45,7 +45,6 @@ async function withTempDir(fn) {
 test('polyglot init freezes legacy debt, blocks new violations, and respects Rust #[cfg(all(test, unix))]', () => {
   withTempDir(root => {
     fs.writeFileSync(path.join(root, 'Cargo.toml'), '[package]\nname = "demo"\n');
-    fs.writeFileSync(path.join(root, 'go.mod'), 'module demo\n');
     fs.writeFileSync(path.join(root, 'pyproject.toml'), '[project]\nname = "demo"\n');
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
 
@@ -59,27 +58,25 @@ test('polyglot init freezes legacy debt, blocks new violations, and respects Rus
         '}',
       ].join('\n') + '\n'
     );
-    fs.writeFileSync(path.join(root, 'src', 'svc.go'), 'package src\nfunc Ok() error { return nil }\n');
-    fs.writeFileSync(path.join(root, 'src', 'main.go'), 'package src\nfunc main() { _ = Ok(); Boom() }\n');
     fs.writeFileSync(path.join(root, 'src', 'job.py'), 'def ok():\n    return True\n');
     fs.writeFileSync(path.join(root, 'src', '__init__.py'), 'from .job import ok, bad\n');
 
     const { stackTags, config } = initConfig(root);
     assert.ok(stackTags.includes('rust'));
-    assert.ok(stackTags.includes('go'));
+    assert.ok(!stackTags.includes('go'));
     assert.ok(stackTags.includes('python'));
 
     const rustRule = config.patterns.find(p => p.id === 'rust-unwrap');
     assert.equal(rustRule.budget['src/lib.rs'], 1);
     assert.equal(runCheck(root).ok, true);
 
-    fs.appendFileSync(path.join(root, 'src', 'svc.go'), 'func Boom() { panic("x") }\n');
+    const rsBefore = fs.readFileSync(path.join(root, 'src', 'lib.rs'), 'utf8');
+    fs.writeFileSync(path.join(root, 'src', 'lib.rs'), `pub fn extra() -> i32 { Some(2).unwrap() }\n${rsBefore}`);
     fs.appendFileSync(path.join(root, 'src', 'job.py'), 'def bad():\n  try:\n    pass\n  except:\n    pass\n');
     const failed = runCheck(root);
     assert.equal(failed.ok, false);
     assert.equal(failed.errors.length, 2);
 
-    fs.writeFileSync(path.join(root, 'src', 'svc.go'), 'package src\nfunc Ok() error { return nil }\n');
     fs.writeFileSync(path.join(root, 'src', 'job.py'), 'def ok():\n    return True\n');
     fs.writeFileSync(path.join(root, 'src', 'lib.rs'), 'pub fn clean() -> i32 { 1 }\n');
     const { config: tightened } = tightenConfig(root);

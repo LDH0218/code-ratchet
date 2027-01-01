@@ -28,12 +28,12 @@ const ENTRYPOINT_DIR_CANDIDATES = [
   'src/endpoints', 'src/handlers', 'src/views', 'src/screens', 'src-tauri/src',
 ];
 const ENTRYPOINT_FILE_CANDIDATES = [
-  'index.html', 'main.go', 'manage.py', 'app.py', 'main.py',
+  'index.html', 'manage.py', 'app.py', 'main.py',
   'src/main.rs', 'src/main.ts', 'src/main.tsx', 'src/main.js', 'src/main.mjs',
   'src/App.tsx', 'src/App.jsx', 'src/App.vue', 'src/App.svelte',
 ];
 const ENTRYPOINT_PATH_RE =
-  /(?:^|\/)(?:bin|cmd|pages?|routes?|commands?|cli|endpoints?|handlers?|views?|screens?)\/|(?:^|\/)(?:main\.(?:go|rs|py|ts|tsx|js|mjs)|app\.(?:py|tsx|jsx|vue|svelte)|manage\.py|index\.html)$/i;
+  /(?:^|\/)(?:bin|cmd|pages?|routes?|commands?|cli|endpoints?|handlers?|views?|screens?)\/|(?:^|\/)(?:main\.(?:rs|py|ts|tsx|js|mjs)|app\.(?:py|tsx|jsx|vue|svelte)|manage\.py|index\.html)$/i;
 const TEST_OR_DOC_PATH_RE =
   /(?:^|\/)(?:__tests__|tests?|spec|docs?|assets?|\.agents|\.claude|\.cursor|\.pi|skills)\/|(?:\.test|\.spec|_test)\.[^/]+$|\.(?:md|mdx|txt|png|jpe?g|svg|webp|ico|lock|json|yaml|yml|toml)$/i;
 const MD_LINK_RE = /!?\[[^\]]*\]\(([^)\n]+)\)/g;
@@ -117,9 +117,6 @@ function collectNonJsSurfaces(root, surfaces) {
   const cargo = readTextSafe(path.join(root, 'Cargo.toml'));
   if ((cargo && /\[\[bin\]\]/.test(cargo)) || fs.existsSync(path.join(root, 'src', 'main.rs'))) {
     surfaces.add('rust-bin');
-  }
-  if (fs.existsSync(path.join(root, 'go.mod')) && (fs.existsSync(path.join(root, 'cmd')) || fs.existsSync(path.join(root, 'main.go')))) {
-    surfaces.add('go-bin');
   }
   const pyproject = readTextSafe(path.join(root, 'pyproject.toml'));
   if (pyproject) {

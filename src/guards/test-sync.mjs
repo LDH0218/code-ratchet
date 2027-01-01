@@ -5,7 +5,7 @@ import { isTestFilePath, matchesPathPattern } from '../rules.mjs';
 
 const LOGIC_SOURCE_EXTS = new Set([
   '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
-  '.py', '.go', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
+  '.py', '.rs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp',
   '.vue', '.svelte',
 ]);
 const NON_LOGIC_SUFFIX_RE = /\.(?:d\.[cm]?ts|gen\.[^.]+|pb\.[^.]+)$/i;

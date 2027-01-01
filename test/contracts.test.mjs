@@ -2341,7 +2341,7 @@ test('Contract 15: code-only pattern stripping, Next.js 15/16 convention stems, 
     assert.equal(runCheck(repo).ok, true);
   });
 
-  // 4. Polyglot edge cases: Python unindented docstring + __init__ + */*, Go raw backtick ending with `\`, and _test.go/_test.py long-line exempt
+  // 4. Polyglot edge cases: Python unindented docstring + __init__ + */*, and _test.py long-line exempt
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.writeFileSync(
@@ -2361,23 +2361,8 @@ test('Contract 15: code-only pattern stripping, Next.js 15/16 convention stems, 
       path.join(repo, 'src', 'worker_test.py'),
       `def test_ok():\n    return "${'x'.repeat(175)}"\n`
     );
-    fs.writeFileSync(
-      path.join(repo, 'src', 'paths.go'),
-      [
-        'package main',
-        'func getWinPath() string {',
-        '    p := `C:\\foo\\`',
-        '    return p',
-        '}',
-        'func cleanAfter() int { return 1 }',
-      ].join('\n') + '\n'
-    );
-    fs.writeFileSync(
-      path.join(repo, 'src', 'paths_test.go'),
-      `package main\nfunc TestPath() string { return "${'x'.repeat(175)}" }\n`
-    );
     initConfig(repo);
-    assert.equal(runCheck(repo).ok, true, 'Python __init__/*, Go raw string `\\`, and _test.py/_test.go long-line must pass');
+    assert.equal(runCheck(repo).ok, true, 'Python __init__/* and _test.py long-line must pass');
 
     // Python huge fn with unindented docstring inside MUST still measure full line count (>200L)
     const pyLines = Array.from({ length: 205 }, (_, i) => `    x_${i} = ${i}`);
@@ -3000,15 +2985,7 @@ test('Contract 19: boyScout+autoTighten multi-turn safety, same-name method isol
     assert.equal(betaStop.stdout, '');
     git('checkout', '--', 'src/classes.ts');
 
-    // 3. Go raw backtick ending with `\` + panic("TODO") caught in PreToolUse; extension-only pattern ignores files outside config.roots
-    const goPre = runPreEdit(
-      'src/paths.go',
-      '  return `C:\\\\foo\\\\`',
-      '  _ = `C:\\foo\\`\n  panic("TODO implement")\n  return ""'
-    );
-    assert.equal(goPre.decision, 'deny');
-    assert.match(goPre.reason, /\[pre-edit:placeholder\] src\/paths\.go/);
-
+    // 3. Extension-only pattern ignores files outside config.roots
     const outsidePatternOk = runPreEdit('scripts/util.ts', 'return 1;', 'return legacyApi();');
     assert.equal(outsidePatternOk.decision, 'allow');
 
@@ -3088,27 +3065,13 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
         '    assert 2 + 2 == 4',
       ].join('\n') + '\n'
     );
-    fs.writeFileSync(
-      path.join(repo, 'tests', 'calc_test.go'),
-      [
-        'package calc',
-        'import "testing"',
-        'func TestLegacySkip(t *testing.T) {',
-        '    t.Skip("legacy")',
-        '}',
-        'func TestActiveGo(t *testing.T) {',
-        '    if 1+1 != 2 { t.Fatal("bad") }',
-        '}',
-      ].join('\n') + '\n'
-    );
-
     git('init');
     git('config', 'user.email', 't@t.local');
     git('config', 'user.name', 'T');
     git('add', '.');
     git('commit', '-m', 'init');
 
-    // 1. Gen-11 -> Gen-12 upgrade freezes legacy skipped tests across JS/TS, Py, Rust #[cfg(test)], Go (ignoring string fixtures)
+    // 1. Gen-11 -> Gen-12 upgrade freezes legacy skipped tests across JS/TS, Py, Rust #[cfg(test)] (ignoring string fixtures)
     const legacyCfg = initConfig(repo).config;
     legacyCfg.engineGen = 11;
     delete legacyCfg.testIntegrity;
@@ -3119,11 +3082,10 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
     assert.equal(up.config.testIntegrity.baseline['tests/calc.test.ts'], 1);
     assert.equal(up.config.testIntegrity.baseline['tests/test_calc.py'], 1);
     assert.equal(up.config.testIntegrity.baseline['src/lib.rs'], 1);
-    assert.equal(up.config.testIntegrity.baseline['tests/calc_test.go'], 1);
     assert.equal(runCheck(repo, { readOnly: true }).ok, true);
 
     const debt = analyzeDebt(repo);
-    assert.equal(debt.tiers.P0.items.filter(i => i.kind === 'test-skip').length, 4);
+    assert.equal(debt.tiers.P0.items.filter(i => i.kind === 'test-skip').length, 3);
 
     // 2. PreToolUse: new .skip / #[ignore] triggers 'ask'; .only / tautology / empty test triggers 'deny'
     const runPreEdit = (relFile, target, replacement) => JSON.parse(
@@ -3181,7 +3143,6 @@ test('Contract 20: testIntegrity anti-test-tampering (polyglot skip baseline, Pr
       ['tests/test_calc.py', '    assert 2 + 2 == 4', '    assert True'],
       ['tests/test_calc.py', 'def test_active():\n    assert 2 + 2 == 4', 'def test_active():\n    pass'],
       ['src/lib.rs', '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }', '    fn legacy_ignored() { assert_eq!(add_rs(1, 2), 3); }\n    #[test]\n    fn bad_rs() { assert_eq!(1, 1); }'],
-      ['tests/calc_test.go', '    if 1+1 != 2 { t.Fatal("bad") }', ''],
     ]) {
       const res = runPreEdit(rel, target, repl);
       assert.equal(res.decision, 'deny', `expected deny for ${rel}: ${repl}`);

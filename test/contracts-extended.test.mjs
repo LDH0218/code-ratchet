@@ -2123,23 +2123,24 @@ test('Contract 40: v1.6.1 Cut #5c/#6a/#6b — base64 long-line skip, smart test-
       `test infra must not spam test-only-export warnings: ${testOnlyWarns.join('\n')}`);
   });
 
-  // 3. Cut #6b: slim detected-language init omits non-present languages; empty repo falls back to all 5 core languages
+  // 3. Cut #6b: slim detected-language init omits non-present languages; empty repo falls back to all 4 core languages
   withTempDir(jsOnly => {
     fs.mkdirSync(path.join(jsOnly, 'src'), { recursive: true });
     fs.writeFileSync(path.join(jsOnly, 'src', 'app.js'), 'export const ok = 1;\n');
     const { config } = initConfig(jsOnly);
     assert.ok(config.extensions.includes('.js') && config.extensions.includes('.ts'));
     for (const ext of ['.rs', '.go', '.py', '.cpp']) assert.ok(!config.extensions.includes(ext), `JS-only repo must omit ${ext}`);
-    for (const ex of ['_tests.rs', '_test.go', '_test.py']) assert.ok(!config.fileSize.exclude.includes(ex), `JS-only repo must omit ${ex}`);
+    for (const ex of ['_tests.rs', '_test.py']) assert.ok(!config.fileSize.exclude.includes(ex), `JS-only repo must omit ${ex}`);
     const longLine = config.patterns.find(p => p.id === 'long-line');
     assert.equal(longLine?.stopAtPattern, undefined, 'JS-only repo must omit Rust cfg(test) stopAtPattern');
   });
 
   withTempDir(empty => {
     const { config } = initConfig(empty);
-    for (const ext of ['.ts', '.py', '.rs', '.go', '.cpp']) {
+    for (const ext of ['.ts', '.py', '.rs', '.cpp']) {
       assert.ok(config.extensions.includes(ext), `empty repo fallback must include ${ext}`);
     }
+    assert.ok(!config.extensions.includes('.go'), 'empty repo fallback must omit dropped .go');
   });
 });
 
