@@ -5,7 +5,7 @@ Zero-dependency architecture boundaries, topology audit & quality ratchet (`.rat
 ## Commands
 - Full verification (meta + SLA + unit tests): `npm test` (inner-loop fast subset: `npm run test:fast` · `npm run check:meta` · `npm run check:sla`)
 - Dogfooding & topology audit: `node bin/code-ratchet.mjs check .` · `node bin/code-ratchet.mjs audit . [--brief | --recast | --mine | --impact <files...>]`
-- Refresh local live-linked runtime & hooks: `node bin/code-ratchet.mjs install --all --link`
+- Refresh global runtime & hooks (only after `/pre-release-audit` passes `GO`; never use `--link` or refresh during normal dev): `node bin/code-ratchet.mjs install --all --copy` (see `.agents/release.md`)
 
 ## Non-Obvious Gotchas
 - **Never add standalone `gemini` CLI**: `GLOBAL_HARNESSES` covers 9 targets (`antigravity` included); tests assert standalone `gemini` is absent.
