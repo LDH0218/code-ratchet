@@ -10,7 +10,7 @@
     <a href="#benchmarks--toolchain-comparison">Benchmarks</a> ·
     <a href="#supported-harnesses">Harnesses</a>
   </p>
-  <p><code>Zero npm deps</code> · <code>Node ≥ 18</code> · <code>JS/TS · Python · Go · Rust · C/C++</code> · <code>10+ AI Harnesses</code> · <code>MIT</code></p>
+  <p><code>Zero npm deps</code> · <code>Node ≥ 18</code> · <code>JS/TS · Python · Go · Rust · C/C++</code> · <code>4 AI Harnesses + Git</code> · <code>MIT</code></p>
 </div>
 
 ---
@@ -34,7 +34,7 @@ Piling prose warnings into `AGENTS.md` / `CLAUDE.md` causes **Context Rot**—ru
 
 - **Physical boundaries over prose rules (anti Context Rot)**: Move architectural fences, layer isolation, stdlib/IO bans, and quality caps out of bloated `AGENTS.md`/`CLAUDE.md` docs into executable `.ratchet.json` rules enforced at write time (`PreToolUse`) and turn end (`Stop`).
 - **Freeze legacy debt, block only new regressions, auto-tighten on cleanup**: First run snapshots existing oversized files, complex functions, boundary edges, cycles, shims, clones, and anti-patterns into `.ratchet.json`. Untouched legacy code passes; new regressions block immediately; every cleanup ratchets baselines permanently downward.
-- **Zero-dependency runtime across JS/TS, Python, Go, Rust & C/C++ and 10+ AI harnesses**: Runs offline on bare Node `≥ 18` with native adapters for **Claude Code**, **Codex CLI**, **Antigravity**, **Cursor**, **OpenCode**, **Cline**, **Factory Droid**, **GitHub Copilot**, **Windsurf**, **AWS Kiro**, and **Git `pre-commit` / `commit-msg`**, with built-in loop guards so hooks never brick a session.
+- **Zero-dependency runtime across JS/TS, Python, Go, Rust & C/C++ and 4 AI harnesses + Git**: Runs offline on bare Node `≥ 18` with native adapters for **Claude Code**, **Codex CLI**, **Cursor**, **Antigravity**, and **Git `pre-commit` / `commit-msg`**, with built-in loop guards so hooks never brick a session.
 
 ---
 
@@ -265,15 +265,8 @@ Pure Node.js ESM with `changedOnly` Stop hooks, shared `lexCache`, anchor prefil
 | :--- | :--- | :--- | :--- |
 | **Claude Code** | `PreToolUse` (incl. `additionalContext`) + `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
 | **Codex CLI** | `PreToolUse` (`apply_patch`) + `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
-| **Antigravity** | `PreToolUse` + `PreInvocation` (`injectSteps`) + `Stop` native plugin | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` hook | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
-| **OpenCode** | `session.idle` plugin | `~/.config/opencode/plugins/code-ratchet.mjs` | `client.session.prompt(...)` |
-| **Factory Droid** | `Stop` hook | `~/.factory/settings.json` | `{"decision":"block","reason":"..."}` |
-| **Cline** | `PreToolUse` (`attempt_completion`) | `~/Documents/Cline/Hooks/PreToolUse` | `{"cancel":true,"errorMessage":"..."}` |
-| **GitHub Copilot / VS Code** | Repo `Stop` hook (`--copilot`) | `.github/hooks/code-ratchet.json` | `exit 2` + `stderr` |
-| **Windsurf (Cascade)** | `pre_run_command` (`git commit`) | `~/.codeium/windsurf/hooks.json` | `exit 2` + `stderr` |
-| **AWS Kiro** | `Stop` hook (`v1`) | `~/.kiro/hooks/code-ratchet.json` | `exit 2` + `stderr` |
-| **T3 Code / Orchestrators** | Underlying Claude + Codex (`--t3code`) | `~/.claude` + `~/.codex` | Inherited automatically |
+| **Antigravity** | `PreToolUse` + `PreInvocation` (`injectSteps`) + `Stop` native plugin | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Git / Aider / Augment** | `pre-commit` + `commit-msg` (`--git-hook`) | `.git/hooks/pre-commit` | Non-zero exit + report |
 
 ---
@@ -285,7 +278,7 @@ code-ratchet [check] [dir] [--changed | --base <ref>] [--readonly] [--debt] [--v
 code-ratchet approve [dir] [--dry-run] [--json]
 code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet audit [dir] [--brief | --recast | --impact [files... | --base <ref>] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
-code-ratchet install [--link] [--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook]
+code-ratchet install [--copy | --link] [--all | --claude | --codex | --cursor | --antigravity | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
 

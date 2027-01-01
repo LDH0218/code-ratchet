@@ -10,7 +10,7 @@
     <a href="#真实对标实测与工具链分工">对标实测</a> ·
     <a href="#已适配的-ai-harness">支持工具</a>
   </p>
-  <p><code>0 第三方依赖</code> · <code>Node ≥ 18</code> · <code>JS/TS · Python · Go · Rust · C/C++</code> · <code>通吃 10+ AI Harness</code> · <code>MIT</code></p>
+  <p><code>0 第三方依赖</code> · <code>Node ≥ 18</code> · <code>JS/TS · Python · Go · Rust · C/C++</code> · <code>4 大 AI Harness + Git</code> · <code>MIT</code></p>
 </div>
 
 ---
@@ -34,7 +34,7 @@
 
 - **用物理护栏对抗 Context Rot**：把分层边界、模块封装、标准库/IO 禁令与体积复杂度上限从 `AGENTS.md`/`CLAUDE.md` 挪进可执行的 `.ratchet.json`，省下宝贵上下文窗口，并在写盘前与收工时刚性执行。
 - **老债原地冻结，新债零容忍，变干净自动锁紧**：首次运行将存量超大文件、复杂函数、越界依赖、循环依赖、转发壳、重复函数与反模式拍快照冻结入 `.ratchet.json`。老代码不动永远绿灯；任何新增腐化当场打回；清掉一点旧债，基线自动永久压低。
-- **零依赖专注 5 门核心语言与 10+ AI Harness**：纯 Node `≥ 18` 离线运行，深度支持 **JS/TS、Python、Go、Rust、C/C++**，原生适配 **Claude Code**、**Codex CLI**、**Antigravity**、**Cursor**、**OpenCode**、**Cline**、**Factory Droid**、**GitHub Copilot**、**Windsurf**、**AWS Kiro** 与 **Git `pre-commit` / `commit-msg`**，自带循环防呆，绝不卡死会话。
+- **零依赖专注 5 门核心语言与 4 大 AI Harness + Git**：纯 Node `≥ 18` 离线运行，深度支持 **JS/TS、Python、Go、Rust、C/C++**，原生适配 **Claude Code**、**Codex CLI**、**Cursor**、**Antigravity** 与 **Git `pre-commit` / `commit-msg`**，自带循环防呆，绝不卡死会话。
 
 ---
 
@@ -265,15 +265,8 @@ jobs:
 | :--- | :--- | :--- | :--- |
 | **Claude Code** | `PreToolUse`（含 `additionalContext`）+ `Stop` / `.claude-plugin` | `~/.claude/settings.json` | `{"decision":"block","reason":"..."}` |
 | **Codex CLI** | `PreToolUse`（`apply_patch`）+ `Stop` / `.codex-plugin` | `~/.codex/config.toml` | `{"decision":"block","reason":"..."}` |
-| **Antigravity** | `PreToolUse` + `PreInvocation`（`injectSteps`）+ `Stop` 原生插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Cursor** | `stop` 钩子 | `~/.cursor/hooks.json` | `{"followup_message":"..."}` |
-| **OpenCode** | `session.idle` 插件 | `~/.config/opencode/plugins/code-ratchet.mjs` | `client.session.prompt(...)` |
-| **Factory Droid** | `Stop` 钩子 | `~/.factory/settings.json` | `{"decision":"block","reason":"..."}` |
-| **Cline** | `PreToolUse`（`attempt_completion`） | `~/Documents/Cline/Hooks/PreToolUse` | `{"cancel":true,"errorMessage":"..."}` |
-| **GitHub Copilot / VS Code** | 项目级 `Stop`（`--copilot`） | `.github/hooks/code-ratchet.json` | `exit 2` + `stderr` |
-| **Windsurf (Cascade)** | `pre_run_command`（`git commit`） | `~/.codeium/windsurf/hooks.json` | `exit 2` + `stderr` |
-| **AWS Kiro** | `Stop` 钩子（`v1`） | `~/.kiro/hooks/code-ratchet.json` | `exit 2` + `stderr` |
-| **T3 Code / 编排台** | 复用底层 Claude + Codex（`--t3code`） | `~/.claude` + `~/.codex` | 子进程自动继承 |
+| **Antigravity** | `PreToolUse` + `PreInvocation`（`injectSteps`）+ `Stop` 原生插件 | `~/.gemini/config/plugins/code-ratchet` | `{"decision":"continue","reason":"..."}` |
 | **Git / Aider / Augment** | `pre-commit` + `commit-msg`（`--git-hook`） | `.git/hooks/pre-commit` | 非零退出码拦截 |
 
 ---
@@ -285,7 +278,7 @@ code-ratchet [check] [dir] [--changed | --base <ref>] [--readonly] [--debt] [--v
 code-ratchet approve [dir] [--dry-run] [--json]
 code-ratchet status [dir] [--all] [--fresh] [--repo-only] [--debt] [--verbose] [--json] [--out <file>]
 code-ratchet audit [dir] [--brief | --recast | --impact [files... | --base <ref>] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]
-code-ratchet install [--link] [--all | --claude | --codex | --t3code | --opencode | --droid | --cursor | --cline | --windsurf | --kiro | --antigravity | --copilot | --git-hook]
+code-ratchet install [--copy | --link] [--all | --claude | --codex | --cursor | --antigravity | --git-hook]
 code-ratchet uninstall [--all | ...]
 ```
 
