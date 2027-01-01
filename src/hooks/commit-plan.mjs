@@ -590,8 +590,9 @@ export function buildCommitPlan(root, commitCfg, options = {}) {
   const sliceEntries = [];
 
   for (const entry of entries) {
+    const status = String(entry.status ?? inferWorkingTreeStatus(entry)).toUpperCase();
     const cls = classifyIsolatedClass(entry.file)
-      ?? (entry.oldFile && String(entry.status ?? '').toUpperCase().startsWith('R')
+      ?? (entry.oldFile && status.startsWith('R')
         ? classifyIsolatedClass(entry.oldFile)
         : null);
     if (cls) {

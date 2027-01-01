@@ -699,3 +699,80 @@ test('commit-gate [test-sync]: advisory session-once reminder on feat/fix withou
   );
   assert.equal(diff.allow, false);
 });
+
+test('P2 #13: blocked parity reminder commit does not burn advisory test-sync, verify-skill, or downgraded doc-sync dedup keys', () => {
+  withTempDir(repo => {
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src', 'cli'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.agents', 'skills', 'verify-demo', 'features'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'demo', bin: { demo: 'src/cli/main.mjs' } }, null, 2));
+    fs.writeFileSync(path.join(repo, 'src', 'cli', 'main.mjs'), 'export function run(n) {\n  return n;\n}\n');
+    fs.writeFileSync(path.join(repo, 'src', 'cli', 'peer.mjs'), 'export function peer(n) {\n  return n;\n}\n');
+    fs.writeFileSync(path.join(repo, 'test', 'main.test.mjs'), 'export const ok = true;\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Guide\n- Entry: `src/cli/main.mjs`\n');
+    fs.writeFileSync(
+      path.join(repo, '.agents', 'skills', 'verify-demo', 'SKILL.md'),
+      '---\nname: verify-demo\ndescription: "Verify demo"\n---\n\n# Verify Demo\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, '.agents', 'skills', 'verify-demo', 'features', 'README.md'),
+      '# Features\n- [Missing](./missing.md)\n'
+    );
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), JSON.stringify({
+      version: 1,
+      roots: ['src'],
+      extensions: ['.mjs'],
+      commit: { mode: 'strict', requireBody: true, hardCutoverReminder: false },
+      docSync: { mode: 'error', checkPaths: true, checkScripts: false, blockHandoff: true, maxAgentDocLines: 150, exclude: [], baseline: {} },
+      parity: {
+        mode: 'warn',
+        groups: [{ id: 'cli-pair', files: ['src/cli/main.mjs', 'src/cli/peer.mjs'], reason: 'keep cli entry and peer aligned' }],
+      },
+    }, null, 2));
+    commitAll(repo, 'chore: seed reminder dedup fixture');
+
+    // Non-trivial edit to src/cli/main.mjs (entrypoint) without staging peer.mjs or test/main.test.mjs
+    const expanded = [
+      'export function run(n) {',
+      ...Array.from({ length: 14 }, (_, i) => `  if (n === ${i}) return ${i * 3};`),
+      '  return n;',
+      '}',
+      'export const runV2 = run;',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'cli', 'main.mjs'), expanded);
+    execFileSync('git', ['add', 'src/cli/main.mjs'], { cwd: repo, stdio: 'ignore' });
+
+    const payload = JSON.stringify({
+      conversationId: 'conv-dedup-13',
+      cwd: repo,
+      hookEventName: 'PreToolUse',
+      toolCall: {
+        name: 'run_command',
+        args: { CommandLine: 'git commit -m "feat(cli): add run branches" -m "Why: test\nChanges: main.mjs\nVerified: ok"' },
+      },
+    });
+
+    // 1. Positive: first attempt is denied by blocking parity reminder; advisory dedup keys MUST remain unburned
+    const first = evaluatePreEditResult(payload, { cwd: repo, harness: 'antigravity', env: {} });
+    const firstBody = JSON.parse(first.stdout);
+    assert.equal(firstBody.decision, 'deny');
+    assert.match(firstBody.reason, /\[parity:cli-pair\]/);
+
+    // 2. Retry is allowed and MUST still deliver test-sync, verify-skill, and downgraded doc-sync on stderr
+    const second = evaluatePreEditResult(payload, { cwd: repo, harness: 'antigravity', env: {} });
+    const secondBody = JSON.parse(second.stdout);
+    assert.equal(secondBody.decision, 'allow');
+    assert.match(second.stderr ?? '', /\[test-sync\]/, 'test-sync must not be burned by prior denied parity commit');
+    assert.match(second.stderr ?? '', /\[verify-skill:index\]/, 'verify-skill must not be burned by prior denied parity commit');
+    assert.match(second.stderr ?? '', /\[doc-sync:ref\]/, 'downgraded doc-sync must not be burned by prior denied parity commit');
+
+    // 3. Reverse: once delivered on allow, repeating the commit in the same session deduplicates normally
+    const third = evaluatePreEditResult(payload, { cwd: repo, harness: 'antigravity', env: {} });
+    assert.equal(JSON.parse(third.stdout).decision, 'allow');
+    assert.doesNotMatch(third.stderr ?? '', /\[test-sync\]/);
+    assert.doesNotMatch(third.stderr ?? '', /\[verify-skill:index\]/);
+    assert.doesNotMatch(third.stderr ?? '', /\[doc-sync:ref\]/);
+  });
+});

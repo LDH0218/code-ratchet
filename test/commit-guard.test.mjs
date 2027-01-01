@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
+import { parseGitTransactions } from '../src/hooks/commit-shell.mjs';
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
@@ -1065,5 +1066,104 @@ test('P0 #8: commit-guard seals pathspecs, pathspec reset, multi-repo chains, ho
       const res = evaluatePreCommitCommand(cmd, repo);
       assert.equal(res.decision, 'allow', `harmless command must allow: ${cmd} -> ${JSON.stringify(res)}`);
     }
+  });
+});
+
+test('P1 #4: ANSI-C $\'...\' quoting decodes \\u/\\U/\\c and skips fast regex short-circuit across commit-shell, pre-edit-hook & hook-proto', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src', 'moda'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      requireBody: true,
+      blockNoVerify: true,
+      modules: { moda: { paths: ['src/moda/**'], risk: 'business' } },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore(moda): seed ansi-c fixture');
+
+    fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 2;\n');
+    execFileSync('git', ['add', 'src/moda/a.ts'], { cwd: repo, stdio: 'ignore' });
+
+    // Unit-level escape decoding: \u, \U, \c<char>, and out-of-range \U110000 (must not throw RangeError)
+    const escTx = parseGitTransactions(
+      "git commit -m $'feat(moda): ctrl\\cA\\c? \\u2713 \\U0001F600 \\U110000\\n\\nWhy: a\\nChanges: b\\nVerified: c'",
+      repo
+    );
+    assert.equal(escTx?.[0]?.noVerify, false);
+    assert.equal(escTx?.[0]?.message, 'feat(moda): ctrl\x01\x7f ✓ 😀 \\U110000\n\nWhy: a\nChanges: b\nVerified: c');
+
+    const bypassCases = [
+      "git commit $'\\u002dn' -m 'feat(moda): bypass u4' -m 'Why: a\nChanges: b\nVerified: c'",
+      "git commit $'\\U0000002dn' -m 'feat(moda): bypass U8' -m 'Why: a\nChanges: b\nVerified: c'",
+      "git $'com'$'mit' --no-verify -m 'wip'",
+      "git $'\\x63ommit' -n -m 'wip'",
+      "$'g'$'it' commit -n -m 'wip'",
+    ];
+
+    for (const cmd of bypassCases) {
+      // 1. commit-shell / commit-guard path
+      const direct = evaluatePreCommitCommand(cmd, repo);
+      assert.equal(direct.decision, 'deny', `evaluatePreCommitCommand must deny: ${cmd}`);
+      assert.ok(direct.reasons.some(r => r.includes('[commit:anti-bypass]')), `expected anti-bypass for ${cmd}, got ${direct.reasons.join('; ')}`);
+
+      // 2. scripts/pre-edit-hook.mjs fast-path entrypoint
+      const hookStdout = runPreEditScript(
+        JSON.stringify({
+          hookEventName: 'PreToolUse',
+          cwd: repo,
+          toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+        }),
+        ['--harness', 'antigravity'],
+        repo
+      );
+      const hookParsed = JSON.parse(hookStdout);
+      assert.equal(hookParsed.decision, 'deny', `pre-edit-hook must deny: ${cmd}`);
+      assert.match(hookParsed.reason, /\[commit:anti-bypass\]/);
+
+      // 3. hook-proto / windsurf path
+      const wsPayload = {
+        cwd: repo,
+        hook_event_name: 'pre_run_command',
+        tool_info: { command_line: cmd },
+      };
+      assert.equal(shouldBypassHook('windsurf', wsPayload), false, `windsurf must not bypass: ${cmd}`);
+      const wsRes = evaluateHookResult(JSON.stringify(wsPayload), { cwd: repo, harness: 'windsurf', disableAutoEvolve: true });
+      assert.equal(wsRes.exitCode, 2, `windsurf gate must block: ${cmd}`);
+      assert.match(wsRes.stderr, /\[commit:anti-bypass\]/);
+    }
+
+    // Reverse (anti-FP): harmless echo with $'...' and valid unicode commit message are both allowed
+    const harmlessEcho = "echo $'hello\\u0020world'";
+    assert.equal(evaluatePreCommitCommand(harmlessEcho, repo).decision, 'allow');
+    const echoHook = JSON.parse(runPreEditScript(
+      JSON.stringify({
+        hookEventName: 'PreToolUse',
+        cwd: repo,
+        toolCall: { name: 'run_command', args: { CommandLine: harmlessEcho } },
+      }),
+      ['--harness', 'antigravity'],
+      repo
+    ));
+    assert.equal(echoHook.decision, 'allow');
+
+    const validUnicodeCmd = "git commit -m $'feat(engine): unicode \\u2713\\n\\nWhy: a\\nChanges: b\\nVerified: c'";
+    const validUnicodeDirect = evaluatePreCommitCommand(validUnicodeCmd, repo);
+    assert.equal(validUnicodeDirect.decision, 'allow', `valid unicode commit must allow: ${JSON.stringify(validUnicodeDirect)}`);
+    const validUnicodeHook = JSON.parse(runPreEditScript(
+      JSON.stringify({
+        hookEventName: 'PreToolUse',
+        cwd: repo,
+        toolCall: { name: 'run_command', args: { CommandLine: validUnicodeCmd } },
+      }),
+      ['--harness', 'antigravity'],
+      repo
+    ));
+    assert.equal(validUnicodeHook.decision, 'allow');
   });
 });

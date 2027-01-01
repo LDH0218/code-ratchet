@@ -22,7 +22,20 @@ const ANSI_C_ESCAPES = {
   a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v',
   '\\': '\\', "'": "'", '"': '"', '?': '?',
 };
-const ANSI_C_CODE_RE = /^\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3}))/;
+const ANSI_C_CODE_RE = /^\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|c([\s\S])|([0-7]{1,3}))/;
+
+function decodeAnsiCEscape(cm) {
+  if (cm[1]) return String.fromCharCode(parseInt(cm[1], 16) & 0xff);
+  if (cm[2] || cm[3]) {
+    const val = parseInt(cm[2] ?? cm[3], 16);
+    return val <= 0x10ffff ? String.fromCodePoint(val) : cm[0];
+  }
+  if (cm[4]) {
+    const ctrl = cm[4] === '?' ? 0x7f : (cm[4].charCodeAt(0) & 0x1f);
+    return String.fromCharCode(ctrl);
+  }
+  return String.fromCharCode(parseInt(cm[5], 8) & 0xff);
+}
 
 function readAnsiCSingleQuoted(cmd, startIdx) {
   let out = '';
@@ -36,8 +49,7 @@ function readAnsiCSingleQuoted(cmd, startIdx) {
       if (simple !== undefined) { out += simple; i += 2; continue; }
       const cm = cmd.slice(i).match(ANSI_C_CODE_RE);
       if (cm) {
-        const val = cm[1] ? parseInt(cm[1], 16) : parseInt(cm[2], 8);
-        out += String.fromCharCode(val & 0xff);
+        out += decodeAnsiCEscape(cm);
         i += cm[0].length;
         continue;
       }
@@ -459,7 +471,7 @@ function applyGitResetArgs(rest, cmdDir, state, resetState) {
 export function parseGitTransactions(commandLine, baseCwd, depth = 0, inheritedBypass = false) {
   const cmd = String(commandLine ?? '');
   const norm = cmd.replace(/["'\\]/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ' ');
-  if (!/\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(norm)) return null;
+  if (!cmd.includes("$'") && !/\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(norm)) return null;
 
   let cwdDir = baseCwd;
   let sessionHooksBypass = inheritedBypass;

@@ -213,7 +213,7 @@ export const HARNESS_PROTOCOLS = Object.freeze({
     bypassInfo: payload => {
       const cmdLine = payload.tool_info?.command_line ?? payload.tool_info?.command ?? payload.command ?? '';
       const normCmd = cmdLine.replace(/["'\\]/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ' ');
-      if (cmdLine && !/\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(normCmd)) {
+      if (cmdLine && !cmdLine.includes("$'") && !/\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(normCmd)) {
         return { bypassed: true, kind: 'non-target', reason: 'non-commit command' };
       }
       return NO_BYPASS;

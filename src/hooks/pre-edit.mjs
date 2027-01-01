@@ -481,15 +481,21 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   }
   if (commitGate.decision === 'deny' && (commitGate.docSyncReminder || commitGate.parityReminder || commitGate.hardCutoverReminder)) {
     if (commitGate.root) {
+      const deliveredDocSync = commitGate.docSyncReminder && !commitGate.docSyncReminder.downgraded
+        ? commitGate.docSyncReminder
+        : null;
+      const deliveredParity = commitGate.parityReminder && !commitGate.parityReminder.downgraded
+        ? commitGate.parityReminder
+        : null;
       recordRunStats(commitGate.root, {
         source: 'pre-edit',
         durationKind: 'shell-commit',
         blocked: false,
         touchedFiles: commitGate.stagedFiles ?? [],
-        docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
-        docSyncTargets: commitGate.docSyncReminder?.targetDocs ?? [],
-        parityReminder: Boolean(commitGate.parityReminder),
-        parityTargets: commitGate.parityReminder?.groups?.flatMap(g => g.untouched ?? []) ?? [],
+        docSyncReminder: deliveredDocSync?.kind ?? null,
+        docSyncTargets: deliveredDocSync?.targetDocs ?? [],
+        parityReminder: Boolean(deliveredParity),
+        parityTargets: deliveredParity?.groups?.flatMap(g => g.untouched ?? []) ?? [],
         durationMs: elapsedMs(),
       });
     }

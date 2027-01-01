@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
-import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
+import { buildCommitPlan, classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
 import { installGitHook } from '../src/hooks/installer.mjs';
 import { parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
@@ -888,5 +888,52 @@ test('commit policy change-kind isolation matrix: vertical slices allow freely, 
     assert.ok(plan.batches.some(b => b.isolatedClass === 'referee' && b.files.includes('AGENTS.md')));
     const slice = plan.batches.find(b => !b.isolatedClass);
     assert.ok(slice && slice.files.includes('src/perp-arb/strategy-profile.ts') && slice.files.includes('apps/admin-web/Banner.tsx'));
+  });
+});
+
+test('P1 #7: buildCommitPlan uses inferWorkingTreeStatus so renamed isolated files split batches and trigger bulk-add', () => {
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agents\n');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = { mode: 'strict', maxFiles: 15, maxLines: 800, requireBody: true, blockBulkAddCommit: true };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    commitAll(repo, 'chore: seed rename isolation fixture');
+
+    // Positive: real git mv AGENTS.md docs/notes.md + dirty src/a.ts -> 2 batches + [commit:bulk-add]
+    execFileSync('git', ['mv', 'AGENTS.md', 'docs/notes.md'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 2;\n');
+    const renamePlan = buildCommitPlanForRepo(repo);
+    assert.equal(renamePlan.batchCount, 2, `expected 2 batches for moved AGENTS.md + dirty src/a.ts, got ${JSON.stringify(renamePlan.batches)}`);
+    assert.ok(renamePlan.batches.some(b => b.isolatedClass === 'referee' && b.files.includes('docs/notes.md')));
+    assert.ok(renamePlan.batches.some(b => !b.isolatedClass && b.files.includes('src/a.ts')));
+
+    const bulkRes = evaluatePreCommitCommand(
+      'git add -A && git commit -m "chore: move docs and update a" -m "Why: x\nChanges: y\nVerified: z"',
+      repo
+    );
+    assert.equal(bulkRes.decision, 'deny');
+    assert.ok(bulkRes.reasons.some(r => r.includes('[commit:bulk-add]')), `expected [commit:bulk-add], got ${bulkRes.reasons.join('; ')}`);
+
+    // Reverse 1: ordinary git mv src/a.ts src/b.ts keeps batchCount === 1
+    execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['mv', 'src/a.ts', 'src/b.ts'], { cwd: repo, stdio: 'ignore' });
+    const normalMvPlan = buildCommitPlanForRepo(repo);
+    assert.equal(normalMvPlan.batchCount, 1, `ordinary rename must stay 1 batch, got ${JSON.stringify(normalMvPlan.batches)}`);
+
+    // Reverse 2: C100 copy of AGENTS.md + dirty src/a.ts must NOT classify oldFile as moved-away referee
+    const resolvedCfg = resolveCommitConfig(cfg.commit);
+    const copyPlan = buildCommitPlan(repo, resolvedCfg, {
+      entries: [
+        { file: 'docs/notes.md', oldFile: 'AGENTS.md', stagedStatus: 'C100', xy: 'C ', add: 0, del: 0, lines: 0, isUntracked: false },
+        { file: 'src/a.ts', xy: ' M', add: 1, del: 1, lines: 2, isUntracked: false },
+      ],
+    });
+    assert.equal(copyPlan.batchCount, 1, `C100 copy must stay 1 batch, got ${JSON.stringify(copyPlan.batches)}`);
   });
 });

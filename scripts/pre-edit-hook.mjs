@@ -37,6 +37,7 @@ function extractShellCommandQuick(payload) {
 
 function looksLikeGitCommitCommand(cmd) {
   if (!cmd || typeof cmd !== 'string') return false;
+  if (cmd.includes("$'")) return true;
   const normalized = cmd.replace(/["'\\]/g, '').replace(/\$\{IFS\}|\$IFS\b/g, ' ');
   return /\bgit(?:\.exe)?\b[\s\S]*\bcommit\b/i.test(normalized);
 }
