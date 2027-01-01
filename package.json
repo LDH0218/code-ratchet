@@ -43,8 +43,8 @@
   "scripts": {
     "check:meta": "node scripts/check-meta.mjs",
     "check:sla": "node scripts/bench-sla.mjs",
-    "test:fast": "node scripts/check-meta.mjs && node --test test/boundaries-advanced.test.mjs test/boundaries-polyglot.test.mjs test/lexer-parsers.test.mjs test/properties.test.mjs",
-    "test": "node scripts/check-meta.mjs && node scripts/bench-sla.mjs && node --test test/ratchet.test.mjs test/contracts.test.mjs test/contracts-extended.test.mjs test/sec-ops.test.mjs test/hooks-guard.test.mjs test/commit-guard.test.mjs test/commit-policy.test.mjs test/commit-reminders.test.mjs test/lexer-parsers.test.mjs test/engine-perf.test.mjs test/telemetry-health.test.mjs test/boundaries-polyglot.test.mjs test/boundaries-advanced.test.mjs test/arch-audit.test.mjs test/properties.test.mjs"
+    "test:fast": "node scripts/check-meta.mjs && node --test test/boundaries-advanced.test.mjs test/boundaries-polyglot.test.mjs test/lexer-parsers.test.mjs test/properties.test.mjs test/verify-skill.test.mjs",
+    "test": "node scripts/check-meta.mjs && node scripts/bench-sla.mjs && node --test test/ratchet.test.mjs test/contracts.test.mjs test/contracts-extended.test.mjs test/sec-ops.test.mjs test/hooks-guard.test.mjs test/commit-guard.test.mjs test/commit-policy.test.mjs test/commit-reminders.test.mjs test/lexer-parsers.test.mjs test/engine-perf.test.mjs test/telemetry-health.test.mjs test/boundaries-polyglot.test.mjs test/boundaries-advanced.test.mjs test/arch-audit.test.mjs test/properties.test.mjs test/verify-skill.test.mjs"
   },
   "keywords": [
     "ai-coding",
