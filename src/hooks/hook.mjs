@@ -208,7 +208,7 @@ function evaluateWindsurfGate(payload, activeTargets, candidateDirs, targetDirs,
     recordRunStats(cg.root, { source: 'commit-gate', skipped: true, skipReason: 'invalid-config' });
     return true;
   }
-  if (!cg.root && cg.decision === 'allow' && !cg.invalidConfig) {
+  if (cmdLine && cg.hasCommit === false) {
     return false;
   }
   if (cg.root) {

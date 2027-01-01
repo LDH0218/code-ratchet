@@ -2881,12 +2881,30 @@ test('stop-baseline rejects and unlinks expired, non-finite, and future snapshot
       assert.equal(rewritten.updatedAt, now);
     }
 
-    // Mismatched repo/session hash -> rejected without suppressing errors, original file untouched when errors=[]
+    // Mismatched repo/session hash -> rejected without suppressing errors or inheriting sessionTouchedFiles
     {
-      const { path: snapPath, sidHash } = snapPathFor('s-mismatch');
-      fs.writeFileSync(snapPath, `${JSON.stringify(makeSnap(sidHash, { repo: '/other/repo' }))}\n`);
-      const snap = captureSessionStartBaseline(repo, 's-mismatch', new Set(), { homeDir, now });
-      assert.equal(snap.repo, realRepo);
+      const mismatchCases = [
+        { label: 'repo-mismatch', sid: 's-mismatch-repo', overrides: { repo: '/other/repo', sessionTouchedFiles: ['src/leaked.ts'] } },
+        {
+          label: 'session-mismatch',
+          sid: 's-mismatch-sid',
+          overrides: { sessionId: '0000000000000000', sessionTouchedFiles: ['src/leaked.ts'] },
+        },
+      ];
+      for (const tc of mismatchCases) {
+        const { path: snapPath, sidHash } = snapPathFor(tc.sid);
+        const badSnap = `${JSON.stringify(makeSnap(sidHash, tc.overrides))}\n`;
+        fs.writeFileSync(snapPath, badSnap);
+        const res = filterStopHookErrors(repo, tc.sid, new Set(['src/app.ts']), [errMsg], { homeDir, now });
+        assert.deepEqual(res.blockingErrors, [errMsg], `${tc.label} snapshot must not suppress errors`);
+        assert.deepEqual(res.suppressedBaseline, [], `${tc.label} snapshot must leave suppressedBaseline empty`);
+
+        fs.writeFileSync(snapPath, badSnap);
+        const snap = captureSessionStartBaseline(repo, tc.sid, new Set(), { homeDir, now });
+        assert.equal(snap.repo, realRepo);
+        assert.equal(snap.sessionId, sidHash);
+        assert.deepEqual(snap.sessionTouchedFiles, [], `${tc.label} must not inherit sessionTouchedFiles`);
+      }
       const { path: snapPath2, sidHash: sidHash2 } = snapPathFor('s-symlink');
       const target = path.join(tmp, 'external.json');
       const targetContent = `${JSON.stringify(makeSnap(sidHash2))}\n`;
@@ -3103,4 +3121,55 @@ test('Windsurf pre_run_command allows non-commit ANSI-C commands on dirty repos 
     assert.equal(commitOut.exitCode, 2);
     assert.match(commitOut.stderr, /ts-empty-catch/);
   });
+});
+
+test('Windsurf pre_run_command enforces quality gates when commit.mode is off or omitted', () => {
+  const cases = [
+    { label: 'commit-mode-off', commitConfig: { mode: 'off' } },
+    { label: 'commit-omitted', commitConfig: undefined },
+  ];
+  for (const tc of cases) {
+    withTempDir(tmp => {
+      const repo = path.join(tmp, 'repo');
+      const homeDir = path.join(tmp, 'home');
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      initGitRepo(repo);
+      fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function ok() { return 1; }\n');
+      initConfig(repo);
+      const cfgPath = path.join(repo, '.ratchet.json');
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (tc.commitConfig === undefined) delete cfg.commit;
+      else cfg.commit = tc.commitConfig;
+      fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+      commitAll(repo, 'init');
+
+      // Dirty repo with a ts-empty-catch violation
+      fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export function bad() { try { return 1; } catch {} }\n');
+
+      // Positive: real git commit must NOT bypass Stop quality checks even when commit-gate is off/omitted
+      const commitOut = evaluateHookResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'pre_run_command',
+          tool_info: { command_line: 'git commit -m "feat: bad"' },
+        }),
+        { harness: 'windsurf', homeDir }
+      );
+      assert.equal(commitOut.exitCode, 2, `${tc.label}: git commit must be blocked`);
+      assert.match(commitOut.stderr, /ts-empty-catch/, `${tc.label}: stderr must report ts-empty-catch`);
+
+      // Reverse: non-commit ANSI-C command on the same dirty repo must still be allowed silently
+      const echoOut = evaluateHookResult(
+        JSON.stringify({
+          cwd: repo,
+          hook_event_name: 'pre_run_command',
+          tool_info: { command_line: "echo $'hello\\u0020world'" },
+        }),
+        { harness: 'windsurf', homeDir }
+      );
+      assert.equal(echoOut.exitCode, 0, `${tc.label}: echo must pass`);
+      assert.equal(echoOut.stdout, '', `${tc.label}: echo stdout must be empty`);
+      assert.equal(echoOut.stderr, '', `${tc.label}: echo stderr must be empty`);
+    });
+  }
 });

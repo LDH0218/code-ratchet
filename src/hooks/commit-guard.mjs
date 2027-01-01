@@ -740,6 +740,7 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
         decision: shouldDeny ? 'deny' : 'allow',
         reasons: [],
         root,
+        hasCommit: true,
         stagedFiles: [...stagedForReminders],
         docSyncReminder,
         parityReminder,
@@ -757,6 +758,7 @@ function emptyPreCommitResult(decision, reasons = [], root = null, extra = null)
     decision,
     reasons,
     root,
+    hasCommit: true,
     docSyncReminder: null,
     parityReminder: null,
     hardCutoverReminder: null,
@@ -768,7 +770,7 @@ function emptyPreCommitResult(decision, reasons = [], root = null, extra = null)
 
 export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   const txs = parseGitTransactions(commandLine, cwd);
-  if (!txs) return emptyPreCommitResult('allow');
+  if (!txs) return emptyPreCommitResult('allow', [], null, { hasCommit: false });
 
   const repoStates = new Map();
   const requestCache = { deadExportsCache: new Map(), statCache: new Map() };
