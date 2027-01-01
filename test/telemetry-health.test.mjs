@@ -1928,7 +1928,7 @@ test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (do
   });
 });
 
-test('Telemetry alerts: HOOK_RETRY_LOOP (high) & CROSS_MODULE_HOTSPOT (medium) with anti-FP and 2d decay', async () => {
+test('Telemetry alerts: HOOK_RETRY_LOOP (high) with anti-FP and 2d decay', async () => {
   await withTempDir(async tmp => {
     const fakeHome = path.join(tmp, 'home');
     const repo = path.join(tmp, 'repo');
@@ -1950,25 +1950,23 @@ test('Telemetry alerts: HOOK_RETRY_LOOP (high) & CROSS_MODULE_HOTSPOT (medium) w
       source: 'hook', bypassed: true, homeDir: fakeHome, now: isoAt(-590_000),
       detail: 'executionNum >= 2', files: ['.ratchet.json'],
     });
-    // 2. Two mixed-module blocks must NOT fire CROSS_MODULE_HOTSPOT, and Tier C Isolated must NOT enter pair counts
+    // Disjoint-file bypass must not pollute anti-gaming loop counts
     recordRunStats(repo, {
-      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-500_000),
-      errors: ['[commit:mixed-modules] Staged files span 2 modules [perp-arb (1), ops (1)] — FIX: split'],
+      source: 'hook', bypassed: true, homeDir: fakeHome, now: isoAt(-580_000),
+      detail: 'executionNum >= 2', files: ['src/unrelated.mjs'],
     });
+    // Dead mixed-module alert must not be emitted or aggregated
     recordRunStats(repo, {
-      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-490_000),
-      errors: ['[commit:mixed-modules] Staged files span 2 modules [ops (1), perp-arb (1)] — FIX: split'],
-    });
-    recordRunStats(repo, {
-      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-480_000),
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: true, homeDir: fakeHome, now: isoAt(-480_000),
       errors: ['[commit:mixed-modules] Isolated referee/governance [.ratchet.json] cannot be mixed with non-isolated file(s) [src/a.mjs]'],
     });
 
-    const belowThreshold = await collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(0), useCache: false });
+    const belowThreshold = collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(0), fresh: true });
+    assert.equal(belowThreshold.repos[0].cached, false);
     assert.equal(belowThreshold.anomalies.some(a => a.kind === 'HOOK_RETRY_LOOP'), false);
     assert.equal(belowThreshold.anomalies.some(a => a.kind === 'CROSS_MODULE_HOTSPOT'), false);
 
-    // 3. Second retry-cap bypass + third normalized pair block trigger both signals
+    // 2. Second retry-cap bypass for the same rule triggers HOOK_RETRY_LOOP (high)
     recordRunStats(repo, {
       source: 'hook', blocked: true, homeDir: fakeHome, now: isoAt(-300_000),
       errors: ['[anti-gaming] .ratchet.json: raising fileSize.defaultMaxLines (1000 -> 1500)'],
@@ -1977,36 +1975,127 @@ test('Telemetry alerts: HOOK_RETRY_LOOP (high) & CROSS_MODULE_HOTSPOT (medium) w
       source: 'hook', bypassed: true, homeDir: fakeHome, now: isoAt(-290_000),
       detail: 'executionNum >= 2', files: ['.ratchet.json'],
     });
-    recordRunStats(repo, {
-      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: isoAt(-200_000),
-      errors: ['[commit:mixed-modules] Staged files span 2 modules [perp-arb (2), ops (1)] — FIX: split'],
-    });
 
     const st = readRepoStats(repo);
-    assert.equal(st.commitMixedPairs['ops + perp-arb'], 3);
-    assert.equal(Object.keys(st.commitMixedPairs).length, 1, 'Tier C Isolated error must not pollute commitMixedPairs');
+    assert.equal(st.commitMixedPairs, undefined, 'removed commitMixedPairs must not be written');
 
-    const fleet = await collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(0), useCache: false });
+    const fleet = collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(0), fresh: true });
+    assert.equal(fleet.repos[0].cached, false);
     const loopAlert = fleet.anomalies.find(a => a.kind === 'HOOK_RETRY_LOOP');
     assert.ok(loopAlert, 'expected HOOK_RETRY_LOOP anomaly');
     assert.equal(loopAlert.severity, 'high');
     assert.equal(loopAlert.count, 2);
     assert.equal(loopAlert.evidence[0].target, 'anti-gaming');
-
-    const pairAlert = fleet.anomalies.find(a => a.kind === 'CROSS_MODULE_HOTSPOT');
-    assert.ok(pairAlert, 'expected CROSS_MODULE_HOTSPOT anomaly');
-    assert.equal(pairAlert.severity, 'medium');
-    assert.equal(pairAlert.evidence[0].target, 'ops + perp-arb');
-    assert.equal(pairAlert.evidence[0].count, 3);
+    assert.equal(fleet.anomalies.some(a => a.kind === 'CROSS_MODULE_HOTSPOT'), false);
 
     const report = formatFleetDiagnosticsReport(fleet).join('\n');
     assert.match(report, /\[HIGH\] \[HOOK_RETRY_LOOP\]/);
-    assert.match(report, /\[MEDIUM\] \[CROSS_MODULE_HOTSPOT\]/);
-    assert.match(report, /ops \+ perp-arb \(3x\)/);
+    assert.doesNotMatch(report, /CROSS_MODULE_HOTSPOT/);
 
-    // 4. Reverse check: 3 days later both 2-day signals auto-heal
-    const healed = await collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(3 * 86400_000), useCache: false });
+    // 3. Reverse check: 3 days later the 2-day signal auto-heals
+    const healed = collectFleetDiagnostics({ homeDir: fakeHome, now: isoAt(3 * 86400_000), fresh: true });
+    assert.equal(healed.repos[0].cached, false);
     assert.equal(healed.anomalies.some(a => a.kind === 'HOOK_RETRY_LOOP'), false);
     assert.equal(healed.anomalies.some(a => a.kind === 'CROSS_MODULE_HOTSPOT'), false);
+  });
+});
+
+test('causal telemetry: shell-commit episodes stay isolated from file-edit pre-edit and Stop hook passes', async () => {
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'shell-commit-isolation');
+    initGitRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.mjs'), 'export const b = 1;\n');
+    initConfig(repo);
+
+    const t0 = Date.parse('2026-12-29T01:00:00Z');
+    const iso = offSec => new Date(t0 + offSec * 1000).toISOString();
+
+    // Seed both a shell-commit quality episode and a file-edit pre-edit boundary episode
+    recordRunStats(repo, {
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: true, homeDir: fakeHome, now: iso(0),
+      errors: ['[commit:quality] [dead-exports] src/a.mjs:1 unused export'],
+    });
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: true, homeDir: fakeHome, now: iso(5),
+      errors: ['[pre-edit:boundaries] src/x.mjs:1 forbidden import'],
+    });
+
+    // Reverse check 1: mid-way pre-edit allow must NOT resolve shell-commit episodes
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: false, homeDir: fakeHome, now: iso(10),
+      touchedFiles: ['src/a.mjs'],
+    });
+    // Reverse check 2: Stop hook pass must NOT resolve shell-commit episodes (even on same file)
+    recordRunStats(repo, {
+      source: 'hook', blocked: false, homeDir: fakeHome, now: iso(15),
+      touchedFiles: ['src/a.mjs'],
+    });
+    // Reverse check 3: unrelated shell-commit failure ([commit:msg]) must NOT resolve pre-edit:boundaries
+    recordRunStats(repo, {
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: true, homeDir: fakeHome, now: iso(20),
+      errors: ['[commit:msg] Commit message missing Why/Changes body'],
+    });
+
+    let st = readRepoStats(repo);
+    assert.deepEqual(st.pendingCausal.blockedEpisodes['pre-edit:boundaries']?.sources, ['pre-edit']);
+    assert.deepEqual(st.pendingCausal.blockedEpisodes['commit:msg']?.sources, ['commit-gate']);
+    assert.equal(st.ruleEpisodes['dead-exports']?.resolved, 1);
+    assert.equal(st.ruleEpisodes['commit:quality']?.resolved, 1);
+    assert.equal(st.ruleEpisodes['pre-edit:boundaries'], undefined);
+
+    // Re-trigger shell-commit quality block on src/a.mjs, verify neither pre-edit allow nor Stop pass closes it
+    recordRunStats(repo, {
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: true, homeDir: fakeHome, now: iso(25),
+      errors: ['[commit:quality] [dead-exports] src/a.mjs:1 unused export'],
+    });
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: false, homeDir: fakeHome, now: iso(30),
+      touchedFiles: ['src/a.mjs'],
+    });
+    recordRunStats(repo, {
+      source: 'hook', blocked: false, homeDir: fakeHome, now: iso(35),
+      touchedFiles: ['src/a.mjs'],
+    });
+    st = readRepoStats(repo);
+    assert.deepEqual(st.pendingCausal.blockedEpisodes['commit:quality']?.sources, ['commit-gate']);
+    assert.deepEqual(st.pendingCausal.blockedEpisodes['dead-exports']?.sources, ['commit-gate']);
+    assert.equal(st.ruleEpisodes['dead-exports']?.resolved, 1);
+    assert.equal(st.ruleEpisodes['commit:quality']?.resolved, 1);
+
+    // Positive check: fixing in src/b.mjs and passing shell-commit resolves commit-gate episodes
+    // while leaving the pre-edit:boundaries episode untouched
+    recordRunStats(repo, {
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: false, homeDir: fakeHome, now: iso(40),
+      touchedFiles: ['src/b.mjs'],
+    });
+    st = readRepoStats(repo);
+    assert.equal(st.pendingCausal.blockedEpisodes['commit:quality'], undefined);
+    assert.equal(st.pendingCausal.blockedEpisodes['dead-exports'], undefined);
+    assert.equal(st.pendingCausal.blockedEpisodes['commit:msg'], undefined);
+    assert.deepEqual(st.pendingCausal.blockedEpisodes['pre-edit:boundaries']?.sources, ['pre-edit']);
+    assert.equal(st.ruleEpisodes['dead-exports']?.resolved, 2);
+    assert.equal(st.ruleEpisodes['commit:quality']?.resolved, 2);
+    assert.equal(st.ruleEpisodes['commit:msg']?.resolved, 1);
+    assert.equal(st.ruleEpisodes['pre-edit:boundaries'], undefined);
+
+    // Legacy compat: even if a persisted episode has sources=['pre-edit'] for a commit: rule,
+    // Stop hook pass and file-edit pre-edit allow must not resolve it.
+    st.pendingCausal.blockedEpisodes['commit:legacy'] = {
+      count: 1, firstAt: iso(45), lastAt: iso(45), files: ['src/a.mjs'], sources: ['pre-edit'],
+    };
+    fs.writeFileSync(path.join(repo, '.git', 'code-ratchet.stats.json'), `${JSON.stringify(st, null, 2)}\n`);
+    recordRunStats(repo, {
+      source: 'hook', blocked: false, homeDir: fakeHome, now: iso(50),
+      touchedFiles: ['src/a.mjs'],
+    });
+    recordRunStats(repo, {
+      source: 'pre-edit', blocked: false, homeDir: fakeHome, now: iso(55),
+      touchedFiles: ['src/a.mjs'],
+    });
+    st = readRepoStats(repo);
+    assert.ok(st.pendingCausal.blockedEpisodes['commit:legacy'], 'Stop/pre-edit pass must not close commit-scope rule');
   });
 });

@@ -198,14 +198,12 @@ function isSurgicalHintAdopted(root, reminder, touchedSet, activeErrorFiles) {
 }
 
 function settlePendingReminders(ctx) {
-  const { root, stats, source, nowIso, nowMs, event, errorFiles } = ctx;
+  const { root, stats, causalSource, nowIso, nowMs, event, errorFiles } = ctx;
   const pending = stats.pendingCausal.reminders;
   if (pending.length === 0) return;
   const touchedSet = new Set(Array.isArray(event.touchedFiles) ? event.touchedFiles : []);
-  const isCommitPass = !event.blocked && !event.skipped && !event.bypassed && (
-    source === 'commit-gate' || (source === 'pre-edit' && event.durationKind === 'shell-commit')
-  );
-  const isCleanPass = !event.blocked && !event.skipped && !event.bypassed && (source === 'hook' || isCommitPass);
+  const isCommitPass = !event.blocked && !event.skipped && !event.bypassed && causalSource === 'commit-gate';
+  const isCleanPass = !event.blocked && !event.skipped && !event.bypassed && (causalSource === 'hook' || isCommitPass);
   const remaining = [];
 
   for (const rem of pending) {
@@ -316,13 +314,12 @@ function recordBypassedEpisodes(stats, episodes, nowIso, event, errors) {
 }
 
 function recordBlockedEpisodes(ctx, episodes) {
-  const { stats, source, nowIso, event, errors, errorFiles } = ctx;
+  const { stats, causalSource, nowIso, errors, errorFiles } = ctx;
   const activeRules = new Set(errors.flatMap(extractRuleTags));
-  const isShellCommit = source === 'pre-edit' && event.durationKind === 'shell-commit';
-  const canResolveSameSource = source === 'hook' || source === 'commit-gate' || isShellCommit;
+  const canResolveSameSource = causalSource === 'hook' || causalSource === 'commit-gate';
   if (canResolveSameSource) {
     for (const [rule, ep] of Object.entries(episodes)) {
-      if (!activeRules.has(rule) && Array.isArray(ep.sources) && ep.sources.includes(source)) {
+      if (!activeRules.has(rule) && Array.isArray(ep.sources) && ep.sources.includes(causalSource)) {
         resolveEpisode(stats, rule, episodes);
       }
     }
@@ -334,36 +331,37 @@ function recordBlockedEpisodes(ctx, episodes) {
       prev.count = Number(prev.count ?? 0) + 1;
       prev.lastAt = nowIso;
       prev.files = [...new Set([...(prev.files ?? []), ...files])].slice(0, 6);
-      prev.sources = [...new Set([...(prev.sources ?? []), source])];
+      prev.sources = [...new Set([...(prev.sources ?? []), causalSource])];
     } else {
-      episodes[rule] = { count: 1, firstAt: nowIso, lastAt: nowIso, files, sources: [source] };
+      episodes[rule] = { count: 1, firstAt: nowIso, lastAt: nowIso, files, sources: [causalSource] };
     }
   }
   trimEpisodesCap(episodes);
 }
 
-function shouldResolveEpisodeOnPass(rule, ep, source, isShellCommit, touchedSet) {
+function shouldResolveEpisodeOnPass(rule, ep, causalSource, touchedSet) {
   const epSources = Array.isArray(ep.sources) ? ep.sources : [];
   const epFiles = Array.isArray(ep.files) ? ep.files : [];
   const fileMatch = touchedSet.size === 0 || epFiles.length === 0 || epFiles.some(f => touchedSet.has(f));
-  if (source === 'hook') return epSources.includes('hook') || (epSources.includes('pre-edit') && fileMatch);
-  if (source === 'commit-gate' || isShellCommit) return epSources.includes('commit-gate') || isCommitScopeRule(rule);
-  if (source === 'pre-edit') return epSources.includes('pre-edit') && !isCommitScopeRule(rule) && fileMatch;
+  if (causalSource === 'hook') {
+    return !isCommitScopeRule(rule) && (epSources.includes('hook') || (epSources.includes('pre-edit') && fileMatch));
+  }
+  if (causalSource === 'commit-gate') return epSources.includes('commit-gate') || isCommitScopeRule(rule);
+  if (causalSource === 'pre-edit') return epSources.includes('pre-edit') && !isCommitScopeRule(rule) && fileMatch;
   return false;
 }
 
-function settlePassedEpisodes(stats, episodes, source, event) {
+function settlePassedEpisodes(stats, episodes, causalSource, event) {
   const touchedSet = new Set(Array.isArray(event.touchedFiles) ? event.touchedFiles : []);
-  const isShellCommit = source === 'pre-edit' && event.durationKind === 'shell-commit';
   for (const [rule, ep] of Object.entries(episodes)) {
-    if (shouldResolveEpisodeOnPass(rule, ep, source, isShellCommit, touchedSet)) {
+    if (shouldResolveEpisodeOnPass(rule, ep, causalSource, touchedSet)) {
       resolveEpisode(stats, rule, episodes);
     }
   }
 }
 
 function updateBlockedEpisodes(ctx) {
-  const { stats, source, nowIso, nowMs, event, errors } = ctx;
+  const { stats, causalSource, nowIso, nowMs, event, errors } = ctx;
   const episodes = stats.pendingCausal.blockedEpisodes;
   pruneExpiredEpisodes(episodes, nowMs);
   if (event.bypassed) return recordBypassedEpisodes(stats, episodes, nowIso, event, errors);
@@ -374,7 +372,7 @@ function updateBlockedEpisodes(ctx) {
   if (event.skipped || event.asked || event.approved || event.onboarded) {
     return { inferredBypassRules: [] };
   }
-  settlePassedEpisodes(stats, episodes, source, event);
+  settlePassedEpisodes(stats, episodes, causalSource, event);
   return { inferredBypassRules: [] };
 }
 
@@ -392,7 +390,8 @@ export function applyCausalTelemetry({ root, stats, source, nowIso, event }) {
     if (file) errorFiles.add(file);
   }
 
-  const ctx = { root, stats, source, nowIso, nowMs: safeNowMs, event, errors, errorFiles };
+  const causalSource = source === 'pre-edit' && event.durationKind === 'shell-commit' ? 'commit-gate' : source;
+  const ctx = { root, stats, source, causalSource, nowIso, nowMs: safeNowMs, event, errors, errorFiles };
   settlePendingAsks(root, stats, nowIso, safeNowMs);
   settlePendingReminders(ctx);
   const { inferredBypassRules } = updateBlockedEpisodes(ctx);
