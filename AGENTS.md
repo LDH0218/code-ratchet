@@ -1,6 +1,6 @@
 # code-ratchet — Agent Context
 
-Zero-dependency architecture boundaries, topology audit & quality ratchet (`.ratchet.json`) for JS/TS, Python, Go, Rust & C/C++ across AI coding harnesses.
+Zero-dependency architecture boundaries, topology audit & quality ratchet (`.ratchet.json`) for JS/TS, Python, Rust & C/C++ across AI coding harnesses.
 
 ## Commands
 - Full verification (meta + SLA + unit tests): `npm test` (inner-loop fast subset: `npm run test:fast` · `npm run check:meta` · `npm run check:sla`)
