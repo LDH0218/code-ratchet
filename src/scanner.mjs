@@ -340,6 +340,31 @@ function isSkippedLongLine(rawLine, i, getStripped) {
   return BASE64_DATA_URI_RE.test(rawLine) || !/[A-Za-z0-9_$]/.test(getStripped()[i] ?? '');
 }
 
+function createPatternLexAccessors(content, precomputedStripped, ext) {
+  let stripped = precomputedStripped ?? null;
+  const hasBlockComment = content.includes('/*') || content.includes('<!--');
+  let commentLines = null;
+  const ensureLex = () => {
+    const lex = scanLinesLex(content, { includeHtml: true, ext });
+    stripped ??= lex.codeLines;
+    commentLines ??= lex.commentLines;
+  };
+  const getStripped = () => {
+    if (stripped === null) {
+      if (hasBlockComment) ensureLex();
+      else stripped = stripCodeByLine(content, ext, { includeHtml: true });
+    }
+    return stripped;
+  };
+  const getCommentLines = hasBlockComment
+    ? () => {
+      if (commentLines === null) ensureLex();
+      return commentLines;
+    }
+    : null;
+  return { getStripped, getCommentLines };
+}
+
 /**
  * Scan a source file against a single pattern rule, honoring comments and inline ignore directives.
  */
@@ -355,13 +380,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const skipProse = rule.id === 'long-line';
   const isEmptyCatch = typeof rule.id === 'string' && rule.id.endsWith('-empty-catch');
   const codeOnly = Boolean(rule.codeOnly || getCodeOnlyPatternIds().has(rule.id));
-  let stripped = precomputedStripped ?? null;
-  const getStripped = () => (stripped ??= stripCodeByLine(content, ext));
-  const hasBlockComment = content.includes('/*') || content.includes('<!--');
-  let commentLines = null;
-  const getCommentLines = hasBlockComment
-    ? () => (commentLines ??= scanLinesLex(content.split('\n'), { includeHtml: true, ext }).commentLines)
-    : null;
+  const { getStripped, getCommentLines } = createPatternLexAccessors(content, precomputedStripped, ext);
   const finalCtx = { directives, rule, stopRe, getStripped, getCommentLines };
   if (!longLineMinLen && !stopRe && !rawFlags.includes('y') && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
     const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/[gy]/g, ''));
@@ -371,7 +390,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const hits = [];
   const lines = content.split('\n');
   let commentMarked = null;
-  if (codeOnly || stopRe) getStripped();
+  const stripped = codeOnly || stopRe ? getStripped() : null;
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
     if (stopRe && stopRe.test(stripped[i] ?? '')) break;

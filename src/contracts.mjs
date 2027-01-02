@@ -664,6 +664,7 @@ const JS_TS_EXPECT_ERROR_RE =
 const JS_BLOCK_START_SUPPRESSION_RE =
   /^\s*(@ts-nocheck|@ts-ignore|eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore(?:-all)?)\b/;
 const JS_BLOCK_START_EXPECT_ERROR_RE = /^\s*(@ts-expect-error)\b/;
+const JS_EMPTY_BLOCK_OPEN_RE = /(?:^|\*\/)\s*\/\*+\s*$/;
 const PY_SUPPRESSION_QUICK_RE =
   /(?:type:\s*ignore|noqa|pylint:\s*(?:disable|skip-file)|mypy:\s*ignore-errors|nosec|pyright:\s*ignore)/i;
 const PY_SUPPRESSION_RE =
@@ -799,7 +800,7 @@ function scanCommentToolSuppressions(lines, ext, regexList, fileWidePredicate, b
   for (let i = 0; i < commentsByLine.length; i++) {
     const comment = commentsByLine[i];
     if (!comment) {
-      afterEmptyBlockOpen = false;
+      if (lines[i].trim() !== '') afterEmptyBlockOpen = false;
       continue;
     }
     const prevHitCount = hits.length;
@@ -822,9 +823,9 @@ function scanCommentToolSuppressions(lines, ext, regexList, fileWidePredicate, b
             }
           }
         }
-        afterEmptyBlockOpen = /\/\*+\s*$/.test(comment);
+        afterEmptyBlockOpen = JS_EMPTY_BLOCK_OPEN_RE.test(comment);
       } else if (!afterEmptyBlockOpen) {
-        afterEmptyBlockOpen = /\/\*+\s*$/.test(comment);
+        afterEmptyBlockOpen = JS_EMPTY_BLOCK_OPEN_RE.test(comment);
       }
     }
   }

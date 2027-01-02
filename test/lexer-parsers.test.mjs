@@ -1046,6 +1046,38 @@ test('Slice A parser & glob regressions: anyDirs slash boundary, template regex 
   assert.equal(blockProse.count, 0);
 });
 
+test('P1 #3 + #4: scanPattern skips uncached HTML comments & parseToolSuppressions preserves state across blank lines in block comments', () => {
+  const twRule = {
+    id: 'tailwind-arbitrary-px',
+    pattern: 'rounded-\\[\\d+px\\]',
+    skipCommentLines: true,
+  };
+
+  // P1 #3 positive: uncached scanPattern skips multiline and single-line HTML comments in .html and .vue
+  assert.deepEqual(scanPattern('<!--\n  rounded-[14px]\n-->\n', twRule, undefined, undefined, '.html'), []);
+  assert.deepEqual(scanPattern('<!-- rounded-[14px] -->\n', twRule, undefined, undefined, '.html'), []);
+  assert.deepEqual(scanPattern('<!--\n  rounded-[14px]\n-->\n', twRule, undefined, undefined, '.vue'), []);
+  assert.deepEqual(scanPattern('<!-- rounded-[14px] -->\n', twRule, undefined, undefined, '.vue'), []);
+
+  // P1 #3 negative: real markup sharing a line with a trailing HTML comment is still caught
+  const mixedHtml = '<div class="rounded-[14px]"><!-- note --></div>\n';
+  assert.deepEqual(scanPattern(mixedHtml, twRule, undefined, undefined, '.html').map(h => h.line), [1]);
+  assert.deepEqual(scanPattern(mixedHtml, twRule, undefined, undefined, '.vue').map(h => h.line), [1]);
+
+  // P1 #4 positive: blank line(s) between block comment open and directive must still trigger file-wide suppression
+  const blankLineDisable = parseToolSuppressions('/*\n\n  eslint-disable\n*/\nconst x = 1;\n', '.js');
+  assert.equal(blankLineDisable.count, 1);
+  assert.equal(blankLineDisable.fileWide, true);
+
+  // P1 #4 negative: prose after blank line, directive after header prose, or /* inside prose must not false-positive
+  const blankLineProse = parseToolSuppressions('/*\n\n  note about eslint-disable\n*/\nconst x = 1;\n', '.js');
+  assert.equal(blankLineProse.count, 0);
+  const afterHeaderProse = parseToolSuppressions('/*\n  header\n  eslint-disable\n*/\nconst x = 1;\n', '.js');
+  assert.equal(afterHeaderProse.count, 0);
+  const slashStarInProse = parseToolSuppressions('/*\n  note /*\n  eslint-disable\n*/\nconst x = 1;\n', '.js');
+  assert.equal(slashStarInProse.count, 0);
+});
+
 test('Slice A guards accuracy regressions: slop comments/apostrophe, hardcoding peer lex, dead-exports cache/graph, doc-sync ext, tauri-ipc comments, test-integrity ENOENT', () => {
   // 1. slop: ignore trailing comments and catch apostrophe inside double-quoted placeholder throw
   const commentOnly = scanPlaceholdersInFile(
