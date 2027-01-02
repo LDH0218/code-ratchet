@@ -46,7 +46,7 @@ function createEmptyStats(nowIso) {
     hookPass: 0, hookBlocked: 0, hookBypassed: 0, hookSkipped: 0,
     commitGatePass: 0, commitGateBlocked: 0, preEditAllow: 0, preEditBlocked: 0, preEditAsked: 0,
     approvals: 0, approvalsByRule: {}, onboardingApprovals: 0, onboardingByRule: {}, tightenedByRule: {}, baselineInitial: {},
-    docSyncReminders: 0, docSyncRefReminders: 0, parityReminders: 0, noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
+    noUndefSkippedCount: 0, lastNoUndefSkippedReason: null,
     internalErrors: 0, skipReasons: {}, maxHookMs: 0, slowHookCount: 0,
     maxPreEditMs: 0, slowPreEditCount: 0, maxShellCommitMs: 0, slowShellCommitCount: 0,
     totalViolationsCaught: 0, byRule: {}, autoTightens: 0, baselinesTightened: 0,
@@ -265,18 +265,6 @@ function applyDurationMetrics(stats, source, nowIso, durationMs, durationKind) {
 }
 
 function applyRunSignalCounters(stats, nowIso, event) {
-  if (event.docSyncReminder) {
-    stats.docSyncReminders = (stats.docSyncReminders ?? 0) + 1;
-    bumpDailyBucket(stats, nowIso, 'docSyncReminders');
-    if (event.docSyncReminder === 'ref') {
-      stats.docSyncRefReminders = (stats.docSyncRefReminders ?? 0) + 1;
-      bumpDailyBucket(stats, nowIso, 'docSyncRefReminders');
-    }
-  }
-  if (event.parityReminder) {
-    stats.parityReminders = (stats.parityReminders ?? 0) + 1;
-    bumpDailyBucket(stats, nowIso, 'parityReminders');
-  }
   if (event.noUndefSkippedReason !== undefined && event.noUndefSkippedReason !== 'no-target-files') {
     stats.lastNoUndefSkippedReason = event.noUndefSkippedReason;
     if (event.noUndefSkippedReason === 'oxlint-missing' || event.noUndefSkippedReason === 'oxlint-error') {
@@ -359,9 +347,9 @@ function formatCausalSummaryLine(stats) {
     parts.push(`avgRetries=[${retryEntries.slice(0, 3).map(([k, v]) => `${k}:${v}`).join(', ')}]`);
   }
   const remParts = [];
-  for (const [label, key] of [['docSync', 'docSync'], ['parity', 'parity'], ['surgical', 'surgicalHint']]) {
-    const r = causal.reminderAdoption[key];
-    if (r && (r.adopted + r.ignored) > 0) remParts.push(`${label}=${r.adoptionPct}%(${r.adopted}/${r.adopted + r.ignored})`);
+  const surgicalRem = causal.reminderAdoption.surgicalHint;
+  if (surgicalRem && (surgicalRem.adopted + surgicalRem.ignored) > 0) {
+    remParts.push(`surgical=${surgicalRem.adoptionPct}%(${surgicalRem.adopted}/${surgicalRem.adopted + surgicalRem.ignored})`);
   }
   if (remParts.length > 0) parts.push(`adopt=[${remParts.join(', ')}]`);
   const ask = causal.preEditAskResolution;
@@ -400,15 +388,11 @@ export function formatRepoStatsLines(stats) {
   );
   const hintNote = stats.surgicalHints ? ` · ${stats.surgicalHints} surgical hint(s)` : '';
   const approveNote = stats.approvals ? ` · ${stats.approvals} approval(s)` : '';
-  const docRemNote = stats.docSyncReminders
-    ? ` · ${stats.docSyncReminders} doc-sync reminder(s)` +
-      `${stats.docSyncRefReminders ? ` (${stats.docSyncRefReminders} ref)` : ''}`
-    : '';
   const oxSkipNote = stats.lastNoUndefSkippedReason === 'oxlint-missing' ? ' · oxlint missing' : '';
   const tightStr = `${stats.autoTightens ?? 0} auto-tighten(s) (${stats.baselinesTightened ?? 0} baselines lowered)`;
   lines.push(
     `  Auto-ratcheted  : ${tightStr} · ${stats.autoUpgrades ?? 0} auto-upgrade(s)` +
-      `${hintNote}${approveNote}${docRemNote}${oxSkipNote}`
+      `${hintNote}${approveNote}${oxSkipNote}`
   );
   const causalLine = formatCausalSummaryLine(stats);
   if (causalLine) lines.push(causalLine);

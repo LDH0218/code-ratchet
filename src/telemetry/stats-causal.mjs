@@ -8,12 +8,10 @@ const MAX_PENDING_EPISODES = 32;
 const MAX_PENDING_REMINDERS = 12;
 const MAX_PENDING_ASKS = 12;
 const MAX_FINGERPRINT_BYTES = 512 * 1024;
-const REMINDER_KINDS = ['docSync', 'parity', 'surgicalHint'];
+const REMINDER_KINDS = ['surgicalHint'];
 
 function createEmptyReminderOutcomes() {
   return {
-    docSync: { sent: 0, adopted: 0, ignored: 0 },
-    parity: { sent: 0, adopted: 0, ignored: 0 },
     surgicalHint: { sent: 0, adopted: 0, ignored: 0 },
   };
 }
@@ -172,20 +170,6 @@ function bumpReminderOutcome(stats, nowIso, kind, outcome) {
   bumpDailyBucket(stats, nowIso, `${kind}${suffix}`);
 }
 
-function hasAnyTargetChanged(root, reminder, touchedSet) {
-  for (const rel of reminder.targetFiles ?? []) {
-    if (touchedSet.has(rel)) return true;
-    const prev = reminder.snapshots?.[rel];
-    const cur = snapshotFileState(root, rel);
-    if (!prev) {
-      if (cur.exists) return true;
-      continue;
-    }
-    if (cur.exists !== prev.exists || cur.hash !== prev.hash) return true;
-  }
-  return false;
-}
-
 function isSurgicalHintAdopted(root, reminder, touchedSet, activeErrorFiles) {
   const rel = reminder.targetFiles?.[0];
   if (!rel) return false;
@@ -207,31 +191,18 @@ function settlePendingReminders(ctx) {
   const remaining = [];
 
   for (const rem of pending) {
+    if (rem.kind !== 'surgicalHint') continue;
     if (isExpired(rem.at, nowMs)) {
-      bumpReminderOutcome(stats, nowIso, rem.kind, 'ignored');
+      bumpReminderOutcome(stats, nowIso, 'surgicalHint', 'ignored');
       continue;
     }
-    if (rem.kind === 'surgicalHint') {
-      if (isSurgicalHintAdopted(root, rem, touchedSet, errorFiles)) {
-        bumpReminderOutcome(stats, nowIso, 'surgicalHint', 'adopted');
-      } else if (event.bypassed || event.approved || isCleanPass) {
-        bumpReminderOutcome(stats, nowIso, 'surgicalHint', 'ignored');
-      } else {
-        remaining.push(rem);
-      }
-      continue;
+    if (isSurgicalHintAdopted(root, rem, touchedSet, errorFiles)) {
+      bumpReminderOutcome(stats, nowIso, 'surgicalHint', 'adopted');
+    } else if (event.bypassed || event.approved || isCleanPass) {
+      bumpReminderOutcome(stats, nowIso, 'surgicalHint', 'ignored');
+    } else {
+      remaining.push(rem);
     }
-    if (hasAnyTargetChanged(root, rem, touchedSet)) {
-      bumpReminderOutcome(stats, nowIso, rem.kind, 'adopted');
-      continue;
-    }
-    const retriggeredSame = (rem.kind === 'docSync' && Boolean(event.docSyncReminder)) ||
-      (rem.kind === 'parity' && Boolean(event.parityReminder));
-    if (isCommitPass && !retriggeredSame) {
-      bumpReminderOutcome(stats, nowIso, rem.kind, 'ignored');
-      continue;
-    }
-    remaining.push(rem);
   }
   stats.pendingCausal.reminders = remaining;
 }
@@ -398,12 +369,6 @@ export function applyCausalTelemetry({ root, stats, source, nowIso, event }) {
 
   if (event.asked && Array.isArray(event.askMeta) && event.askMeta.length > 0) {
     enqueuePendingAsks(root, stats, nowIso, event.askMeta);
-  }
-  if (event.docSyncReminder) {
-    enqueueReminder(root, stats, nowIso, 'docSync', event.docSyncTargets ?? []);
-  }
-  if (event.parityReminder) {
-    enqueueReminder(root, stats, nowIso, 'parity', event.parityTargets ?? []);
   }
   if (event.blocked && errors.length > 0) {
     for (const file of extractSurgicalHintFiles(errors)) {

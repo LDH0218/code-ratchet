@@ -584,8 +584,6 @@ function mergeFleetCausalStats(repos) {
     bypassedByRule: {},
     ruleEpisodes: {},
     reminderOutcomes: {
-      docSync: { sent: 0, adopted: 0, ignored: 0 },
-      parity: { sent: 0, adopted: 0, ignored: 0 },
       surgicalHint: { sent: 0, adopted: 0, ignored: 0 },
     },
     preEditAskOutcomes: { allowed: 0, denied: 0, byRule: {} },
@@ -605,12 +603,11 @@ function mergeFleetCausalStats(repos) {
       dst.bypassed += Number(ep.bypassed ?? 0);
       merged.ruleEpisodes[k] = dst;
     }
-    for (const kind of ['docSync', 'parity', 'surgicalHint']) {
-      const rem = s.reminderOutcomes?.[kind];
-      if (!rem) continue;
-      merged.reminderOutcomes[kind].sent += Number(rem.sent ?? 0);
-      merged.reminderOutcomes[kind].adopted += Number(rem.adopted ?? 0);
-      merged.reminderOutcomes[kind].ignored += Number(rem.ignored ?? 0);
+    const rem = s.reminderOutcomes?.surgicalHint;
+    if (rem) {
+      merged.reminderOutcomes.surgicalHint.sent += Number(rem.sent ?? 0);
+      merged.reminderOutcomes.surgicalHint.adopted += Number(rem.adopted ?? 0);
+      merged.reminderOutcomes.surgicalHint.ignored += Number(rem.ignored ?? 0);
     }
     const ask = s.preEditAskOutcomes;
     if (ask) {
@@ -628,13 +625,9 @@ function mergeFleetCausalStats(repos) {
 }
 
 /**
- * Compute aggregate Fleet guardrail effectiveness metrics (catches, precision, baseline burn-down, doc-sync reminders, oxlint gaps).
+ * Compute aggregate Fleet guardrail effectiveness metrics (catches, precision, baseline burn-down, oxlint gaps).
  */
 export function buildFleetScorecard(repos = []) {
-  let docSyncReminders = 0;
-  let docSyncReminders48h = 0;
-  let docSyncRefReminders = 0;
-  let docSyncRefReminders48h = 0;
   let baselinesTightened = 0;
   let totalBlocked = 0;
   let commitGateRuns = 0;
@@ -643,10 +636,6 @@ export function buildFleetScorecard(repos = []) {
 
   for (const repo of repos) {
     const s = repo.statsSummary;
-    docSyncReminders += s?.docSyncReminders ?? 0;
-    docSyncReminders48h += repo.recent2d?.docSyncReminders ?? 0;
-    docSyncRefReminders += s?.docSyncRefReminders ?? 0;
-    docSyncRefReminders48h += repo.recent2d?.docSyncRefReminders ?? 0;
     baselinesTightened += s?.baselinesTightened ?? 0;
     totalBlocked += (s?.preEditBlocked ?? 0) + (s?.hookBlocked ?? 0) + (s?.commitGateBlocked ?? 0);
     commitGateRuns += s?.runs?.commitGate ?? 0;
@@ -674,10 +663,6 @@ export function buildFleetScorecard(repos = []) {
       commitGateRuns,
       commitGateBlocked,
       baselinesTightened,
-      docSyncReminders,
-      docSyncReminders48h,
-      docSyncRefReminders,
-      docSyncRefReminders48h,
       oxlintMissingCount: oxlintMissingRepos.length,
     },
     causal,
@@ -799,9 +784,9 @@ function formatFleetCausalLine(causal) {
   const ret = Object.entries(causal.avgRetriesToResolveByRule ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   if (ret.length > 0) parts.push(`AvgRetries=[${ret.slice(0, 4).map(([k, v]) => `${k}:${v}`).join(', ')}]`);
   const remParts = [];
-  for (const [label, key] of [['docSync', 'docSync'], ['parity', 'parity'], ['surgical', 'surgicalHint']]) {
-    const r = causal.reminderAdoption?.[key];
-    if (r && (r.adopted + r.ignored) > 0) remParts.push(`${label}=${r.adoptionPct}%(${r.adopted}/${r.adopted + r.ignored})`);
+  const surgicalRem = causal.reminderAdoption?.surgicalHint;
+  if (surgicalRem && (surgicalRem.adopted + surgicalRem.ignored) > 0) {
+    remParts.push(`surgical=${surgicalRem.adoptionPct}%(${surgicalRem.adopted}/${surgicalRem.adopted + surgicalRem.ignored})`);
   }
   if (remParts.length > 0) parts.push(`Adopt=[${remParts.join(', ')}]`);
   const ask = causal.preEditAskResolution;
@@ -820,13 +805,9 @@ export function formatFleetScorecardLines(scorecard) {
   const oxNote = t.oxlintMissingCount > 0
     ? `${t.oxlintMissingCount} oxlint-missing [${scorecard.oxlintMissingRepos.map(r => r.name).slice(0, 4).join(', ')}]`
     : '0 oxlint-missing';
-  const docRemPart = t.docSyncReminders > 0
-    ? ` · DocReminders=${t.docSyncReminders} (48h=${t.docSyncReminders48h}, ref=${t.docSyncRefReminders})`
-    : '';
   const lines = [
     '\n  Guardrail Scorecard:',
-    `    Blocks=${t.totalBlocked} (commit-gate=${t.commitGateBlocked}/${t.commitGateRuns}) · Tightened=-${t.baselinesTightened}` +
-      `${docRemPart} · Coverage=${oxNote}`,
+    `    Blocks=${t.totalBlocked} (commit-gate=${t.commitGateBlocked}/${t.commitGateRuns}) · Tightened=-${t.baselinesTightened} · Coverage=${oxNote}`,
   ];
   const causalLine = formatFleetCausalLine(scorecard.causal);
   if (causalLine) lines.push(causalLine);

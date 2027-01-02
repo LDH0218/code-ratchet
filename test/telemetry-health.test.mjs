@@ -1527,21 +1527,16 @@ test('Track 1: full-rule scorecard config baselines, onboarding matrix, ROI stat
   assert.equal(healedCard.rulesById.boundaries.status, 'ACTIVE');
   assert.match(formatFleetScorecardLines(healedCard).join('\n'), /\[ACTIVE\]\s+boundaries.*36\.7% prec.*48h=100% \(0\/2\)/);
 
-  // DocReminders telemetry aggregation & scorecard line rendering
+  // Hard doc-sync blocks aggregate under doc-sync rule group without soft reminder totals
   const docRemRepos = [{
     name: 'doc-rem-demo',
     path: '/tmp/doc-rem-demo',
-    statsSummary: { docSyncReminders: 4, docSyncRefReminders: 3, byRule: { 'doc-sync:bloat': 1 } },
-    recent2d: { docSyncReminders: 2, docSyncRefReminders: 2, byRule: { 'doc-sync:bloat': 1 } },
+    statsSummary: { byRule: { 'doc-sync:bloat': 1 } },
+    recent2d: { byRule: { 'doc-sync:bloat': 1 } },
   }];
   const docRemCard = buildFleetScorecard(docRemRepos);
-  assert.equal(docRemCard.totals.docSyncReminders, 4);
-  assert.equal(docRemCard.totals.docSyncReminders48h, 2);
-  assert.equal(docRemCard.totals.docSyncRefReminders, 3);
-  assert.equal(docRemCard.totals.docSyncRefReminders48h, 2);
   assert.equal(docRemCard.rulesById['doc-sync'].caught, 1);
-  const docRemText = formatFleetScorecardLines(docRemCard).join('\n');
-  assert.match(docRemText, /DocReminders=4 \(48h=2, ref=3\)/);
+  assert.doesNotMatch(formatFleetScorecardLines(docRemCard).join('\n'), /DocReminders=/);
 
   // P1-1: anti-gaming:* sub-rules (e.g. anti-gaming:suppression) aggregate into anti-gaming and never leak into patterns
   const agRepos = [{
@@ -1728,7 +1723,7 @@ test('Scorecard tracks commit:* sub-rules without fake precision and REPEATED_RU
   });
 });
 
-test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (docSync/parity/surgical), pre-edit ask allow rate, and legacy stats compat', async () => {
+test('causal telemetry: per-rule retry/bypass attribution, surgicalHint reminder adoption, pre-edit ask allow rate, and legacy stats compat', async () => {
   await withTempDir(tmp => {
     const fakeHome = path.join(tmp, 'home');
     const repo = path.join(tmp, 'causal-repo');
@@ -1810,20 +1805,9 @@ test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (do
     const bypEvent = st.recent.find(e => e.kind === 'bypassed' && e.rules?.includes('dead-exports'));
     assert.ok(bypEvent?.inferredRules, 'inferred bypass rules should be tagged in recent');
 
-    // 2. Reminder next-turn adoption: docSync (adopted), parity (ignored on commit pass), surgicalHint (adopted + ignored)
+    // 2. Reminder next-turn adoption: surgicalHint (adopted + ignored)
     const tRem = t0 + 40 * 60 * 1000;
     const remIso = offSec => new Date(tRem + offSec * 1000).toISOString();
-    recordRunStats(repo, {
-      source: 'pre-edit', durationKind: 'shell-commit', blocked: false, homeDir: fakeHome, now: remIso(0),
-      docSyncReminder: 'ref', docSyncTargets: ['README.md'],
-      parityReminder: true, parityTargets: ['src/b.mjs'],
-    });
-    // Agent updates README.md (docSync adopted), does NOT touch src/b.mjs, then re-runs commit -> parity ignored
-    fs.writeFileSync(path.join(repo, 'README.md'), '# Repo\nUpdated docs.\n');
-    recordRunStats(repo, {
-      source: 'pre-edit', durationKind: 'shell-commit', blocked: false, homeDir: fakeHome, now: remIso(15),
-      touchedFiles: ['src/a.mjs', 'README.md'],
-    });
 
     // Surgical split hint #1 -> file shrinks before next pass -> adopted
     recordRunStats(repo, {
@@ -1842,8 +1826,6 @@ test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (do
 
     st = readRepoStats(repo);
     summary = summarizeCausalTelemetry(st);
-    assert.deepEqual(summary.reminderAdoption.docSync, { sent: 1, adopted: 1, ignored: 0, adoptionPct: 100 });
-    assert.deepEqual(summary.reminderAdoption.parity, { sent: 1, adopted: 0, ignored: 1, adoptionPct: 0 });
     assert.deepEqual(summary.reminderAdoption.surgicalHint, { sent: 2, adopted: 1, ignored: 1, adoptionPct: 50 });
 
     // 3. Real pre-edit ask -> Allow (edit lands on disk) vs Deny (edit rejected / rewritten without directive)
@@ -1895,7 +1877,7 @@ test('causal telemetry: per-rule retry/bypass attribution, reminder adoption (do
     assert.match(repoText, /Causal metrics\s+:/);
     assert.match(repoText, /bypassed=\[dead-exports:1/);
     assert.match(repoText, /avgRetries=\[complexity:3/);
-    assert.match(repoText, /adopt=\[docSync=100%\(1\/1\), parity=0%\(0\/1\), surgical=50%\(1\/2\)\]/);
+    assert.match(repoText, /adopt=\[surgical=50%\(1\/2\)\]/);
     assert.match(repoText, /askAllow=50%\(1\/2\)/);
 
     const card = buildFleetScorecard([{
