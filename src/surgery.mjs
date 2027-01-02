@@ -256,8 +256,16 @@ function copyApprovedBaselines(merged, approvedCfg) {
       };
     }
   }
-  if (isPlainObj(merged.functionSize) && isPlainObj(approvedCfg.functionSize?.maxLines)) {
-    merged.functionSize.maxLines = approvedCfg.functionSize.maxLines;
+  if (isPlainObj(approvedCfg.functionSize?.maxLines)) {
+    if (isPlainObj(merged.functionSize)) {
+      merged.functionSize.maxLines = approvedCfg.functionSize.maxLines;
+    } else if (merged.functionSize === undefined) {
+      merged.functionSize = {
+        enabled: true,
+        tierMaxLines: structuredClone(DEFAULT_TIER_MAX_FN_LINES),
+        maxLines: approvedCfg.functionSize.maxLines,
+      };
+    }
   }
   if (isPlainObj(merged.complexity) && isPlainObj(approvedCfg.complexity?.maxScores)) {
     merged.complexity.maxScores = approvedCfg.complexity.maxScores;

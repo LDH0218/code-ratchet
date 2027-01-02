@@ -8,6 +8,7 @@ import {
   DEFAULT_MAX_FN_LINES,
   DEFAULT_MAX_LINES,
   DEFAULT_SIZE_EXCLUDES,
+  DEFAULT_TIER_MAX_FN_LINES,
   DEFAULT_TIER_MAX_LINES,
 } from './rules.mjs';
 
@@ -223,18 +224,24 @@ function isSectionActive(norm, defaultMode = 'error', boolEnabled = false) {
 function diffSizeSection(oldSec, newSec, spec, relaxations, oldTopCfg = null) {
   const { name, capKey, tierKey, mapKey, defaultCap } = spec;
   if (!oldSec) {
-    if (name === 'fileSize' && newSec !== undefined) {
+    if ((name === 'fileSize' || name === 'functionSize') && newSec !== undefined) {
       if (!isPlainObject(newSec)) {
         relaxations.push(`removing ${name}`);
         return;
       }
-      oldSec = {
-        tierMaxLines: DEFAULT_TIER_MAX_LINES,
-        maxLines: {},
-        roots: oldTopCfg?.roots,
-        extensions: oldTopCfg?.extensions,
-        exclude: DEFAULT_SIZE_EXCLUDES,
-      };
+      oldSec = name === 'fileSize'
+        ? {
+            tierMaxLines: DEFAULT_TIER_MAX_LINES,
+            maxLines: {},
+            roots: oldTopCfg?.roots,
+            extensions: oldTopCfg?.extensions,
+            exclude: DEFAULT_SIZE_EXCLUDES,
+          }
+        : {
+            enabled: true,
+            tierMaxLines: DEFAULT_TIER_MAX_FN_LINES,
+            maxLines: {},
+          };
     } else {
       if (isPlainObject(newSec)) {
         if (newSec.enabled === false) relaxations.push(`disabling ${name}.enabled`);
@@ -412,26 +419,38 @@ function diffBoundariesNoCycles(oldNc, newNc, relaxations, parentMode = 'error')
   diffBoolExemption(o.ignoreTypeImports, n.ignoreTypeImports, true, 'boundaries.noCycles.ignoreTypeImports', relaxations);
 }
 
-function isCycleCoveredByOldSccs(cycleStr, oldSccNodeSets) {
+function toSccNodeSets(sccs) {
+  return Array.isArray(sccs)
+    ? sccs
+        .filter(s => isPlainObject(s) && Array.isArray(s.nodes) && s.nodes.length >= 3)
+        .map(s => new Set(s.nodes))
+    : [];
+}
+
+function isCycleCoveredBySccs(cycleStr, oldSccNodeSets, newSccNodeSets) {
   if (typeof cycleStr !== 'string' || oldSccNodeSets.length === 0) return false;
   const parts = cycleStr.split(' -> ');
   if (parts.length < 3 || parts[0] !== parts[parts.length - 1]) return false;
-  return oldSccNodeSets.some(nodeSet => parts.every(node => nodeSet.has(node)));
+  const nodes = parts.slice(0, -1);
+  const distinct = new Set(nodes);
+  if (distinct.size < 2) return false;
+  if (!oldSccNodeSets.some(nodeSet => nodes.every(node => nodeSet.has(node)))) return false;
+  if (distinct.size >= 3 && !newSccNodeSets.some(nodeSet => nodes.every(node => nodeSet.has(node)))) {
+    return false;
+  }
+  return true;
 }
 
-function diffBoundariesCycles(oldCycles, newCycles, oldSccs, relaxations) {
+function diffBoundariesCycles(oldCycles, newCycles, oldSccs, newSccs, relaxations) {
   if (newCycles === undefined) return;
   if (!Array.isArray(newCycles)) {
     relaxations.push('invalid boundaries.baseline.cycles');
     return;
   }
   const oSet = new Set(Array.isArray(oldCycles) ? oldCycles : []);
-  const oldSccNodeSets = Array.isArray(oldSccs)
-    ? oldSccs
-        .filter(os => isPlainObject(os) && Array.isArray(os.nodes) && os.nodes.length >= 3)
-        .map(os => new Set(os.nodes))
-    : [];
-  const added = newCycles.filter(item => !oSet.has(item) && !isCycleCoveredByOldSccs(item, oldSccNodeSets));
+  const oldSccNodeSets = toSccNodeSets(oldSccs);
+  const newSccNodeSets = toSccNodeSets(newSccs);
+  const added = newCycles.filter(item => !oSet.has(item) && !isCycleCoveredBySccs(item, oldSccNodeSets, newSccNodeSets));
   if (added.length > 0) {
     relaxations.push(`adding to boundaries.baseline.cycles (${added.slice(0, 2).join(', ')})`);
   }
@@ -508,7 +527,7 @@ function diffBoundariesSection(oldRaw, newRaw, relaxations) {
   }
   diffEncapsulateList(o.encapsulate, n.encapsulate, relaxations);
   diffSymbolBaselineMap(o.baseline?.edges, n.baseline?.edges, 'boundaries.baseline.edges', relaxations);
-  diffBoundariesCycles(o.baseline?.cycles, n.baseline?.cycles, o.baseline?.sccs, relaxations);
+  diffBoundariesCycles(o.baseline?.cycles, n.baseline?.cycles, o.baseline?.sccs, n.baseline?.sccs, relaxations);
   diffBoundariesSccs(o.baseline?.sccs, n.baseline?.sccs, relaxations);
 }
 

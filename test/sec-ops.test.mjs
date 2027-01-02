@@ -1992,3 +1992,154 @@ test('Slice A guards security regressions: toolchain-config bypasses and slop ca
     assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'UNTOUCHED');
   });
 });
+
+test('P1 config-diff & surgery regressions: SCC envelope stripping/self-loop and omitted functionSize symmetry', async () => {
+  const diff = (oldObj, newObj) => classifyRatchetConfigEdit(JSON.stringify(oldObj), JSON.stringify(newObj));
+
+  // #1 Positive: stripping 3-node SCC while adding a 3-node cycle from it bypasses edge-density envelope -> must block
+  const scc3Base = {
+    version: 1,
+    roots: ['src'],
+    boundaries: {
+      mode: 'error',
+      noCycles: true,
+      baseline: {
+        edges: {},
+        cycles: ['src/a.js -> src/b.js -> src/c.js -> src/a.js'],
+        sccs: [{ nodes: ['src/a.js', 'src/b.js', 'src/c.js'], edges: 3 }],
+      },
+    },
+  };
+  const stripped3Node = {
+    ...scc3Base,
+    boundaries: {
+      ...scc3Base.boundaries,
+      baseline: {
+        edges: {},
+        cycles: [
+          'src/a.js -> src/b.js -> src/c.js -> src/a.js',
+          'src/a.js -> src/c.js -> src/b.js -> src/a.js',
+        ],
+        sccs: [],
+      },
+    },
+  };
+  const strippedRes = diff(scc3Base, stripped3Node);
+  assert.equal(strippedRes.allow, false, 'stripping sccs while adding 3-node cycle must be blocked');
+  assert.ok(strippedRes.relaxations.some(r => r.includes('boundaries.baseline.cycles')));
+
+  // #1 Positive: malformed self-loop inside old SCC must be rejected
+  const selfLoopRes = diff(scc3Base, {
+    ...scc3Base,
+    boundaries: {
+      ...scc3Base.boundaries,
+      baseline: {
+        ...scc3Base.boundaries.baseline,
+        cycles: [
+          ...scc3Base.boundaries.baseline.cycles,
+          'src/a.js -> src/a.js -> src/a.js',
+        ],
+      },
+    },
+  });
+  assert.equal(selfLoopRes.allow, false, 'malformed self-loop cycle must be blocked');
+  assert.ok(selfLoopRes.relaxations.some(r => r.includes('boundaries.baseline.cycles')));
+
+  // #1 Reverse: 4-node SCC shrinking to 3-node SCC with covering newSccs and refreshed 3-node cycle is allowed
+  const scc4Base = {
+    version: 1,
+    roots: ['src'],
+    boundaries: {
+      mode: 'error',
+      noCycles: true,
+      baseline: {
+        edges: {},
+        cycles: ['src/a.js -> src/b.js -> src/c.js -> src/d.js -> src/a.js'],
+        sccs: [{ nodes: ['src/a.js', 'src/b.js', 'src/c.js', 'src/d.js'], edges: 5 }],
+      },
+    },
+  };
+  const scc4To3 = {
+    ...scc4Base,
+    boundaries: {
+      ...scc4Base.boundaries,
+      baseline: {
+        edges: {},
+        cycles: ['src/a.js -> src/c.js -> src/b.js -> src/a.js'],
+        sccs: [{ nodes: ['src/a.js', 'src/b.js', 'src/c.js'], edges: 3 }],
+      },
+    },
+  };
+  const shrink4To3Res = diff(scc4Base, scc4To3);
+  assert.equal(shrink4To3Res.allow, true, `4->3 SCC shrink with covering newSccs must pass: ${shrink4To3Res.relaxations.join('; ')}`);
+
+  // #1 Reverse: 3-node SCC shrinking to 2-node cycle with sccs removed stays allowed
+  const scc3To2 = {
+    ...scc3Base,
+    boundaries: {
+      ...scc3Base.boundaries,
+      baseline: {
+        edges: {},
+        cycles: ['src/b.js -> src/c.js -> src/b.js'],
+      },
+    },
+  };
+  const shrink3To2Res = diff(scc3Base, scc3To2);
+  assert.equal(shrink3To2Res.allow, true, `3->2 cycle shrink without sccs must pass: ${shrink3To2Res.relaxations.join('; ')}`);
+
+  // #2 Positive: omitted functionSize defaults to enabled (200L, .tsx/.jsx 300L); relaxations must be blocked
+  const noFnOld = { version: 1, roots: ['src'] };
+  const addFnMax = diff(noFnOld, {
+    ...noFnOld,
+    functionSize: { maxLines: { 'src/a.ts::hugeFn': 9999 } },
+  });
+  assert.equal(addFnMax.allow, false);
+  assert.ok(addFnMax.relaxations.some(r => r.includes('functionSize.maxLines')));
+
+  const raiseTsTier = diff(noFnOld, {
+    ...noFnOld,
+    functionSize: { tierMaxLines: { '.ts': 999 } },
+  });
+  assert.equal(raiseTsTier.allow, false);
+  assert.ok(raiseTsTier.relaxations.some(r => r.includes('functionSize.tierMaxLines[".ts"]')));
+
+  const raiseTsxTier = diff(noFnOld, {
+    ...noFnOld,
+    functionSize: { tierMaxLines: { '.tsx': 400 } },
+  });
+  assert.equal(raiseTsxTier.allow, false);
+  assert.ok(raiseTsxTier.relaxations.some(r => r.includes('functionSize.tierMaxLines[".tsx"]')));
+
+  const disableFn = diff(noFnOld, { ...noFnOld, functionSize: false });
+  assert.equal(disableFn.allow, false);
+  assert.ok(disableFn.relaxations.some(r => r.includes('removing functionSize')));
+
+  // #2 Reverse: tightening or emitting default functionSize from omitted config stays allowed
+  assert.equal(
+    diff(noFnOld, { ...noFnOld, functionSize: { defaultMaxLines: 150 } }).allow,
+    true
+  );
+  assert.equal(
+    diff(noFnOld, { ...noFnOld, functionSize: { enabled: true, defaultMaxLines: 200, maxLines: {} } }).allow,
+    true
+  );
+
+  // #2 Reverse: approveConfig on a repo omitting functionSize with a >200L function passes subsequent runCheck
+  await withTempDir(dir => {
+    const repo = path.join(dir, 'omitted-fn-approve');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    initGitRepo(repo);
+    const body = Array.from({ length: 215 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), `export function legacyHuge(): number {\n${body}\n  return v0;\n}\n`);
+    const cfg = { version: 1, engineGen: CURRENT_ENGINE_GEN, roots: ['src'] };
+    fs.writeFileSync(path.join(repo, '.ratchet.json'), `${JSON.stringify(cfg, null, 2)}\n`);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    approveConfig(repo);
+    const approvedCfg = JSON.parse(fs.readFileSync(path.join(repo, '.ratchet.json'), 'utf8'));
+    assert.ok(approvedCfg.functionSize?.maxLines?.['src/a.ts::legacyHuge'] >= 215);
+    const res = runCheck(repo, { readOnly: true });
+    assert.equal(res.ok, true, `approveConfig with omitted functionSize must pass runCheck: ${res.errors.join('; ')}`);
+  });
+});
