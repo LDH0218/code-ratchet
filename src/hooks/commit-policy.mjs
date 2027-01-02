@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { classifyRatchetConfigEdit } from '../config-diff.mjs';
 import { CONFIG_NAME } from '../config-io.mjs';
 import { hasExplicitCodeRatchetHome, isEphemeralTmpRepo, resolveCodeRatchetHomeDir } from '../env-paths.mjs';
 import { toPosix } from './commit-git.mjs';
@@ -173,15 +174,38 @@ function readDiskRatchetBytes(root) {
   }
 }
 
+function readHeadRatchetText(root) {
+  try {
+    const buf = execFileSync('git', ['show', `HEAD:${CONFIG_NAME}`], {
+      cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, maxBuffer: MAX_RATCHET_POLICY_BYTES + 1024,
+    });
+    return Buffer.isBuffer(buf) && buf.length <= MAX_RATCHET_POLICY_BYTES ? buf.toString('utf8') : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * True only when a commit stages solely .ratchet.json (non-delete) and every violation
- * is a non-catastrophic .ratchet.json anti-gaming policy relaxation.
+ * Fail-closed check against untruncated HEAD:.ratchet.json relaxations so edits with
+ * 4+ changes cannot push antiGaming disables past the 3-item summary into `(+N more)`.
+ */
+export function hasDisallowedRatchetPolicyRelaxation(root, candidateBytes) {
+  if (!root || !Buffer.isBuffer(candidateBytes) || candidateBytes.length === 0) return true;
+  const headRaw = readHeadRatchetText(root);
+  if (headRaw === null) return true;
+  const diff = classifyRatchetConfigEdit(headRaw, candidateBytes.toString('utf8'));
+  return diff.relaxations.some(r => DISALLOWED_POLICY_ASK_RE.test(r));
+}
+
+/**
+ * True only when a commit stages solely .ratchet.json (non-delete/rename/copy) and every
+ * violation is a non-catastrophic .ratchet.json anti-gaming policy relaxation.
  */
 export function isRatchetOnlyPolicyAskReasons(stagedEntries, reasons) {
   if (!Array.isArray(stagedEntries) || stagedEntries.length !== 1) return false;
   const entry = stagedEntries[0];
   if (normalizeRel(entry?.file) !== CONFIG_NAME) return false;
-  if (String(entry?.status ?? '').toUpperCase().startsWith('D')) return false;
+  if (entry?.oldFile || /^(?:D|R|C)/i.test(String(entry?.status ?? ''))) return false;
   if (!Array.isArray(reasons) || reasons.length === 0) return false;
   return reasons.every(r => {
     const text = String(r ?? '');
@@ -200,6 +224,7 @@ export function readVerifiedRatchetPolicySha(root, entry) {
     const staged = readStagedRatchetBytes(root);
     if (!staged || Buffer.compare(staged, disk) !== 0) return null;
   }
+  if (hasDisallowedRatchetPolicyRelaxation(root, disk)) return null;
   return sha256Hex(disk);
 }
 
@@ -265,24 +290,34 @@ export function recordPolicyCommitAskTicket(root, ratchetSha, options = {}) {
   const headSha = readHeadShaSafe(root);
   const now = options.now ?? Date.now();
   if (!headSha || !Number.isFinite(now)) return false;
-  const tmp = path.join(target.dir, `.${path.basename(target.filePath)}.${process.pid}.${Date.now()}.tmp`);
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmp = path.join(target.dir, `.${path.basename(target.filePath)}.${process.pid}.${Date.now()}.${nonce}.tmp`);
+  let wroteTmp = false;
   try {
     fs.mkdirSync(target.dir, { recursive: true, mode: 0o700 });
     pruneExpiredPolicyTickets(target.dir, now);
     if (!isSafeTicketPath(target.filePath)) return false;
     const payload = { v: POLICY_ASK_VERSION, repo: target.realRoot, headSha, ratchetSha, createdAt: now };
     const fd = fs.openSync(tmp, 'wx', 0o600);
+    wroteTmp = true;
     try {
       fs.writeFileSync(fd, `${JSON.stringify(payload)}\n`, 'utf8');
     } finally {
       fs.closeSync(fd);
     }
     fs.renameSync(tmp, target.filePath);
+    wroteTmp = false;
     return true;
   } catch {
     return false;
   } finally {
-    fs.rmSync(tmp, { force: true });
+    if (wroteTmp) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        /* fail-open cleanup */
+      }
+    }
   }
 }
 
@@ -306,7 +341,11 @@ export function consumePolicyCommitAskTicket(root, stagedRatchetBytes, options =
   const expired = !Number.isFinite(now) || !Number.isFinite(parsed?.createdAt) ||
     parsed.createdAt > now + POLICY_ASK_CLOCK_SKEW_MS || now - parsed.createdAt > POLICY_ASK_TTL_MS;
   if (expired) {
-    fs.rmSync(target.filePath, { force: true });
+    try {
+      fs.rmSync(target.filePath, { force: true });
+    } catch {
+      /* fail-open cleanup */
+    }
     return false;
   }
   const headSha = readHeadShaSafe(root);
@@ -318,8 +357,12 @@ export function consumePolicyCommitAskTicket(root, stagedRatchetBytes, options =
     parsed.headSha === headSha &&
     parsed.ratchetSha === stagedSha;
   if (matches) {
-    fs.rmSync(target.filePath, { force: true });
-    return true;
+    try {
+      fs.unlinkSync(target.filePath);
+      return true;
+    } catch {
+      return false;
+    }
   }
   return false;
 }

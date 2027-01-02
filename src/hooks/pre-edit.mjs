@@ -458,13 +458,17 @@ function extractShellCommitCall(payload, fallbackCwd = process.cwd()) {
 function handlePolicyCommitAskDecision(commitGate, harness, payload, options, elapsedMs) {
   const nonInteractive = isNonInteractivePreEdit(payload, options.env);
   const canAsk = (harness === 'claude' || harness === 'antigravity') && !nonInteractive;
-  if (canAsk) {
+  let ticketOk = true;
+  if (canAsk && commitGate.policyCommitAsk?.hasPreCommitHook) {
+    ticketOk = Boolean(
+      commitGate.root &&
+      recordPolicyCommitAskTicket(commitGate.root, commitGate.policyCommitAsk.ratchetSha, {
+        homeDir: options.homeDir,
+      })
+    );
+  }
+  if (canAsk && ticketOk) {
     if (commitGate.root) {
-      if (commitGate.policyCommitAsk?.hasPreCommitHook) {
-        recordPolicyCommitAskTicket(commitGate.root, commitGate.policyCommitAsk.ratchetSha, {
-          homeDir: options.homeDir,
-        });
-      }
       recordRunStats(commitGate.root, {
         source: 'pre-edit', durationKind: 'shell-commit', asked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
       });
@@ -479,7 +483,11 @@ function handlePolicyCommitAskDecision(commitGate, harness, payload, options, el
       source: 'pre-edit', durationKind: 'shell-commit', blocked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
     });
   }
-  const modeNote = nonInteractive ? ' (auto/non-interactive mode fail-closed)' : '';
+  const modeNote = nonInteractive
+    ? ' (auto/non-interactive mode fail-closed)'
+    : canAsk && !ticketOk
+      ? ' (pre-commit ticket handoff unavailable)'
+      : '';
   const reason =
     `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s)${modeNote}:\n` +
     commitGate.reasons.map(e => `- ${e}`).join('\n');

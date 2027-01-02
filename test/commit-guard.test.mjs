@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import {
+  consumePolicyCommitAskTicket,
+  recordPolicyCommitAskTicket,
+} from '../src/hooks/commit-policy.mjs';
 import { buildCommitPlanForRepo, evaluatePreCommitCommand, runCommitGate } from '../src/hooks/commit-guard.mjs';
 import { classifyFileModule, formatCommitPlanText, resolveCommitConfig } from '../src/hooks/commit-plan.mjs';
 import { parseGitTransactions } from '../src/hooks/commit-shell.mjs';
@@ -1177,7 +1182,7 @@ test('Isolated .ratchet.json policy commit asks in interactive Claude/Antigravit
     baseCfg.deadExports = { ...(baseCfg.deadExports ?? {}), enabled: true, ignore: [] };
     fs.writeFileSync(cfgPath, `${JSON.stringify(baseCfg, null, 2)}\n`);
     commitAll(repo, 'chore(ratchet): seed policy ask fixture');
-    installGitHook(repo, path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs'));
+    installGitHook(repo, { homeDir, binPath: path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs') });
 
     const writePolicyRelax = (extraMut = () => {}) => {
       const next = structuredClone(baseCfg);
@@ -1274,5 +1279,133 @@ test('Isolated .ratchet.json policy commit asks in interactive Claude/Antigravit
     writePolicyRelax(cfg => { cfg.antiGaming = { enabled: false }; });
     execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
     assert.equal(evalShell(validCmd, 'antigravity').decision, 'deny', 'disabling antiGaming must stay hard deny');
+  });
+});
+
+test('Policy commit ask security regressions: F1 truncation bypass, F2 worktree/hooksPath, F3 ticket failure, F4 rename/double-consume', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    const homeDir = path.join(sandbox, 'home');
+    const binPath = path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs');
+    fs.mkdirSync(path.join(repo, 'src', 'moda'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const baseCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    baseCfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      requireBody: true,
+      blockNoVerify: true,
+      modules: { moda: { paths: ['src/moda/**'], risk: 'business' } },
+    };
+    baseCfg.deadExports = { ...(baseCfg.deadExports ?? {}), enabled: true, ignore: [] };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(baseCfg, null, 2)}\n`);
+    commitAll(repo, 'chore(ratchet): seed security regression fixture');
+    installGitHook(repo, { homeDir, binPath });
+
+    const validCmd = 'git commit -m "chore(ratchet): update policy caps" -m "Why: audit\nChanges: update .ratchet.json\nVerified: npm test"';
+    const evalAg = (cwd, cmd, opts = {}) => {
+      const payload = { hookEventName: 'PreToolUse', cwd, toolCall: { name: 'run_command', args: { CommandLine: cmd } } };
+      const out = evaluatePreEditResult(JSON.stringify(payload), { harness: 'antigravity', runCheckFn: runCheck, ...opts });
+      return out.stdout ? JSON.parse(out.stdout) : null;
+    };
+
+    // F1: 4+ relaxations pushing antiGaming disable past index 3 (+1 more) must stay hard deny in PreToolUse AND pre-commit
+    for (const antiGamingPatch of [{ enabled: false }, { toolSuppressions: false }]) {
+      const mutated = structuredClone(baseCfg);
+      mutated.version = 2;
+      mutated.engineGen = Math.max(1, (baseCfg.engineGen ?? 2) - 1);
+      mutated.autoUpgrade = false;
+      mutated.antiGaming = antiGamingPatch;
+      const raw = `${JSON.stringify(mutated, null, 2)}\n`;
+      fs.writeFileSync(cfgPath, raw);
+      execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+      const stagedBuf = Buffer.from(raw, 'utf8');
+      const sha = crypto.createHash('sha256').update(stagedBuf).digest('hex');
+      assert.equal(recordPolicyCommitAskTicket(repo, sha, { homeDir }), true);
+      assert.equal(
+        evalAg(repo, validCmd, { homeDir }).decision,
+        'deny',
+        `F1 truncation bypass must deny for antiGaming=${JSON.stringify(antiGamingPatch)}`
+      );
+      const gate = runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir });
+      assert.equal(gate.ok, false, `F1 pre-commit must reject even with pre-seeded ticket for ${JSON.stringify(antiGamingPatch)}`);
+    }
+
+    // F4: staged rename `git mv other.json .ratchet.json` stays hard deny + double-consume fails closed
+    execFileSync('git', ['checkout', '--', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['reset', 'HEAD', '--', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    const renamedCfg = structuredClone(baseCfg);
+    renamedCfg.deadExports.ignore = ['src/moda/a.ts::a'];
+    fs.writeFileSync(path.join(repo, 'other.json'), `${JSON.stringify(renamedCfg, null, 2)}\n`);
+    execFileSync('git', ['add', 'other.json'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-verify', '-qm', 'chore(ratchet): add rename source json'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['rm', '-f', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['mv', 'other.json', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(evalAg(repo, validCmd, { homeDir }).decision, 'deny', 'F4 rename onto .ratchet.json must stay hard deny');
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: repo, stdio: 'ignore' });
+
+    // Direct ticket consume-once atomicity check
+    const relaxCfg = structuredClone(baseCfg);
+    relaxCfg.deadExports.ignore = ['src/moda/a.ts::a'];
+    const relaxBuf = Buffer.from(`${JSON.stringify(relaxCfg, null, 2)}\n`, 'utf8');
+    const relaxSha = crypto.createHash('sha256').update(relaxBuf).digest('hex');
+    assert.equal(recordPolicyCommitAskTicket(repo, relaxSha, { homeDir }), true);
+    assert.equal(consumePolicyCommitAskTicket(repo, relaxBuf, { homeDir }), true);
+    assert.equal(consumePolicyCommitAskTicket(repo, relaxBuf, { homeDir }), false, 'second consume must fail closed');
+
+    // F3: ticket persistence failure (symlinked policy-commit-asks dir AND ephemeral tmp repo without homeDir) fails closed to deny
+    fs.writeFileSync(cfgPath, relaxBuf);
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    const prevHomeEnv = process.env.CODE_RATCHET_HOME;
+    delete process.env.CODE_RATCHET_HOME;
+    try {
+      const noHomeDeny = evalAg(repo, validCmd);
+      assert.equal(noHomeDeny.decision, 'deny', 'F3 ephemeral tmp repo without homeDir must deny when hook exists');
+      assert.match(noHomeDeny.reason, /pre-commit ticket handoff unavailable/);
+    } finally {
+      if (prevHomeEnv !== undefined) process.env.CODE_RATCHET_HOME = prevHomeEnv;
+    }
+    const symHome = path.join(sandbox, 'sym-home');
+    const symCache = path.join(symHome, '.code-ratchet', 'cache');
+    const realTarget = path.join(sandbox, 'real-asks');
+    fs.mkdirSync(symCache, { recursive: true });
+    fs.mkdirSync(realTarget, { recursive: true });
+    fs.symlinkSync(realTarget, path.join(symCache, 'policy-commit-asks'));
+    const symDeny = evalAg(repo, validCmd, { homeDir: symHome });
+    assert.equal(symDeny.decision, 'deny', 'F3 symlinked ticket dir must deny');
+    assert.match(symDeny.reason, /pre-commit ticket handoff unavailable/);
+
+    // F2: linked git worktree resolves <common-dir>/hooks and completes one-shot ticket handoff
+    const wt = path.join(sandbox, 'wt');
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-wt', wt, 'HEAD'], { cwd: repo, stdio: 'ignore' });
+    try {
+      fs.writeFileSync(path.join(wt, '.ratchet.json'), relaxBuf);
+      execFileSync('git', ['add', '.ratchet.json'], { cwd: wt, stdio: 'ignore' });
+      const wtAsk = evalAg(wt, validCmd, { homeDir });
+      assert.equal(wtAsk.decision, 'ask', `F2 worktree must emit ask, got ${JSON.stringify(wtAsk)}`);
+      const wtPass = runCommitGate('pre-commit', wt, null, { runCheckFn: runCheck, homeDir });
+      assert.equal(wtPass.ok, true, `F2 worktree pre-commit must pass once, got ${wtPass.errors.join('; ')}`);
+      const wtReplay = runCommitGate('pre-commit', wt, null, { runCheckFn: runCheck, homeDir });
+      assert.equal(wtReplay.ok, false, 'F2 worktree replayed pre-commit must fail');
+    } finally {
+      execFileSync('git', ['worktree', 'remove', '--force', wt], { cwd: repo, stdio: 'ignore' });
+    }
+
+    // F2b: core.hooksPath resolves configured hooks directory and enforces ticket handoff
+    const customHooks = path.join(repo, '.githooks');
+    fs.mkdirSync(customHooks, { recursive: true });
+    execFileSync('git', ['config', 'core.hooksPath', '.githooks'], { cwd: repo, stdio: 'ignore' });
+    installGitHook(repo, { homeDir, binPath });
+    fs.writeFileSync(cfgPath, relaxBuf);
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    const hpAsk = evalAg(repo, validCmd, { homeDir });
+    assert.equal(hpAsk.decision, 'ask', `F2b core.hooksPath must emit ask, got ${JSON.stringify(hpAsk)}`);
+    const hpPass = runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir });
+    assert.equal(hpPass.ok, true, `F2b core.hooksPath pre-commit must pass once, got ${hpPass.errors.join('; ')}`);
+    const hpReplay = runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir });
+    assert.equal(hpReplay.ok, false, 'F2b core.hooksPath replayed pre-commit must fail');
   });
 });

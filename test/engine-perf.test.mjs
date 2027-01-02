@@ -1296,13 +1296,21 @@ test('dead-exports cache #10 & #14: unbounded manifest returns null, symlink cac
     const lateStale = path.join(capDir, 'zzz-expired.json');
     fs.writeFileSync(lateStale, '{}');
     fs.utimesSync(lateStale, eightDaysAgo, eightDaysAgo);
+    const outsideTarget = path.join(sandbox, 'symlink-sentinel.json');
+    fs.writeFileSync(outsideTarget, '{"sentinel":true}\n');
+    fs.utimesSync(outsideTarget, eightDaysAgo, eightDaysAgo);
+    const symlinkCache = path.join(capDir, 'aaa-symlink.json');
+    fs.symlinkSync(outsideTarget, symlinkCache);
     capStore.entries.set('src/keep.ts', { stamp: '3:30', isTest: false, hasParse: true, bindings: null, basenames: null });
     capStore.dirty = true;
     saveDeadExportsGraphCache(capStore, new Set(['src/keep.ts']));
 
-    const remaining = fs.readdirSync(capDir).filter(f => f.endsWith('.json'));
+    const remainingRegular = fs.readdirSync(capDir)
+      .filter(f => f.endsWith('.json') && !fs.lstatSync(path.join(capDir, f)).isSymbolicLink());
     assert.equal(fs.existsSync(lateStale), false, 'expired file past index 200 must still be pruned');
-    assert.ok(remaining.length <= 128, `cache file count must be capped at 128, got ${remaining.length}`);
+    assert.equal(fs.lstatSync(symlinkCache).isSymbolicLink(), true, 'symlink entry must survive pruning untouched');
+    assert.equal(fs.readFileSync(outsideTarget, 'utf8'), '{"sentinel":true}\n', 'symlink target must remain intact');
+    assert.ok(remainingRegular.length <= 128, `cache file count must be capped at 128, got ${remainingRegular.length}`);
     assert.equal(fs.existsSync(path.join(capDir, 'sib-219.json')), true, 'newest sibling cache file must survive');
     assert.equal(fs.existsSync(path.join(capDir, 'sib-000.json')), false, 'oldest sibling cache file must be evicted');
   });

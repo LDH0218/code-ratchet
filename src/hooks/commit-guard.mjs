@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,6 +25,7 @@ import {
 import {
   consumePolicyCommitAskTicket,
   evaluateCommitIsolation,
+  hasDisallowedRatchetPolicyRelaxation,
   isRatchetOnlyPolicyAskReasons,
   readStagedRatchetBytes,
   readVerifiedRatchetPolicySha,
@@ -68,21 +70,42 @@ function hasGitStateMarker(root, name) {
   return Boolean(gitDir && fs.existsSync(path.join(gitDir, name)));
 }
 
-function hasManagedCommitMsgHook(root) {
-  const gitDir = root ? resolveGitDir(root) : null;
-  if (!gitDir) return false;
+function resolveGitHooksDir(root) {
+  if (!root) return null;
   try {
-    return fs.readFileSync(path.join(gitDir, 'hooks', 'commit-msg'), 'utf8').includes('commit-gate commit-msg');
+    const rel = execFileSync('git', ['rev-parse', '--git-path', 'hooks'], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000,
+    }).trim();
+    if (rel) return path.resolve(root, rel);
+  } catch {
+    /* fallback to gitDir/commondir inspection when git fails */
+  }
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return null;
+  try {
+    const common = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+    if (common) return path.join(path.resolve(gitDir, common), 'hooks');
+  } catch {
+    /* not a linked worktree */
+  }
+  return path.join(gitDir, 'hooks');
+}
+
+function hasManagedCommitMsgHook(root) {
+  const hooksDir = resolveGitHooksDir(root);
+  if (!hooksDir) return false;
+  try {
+    return fs.readFileSync(path.join(hooksDir, 'commit-msg'), 'utf8').includes('commit-gate commit-msg');
   } catch {
     return false;
   }
 }
 
 function hasManagedPreCommitHook(root) {
-  const gitDir = root ? resolveGitDir(root) : null;
-  if (!gitDir) return false;
+  const hooksDir = resolveGitHooksDir(root);
+  if (!hooksDir) return false;
   try {
-    return fs.readFileSync(path.join(gitDir, 'hooks', 'pre-commit'), 'utf8').includes('commit-gate pre-commit');
+    return fs.readFileSync(path.join(hooksDir, 'pre-commit'), 'utf8').includes('commit-gate pre-commit');
   } catch {
     return false;
   }
@@ -99,6 +122,7 @@ function resolveSingleTxPolicyCommitAsk(tx, txCount, txOut, root, formatted) {
 function tryConsumePolicyCommitAsk(root, stagedInfo, errors, deps) {
   if (errors.length === 0 || !isRatchetOnlyPolicyAskReasons(stagedInfo, errors)) return errors;
   const stagedBytes = readStagedRatchetBytes(root);
+  if (hasDisallowedRatchetPolicyRelaxation(root, stagedBytes)) return errors;
   return consumePolicyCommitAskTicket(root, stagedBytes, { homeDir: deps.homeDir, now: deps.now }) ? [] : errors;
 }
 
