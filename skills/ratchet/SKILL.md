@@ -28,9 +28,9 @@ Locate the zero-dependency runner in order:
 
 ## 3-Stage Guardrail Split
 
-- **Design-time (before editing hubs/shared contracts)**: `code-ratchet audit [dir] --impact [files...]` surfaces reverse blast radius, explicit `parity` + auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests (Claude auto-injects session-once non-blocking `additionalContext`, and Antigravity delivers it via `PreInvocation` `injectSteps` on high-signal edits).
+- **Design-time (before editing hubs/shared contracts)**: `code-ratchet audit [dir] --impact [files...]` surfaces reverse blast radius, auto git co-change siblings, scoped `REVIEW.md` hazards, shared anchors, and companion tests (Claude auto-injects session-once non-blocking `additionalContext`, and Antigravity delivers it via `PreInvocation` `injectSteps` on high-signal edits).
 - **Real-time (`PreToolUse` + `Stop`)**: enforces single-file & immediate cross-file hard guardrails (including `fragmentation` `maxParams`/`maxProps` signature bloat) with zero mid-work false positives.
-- **Commit-time (`commit-gate`)**: enforces vertical-slice atomic commits with change-kind isolation (referee/governance, dependency/lockfile, and privileged-ops files stay isolated from ordinary code; bulk pure `R100` renames stay isolated from behavior edits), cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once non-blocking prompts (`doc-sync`, `parity`, `[test-sync]`, `[verify-skill:index|stale]`, and `[refactor-hint]` when a near-cap file is also a recent churn hotspot). Pure `R100` renames and `refactor:` cross-file moves (`M->M` and `D->M`) offset double-counting under `commit.maxLines`.
+- **Commit-time (`commit-gate`)**: enforces vertical-slice atomic commits with change-kind isolation (referee/governance, dependency/lockfile, and privileged-ops files stay isolated from ordinary code; bulk pure `R100` renames stay isolated from behavior edits), cross-file closure (`dead-exports`, `thin-shim`, `duplicate-code`, `fragmentation:companionWarn`, `long-line`, `boy-scout`, `extraChecks`), and session-once non-blocking prompts (`[test-sync]`, `[verify-skill:index|stale]`, and `[refactor-hint]` when a near-cap file is also a recent churn hotspot). Pure `R100` renames and `refactor:` cross-file moves (`M->M` and `D->M`) offset double-counting under `commit.maxLines`.
 
 ## Workflow Tracks
 
@@ -62,7 +62,7 @@ Locate the zero-dependency runner in order:
    - Distill only static-unreachable pure semantic / concurrency / state-machine hazards into a compact 1-screen `REVIEW.md` (define what severe failure means as Important, require `file:line` evidence, skip CI/ratchet-covered checks, cap style nits at 5, and keep each rule <= 3 lines: anti-pattern + incident commit + concrete check action).
    - Blind-evaluate candidate `REVIEW.md` against `dev` positives + `negativeControls` to prune noisy rules, then finalize and run `code-ratchet audit . --mine --split holdout` to verify out-of-sample generalization.
 6. **Pre-Edit Design Impact (`audit . --impact <files...>`, read-only)**:
-   - Before editing high-fan-in hubs, shared contract modules, or multi-file parity groups, run `code-ratchet audit . --impact <files...>` (or omit `<files...>` to inspect current git-changed files) to get a `< 4KB` brief covering reverse dependents, explicit `parity` + git co-change siblings, scoped `REVIEW.md` hazards, shared contract anchors, and companion tests.
+   - Before editing high-fan-in hubs or shared contract modules, run `code-ratchet audit . --impact <files...>` (or omit `<files...>` to inspect current git-changed files) to get a `< 4KB` brief covering reverse dependents, auto git co-change siblings, scoped `REVIEW.md` hazards, shared contract anchors, and companion tests.
 7. **Execute Hard Cutover in Verified Batches & Seal Recurring Drift**:
    - Migrate callers to the single canonical path and delete legacy wrappers/fallbacks outright.
    - Run build/typecheck/tests and `code-ratchet check` after **every cohesive batch** so baselines auto-tighten.
@@ -88,7 +88,7 @@ Locate the zero-dependency runner in order:
 
 - `check [dir] [--changed] [--readonly] [--debt] [--json]` — Daily gate, CLI-only `layout` enforcement, baseline auto-tightening.
 - `status [dir] [--all] [--repo-only] [--debt] [--verbose] [--json]` — Health dashboard, `[arch-triage]` + P0–P3 debt, fleet audit (`--all`).
-- `audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]` — Read-only architecture triage (`--brief` X-Ray packet, `--recast` Kernel Recast Dossier + playbook, `--impact` `< 4KB` pre-edit blast-radius/parity/co-change/REVIEW brief, `--mine` `< 4KB` bug-history exam; CLI-only, zero Stop Hook overhead).
+- `audit [dir] [--brief | --recast | --impact [files...] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]] [--verbose] [--json] [--out <file>]` — Read-only architecture triage (`--brief` X-Ray packet, `--recast` Kernel Recast Dossier + playbook, `--impact` `< 4KB` pre-edit blast-radius/co-change/REVIEW brief, `--mine` `< 4KB` bug-history exam; CLI-only, zero Stop Hook overhead).
 - `approve [dir] [--dry-run]` — Bless explicitly added `ratchet-*` directives & re-sample baselines.
 - `install [--link] [options]` / `uninstall [options]` — Manage local AI harness & Git hooks.
 - *Internal agent plumbing*: `commit-plan [dir] [--json]` splits uncommitted changes by change kind (isolated governance/deps/ops, bulk renames, and vertical slice).
