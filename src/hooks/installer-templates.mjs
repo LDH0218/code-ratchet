@@ -15,6 +15,10 @@ function quoteCmdPath(p) {
   return `'${p.replace(/'/g, "'\\''")}'`;
 }
 
+function quotePosixShellPath(p) {
+  return `'${p.replace(/'/g, "'\\''")}'`;
+}
+
 export function buildHookCommand(harness, binPath = BIN_PATH, event = null) {
   const scriptsDir = path.join(path.dirname(path.dirname(binPath)), 'scripts');
   if (event === 'pre-edit') {
@@ -47,9 +51,9 @@ export function buildSlashCommandMarkdown(binPath) {
 }
 
 export function buildGitHookCommandBlock(stage, binPath, options = {}) {
-  const quotedBin = quoteCmdPath(binPath);
+  const quotedBin = quotePosixShellPath(binPath);
   const isJsEntry = /\.[cm]?js$/i.test(binPath);
-  const pinnedCond = isJsEntry ? `[ -f ${quotedBin} ]` : `[ -x ${quotedBin} ]`;
+  const pinnedCond = isJsEntry ? `[ -f ${quotedBin} ]` : `[ -f ${quotedBin} ] && [ -x ${quotedBin} ]`;
   const pinnedExec = isJsEntry ? `node ${quotedBin}` : quotedBin;
   const stageArgs =
     stage === 'commit-msg'
@@ -74,11 +78,11 @@ export function buildGitHookCommandBlock(stage, binPath, options = {}) {
   return [
     '_cr_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"',
     ...branches,
-    'elif [ -x "$HOME/.local/bin/code-ratchet" ]; then',
+    'elif [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/code-ratchet" ] && [ -x "$HOME/.local/bin/code-ratchet" ]; then',
     `  "$HOME/.local/bin/code-ratchet" ${stageArgs} || exit 1`,
-    'elif [ -f "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" ]; then',
+    'elif [ -n "${HOME:-}" ] && [ -f "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" ]; then',
     `  node "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" ${stageArgs} || exit 1`,
-    'elif [ -f "$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs" ]; then',
+    'elif [ -n "${HOME:-}" ] && [ -f "$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs" ]; then',
     `  node "$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs" ${stageArgs} || exit 1`,
     'else',
     `  echo "${missingMsg}" >&2`,

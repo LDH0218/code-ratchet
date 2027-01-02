@@ -6,7 +6,7 @@ while [ -L "$SELF" ]; do
   case "$SELF" in
     -*) SELF="./$SELF" ;;
   esac
-  DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+  DIR=$(CDPATH= cd -P -- "$(dirname -- "$SELF")" && pwd -P)
   TARGET=$(readlink "$SELF")
   case "$TARGET" in
     /*) SELF="$TARGET" ;;
@@ -17,7 +17,7 @@ done
 case "$SELF" in
   -*) SELF="./$SELF" ;;
 esac
-DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+DIR=$(CDPATH= cd -P -- "$(dirname -- "$SELF")" && pwd -P)
 ENTRY="$DIR/code-ratchet.mjs"
 
 if [ ! -f "$ENTRY" ]; then

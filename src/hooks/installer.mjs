@@ -230,12 +230,47 @@ function resolveCliWrapperPath(rootDir) {
   return path.join(rootDir, 'bin', 'code-ratchet.mjs');
 }
 
-function isManagedLocalBinLink(localBinPath) {
+function canonicalizePathMaybeMissing(targetPath) {
+  const abs = path.resolve(targetPath);
+  const missing = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return missing.length === 0 ? real : path.join(real, ...missing.reverse());
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      missing.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isPathWithinDir(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  const check = (t, r) => {
+    const resolvedT = path.resolve(t);
+    const resolvedR = path.resolve(r);
+    return resolvedT === resolvedR || resolvedT.startsWith(`${resolvedR}${path.sep}`);
+  };
+  return (
+    check(targetPath, rootDir) ||
+    check(canonicalizePathMaybeMissing(targetPath), canonicalizePathMaybeMissing(rootDir))
+  );
+}
+
+function isManagedLocalBinLink(localBinPath, homeDir) {
   if (!isSymbolicLinkSafe(localBinPath)) return false;
   try {
     const rawTarget = fs.readlinkSync(localBinPath);
-    if (rawTarget.includes(MARKER)) return true;
-    return !fs.existsSync(localBinPath);
+    const resolvedTarget = path.resolve(path.dirname(localBinPath), rawTarget);
+    const managedRoots = [
+      path.join(homeDir, '.code-ratchet', 'runtime'),
+      path.join(homeDir, '.gemini', 'config', 'plugins', MARKER),
+      PKG_ROOT,
+    ];
+    return managedRoots.some(root => isPathWithinDir(resolvedTarget, root));
   } catch {
     return false;
   }
@@ -269,7 +304,7 @@ function syncLocalBinEntry(homeDir, targetBinPath, options = {}) {
       if (err?.code !== 'ENOENT') throw err;
     }
     if (exists) {
-      if (!isManagedLocalBinLink(localBinPath)) {
+      if (!isManagedLocalBinLink(localBinPath, homeDir)) {
         return { path: localBinPath, updated: false, preserved: true };
       }
       const currentTarget = path.resolve(path.dirname(localBinPath), fs.readlinkSync(localBinPath));
@@ -286,12 +321,10 @@ function syncLocalBinEntry(homeDir, targetBinPath, options = {}) {
 
 function reconcileLocalBinAfterUninstall(homeDir, removedDir) {
   const localBinPath = path.join(homeDir, '.local', 'bin', MARKER);
-  if (!isManagedLocalBinLink(localBinPath)) return;
+  if (!isManagedLocalBinLink(localBinPath, homeDir)) return;
   try {
     const resolvedTarget = path.resolve(path.dirname(localBinPath), fs.readlinkSync(localBinPath));
-    const removedPrefix = `${path.resolve(removedDir)}${path.sep}`;
-    const pointsIntoRemoved = resolvedTarget.startsWith(removedPrefix) || resolvedTarget === path.resolve(removedDir);
-    if (!pointsIntoRemoved && fs.existsSync(localBinPath)) return;
+    if (!isPathWithinDir(resolvedTarget, removedDir)) return;
     const runtimeWrapper = resolveCliWrapperPath(path.join(homeDir, '.code-ratchet', 'runtime'));
     if (fs.existsSync(runtimeWrapper)) {
       linkFileAtomic(runtimeWrapper, localBinPath);

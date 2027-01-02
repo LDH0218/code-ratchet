@@ -29,6 +29,7 @@ import {
   uninstallHarness,
 } from '../src/hooks/installer.mjs';
 import {
+  buildGitHookCommandBlock,
   buildHookCommand,
   buildSlashCommandMarkdown,
 } from '../src/hooks/installer-templates.mjs';
@@ -863,6 +864,53 @@ test('extensionless bin/code-ratchet wrapper syncs across plugin/runtime/~/.loca
     fs.writeFileSync(customLocalBin, '#!/bin/sh\necho custom\n', { mode: 0o755 });
     installHarness('antigravity', { homeDir: customHome, link: false });
     assert.equal(fs.readFileSync(customLocalBin, 'utf8'), '#!/bin/sh\necho custom\n', 'custom user file must not be clobbered');
+
+    // 6. Relative symlink through a symlinked parent directory resolves physically (cd -P / pwd -P)
+    const relTargetDir = path.join(tmp, 'real', 'bin-target');
+    const relSubDir = path.join(tmp, 'real', 'sub', 'dir');
+    const parentLink = path.join(tmp, 'dir-link');
+    fs.mkdirSync(relTargetDir, { recursive: true });
+    fs.mkdirSync(relSubDir, { recursive: true });
+    fs.copyFileSync(repoWrapper, path.join(relTargetDir, 'code-ratchet'));
+    fs.chmodSync(path.join(relTargetDir, 'code-ratchet'), 0o755);
+    const repoCliMjs = path.resolve(path.dirname(repoWrapper), 'code-ratchet.mjs');
+    fs.writeFileSync(
+      path.join(relTargetDir, 'code-ratchet.mjs'),
+      `import ${JSON.stringify(repoCliMjs)};\n`
+    );
+    fs.symlinkSync(path.join('..', '..', 'bin-target', 'code-ratchet'), path.join(relSubDir, 'rel-link'));
+    fs.symlinkSync(relSubDir, parentLink);
+    const relSymRes = spawnSync(path.join(parentLink, 'rel-link'), ['status', '--repo-only', '--json'], {
+      cwd: repo,
+      encoding: 'utf8',
+    });
+    assert.equal(relSymRes.status, 0, relSymRes.stderr);
+    assert.equal(JSON.parse(relSymRes.stdout).enabled, false);
+
+    // 7. Custom user symlink containing "code-ratchet" & unrelated dangling symlink survive install + uninstall
+    const customSymHome = path.join(tmp, 'custom-sym-home');
+    const customWrapper = path.join(tmp, 'custom', 'my-code-ratchet-wrapper');
+    fs.mkdirSync(path.dirname(customWrapper), { recursive: true });
+    fs.writeFileSync(customWrapper, '#!/bin/sh\necho wrapper\n', { mode: 0o755 });
+    const customSymBin = path.join(customSymHome, '.local', 'bin', 'code-ratchet');
+    fs.mkdirSync(path.dirname(customSymBin), { recursive: true });
+    fs.symlinkSync(customWrapper, customSymBin);
+    installHarness('antigravity', { homeDir: customSymHome, link: false });
+    installHarness('claude', { homeDir: customSymHome, link: false });
+    uninstallHarness('antigravity', { homeDir: customSymHome });
+    assert.equal(fs.lstatSync(customSymBin).isSymbolicLink(), true, 'custom symlink must remain a symlink');
+    assert.equal(fs.readlinkSync(customSymBin), customWrapper, 'custom symlink containing marker must never be clobbered or deleted');
+
+    const danglingHome = path.join(tmp, 'dangling-home');
+    const missingTarget = path.join(tmp, 'missing', 'custom-tool');
+    const danglingBin = path.join(danglingHome, '.local', 'bin', 'code-ratchet');
+    fs.mkdirSync(path.dirname(danglingBin), { recursive: true });
+    fs.symlinkSync(missingTarget, danglingBin);
+    installHarness('antigravity', { homeDir: danglingHome, link: false });
+    installHarness('claude', { homeDir: danglingHome, link: false });
+    uninstallHarness('antigravity', { homeDir: danglingHome });
+    assert.equal(fs.lstatSync(danglingBin).isSymbolicLink(), true, 'unrelated dangling symlink must remain a symlink');
+    assert.equal(fs.readlinkSync(danglingBin), missingTarget, 'unrelated dangling symlink must never be clobbered or deleted');
   });
 });
 
@@ -932,5 +980,84 @@ test('pre-commit hook prefers code-ratchet on PATH, falls back cleanly, blocks c
     assert.notEqual(missingRes.status, 0, 'pre-commit must fail closed when code-ratchet CLI cannot be found');
     assert.match(missingRes.stderr, /fail-closed/i);
     assert.match(missingRes.stderr, /install --all --copy/);
+
+    // 4. Unset HOME under `sh -u` fails closed cleanly (no unbound variable)
+    const unsetHomeRes = spawnSync('sh', ['-u', hookFile], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { PATH: `${nodeDir}:/usr/bin:/bin` },
+    });
+    assert.notEqual(unsetHomeRes.status, 0, 'pre-commit with unset HOME must fail closed');
+    assert.match(unsetHomeRes.stderr, /\[code-ratchet\] Error:/);
+    assert.doesNotMatch(unsetHomeRes.stderr, /unbound variable/i);
+
+    // 5. Directory at ~/.local/bin/code-ratchet is skipped (Branch 3 -> Branch 5 Antigravity plugin fallback)
+    installHarness('antigravity', { homeDir: fakeHome, link: false });
+    assert.equal(fs.existsSync(path.join(fakeHome, '.code-ratchet')), false, 'runtime must stay absent so Branch 2/4 cannot short-circuit Branch 3');
+    fs.rmSync(path.join(fakeHome, '.local', 'bin', 'code-ratchet'), { recursive: true, force: true });
+    fs.mkdirSync(path.join(fakeHome, '.local', 'bin', 'code-ratchet'), { recursive: true });
+    const dirFallbackRes = spawnSync('sh', [hookFile], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { HOME: fakeHome, PATH: `${nodeDir}:/usr/bin:/bin` },
+    });
+    assert.notEqual(dirFallbackRes.status, 0, 'pre-commit must skip directory, fall back to Antigravity plugin, and block cycle');
+    assert.match(`${dirFallbackRes.stdout}\n${dirFallbackRes.stderr}`, /\[boundaries:cycle\]/);
+  });
+});
+
+test('commit-msg hook forwards $1 through bin/code-ratchet and buildGitHookCommandBlock POSIX single-quotes paths', async () => {
+  if (process.platform === 'win32') return;
+  const nodeDir = path.dirname(process.execPath);
+
+  // 1. POSIX single-quoting contract (prevents $()/backtick expansion and escapes single quotes)
+  const trickyBin = "/opt/dir's/$(touch /tmp/pwn)/code-ratchet";
+  const block = buildGitHookCommandBlock('pre-commit', trickyBin, { preferPinnedBin: true });
+  const expectedQuoted = "'/opt/dir'\\''s/$(touch /tmp/pwn)/code-ratchet'";
+  assert.ok(block.includes(`[ -f ${expectedQuoted} ] && [ -x ${expectedQuoted} ]`), block);
+  assert.ok(block.includes(`${expectedQuoted} commit-gate pre-commit "$_cr_root"`), block);
+  assert.ok(block.includes('[ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/code-ratchet" ] && [ -x "$HOME/.local/bin/code-ratchet" ]'), block);
+  assert.equal(block.includes('"$HOME/.local/bin/code-ratchet" ') && !block.includes('[ -f "$HOME/.local/bin/code-ratchet" ]'), false);
+
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execSync('git init', { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'msg-test', type: 'module' }));
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 1;\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.commit = { mode: 'strict', calibrated: true, maxFiles: 15, maxLines: 1000, requireBody: false };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    execSync('git add .', { cwd: repo, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "chore: init"', { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 2;\n');
+    execSync('git add src/a.mjs', { cwd: repo, stdio: 'ignore' });
+
+    installHarness('antigravity', { homeDir: fakeHome, link: false });
+    installGitHook(repo, { homeDir: fakeHome, link: false });
+    const commitMsgHook = path.join(repo, '.git', 'hooks', 'commit-msg');
+    const pluginBinDir = path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'bin');
+    const env = { HOME: fakeHome, PATH: `${pluginBinDir}:${nodeDir}:/usr/bin:/bin` };
+
+    const badEmpty = path.join(tmp, 'EMPTY_MSG');
+    const badNonConv = path.join(tmp, 'BAD_MSG');
+    const goodMsg = path.join(tmp, 'GOOD_MSG');
+    fs.writeFileSync(badEmpty, '\n');
+    fs.writeFileSync(badNonConv, 'updated stuff\n');
+    fs.writeFileSync(goodMsg, 'feat(core): add sample module\n');
+
+    const emptyRes = spawnSync('sh', [commitMsgHook, badEmpty], { cwd: repo, encoding: 'utf8', env });
+    assert.notEqual(emptyRes.status, 0, 'empty commit message must be blocked');
+    assert.match(`${emptyRes.stdout}\n${emptyRes.stderr}`, /\[commit:msg\]/);
+
+    const badRes = spawnSync('sh', [commitMsgHook, badNonConv], { cwd: repo, encoding: 'utf8', env });
+    assert.notEqual(badRes.status, 0, 'non-conventional commit message must be blocked');
+    assert.match(`${badRes.stdout}\n${badRes.stderr}`, /\[commit:msg\]/);
+
+    const goodRes = spawnSync('sh', [commitMsgHook, goodMsg], { cwd: repo, encoding: 'utf8', env });
+    assert.equal(goodRes.status, 0, `valid commit message must pass, got: ${goodRes.stderr}`);
   });
 });
