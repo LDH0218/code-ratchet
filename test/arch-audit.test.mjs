@@ -27,8 +27,6 @@ import {
   mineBugHistory,
 } from '../src/arch/index.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
-import { collectParityReminder } from '../src/guards/parity.mjs';
-import { findMatchingParityGroups, resolveParityConfig } from '../src/parity-groups.mjs';
 import { analyzeDebt } from '../src/telemetry/debt.mjs';
 import { formatDebtReport } from '../src/telemetry/debt-format.mjs';
 import { evaluateHookResult } from '../src/hooks/hook.mjs';
@@ -1273,147 +1271,13 @@ test('Arch Contract 11: mineBugHistory deterministic dev/holdout zero-leakage, <
   }
 });
 
-test('Arch Contract 12: Parity guard, Crash-Early schema validation & config-diff anti-gaming (paired positive + anti-false-positive)', () => {
-  // 10A. resolveParityConfig defaults & explicit modes
-  assert.deepEqual(resolveParityConfig(undefined), { mode: 'off', groups: [] });
-  assert.deepEqual(resolveParityConfig({}), { mode: 'off', groups: [] });
-  const inferredWarn = resolveParityConfig({
-    groups: [{ id: 'readme-i18n', files: ['README.md', 'README.zh-CN.md'], reason: 'Keep docs synced' }],
-  });
-  assert.equal(inferredWarn.mode, 'warn');
-  assert.equal(inferredWarn.groups.length, 1);
-
-  // 10B. findMatchingParityGroups exact vs glob & anti-false-positive suffix collision
-  const parityCfg = {
-    mode: 'warn',
-    groups: [
-      { id: 'manifests', files: ['package.json', 'plugin.json', '.claude-plugin/plugin.json'], reason: 'Keep versions synced' },
-      { id: 'hooks-glob', files: ['src/hooks/*.mjs', 'docs/hooks.md'], reason: 'Sync hook docs' },
-    ],
-  };
-  const partialManifest = findMatchingParityGroups(['.claude-plugin\\plugin.json'], parityCfg);
-  assert.equal(partialManifest.length, 1);
-  assert.equal(partialManifest[0].id, 'manifests');
-  assert.deepEqual(partialManifest[0].touched, ['.claude-plugin/plugin.json']);
-  assert.deepEqual(
-    partialManifest[0].untouched,
-    ['package.json', 'plugin.json'],
-    'nested .claude-plugin/plugin.json must NOT falsely match root plugin.json'
-  );
-
-  const globMatch = findMatchingParityGroups(['./src/hooks/pre-edit.mjs'], parityCfg);
-  assert.equal(globMatch.length, 1);
-  assert.deepEqual(globMatch[0].touched, ['src/hooks/pre-edit.mjs']);
-  assert.deepEqual(globMatch[0].untouched, ['docs/hooks.md']);
-
-  assert.deepEqual(findMatchingParityGroups(['src/unrelated.mjs'], parityCfg), []);
-  assert.deepEqual(findMatchingParityGroups(['plugin.json'], { ...parityCfg, mode: 'off' }), []);
-
-  // 10C. collectParityReminder: partial fires concise reminder; full group / unrelated / off return null
-  const rem = collectParityReminder(new Set(['plugin.json']), { parity: parityCfg });
-  assert.ok(rem);
-  assert.equal(rem.kind, 'parity');
-  assert.equal(rem.groups.length, 1);
-  assert.match(rem.message, /\[code-ratchet\] \[parity:manifests\] Staged plugin\.json; verify untouched sibling\(s\): package\.json, \.claude-plugin\/plugin\.json \(Keep versions synced\)/);
-
-  assert.equal(
-    collectParityReminder(new Set(['package.json', 'plugin.json', '.claude-plugin/plugin.json']), { parity: parityCfg }),
-    null,
-    'full parity group staged must not fire reminder'
-  );
-  assert.equal(collectParityReminder(new Set(['src/unrelated.mjs']), { parity: parityCfg }), null);
-  assert.equal(collectParityReminder(new Set(['plugin.json']), { parity: { ...parityCfg, mode: 'off' } }), null);
-
-  // 10D. parseRatchetConfig parity schema validation (table-driven)
-  const validParityConfigs = [
-    { version: 1, parity: { mode: 'off', groups: [] } },
-    { version: 1, parity: { groups: [{ id: 'g1', files: ['a.js', 'b.js'] }] } },
-    { version: 1, parity: { mode: 'error', groups: [{ id: 'g1', files: ['a.js', 'b.js'], reason: 'keep parity' }] } },
-  ];
-  for (const cfg of validParityConfigs) {
-    assert.doesNotThrow(() => parseRatchetConfig(cfg), `should accept valid parity config ${JSON.stringify(cfg)}`);
-  }
-
-  const invalidParityConfigs = [
-    { version: 1, parity: 'warn' },
-    { version: 1, parity: { mode: 'warn', unknownKey: true } },
-    { version: 1, parity: { mode: 'strict', groups: [] } },
-    { version: 1, parity: { mode: 'warn', groups: {} } },
-    { version: 1, parity: { mode: 'warn', groups: ['not-an-object'] } },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: 'g', files: ['a', 'b'], extra: 1 }] } },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: '   ', files: ['a', 'b'] }] } },
-    {
-      version: 1,
-      parity: {
-        mode: 'warn',
-        groups: [
-          { id: 'dup', files: ['a', 'b'] },
-          { id: 'dup', files: ['c', 'd'] },
-        ],
-      },
-    },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: 'too-short', files: ['only-one'] }] } },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: 'dup-norm', files: ['README.md', './README.md'], reason: 'dup' }] } },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: 'win-dup', files: ['src/a.mjs', 'src\\a.mjs'] }] } },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: 'slash-only', files: ['./', '/'] }] } },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: 'empty-file', files: ['a', '  '] }] } },
-    { version: 1, parity: { mode: 'warn', groups: [{ id: 'bad-reason', files: ['a', 'b'], reason: 42 }] } },
-  ];
-  for (const bad of invalidParityConfigs) {
-    assert.throws(
-      () => parseRatchetConfig(bad),
-      err => err?.code === 'VALIDATION_ERROR',
-      `should reject invalid parity config ${JSON.stringify(bad)}`
-    );
-  }
-
-  // 10E. config-diff anti-gaming: relaxations blocked, tightening / additions allowed
-  const baseWithParity = {
+test('Arch Contract 12: Retired parity key stays tolerated in persisted .ratchet.json and can be removed cleanly', () => {
+  const legacyCfg = {
     version: 1,
-    parity: {
-      mode: 'error',
-      groups: [{ id: 'sync-a', files: ['a.mjs', 'b.mjs'], reason: 'keep in sync' }],
-    },
+    parity: { mode: 'warn', groups: [{ id: 'sync-a', files: ['a.mjs', 'b.mjs'], reason: 'legacy' }] },
   };
-  const diffEdit = (oldObj, newObj) => classifyRatchetConfigEdit(JSON.stringify(oldObj), JSON.stringify(newObj));
-
-  // Allowed edits
-  assert.equal(diffEdit({ version: 1 }, baseWithParity).allow, true, 'adding parity section must be allowed');
-  assert.equal(
-    diffEdit(
-      { version: 1, parity: { mode: 'warn', groups: [{ id: 'sync-a', files: ['a.mjs', 'b.mjs'] }] } },
-      {
-        version: 1,
-        parity: {
-          mode: 'error',
-          groups: [
-            { id: 'sync-a', files: ['a.mjs', 'b.mjs', 'c.mjs'], reason: 'expanded' },
-            { id: 'sync-b', files: ['x.mjs', 'y.mjs'], reason: 'new group' },
-          ],
-        },
-      }
-    ).allow,
-    true,
-    'tightening mode and adding parity groups/files must be allowed'
-  );
-
-  // Relaxations (must require approval)
-  const relaxationCases = [
-    ['removing parity section', { version: 1 }],
-    ['weakening error -> warn', { ...baseWithParity, parity: { ...baseWithParity.parity, mode: 'warn' } }],
-    ['weakening error -> off', { ...baseWithParity, parity: { ...baseWithParity.parity, mode: 'off' } }],
-    ['omitting error mode (drops to warn)', { ...baseWithParity, parity: { groups: baseWithParity.parity.groups } }],
-    ['removing parity group', { ...baseWithParity, parity: { mode: 'error', groups: [] } }],
-    [
-      'removing file from parity group',
-      { ...baseWithParity, parity: { mode: 'error', groups: [{ id: 'sync-a', files: ['a.mjs', 'c.mjs'] }] } },
-    ],
-  ];
-  for (const [label, mutated] of relaxationCases) {
-    const res = diffEdit(baseWithParity, mutated);
-    assert.equal(res.allow, false, `${label} must be flagged as relaxation`);
-    assert.ok(res.relaxations.length > 0, `${label} must report relaxation details`);
-  }
+  assert.doesNotThrow(() => parseRatchetConfig(legacyCfg));
+  assert.equal(classifyRatchetConfigEdit(JSON.stringify(legacyCfg), JSON.stringify({ version: 1 })).allow, true);
 });
 
 test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief & audit --impact CLI', () => {
@@ -1462,12 +1326,6 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
           leaf: { paths: ['src/leaf/**'], risk: 'business' },
         },
       },
-      parity: {
-        mode: 'warn',
-        groups: [
-          { id: 'core-mirror', files: ['src/shared/core.mjs', 'src/shared/mirror.mjs'], reason: 'Mirror contract' },
-        ],
-      },
     });
     writeFiles(repo, files);
     writeConfig(repo, cfg);
@@ -1500,9 +1358,6 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     const spreadMods = report.blastRadius.crossModuleSpread.map(s => s.module);
     assert.ok(spreadMods.includes('app') && spreadMods.includes('worker'), `expected app & worker spread, got ${spreadMods}`);
 
-    assert.equal(report.parity.length, 1);
-    assert.deepEqual(report.parity[0].untouched, ['src/shared/mirror.mjs']);
-
     assert.ok(
       report.coChange.some(c => c.file === 'src/shared/cochanged.mjs' && c.coCount >= 3 && c.ratio >= 0.45),
       `expected cochanged.mjs in ${JSON.stringify(report.coChange)}`
@@ -1532,11 +1387,10 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     const text = formatImpactReport(report).join('\n');
     assert.ok(Buffer.byteLength(text, 'utf8') <= 4096, 'formatted impact report must fit < 4KB');
     assert.match(text, /Design-Time Impact Brief/);
-    assert.match(text, /core-mirror/);
     assert.match(text, /cochanged\.mjs/);
     assert.match(text, /REVIEW\.md/);
 
-    // 11B. lookupPreEditImpactBrief: cache-only O(1), triggers for hub/shared/parity/review, returns null for leaf
+    // 11B. lookupPreEditImpactBrief: cache-only O(1), triggers for hub/shared/review, returns null for leaf
     const cacheFiles = {};
     for (let i = 0; i < 5; i++) {
       cacheFiles[`src/app/app${i}.mjs`] = { mtimeMs: 1, size: 1, ignoreFile: false, int: [['src/shared/core.mjs', 0, 1]], ext: [] };
@@ -1552,7 +1406,6 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     const hubBrief = lookupPreEditImpactBrief(repo, 'src/shared/core.mjs', cfg);
     assert.ok(hubBrief);
     assert.equal(hubBrief.fanIn, 9);
-    assert.deepEqual(hubBrief.parityUntouched, ['src/shared/mirror.mjs']);
     assert.ok(hubBrief.reviewHits.length > 0);
     assert.ok(hubBrief.briefText.split('\n').length <= 8, 'briefText must stay <= 8 lines');
     assert.ok(hubBrief.briefText.length <= 600, 'briefText must stay <= 600 chars');
@@ -1640,11 +1493,6 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     // 11D2. Strict <= 4096-byte UTF-8 budget in formatImpactReport (boundary zone + giant single line)
     const denseReport = {
       ...report,
-      parity: Array.from({ length: 5 }, (_, i) => ({
-        id: `parity-group-${i}`,
-        untouched: Array.from({ length: 6 }, (_, j) => `packages/service-${i}/src/very-long-sibling-module-${j}.mjs`),
-        reason: 'Keep synchronized across all deployment targets and generated contract schemas',
-      })),
       coChange: Array.from({ length: 6 }, (_, i) => ({
         file: `packages/service-${i}/src/frequently-cochanged-companion-file-name-${i}.mjs`,
         coCount: 5,
@@ -1677,7 +1525,6 @@ test('Arch Contract 13: Design-time impact analysis, O(1) pre-edit cache brief &
     const res = analyzeImpact(nonGitRepo, ['src/a.mjs']);
     assert.deepEqual(res.blastRadius.directDependents, ['src/b.mjs']);
     assert.deepEqual(res.coChange, []);
-    assert.deepEqual(res.parity, []);
     assert.deepEqual(res.reviewHazards, []);
     assert.deepEqual(res.companionTests, ['test/a.test.mjs']);
     assert.equal(lookupPreEditImpactBrief(nonGitRepo, 'src/a.mjs', null), null);

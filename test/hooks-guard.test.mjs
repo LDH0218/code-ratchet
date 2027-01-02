@@ -1458,15 +1458,6 @@ test('Claude PreToolUse design-time additionalContext: session-once dedup, leaf 
       '## Core Hazards\n- `src/hub.ts` must keep return contract deterministic across harnesses.\n'
     );
     initConfig(repo);
-    const cfgPath = path.join(repo, '.ratchet.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cfg.parity = {
-      mode: 'warn',
-      groups: [
-        { id: 'hub-pair', files: ['src/hub.ts', 'src/hub-sibling.ts'], reason: 'keep hub and sibling mirrored' },
-      ],
-    };
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
     commitAll(repo, 'chore(src): seed impact brief fixture');
 
     const makeClaudeEdit = (rel, oldStr, newStr, sessionId) => JSON.stringify({
@@ -1510,7 +1501,6 @@ test('Claude PreToolUse design-time additionalContext: session-once dedup, leaf 
     assert.equal(typeof ctx, 'string');
     assert.ok(ctx.length > 0 && ctx.length <= 800, `expected 1..800 chars, got ${ctx.length}`);
     assert.match(ctx, /\[design-impact\]/);
-    assert.match(ctx, /src\/hub-sibling\.ts/);
     assert.match(ctx, /REVIEW\.md:/);
 
     // 4. Second allowed edit in same session is deduplicated -> silent allow
@@ -1580,7 +1570,6 @@ test('Claude PreToolUse design-time additionalContext: session-once dedup, leaf 
     const agyText = agyPreInvBody.injectSteps[0].systemMessage.systemMessage;
     assert.ok(agyText.length > 0 && agyText.length <= 800, `expected 1..800 chars, got ${agyText.length}`);
     assert.match(agyText, /\[design-impact\]/);
-    assert.match(agyText, /src\/hub-sibling\.ts/);
     assert.match(agyText, /REVIEW\.md:/);
 
     // 6d. Queue is consumed atomically; second PreInvocation and duplicate edit in same session stay silent
@@ -1657,13 +1646,6 @@ test('PreInvocation P1 regressions: retry dedup on enqueue failure, multi-root f
     fs.writeFileSync(path.join(dir, 'src', 'hub-sibling.ts'), 'export function siblingValue() { return 1; }\n');
     fs.writeFileSync(path.join(dir, 'REVIEW.md'), `## Core Hazards\n- \`src/hub.ts\` must keep return contract deterministic (${marker}).\n`);
     initConfig(dir);
-    const cfgPath = path.join(dir, '.ratchet.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cfg.parity = {
-      mode: 'warn',
-      groups: [{ id: 'hub-pair', files: ['src/hub.ts', 'src/hub-sibling.ts'], reason: 'keep mirrored' }],
-    };
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
     commitAll(dir, 'chore(src): seed hub fixture');
   };
 
@@ -2478,32 +2460,27 @@ test('pre-edit auto/non-interactive mode fails closed on ask reasons without reg
     assert.equal(agTighten.decision, 'allow');
 
     // Positive 4: commit-guard accepts CODE_RATCHET_NON_INTERACTIVE=yes consistently with pre-edit
-    fs.writeFileSync(path.join(repo, 'src', 'sibling.ts'), 'export const sib = 1;\n');
-    const cfgParity = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cfgParity.commit = { mode: 'strict', calibrated: true, modules: { src: { paths: ['src/**'], risk: 'business' } } };
-    cfgParity.parity = {
-      mode: 'warn',
-      groups: [{ id: 'pair', files: ['src/clean.ts', 'src/sibling.ts'], reason: 'keep in sync' }],
-    };
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfgParity, null, 2)}\n`);
-    commitAll(repo, 'chore(core): add parity group');
-    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 2;\n');
+    const cfgCommit = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgCommit.commit = { mode: 'strict', calibrated: true, modules: { src: { paths: ['src/**'], risk: 'business' } } };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfgCommit, null, 2)}\n`);
+    commitAll(repo, 'chore(core): enable strict commit mode');
+    fs.writeFileSync(path.join(repo, 'src', 'clean.ts'), 'export const ok = 2;\nexport const legacyFallback = ok; // backward compat shim\n');
     execFileSync('git', ['add', 'src/clean.ts'], { cwd: repo, stdio: 'ignore' });
     const cgYes = evaluatePreCommitCommand(
-      'git commit -m "fix(src): bump ok" -m "Why: test\nChanges: clean.ts\nVerified: ok"',
+      'git commit -m "refactor(src): migrate ok" -m "Why: test\nChanges: clean.ts\nVerified: ok"',
       repo,
       { sessionId: 'sess-cg-yes', env: { CODE_RATCHET_NON_INTERACTIVE: 'yes' } }
     );
     assert.equal(cgYes.decision, 'allow');
-    assert.equal(cgYes.parityReminder?.downgraded, true);
+    assert.equal(cgYes.hardCutoverReminder?.downgraded, true);
 
     const cgInteractive = evaluatePreCommitCommand(
-      'git commit -m "fix(src): bump ok" -m "Why: test\nChanges: clean.ts\nVerified: ok"',
+      'git commit -m "refactor(src): migrate ok" -m "Why: test\nChanges: clean.ts\nVerified: ok"',
       repo,
       { sessionId: 'sess-cg-int', env: {} }
     );
     assert.equal(cgInteractive.decision, 'deny');
-    assert.equal(cgInteractive.parityReminder?.downgraded, false);
+    assert.equal(cgInteractive.hardCutoverReminder?.downgraded, false);
 
     // Positive 5: doc-sync bloat hint directs oversized agent docs to skills/ or docs/
     fs.writeFileSync(path.join(repo, 'AGENTS.md'), `${Array.from({ length: 14 }, (_, i) => `line ${i}`).join('\n')}\n`);

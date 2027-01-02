@@ -4,9 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { analyzeChurnHotspots } from '../arch/churn.mjs';
-import { collectDocSyncReminder } from '../guards/doc-sync.mjs';
 import { collectHardCutoverReminder } from '../guards/hard-cutover.mjs';
-import { collectParityReminder, evaluateParityHardGate } from '../guards/parity.mjs';
 import { collectTestSyncReminder } from '../guards/test-sync.mjs';
 import { collectVerifySkillReminder } from '../guards/verify-skill.mjs';
 import { collectUnlinkedImportTargets, isNonInteractiveEnv } from './hook-proto.mjs';
@@ -209,8 +207,6 @@ function evaluateStagedCommit(root, commitCfg, options = {}) {
       sizeSummary.totalLines - sizeSummary.movedLines <= effectiveMaxLines;
     if (tooLargeErr && !canDeferRefactorMove) errors.push(tooLargeErr);
     errors.push(...evaluateBulkRenameIsolation(sizeSummary, commitCfg, hdr));
-    const parityErr = evaluateParityHardGate(staged, options.parity);
-    if (parityErr) errors.push(parityErr);
   }
 
   if (typeof options.runCheckFn === 'function') {
@@ -439,7 +435,6 @@ function evaluateSingleTx(tx, state) {
       headerMeta,
       rawMessage: msgText,
       deferCutoverToCommitMsg,
-      parity: state.parity,
       runCheckFn: deps.runCheckFn,
       skipExtraChecks: !commitCfg.runExtraChecks,
       skipExternalBins: true,
@@ -479,45 +474,10 @@ function statFileStamp(root, rel) {
   }
 }
 
-function buildCommitDocSyncKey(root, reminder) {
-  const parts = ['commit-doc-sync', reminder.kind];
-  if (reminder.kind === 'ref' && Array.isArray(reminder.matches)) {
-    for (const m of reminder.matches) {
-      const docs = (m.docs ?? []).map(d => `${d.doc}:${d.line}`).sort().join(',');
-      parts.push(`${m.file}@${statFileStamp(root, m.file)}=>${docs}`);
-    }
-  } else if (Array.isArray(reminder.files)) {
-    for (const f of reminder.files) {
-      parts.push(`${f}@${statFileStamp(root, f)}`);
-    }
-  }
-  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
-}
-
 function shouldDowngradeReminder(env, envKey) {
   if (isNonInteractiveEnv(env)) return true;
   const src = env && typeof env === 'object' ? env : process.env;
   return String(src?.[envKey] ?? '').trim().toLowerCase() === 'warn';
-}
-
-function buildCommitParityKey(root, reminder) {
-  const parts = ['commit-parity', reminder.mode ?? 'warn'];
-  const groups = [...(reminder.groups ?? [])].sort((a, b) => a.id.localeCompare(b.id));
-  for (const g of groups) {
-    const touched = [...(g.touched ?? [])].sort().map(f => `${f}@${statFileStamp(root, f)}`).join(',');
-    const untouched = [...(g.untouched ?? [])].sort().join(',');
-    parts.push(`${g.id}:${touched}=>${untouched}`);
-  }
-  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
-}
-
-const ENTRY_DOC_CANDIDATES = ['README.md', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'CONTRIBUTING.md'];
-
-function extractDocSyncTargets(root, reminder) {
-  if (reminder.kind === 'ref' && Array.isArray(reminder.matches)) {
-    return [...new Set(reminder.matches.flatMap(m => (m.docs ?? []).map(d => d.doc)).filter(Boolean))];
-  }
-  return ENTRY_DOC_CANDIDATES.filter(name => fs.existsSync(path.join(root, name)));
 }
 
 function commitOrDeferReminderKey(root, scope, key, recordKey) {
@@ -525,38 +485,10 @@ function commitOrDeferReminderKey(root, scope, key, recordKey) {
   else recordSessionReminderKey(root, scope, key);
 }
 
-function resolveCommitDocSyncReminder(root, stagedRelSet, config, sessionId, downgraded = false, nonInteractive = false, recordKey = null) {
-  if (stagedRelSet.size === 0) return null;
-  const reminder = collectDocSyncReminder(stagedRelSet, config, root);
-  if (!reminder) return null;
-  const dedupScope = sessionId || 'commit-gate-default';
-  const key = buildCommitDocSyncKey(root, reminder);
-  if (hasSessionReminderKey(root, dedupScope, key)) return null;
-  commitOrDeferReminderKey(root, dedupScope, key, recordKey);
-  const suffix = downgraded
-    ? (nonInteractive
-        ? '(Non-interactive warning: commit allowed; verify cited doc stays current.)'
-        : '(Reminder: commit allowed; verify cited doc stays current.)')
-    : '(Check cited doc; update & stage docs if drifted, or re-run git commit as-is if docs still hold.)';
-  return {
-    kind: reminder.kind,
-    downgraded,
-    targetDocs: extractDocSyncTargets(root, reminder),
-    message: `${reminder.message} ${suffix}`,
-  };
-}
-
 function shouldDisableReminder(env, envKey) {
   const src = env && typeof env === 'object' ? env : process.env;
   const val = String(src?.[envKey] ?? '').trim().toLowerCase();
   return val === 'off' || val === 'false' || val === '0';
-}
-
-function shouldForceBlockReminder(env, envKey) {
-  if (isNonInteractiveEnv(env)) return false;
-  const src = env && typeof env === 'object' ? env : process.env;
-  const val = String(src?.[envKey] ?? '').trim().toLowerCase();
-  return val === 'error' || val === 'block';
 }
 
 function buildCommitHardCutoverKey(root, reminder) {
@@ -615,26 +547,6 @@ function resolveCommitVerifySkillReminder(root, stagedEntries, config, sessionId
   return { ...reminder, downgraded: true };
 }
 
-function resolveCommitParityReminder(root, stagedRelSet, config, sessionId, downgraded = false, recordKey = null) {
-  if (stagedRelSet.size === 0) return null;
-  const reminder = collectParityReminder(stagedRelSet, config, root);
-  if (!reminder || reminder.mode !== 'warn') return null;
-  const dedupScope = sessionId || 'commit-gate-default';
-  const key = buildCommitParityKey(root, reminder);
-  if (hasSessionReminderKey(root, dedupScope, key)) return null;
-  commitOrDeferReminderKey(root, dedupScope, key, recordKey);
-  const suffix = downgraded
-    ? '(Non-interactive warning: commit allowed; verify parity siblings stay in sync.)'
-    : '(Update & stage untouched sibling(s) if needed, or re-run git commit as-is if they do not need changes.)';
-  return {
-    kind: reminder.kind,
-    mode: reminder.mode,
-    downgraded,
-    groups: reminder.groups,
-    message: `${reminder.message} ${suffix}`,
-  };
-}
-
 function loadRepoTxState(root, repoStates) {
   if (repoStates.has(root)) return repoStates.get(root);
   const cfgPath = path.join(root, CONFIG_NAME);
@@ -686,25 +598,12 @@ function prefixTxReasons(txReasons, txCount, idx) {
 function resolveRemindersAcrossRepos(activeRepos, deps) {
   for (const repoState of activeRepos) {
     const { root, config, commitCfg, stagedForReminders, stagedEntriesForReminders } = repoState;
-    const disableDocSync = shouldDisableReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
-    const nonInteractive = isNonInteractiveEnv(deps.env);
-    const forceBlockDocSync = commitCfg.mode !== 'warn' && shouldForceBlockReminder(deps.env, 'CODE_RATCHET_DOC_SYNC_REMINDER');
-    const downgradeDocSync = !forceBlockDocSync;
-    const downgradeParity = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_PARITY_REMINDER');
     const disableHardCutover = shouldDisableReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
     const downgradeHardCutover = commitCfg.mode === 'warn' || shouldDowngradeReminder(deps.env, 'CODE_RATCHET_HARD_CUTOVER_REMINDER');
     const disableVerifySkill = shouldDisableReminder(deps.env, 'CODE_RATCHET_VERIFY_SKILL_REMINDER');
     const disableTestSync = shouldDisableReminder(deps.env, 'CODE_RATCHET_TEST_SYNC_REMINDER');
     const pendingDedup = [];
     const deferKey = blocking => (scope, key) => pendingDedup.push({ scope, key, blocking });
-    const docSyncReminder = disableDocSync
-      ? null
-      : resolveCommitDocSyncReminder(
-          root, stagedForReminders, config, deps.sessionId ?? null, downgradeDocSync, nonInteractive, deferKey(!downgradeDocSync)
-        );
-    const parityReminder = resolveCommitParityReminder(
-      root, stagedForReminders, config, deps.sessionId ?? null, downgradeParity, deferKey(!downgradeParity)
-    );
     const stagedList = [...stagedEntriesForReminders.values()];
     const hardCutoverReminder = disableHardCutover
       ? null
@@ -725,11 +624,8 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
       : resolveCommitTestSyncReminder(
           root, stagedList, config, deps.sessionId ?? null, repoState.cutoverReminderMeta.commitType, deferKey(false)
         );
-    if (docSyncReminder || parityReminder || hardCutoverReminder || verifySkillReminder || testSyncReminder) {
-      const shouldDeny =
-        (Boolean(docSyncReminder) && !downgradeDocSync) ||
-        (Boolean(parityReminder) && !downgradeParity) ||
-        (Boolean(hardCutoverReminder) && !downgradeHardCutover);
+    if (hardCutoverReminder || verifySkillReminder || testSyncReminder) {
+      const shouldDeny = Boolean(hardCutoverReminder) && !downgradeHardCutover;
       // Only burn dedup keys for reminders actually delivered to the model (blocking on deny, or all on allow).
       for (const item of pendingDedup) {
         if (!shouldDeny || item.blocking) {
@@ -742,8 +638,6 @@ function resolveRemindersAcrossRepos(activeRepos, deps) {
         root,
         hasCommit: true,
         stagedFiles: [...stagedForReminders],
-        docSyncReminder,
-        parityReminder,
         hardCutoverReminder,
         verifySkillReminder,
         testSyncReminder,
@@ -759,8 +653,6 @@ function emptyPreCommitResult(decision, reasons = [], root = null, extra = null)
     reasons,
     root,
     hasCommit: true,
-    docSyncReminder: null,
-    parityReminder: null,
     hardCutoverReminder: null,
     verifySkillReminder: null,
     testSyncReminder: null,
@@ -796,7 +688,6 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
     const txOut = evaluateSingleTx(tx, {
       root: repoState.root,
       commitCfg: repoState.commitCfg,
-      parity: repoState.config.parity,
       wtEntries: repoState.wtEntries,
       pendingStaged: repoState.pendingStaged,
       committedInChain: repoState.committedInChain,
@@ -894,7 +785,6 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
     const res = evaluateStagedCommit(root, commitCfg, {
       stagedEntries: stagedInfo,
       runCheckFn: deps.runCheckFn,
-      parity: config.parity,
       isCommitGate: true,
       deferCutoverToCommitMsg: hasManagedCommitMsgHook(root),
       skipExtraChecks: !commitCfg.runExtraChecks,

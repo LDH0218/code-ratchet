@@ -66,189 +66,6 @@ function runStopHookScript(stdinText, args = [], cwd = os.tmpdir()) {
   });
 }
 
-test('commit-gate parity reminder: partial blocks once, retry passes, full group passes, combines with doc-sync & non-interactive downgrade', () => {
-  withTempDir(repo => {
-    initGitRepo(repo);
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}');
-    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 1;\nexport const alphaBeta = 2;\nexport const alphaGamma = 3;\n');
-    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 1;\n');
-    fs.writeFileSync(path.join(repo, 'src', 'gamma.ts'), 'export const gamma = 1;\n');
-    fs.writeFileSync(path.join(repo, 'src', 'delta.ts'), 'export const delta = 1;\n');
-    fs.writeFileSync(
-      path.join(repo, 'src', 'index.ts'),
-      "export { alpha } from './alpha';\nexport { beta } from './beta';\nexport { gamma } from './gamma';\nexport { delta } from './delta';\n"
-    );
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Guide\n- Core entry: `src/alpha.ts`\n');
-    initConfig(repo);
-    const cfgPath = path.join(repo, '.ratchet.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cfg.commit = {
-      mode: 'strict',
-      calibrated: true,
-      modules: {
-        src: { paths: ['src/**'], risk: 'business' },
-        docs: { paths: ['AGENTS.md'], risk: 'docs' },
-      },
-    };
-    cfg.docSync = { mode: 'error', checkPaths: true, checkScripts: false, blockHandoff: true, maxAgentDocLines: 150, exclude: [], baseline: {} };
-    cfg.parity = {
-      mode: 'warn',
-      groups: [
-        { id: 'ab-pair', files: ['src/alpha.ts', 'src/beta.ts'], reason: 'keep alpha & beta in sync' },
-        { id: 'gd-pair', files: ['src/gamma.ts', 'src/delta.ts'], reason: 'keep gamma & delta in sync' },
-      ],
-    };
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-    commitAll(repo, 'chore(src): seed parity commit-gate fixture');
-
-    const makeCommitPayload = (cmd, convId) => JSON.stringify({
-      conversationId: convId,
-      cwd: repo,
-      hookEventName: 'PreToolUse',
-      toolCall: { name: 'run_command', args: { CommandLine: cmd } },
-    });
-    const validCmd = 'git commit -m "fix(src): update parity target" -m "Why: test\nChanges: update\nVerified: ok"';
-
-    // 1. Partial parity group: hard error does not consume reminder; valid commit blocks once without inflating preEditBlocked; retry allows
-    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 2;\n');
-    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
-
-    const badMsg = evaluatePreEditResult(
-      makeCommitPayload('git commit -m "wip"', 'conv-parity-1'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(badMsg.stdout).decision, 'deny');
-    assert.match(JSON.parse(badMsg.stdout).reason, /\[commit:msg\]/);
-
-    const blockedBefore = readRepoStats(repo)?.preEditBlocked ?? 0;
-    const firstPartial = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-1'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    const firstBody = JSON.parse(firstPartial.stdout);
-    assert.equal(firstBody.decision, 'deny');
-    assert.match(firstBody.reason, /\[parity:ab-pair\]/);
-    assert.match(firstBody.reason, /src\/alpha\.ts/);
-    assert.equal(readRepoStats(repo)?.preEditBlocked ?? 0, blockedBefore, 'parity reminder must not inflate preEditBlocked');
-    assert.ok((readRepoStats(repo)?.parityReminders ?? 0) >= 1, 'parity reminder must be counted in repo stats');
-
-    const retryPartial = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-1'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(retryPartial.stdout).decision, 'allow', 'immediate retry must pass without deadlock');
-
-    // Re-editing & re-staging changes mtime/size fingerprint -> reminds once more
-    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 2000;\n');
-    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
-    const rearmed = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-1'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(rearmed.stdout).decision, 'deny');
-    assert.match(JSON.parse(rearmed.stdout).reason, /\[parity:ab-pair\]/);
-
-    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['checkout', '--', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
-
-    // 2. Full parity group staged passes on the very first try
-    fs.writeFileSync(path.join(repo, 'src', 'gamma.ts'), 'export const gamma = 2;\n');
-    fs.writeFileSync(path.join(repo, 'src', 'delta.ts'), 'export const delta = 2;\n');
-    execFileSync('git', ['add', 'src/gamma.ts', 'src/delta.ts'], { cwd: repo, stdio: 'ignore' });
-    const fullGroup = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-full'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(fullGroup.stdout).decision, 'allow');
-    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['checkout', '--', 'src/gamma.ts', 'src/delta.ts'], { cwd: repo, stdio: 'ignore' });
-
-    // 3. Combined docSyncReminder (default advisory warn -> stderr, structural export change) + parityReminder (default deny once), retry allows both
-    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 2;\nexport const alphaGamma = 3;\n');
-    execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
-    const combinedFirst = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-combined'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    const combinedBody = JSON.parse(combinedFirst.stdout);
-    assert.equal(combinedBody.decision, 'deny');
-    assert.match(combinedFirst.stderr, /\[doc-sync:ref\]/);
-    assert.match(combinedBody.reason, /\[parity:ab-pair\]/);
-    assert.doesNotMatch(combinedBody.reason, /\[doc-sync:ref\]/);
-    const combinedRetry = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-combined'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(combinedRetry.stdout).decision, 'allow');
-
-    // 4. Non-interactive env and CODE_RATCHET_PARITY_REMINDER=warn downgrade to allow + stderr warning
-    const nonIntRes = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-nonint'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_NON_INTERACTIVE: '1' } }
-    );
-    assert.equal(JSON.parse(nonIntRes.stdout).decision, 'allow');
-    assert.match(nonIntRes.stderr, /\[doc-sync:ref\]/);
-    assert.match(nonIntRes.stderr, /\[parity:ab-pair\]/);
-
-    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['checkout', '--', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
-    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 3;\n');
-    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
-
-    const parityWarnEnv = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-warn-env'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_PARITY_REMINDER: 'warn' } }
-    );
-    assert.equal(JSON.parse(parityWarnEnv.stdout).decision, 'allow');
-    assert.match(parityWarnEnv.stderr, /\[parity:ab-pair\]/);
-
-    // 5. Mixed downgrade: CODE_RATCHET_DOC_SYNC_REMINDER=error denies while CODE_RATCHET_PARITY_REMINDER=warn downgrades parity to stderr (not deny reason)
-    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['checkout', '--', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
-    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 99;\n');
-    execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
-    const mixedDowngrade = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-mixed-downgrade'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error', CODE_RATCHET_PARITY_REMINDER: 'warn' } }
-    );
-    const mixedBody = JSON.parse(mixedDowngrade.stdout);
-    assert.equal(mixedBody.decision, 'deny');
-    assert.match(mixedBody.reason, /\[doc-sync:ref\]/);
-    assert.doesNotMatch(mixedBody.reason, /commit allowed/i, 'downgraded parity warning must not leak into deny reason');
-    assert.match(mixedDowngrade.stderr, /\[parity:ab-pair\]/);
-
-    // 7. parity.mode === 'error' hard-blocks in both PreToolUse (retry still denies, env cannot downgrade) and git pre-commit
-    execFileSync('git', ['reset', '-q'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['checkout', '--', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
-    cfg.parity.mode = 'error';
-    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
-    commitAll(repo, 'chore(ratchet): upgrade parity mode to error');
-
-    fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), 'export const beta = 10;\n');
-    execFileSync('git', ['add', 'src/beta.ts'], { cwd: repo, stdio: 'ignore' });
-    const errFirst = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-err'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_PARITY_REMINDER: 'warn' } }
-    );
-    assert.equal(JSON.parse(errFirst.stdout).decision, 'deny');
-    assert.match(JSON.parse(errFirst.stdout).reason, /\[commit:parity\]/);
-    const errRetry = evaluatePreEditResult(
-      makeCommitPayload(validCmd, 'conv-parity-err'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(errRetry.stdout).decision, 'deny', 'parity.mode=error must NOT bypass on retry');
-    const gitHookErr = runCommitGate('pre-commit', repo);
-    assert.equal(gitHookErr.ok, false);
-    assert.ok(gitHookErr.errors.some(e => e.includes('[commit:parity]')));
-
-    fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), 'export const alpha = 10;\n');
-    execFileSync('git', ['add', 'src/alpha.ts'], { cwd: repo, stdio: 'ignore' });
-    const errFullOk = runCommitGate('pre-commit', repo);
-    assert.equal(errFullOk.ok, true, `full parity group must pass parity.mode=error, got: ${errFullOk.errors.join('; ')}`);
-  });
-});
-
 test('commit-gate surfaces file-size yellow-zone warnings and offsets cross-file refactor moves without weakening guards', () => {
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src', 'engine'), { recursive: true });
@@ -687,7 +504,7 @@ test('commit-gate [test-sync]: advisory session-once reminder on feat/fix withou
   assert.equal(diff.allow, false);
 });
 
-test('P2 #13: blocked parity reminder commit does not burn advisory test-sync, verify-skill, or downgraded doc-sync dedup keys', () => {
+test('P2 #13: blocked hard-cutover reminder commit does not burn advisory test-sync or verify-skill dedup keys', () => {
   withTempDir(repo => {
     initGitRepo(repo);
     fs.mkdirSync(path.join(repo, 'src', 'cli'), { recursive: true });
@@ -695,9 +512,7 @@ test('P2 #13: blocked parity reminder commit does not burn advisory test-sync, v
     fs.mkdirSync(path.join(repo, '.agents', 'skills', 'verify-demo', 'features'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'demo', bin: { demo: 'src/cli/main.mjs' } }, null, 2));
     fs.writeFileSync(path.join(repo, 'src', 'cli', 'main.mjs'), 'export function run(n) {\n  return n;\n}\n');
-    fs.writeFileSync(path.join(repo, 'src', 'cli', 'peer.mjs'), 'export function peer(n) {\n  return n;\n}\n');
     fs.writeFileSync(path.join(repo, 'test', 'main.test.mjs'), 'export const ok = true;\n');
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Guide\n- Entry: `src/cli/main.mjs`\n');
     fs.writeFileSync(
       path.join(repo, '.agents', 'skills', 'verify-demo', 'SKILL.md'),
       '---\nname: verify-demo\ndescription: "Verify demo"\n---\n\n# Verify Demo\n'
@@ -710,22 +525,17 @@ test('P2 #13: blocked parity reminder commit does not burn advisory test-sync, v
       version: 1,
       roots: ['src'],
       extensions: ['.mjs'],
-      commit: { mode: 'strict', requireBody: true, hardCutoverReminder: false },
-      docSync: { mode: 'error', checkPaths: true, checkScripts: false, blockHandoff: true, maxAgentDocLines: 150, exclude: [], baseline: {} },
-      parity: {
-        mode: 'warn',
-        groups: [{ id: 'cli-pair', files: ['src/cli/main.mjs', 'src/cli/peer.mjs'], reason: 'keep cli entry and peer aligned' }],
-      },
+      commit: { mode: 'strict', requireBody: true, hardCutoverReminder: true },
     }, null, 2));
     commitAll(repo, 'chore: seed reminder dedup fixture');
 
-    // Non-trivial edit to src/cli/main.mjs (entrypoint) without staging peer.mjs or test/main.test.mjs
+    // Non-trivial edit to src/cli/main.mjs (entrypoint) with legacy compat shim without staging test/main.test.mjs
     const expanded = [
       'export function run(n) {',
       ...Array.from({ length: 14 }, (_, i) => `  if (n === ${i}) return ${i * 3};`),
       '  return n;',
       '}',
-      'export const runV2 = run;',
+      'export const legacyFallback = run; // backward compat shim',
       '',
     ].join('\n');
     fs.writeFileSync(path.join(repo, 'src', 'cli', 'main.mjs'), expanded);
@@ -741,25 +551,23 @@ test('P2 #13: blocked parity reminder commit does not burn advisory test-sync, v
       },
     });
 
-    // 1. Positive: first attempt is denied by blocking parity reminder; advisory dedup keys MUST remain unburned
+    // 1. Positive: first attempt is denied by blocking hard-cutover reminder; advisory dedup keys MUST remain unburned
     const first = evaluatePreEditResult(payload, { cwd: repo, harness: 'antigravity', env: {} });
     const firstBody = JSON.parse(first.stdout);
     assert.equal(firstBody.decision, 'deny');
-    assert.match(firstBody.reason, /\[parity:cli-pair\]/);
+    assert.match(firstBody.reason, /\[hard-cutover\]/);
 
-    // 2. Retry is allowed and MUST still deliver test-sync, verify-skill, and downgraded doc-sync on stderr
+    // 2. Retry is allowed and MUST still deliver test-sync and verify-skill on stderr
     const second = evaluatePreEditResult(payload, { cwd: repo, harness: 'antigravity', env: {} });
     const secondBody = JSON.parse(second.stdout);
     assert.equal(secondBody.decision, 'allow');
-    assert.match(second.stderr ?? '', /\[test-sync\]/, 'test-sync must not be burned by prior denied parity commit');
-    assert.match(second.stderr ?? '', /\[verify-skill:index\]/, 'verify-skill must not be burned by prior denied parity commit');
-    assert.match(second.stderr ?? '', /\[doc-sync:ref\]/, 'downgraded doc-sync must not be burned by prior denied parity commit');
+    assert.match(second.stderr ?? '', /\[test-sync\]/, 'test-sync must not be burned by prior denied hard-cutover commit');
+    assert.match(second.stderr ?? '', /\[verify-skill:index\]/, 'verify-skill must not be burned by prior denied hard-cutover commit');
 
     // 3. Reverse: once delivered on allow, repeating the commit in the same session deduplicates normally
     const third = evaluatePreEditResult(payload, { cwd: repo, harness: 'antigravity', env: {} });
     assert.equal(JSON.parse(third.stdout).decision, 'allow');
     assert.doesNotMatch(third.stderr ?? '', /\[test-sync\]/);
     assert.doesNotMatch(third.stderr ?? '', /\[verify-skill:index\]/);
-    assert.doesNotMatch(third.stderr ?? '', /\[doc-sync:ref\]/);
   });
 });

@@ -24,7 +24,6 @@ import { reconcileBudgets } from '../src/reconcile.mjs';
 import { parseFileDirectives, parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
 import { createProjectResolver, extractFileImports } from '../src/imports/index.mjs';
 import { extractNamedExports, measureDeadExportsAndShims } from '../src/guards/dead-exports.mjs';
-import { collectDocSyncReminder } from '../src/guards/doc-sync.mjs';
 import { evaluatePreEditHardcoding, measureHardcoding } from '../src/guards/hardcoding.mjs';
 import { measureSlopAndDuplicates, scanPlaceholdersInFile } from '../src/guards/slop.mjs';
 import { measureSyncIo } from '../src/guards/sync-io.mjs';
@@ -968,34 +967,6 @@ test('test-integrity #17: Rust #[rstest] with struct literal attributes catches 
   assert.deepEqual(res.warnings.map(w => w.line), [7]);
 });
 
-test('doc-sync:ref #15: detects unstaged export deletion (commit -a) and ignores comment/string fake exports', () => {
-  withTempDir(repo => {
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
-    const apiPath = path.join(repo, 'src', 'api.ts');
-    fs.writeFileSync(apiPath, 'export const keep = 1;\nexport const dropMe = 2;\n');
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agent\n\nSee `src/api.ts` for exports.\n');
-    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
-
-    const cfg = { docSync: { mode: 'error', checkPaths: true } };
-
-    // Reverse: adding fake export inside block comment / string literal must NOT trigger doc-sync:ref
-    fs.writeFileSync(
-      apiPath,
-      'export const keep = 1;\nexport const dropMe = 2;\n/* export const fakeComment = 3; */\nconst s = "export const fakeStr = 4;";\nvoid s;\n'
-    );
-    assert.equal(collectDocSyncReminder(new Set(['src/api.ts']), cfg, repo), null);
-
-    // Positive: unstaged working-tree export deletion (index still equals HEAD) MUST trigger doc-sync:ref
-    fs.writeFileSync(apiPath, 'export const keep = 1;\n');
-    const reminder = collectDocSyncReminder(new Set(['src/api.ts']), cfg, repo);
-    assert.ok(reminder && reminder.kind === 'ref', `expected doc-sync:ref reminder, got ${JSON.stringify(reminder)}`);
-  });
-});
-
 test('Slice A parser & glob regressions: anyDirs slash boundary, template regex imports, stripped stopAtPattern/block comments, markdown/JS directives', () => {
   // 1. Glob anyDirs enforces '/' segment boundary
   assert.equal(matchesPathPattern('a/xb', 'a/**/b'), false);
@@ -1161,28 +1132,7 @@ test('Slice A guards accuracy regressions: slop comments/apostrophe, hardcoding 
     assert.deepEqual(res.currentDeadExports['src/b.js'], ['dead']);
   });
 
-  // 5. doc-sync:ref ignores private uppercase const rename in .ts while catching real export rename
-  withTempDir(repo => {
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
-    const f = path.join(repo, 'src', 'cfg.ts');
-    fs.writeFileSync(f, 'const MAX_RETRIES = 3;\nexport const run = () => MAX_RETRIES;\n');
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Doc\nSee `src/cfg.ts`.\n');
-    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
-
-    const docCfg = { docSync: { mode: 'error', checkPaths: true } };
-    fs.writeFileSync(f, 'const MAX_ATTEMPTS = 3;\nexport const run = () => MAX_ATTEMPTS;\n');
-    assert.equal(collectDocSyncReminder(new Set(['src/cfg.ts']), docCfg, repo), null);
-
-    fs.writeFileSync(f, 'const MAX_ATTEMPTS = 3;\nexport const execute = () => MAX_ATTEMPTS;\n');
-    const rem = collectDocSyncReminder(new Set(['src/cfg.ts']), docCfg, repo);
-    assert.ok(rem && rem.kind === 'ref');
-  });
-
-  // 6. tauri-ipc: strips line & block comments in JS/TS invoke calls and Rust generate_handler!
+  // 5. tauri-ipc: strips line & block comments in JS/TS invoke calls and Rust generate_handler!
   withTempDir(repo => {
     fs.mkdirSync(path.join(repo, 'src-tauri', 'src'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });

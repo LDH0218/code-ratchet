@@ -173,7 +173,7 @@ Usage:
   code-ratchet audit [dir] [--brief | --recast | --impact [files... | --base <ref>] | --mine [--limit <N>] [--since <days>] [--split dev|holdout|all]]
                              [--verbose] [--json] [--out <file>]
                              Read-only architecture & impact triage: full report (default), --brief X-Ray packet,
-                             --impact design-time blast radius & parity brief, --recast Kernel Recast dossier,
+                             --impact design-time blast radius brief, --recast Kernel Recast dossier,
                              or --mine git bug-history exam
   code-ratchet install [--link] [options]
                              Install/refresh hooks (--all | --claude | --codex | --cursor | --antigravity | --git-hook)
@@ -448,7 +448,6 @@ function handleAuditImpact(positional, flags) {
     riskLevel: report.riskLevel,
     targets: report.targets.length,
     directDependents: report.blastRadius.totalDirectDependents,
-    parityGroups: report.parity.length,
   };
   if (emitJsonOrOut(flags, report, extra)) return;
   for (const line of formatImpactReport(report)) console.log(line);

@@ -244,7 +244,7 @@ function parseReviewEntries(reviewPath, maxBytes) {
   return entries;
 }
 
-function buildReviewMatchers(targets, parityIds) {
+function buildReviewMatchers(targets) {
   const matchers = [];
   const seen = new Set();
   const addMatcher = (key, label, score, re) => {
@@ -272,18 +272,14 @@ function buildReviewMatchers(targets, parityIds) {
       addMatcher(`stem:${stem}`, stem, 1, new RegExp(`\\b${escapeRegex(stem)}\\b`, 'i'));
     }
   }
-  for (const id of parityIds) {
-    if (!id) continue;
-    addMatcher(`parity:${id}`, `parity:${id}`, 4, new RegExp(`\\b${escapeRegex(id)}\\b`, 'i'));
-  }
   return matchers;
 }
 
-export function findScopedReviewHazards(resolvedRoot, targets, parityIds, maxBytes, limit) {
+export function findScopedReviewHazards(resolvedRoot, targets, maxBytes, limit) {
   const reviewPath = path.join(resolvedRoot, 'REVIEW.md');
   const entries = parseReviewEntries(reviewPath, maxBytes);
   if (entries.length === 0) return [];
-  const matchers = buildReviewMatchers(targets, parityIds);
+  const matchers = buildReviewMatchers(targets);
   if (matchers.length === 0) return [];
 
   const hits = [];

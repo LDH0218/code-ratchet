@@ -594,44 +594,6 @@ function diffCommitModules(
   }
 }
 
-function effectiveParityMode(sec) {
-  if (!isPlainObject(sec)) return 'off';
-  if (typeof sec.mode === 'string') return sec.mode;
-  return Array.isArray(sec.groups) && sec.groups.length > 0 ? 'warn' : 'off';
-}
-
-function diffParitySection(oldRaw, newRaw, relaxations) {
-  if (oldRaw === undefined) return;
-  if (!isPlainObject(oldRaw)) return;
-  const oMode = effectiveParityMode(oldRaw);
-  const oldGroups = Array.isArray(oldRaw.groups) ? oldRaw.groups : [];
-  if (newRaw === undefined || !isPlainObject(newRaw)) {
-    if (oMode !== 'off' || oldGroups.length > 0) relaxations.push('removing parity');
-    return;
-  }
-  const nMode = effectiveParityMode(newRaw);
-  diffMode(oMode, nMode, 'off', 'parity.mode', relaxations);
-  if (oldGroups.length === 0) return;
-  if (!Array.isArray(newRaw.groups)) {
-    relaxations.push('removing parity.groups');
-    return;
-  }
-  const newById = new Map(
-    newRaw.groups
-      .filter(g => isPlainObject(g) && typeof g.id === 'string')
-      .map(g => [g.id.trim(), g])
-  );
-  for (const og of oldGroups) {
-    if (!isPlainObject(og) || typeof og.id !== 'string') continue;
-    const ng = newById.get(og.id.trim());
-    if (!ng) {
-      relaxations.push(`removing parity.groups "${og.id}"`);
-      continue;
-    }
-    diffRequiredSet(og.files, ng.files, `parity.groups[${og.id}].files`, relaxations);
-  }
-}
-
 function diffCommitSection(oldRaw, newRaw, relaxations, newHasExtraChecks = false) {
   const o = normalizeSection(oldRaw, 'strict');
   const n = normalizeSection(newRaw, 'strict');
@@ -900,7 +862,6 @@ export function classifyRatchetConfigEdit(oldRaw, newRaw) {
     diffStandardGuardSection(name, oldVal, newCfg[name], spec, relaxations);
   }
   diffBoyScoutSection(oldCfg.boyScout, newCfg.boyScout, relaxations);
-  diffParitySection(oldCfg.parity, newCfg.parity, relaxations);
   diffBoundariesSection(oldCfg.boundaries, newCfg.boundaries, relaxations);
   diffLayoutSection(oldCfg.layout, newCfg.layout, relaxations);
   const newHasExtraChecks = Array.isArray(newCfg.extraChecks) && newCfg.extraChecks.length > 0;

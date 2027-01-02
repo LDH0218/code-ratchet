@@ -5,7 +5,6 @@ import { performance } from 'node:perf_hooks';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { makeContractError } from '../contracts.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
-import { findMatchingParityGroups, resolveParityConfig } from '../parity-groups.mjs';
 import { createProjectResolver, extractFileImports } from '../imports/index.mjs';
 import { scanFileLex } from '../lexer.mjs';
 import { relPath, resolveContainedPath, walkSourceFiles } from '../repo-walk.mjs';
@@ -408,7 +407,7 @@ function findContractAnchors(targets, commitModules) {
   return anchors;
 }
 
-function computeRiskLevel(blastRadius, parity, contractAnchors, reviewHazards, coChange) {
+function computeRiskLevel(blastRadius, contractAnchors, reviewHazards, coChange) {
   if (
     blastRadius.maxFanIn >= 8 ||
     contractAnchors.length > 0 ||
@@ -418,7 +417,6 @@ function computeRiskLevel(blastRadius, parity, contractAnchors, reviewHazards, c
   }
   if (
     blastRadius.totalDirectDependents >= 3 ||
-    parity.length > 0 ||
     reviewHazards.length > 0 ||
     coChange.length > 0
   ) {
@@ -436,20 +434,17 @@ export function analyzeImpact(root, targetFiles, options = {}) {
 
   const { prodRevAdj, testRevAdj, testFiles } = buildReverseImportIndex(resolvedRoot, config);
   const blastRadius = computeBlastRadius(targets, prodRevAdj, commitModules);
-  const parityCfg = resolveParityConfig(config?.parity);
-  const parity = parityCfg.mode === 'off' ? [] : findMatchingParityGroups(targets, parityCfg);
   const coChange = computeCoChangeSiblings(resolvedRoot, targets, options);
-  const parityIds = parity.map(g => g.id);
-  const reviewHazards = findScopedReviewHazards(resolvedRoot, targets, parityIds, MAX_REVIEW_FULL_BYTES, 5);
+  const reviewHazards = findScopedReviewHazards(resolvedRoot, targets, MAX_REVIEW_FULL_BYTES, 5);
   const contractAnchors = findContractAnchors(targets, commitModules);
   const companionTests = findCompanionTests(targets, testRevAdj, testFiles);
-  const riskLevel = computeRiskLevel(blastRadius, parity, contractAnchors, reviewHazards, coChange);
+  const riskLevel = computeRiskLevel(blastRadius, contractAnchors, reviewHazards, coChange);
   const elapsedMs = Math.round(performance.now() - t0);
 
   const summary =
     `${riskLevel.toUpperCase()} (${targets.length} target(s), ` +
     `fanIn=${blastRadius.totalDirectDependents} direct / ${blastRadius.totalTwoHopDependents} 2-hop, ` +
-    `parity=${parity.length}, coChange=${coChange.length}, review=${reviewHazards.length}, tests=${companionTests.length})`;
+    `coChange=${coChange.length}, review=${reviewHazards.length}, tests=${companionTests.length})`;
 
   return {
     root: resolvedRoot,
@@ -458,7 +453,6 @@ export function analyzeImpact(root, targetFiles, options = {}) {
     riskLevel,
     summary,
     blastRadius,
-    parity,
     coChange,
     reviewHazards,
     contractAnchors,
@@ -532,15 +526,6 @@ export function formatImpactReport(report) {
     }
   }
 
-  if (report.parity.length > 0) {
-    lines.push('\n## Explicit Parity Siblings (.ratchet.json)');
-    for (const g of report.parity.slice(0, 5)) {
-      const sibs = g.untouched.length > 0 ? g.untouched.join(', ') : '(all targets included)';
-      const why = g.reason ? ` — ${g.reason}` : '';
-      lines.push(`  - [${g.id}] untouched: ${sibs}${why}`);
-    }
-  }
-
   if (report.coChange.length > 0) {
     lines.push('\n## Auto Git Co-Change Siblings');
     for (const c of report.coChange.slice(0, 6)) {
@@ -577,11 +562,6 @@ function buildCompactPreEditBriefText(normRel, data) {
   if (data.anchorMod) {
     lines.push(`Shared anchor: module '${data.anchorMod.name}' (risk=${data.anchorMod.risk}) — verify callers`);
   }
-  if (data.parityUntouched.length > 0) {
-    const sample = data.parityUntouched.slice(0, 4).join(', ') +
-      (data.parityUntouched.length > 4 ? ` +${data.parityUntouched.length - 4}` : '');
-    lines.push(`Parity siblings: ${sample}`);
-  }
   const reviewCap = lines.length >= 4 ? 1 : 2;
   for (const hit of data.reviewHits.slice(0, reviewCap)) {
     const snippet = hit.text.length > 96 ? `${hit.text.slice(0, 93)}...` : hit.text;
@@ -608,37 +588,21 @@ export function lookupPreEditImpactBrief(root, rel, config = null) {
   const dependents = cached ? getCachedDirectDependents(cached, normRel) : [];
   const fanIn = dependents.length;
 
-  const parityCfg = resolveParityConfig(config?.parity);
-  const parityMatches = parityCfg.mode === 'off' ? [] : findMatchingParityGroups([normRel], parityCfg);
-  const parityUntouched = [...new Set(parityMatches.flatMap(g => g.untouched))];
-
   const mod = resolveCommitModuleForRel(normRel, config?.commit?.modules);
   const isSharedAnchor = Boolean(mod && (mod.risk === 'shared' || mod.allowCutover === true));
 
   const isReviewDoc = path.posix.basename(normRel).toLowerCase() === 'review.md';
   const reviewHits = isReviewDoc
     ? []
-    : findScopedReviewHazards(
-        root,
-        [normRel],
-        parityMatches.map(g => g.id),
-        MAX_REVIEW_PRE_EDIT_BYTES,
-        3
-      );
+    : findScopedReviewHazards(root, [normRel], MAX_REVIEW_PRE_EDIT_BYTES, 3);
 
-  if (
-    fanIn < PRE_EDIT_FAN_IN_THRESHOLD &&
-    !isSharedAnchor &&
-    parityUntouched.length === 0 &&
-    reviewHits.length === 0
-  ) {
+  if (fanIn < PRE_EDIT_FAN_IN_THRESHOLD && !isSharedAnchor && reviewHits.length === 0) {
     return null;
   }
 
   const reasons = [];
   if (fanIn >= PRE_EDIT_FAN_IN_THRESHOLD) reasons.push(`fanIn=${fanIn}`);
   if (isSharedAnchor) reasons.push(`shared-anchor:${mod.name}`);
-  if (parityUntouched.length > 0) reasons.push(`parity:${parityMatches.map(g => g.id).join(',')}`);
   if (reviewHits.length > 0) reasons.push(`review:${reviewHits.length}`);
 
   const briefText = buildCompactPreEditBriefText(normRel, {
@@ -646,7 +610,6 @@ export function lookupPreEditImpactBrief(root, rel, config = null) {
     fanIn,
     dependents,
     anchorMod: isSharedAnchor ? mod : null,
-    parityUntouched,
     reviewHits,
   });
   const key = `impact:${crypto.createHash('sha1').update(`${normRel}|${reasons.join('|')}`).digest('hex').slice(0, 16)}`;
@@ -656,7 +619,6 @@ export function lookupPreEditImpactBrief(root, rel, config = null) {
     reasons,
     fanIn,
     dependents: dependents.slice(0, 10),
-    parityUntouched,
     reviewHits,
     briefText,
   };

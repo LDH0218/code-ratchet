@@ -1844,17 +1844,7 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     assert.match(commitLongLine.errors.join('\n'), /\[long-line\]/);
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\n');
 
-    // 8c. Value-only edit (same public exports) must NOT trigger [doc-sync:ref]; bad message still blocks with [commit:msg]
-    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\nexport const realBeta = 2;\nexport const realGamma = 3;\n');
-    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
-    const valueOnlyCommit = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd, 'conv-doc-sync-valonly'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(valueOnlyCommit.stdout).decision, 'allow');
-    assert.doesNotMatch(valueOnlyCommit.stderr ?? '', /\[doc-sync:ref\]/, 'value-only edit must not fire noisy doc-sync:ref');
-
-    // Removing a public export triggers [doc-sync:ref] after valid commit message
+    // 8c. Soft doc-sync commit reminders are retired: editing referenced exports passes silently, while hard guardrails still enforce
     fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 99;\nexport const realGamma = 3;\n');
     execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
     const badMsgCommit = evaluatePreEditResult(
@@ -1863,116 +1853,13 @@ test('Contract 32: docSync cross-project anti-drift guardrails (dead paths/scrip
     );
     assert.equal(JSON.parse(badMsgCommit.stdout).decision, 'deny');
     assert.match(JSON.parse(badMsgCommit.stdout).reason, /\[commit:msg\]/);
-    const preBlockedBeforeReminder = readRepoStats(repo)?.preEditBlocked ?? 0;
 
-    // 8d. Valid git commit fires one-shot ADVISORY [doc-sync:ref] (allow + stderr), records telemetry, and does NOT inflate preEditBlocked
-    const firstCommitRes = evaluatePreEditResult(
+    const cleanCommitRes = evaluatePreEditResult(
       makeCommitPayload(validCommitCmd),
       { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
     );
-    const firstCommitBody = JSON.parse(firstCommitRes.stdout);
-    assert.equal(firstCommitBody.decision, 'allow', 'default doc-sync reminder must be non-blocking advisory warn');
-    assert.match(firstCommitRes.stderr, /\[doc-sync:ref\] Referenced code changed structurally .* src\/real\.ts/);
-    assert.match(firstCommitRes.stderr, /AGENTS\.md:L2/);
-    assert.match(firstCommitRes.stderr, /commit them separately/);
-    assert.match(firstCommitRes.stderr, /Reminder: commit allowed/);
-    const statsAfterRef = readRepoStats(repo);
-    assert.equal(statsAfterRef.preEditBlocked, preBlockedBeforeReminder, 'one-shot doc-sync reminder must not inflate preEditBlocked');
-    assert.ok((statsAfterRef?.docSyncReminders ?? 0) >= 1);
-    assert.ok((statsAfterRef?.docSyncRefReminders ?? 0) >= 1);
-    assert.match(formatRepoStatsLines(statsAfterRef).join('\n'), /doc-sync reminder\(s\) \(\d+ ref\)/);
-    const remCountAfterFirst = statsAfterRef.docSyncReminders;
-
-    // 8e. Reverse check (dedup): re-running exact same git commit stays silent and does not double-count
-    const retryCommitRes = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(retryCommitRes.stdout).decision, 'allow');
-    assert.doesNotMatch(retryCommitRes.stderr ?? '', /\[doc-sync:ref\]/);
-    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
-
-    // 8f. Positive re-arm: removing another export in src/real.ts changes fingerprint -> reminds once more; off mode silences completely
-    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 1000;\n');
-    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
-    const offEnvRes = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd, 'conv-doc-sync-off'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'off' } }
-    );
-    assert.equal(JSON.parse(offEnvRes.stdout).decision, 'allow');
-    assert.doesNotMatch(offEnvRes.stderr ?? '', /\[doc-sync:ref\]/);
-    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst);
-
-    const rearmedCommitRes = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(rearmedCommitRes.stdout).decision, 'allow');
-    assert.match(rearmedCommitRes.stderr, /\[doc-sync:ref\]/);
-    assert.equal(readRepoStats(repo).docSyncReminders, remCountAfterFirst + 1);
-    execSync('git reset && git checkout -- src/real.ts', { cwd: repo, stdio: 'ignore' });
-
-    // 8g. Unreferenced entry/manifest (package.json) fires one-shot advisory [doc-sync] at commit time
-    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
-      name: 'doc-sync-demo',
-      version: '1.0.1',
-      scripts: { build: 'echo build', test: 'echo test' },
-    }, null, 2));
-    execSync('git add package.json', { cwd: repo, stdio: 'ignore' });
-    const pkgCmd = 'git commit -m "chore(chore): bump version" -m "Why: bump\nChanges: pkg\nVerified: ok"';
-    const pkgFirst = evaluatePreEditResult(
-      makeCommitPayload(pkgCmd, 'conv-doc-sync-entry'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(pkgFirst.stdout).decision, 'allow');
-    assert.match(pkgFirst.stderr, /\[doc-sync\] Entry\/manifest files changed without doc updates/);
-    const pkgRetry = evaluatePreEditResult(
-      makeCommitPayload(pkgCmd, 'conv-doc-sync-entry'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck }
-    );
-    assert.equal(JSON.parse(pkgRetry.stdout).decision, 'allow');
-    assert.doesNotMatch(pkgRetry.stderr ?? '', /\[doc-sync\]/);
-    execSync('git reset && git checkout -- package.json', { cwd: repo, stdio: 'ignore' });
-
-    // 8h. Explicit CODE_RATCHET_DOC_SYNC_REMINDER=error still blocks once interactively, non-interactive env downgrades even =error, and hard guardrails never weaken
-    fs.writeFileSync(path.join(repo, 'src', 'real.ts'), 'export const real = 2000;\n');
-    execSync('git add src/real.ts', { cwd: repo, stdio: 'ignore' });
-    const optInBlockRes = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd, 'conv-doc-sync-optin-block'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error' } }
-    );
-    assert.equal(JSON.parse(optInBlockRes.stdout).decision, 'deny');
-    assert.match(JSON.parse(optInBlockRes.stdout).reason, /\[doc-sync:ref\]/);
-    const optInRetry = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd, 'conv-doc-sync-optin-block'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error' } }
-    );
-    assert.equal(JSON.parse(optInRetry.stdout).decision, 'allow');
-
-    const inlineBypassRes = evaluatePreEditResult(
-      makeCommitPayload(`CODE_RATCHET_NON_INTERACTIVE=1 ${validCommitCmd}`, 'conv-doc-sync-inline-bypass'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error' } }
-    );
-    assert.equal(JSON.parse(inlineBypassRes.stdout).decision, 'deny', 'inline shell env must NOT bypass opt-in blocking doc-sync reminder');
-
-    const remBeforeNonInteractive = readRepoStats(repo).docSyncReminders;
-    const preBlockedBeforeNonInteractive = readRepoStats(repo).preEditBlocked;
-    const nonInteractiveRes = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd, 'conv-doc-sync-runner'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'error', CODE_RATCHET_NON_INTERACTIVE: '1' } }
-    );
-    assert.equal(JSON.parse(nonInteractiveRes.stdout).decision, 'allow');
-    assert.match(nonInteractiveRes.stderr, /\[doc-sync:ref\]/);
-    assert.match(nonInteractiveRes.stderr, /Non-interactive warning/);
-    assert.equal(readRepoStats(repo).docSyncReminders, remBeforeNonInteractive + 1);
-    assert.equal(readRepoStats(repo).preEditBlocked, preBlockedBeforeNonInteractive);
-
-    const warnEnvRes = evaluatePreEditResult(
-      makeCommitPayload(validCommitCmd, 'conv-doc-sync-warn-env'),
-      { cwd: repo, harness: 'antigravity', runCheckFn: runCheck, env: { CODE_RATCHET_DOC_SYNC_REMINDER: 'warn' } }
-    );
-    assert.equal(JSON.parse(warnEnvRes.stdout).decision, 'allow');
-    assert.match(warnEnvRes.stderr, /\[doc-sync:ref\]/);
+    assert.equal(JSON.parse(cleanCommitRes.stdout).decision, 'allow');
+    assert.doesNotMatch(cleanCommitRes.stderr ?? '', /\[doc-sync/);
 
     const hardErrUnderNonInteractive = evaluatePreEditResult(
       makeCommitPayload('git commit --no-verify -m "wip"', 'conv-doc-sync-hard'),

@@ -396,33 +396,11 @@ function validateDocSyncSection(docSync, prefix) {
   }
 }
 
-const PARITY_KNOWN_KEYS = new Set(['mode', 'groups']);
-const PARITY_GROUP_KNOWN_KEYS = new Set(['id', 'files', 'reason']);
-
 function assertKnownKeys(obj, knownKeys, label) {
   for (const key of Object.keys(obj)) {
     if (!knownKeys.has(key)) {
       throw makeContractError('VALIDATION_ERROR', `${label} contains unknown key '${key}'`);
     }
-  }
-}
-
-function normalizeParityFileEntry(raw) {
-  return raw.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
-}
-
-function validateParityGroupFiles(files, label) {
-  assertStringArray(files, label, { nonEmpty: true });
-  const distinct = new Set();
-  for (let i = 0; i < files.length; i++) {
-    const norm = normalizeParityFileEntry(files[i]);
-    if (!norm) {
-      throw makeContractError('VALIDATION_ERROR', `${label}[${i}] must normalize to a non-empty path`);
-    }
-    distinct.add(norm);
-  }
-  if (distinct.size < 2) {
-    throw makeContractError('VALIDATION_ERROR', `${label} must contain at least 2 distinct normalized paths`);
   }
 }
 
@@ -438,36 +416,6 @@ function validateVerifySkillSection(verifySkill, prefix) {
   assertOptionalBool(verifySkill.enabled, `${label}.enabled`);
   if (verifySkill.staleCommitThreshold !== undefined) {
     assertPositiveInt(verifySkill.staleCommitThreshold, `${label}.staleCommitThreshold`);
-  }
-}
-
-function validateParitySection(parity, prefix) {
-  const label = `${prefix}.parity`;
-  assertPlainObject(parity, label);
-  assertKnownKeys(parity, PARITY_KNOWN_KEYS, label);
-  if (parity.mode !== undefined) {
-    assertModeEnum(parity.mode, `${label}.mode`, ['off', 'warn', 'error']);
-  }
-  if (parity.groups === undefined) return;
-  if (!Array.isArray(parity.groups)) {
-    throw makeContractError('VALIDATION_ERROR', `${label}.groups must be an array`);
-  }
-  const seenIds = new Set();
-  for (let i = 0; i < parity.groups.length; i++) {
-    const group = parity.groups[i];
-    const gLabel = `${label}.groups[${i}]`;
-    assertPlainObject(group, gLabel);
-    assertKnownKeys(group, PARITY_GROUP_KNOWN_KEYS, gLabel);
-    assertNonEmptyString(group.id, `${gLabel}.id`);
-    const idKey = group.id.trim();
-    if (seenIds.has(idKey)) {
-      throw makeContractError('VALIDATION_ERROR', `${gLabel}.id '${group.id}' is duplicated`);
-    }
-    seenIds.add(idKey);
-    validateParityGroupFiles(group.files, `${gLabel}.files`);
-    if (group.reason !== undefined && typeof group.reason !== 'string') {
-      throw makeContractError('VALIDATION_ERROR', `${gLabel}.reason must be a string`);
-    }
   }
 }
 
@@ -519,7 +467,6 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
     ['noUndef', validateNoUndefSection],
     ['docSync', validateDocSyncSection],
     ['verifySkill', validateVerifySkillSection],
-    ['parity', validateParitySection],
     ['boundaries', validateBoundariesSection],
     ['layout', validateLayoutSection],
     ['commit', validateCommitSection],

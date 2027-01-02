@@ -479,31 +479,19 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
     const reason = `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`;
     return formatPreEditResponse(harness, 'deny', reason);
   }
-  if (commitGate.decision === 'deny' && (commitGate.docSyncReminder || commitGate.parityReminder || commitGate.hardCutoverReminder)) {
+  if (commitGate.decision === 'deny' && commitGate.hardCutoverReminder) {
     if (commitGate.root) {
-      const deliveredDocSync = commitGate.docSyncReminder && !commitGate.docSyncReminder.downgraded
-        ? commitGate.docSyncReminder
-        : null;
-      const deliveredParity = commitGate.parityReminder && !commitGate.parityReminder.downgraded
-        ? commitGate.parityReminder
-        : null;
       recordRunStats(commitGate.root, {
         source: 'pre-edit',
         durationKind: 'shell-commit',
         blocked: false,
         touchedFiles: commitGate.stagedFiles ?? [],
-        docSyncReminder: deliveredDocSync?.kind ?? null,
-        docSyncTargets: deliveredDocSync?.targetDocs ?? [],
-        parityReminder: Boolean(deliveredParity),
-        parityTargets: deliveredParity?.groups?.flatMap(g => g.untouched ?? []) ?? [],
         durationMs: elapsedMs(),
       });
     }
     const denyParts = [];
     const warnParts = [];
     for (const rem of [
-      commitGate.docSyncReminder,
-      commitGate.parityReminder,
       commitGate.hardCutoverReminder,
       commitGate.verifySkillReminder,
       commitGate.testSyncReminder,
@@ -521,10 +509,6 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
       durationKind: 'shell-commit',
       blocked: false,
       touchedFiles: commitGate.stagedFiles ?? [],
-      docSyncReminder: commitGate.docSyncReminder?.kind ?? null,
-      docSyncTargets: commitGate.docSyncReminder?.targetDocs ?? [],
-      parityReminder: Boolean(commitGate.parityReminder),
-      parityTargets: commitGate.parityReminder?.groups?.flatMap(g => g.untouched ?? []) ?? [],
       durationMs: elapsedMs(),
     });
   }
@@ -533,8 +517,6 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
   if (commitGate.reasons.length > 0) {
     warnParts.push(`[code-ratchet] Commit gate warning(s):\n${commitGate.reasons.map(e => `- ${e}`).join('\n')}`);
   }
-  if (commitGate.docSyncReminder) warnParts.push(commitGate.docSyncReminder.message);
-  if (commitGate.parityReminder) warnParts.push(commitGate.parityReminder.message);
   if (commitGate.hardCutoverReminder) warnParts.push(commitGate.hardCutoverReminder.message);
   if (commitGate.verifySkillReminder) warnParts.push(commitGate.verifySkillReminder.message);
   if (commitGate.testSyncReminder) warnParts.push(commitGate.testSyncReminder.message);
