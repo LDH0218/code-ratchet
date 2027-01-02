@@ -20,6 +20,7 @@ import {
   DEFAULT_MAX_COMPLEXITY,
   DEFAULT_MAX_FN_LINES,
   DEFAULT_MAX_LINES,
+  DEFAULT_SIZE_EXCLUDES,
   DEFAULT_TIER_MAX_COMPLEXITY,
   DEFAULT_TIER_MAX_FN_LINES,
   DEFAULT_TIER_MAX_LINES,
@@ -222,9 +223,38 @@ export function syncApprovedConfigOnAutoUpgrade(root, preUpgradeRaw, nextConfig)
   recordApprovedConfig(root, nextConfig);
 }
 
+const BOOL_ENABLED_BASELINE_SECTIONS = new Set(['placeholder', 'testIntegrity']);
+const TRUE_WARN_BASELINE_SECTIONS = new Set(['thinShim', 'duplicateCode']);
+
+function ensurePlainBaselineSection(merged, key) {
+  const cur = merged[key];
+  if (isPlainObj(cur)) return cur;
+  if (cur === true) {
+    merged[key] = BOOL_ENABLED_BASELINE_SECTIONS.has(key)
+      ? { enabled: true }
+      : { mode: TRUE_WARN_BASELINE_SECTIONS.has(key) ? 'warn' : 'error' };
+    return merged[key];
+  }
+  if (typeof cur === 'string' && cur !== 'off') {
+    merged[key] = key === 'boundaries' ? { mode: cur, noCycles: true } : { mode: cur };
+    return merged[key];
+  }
+  return null;
+}
+
 function copyApprovedBaselines(merged, approvedCfg) {
-  if (isPlainObj(merged.fileSize) && isPlainObj(approvedCfg.fileSize?.maxLines)) {
-    merged.fileSize.maxLines = approvedCfg.fileSize.maxLines;
+  if (isPlainObj(approvedCfg.fileSize?.maxLines)) {
+    if (isPlainObj(merged.fileSize)) {
+      merged.fileSize.maxLines = approvedCfg.fileSize.maxLines;
+    } else if (merged.fileSize === undefined) {
+      merged.fileSize = {
+        tierMaxLines: structuredClone(DEFAULT_TIER_MAX_LINES),
+        exclude: [...DEFAULT_SIZE_EXCLUDES],
+        ...(Array.isArray(merged.roots) ? { roots: [...merged.roots] } : {}),
+        ...(Array.isArray(merged.extensions) ? { extensions: [...merged.extensions] } : {}),
+        maxLines: approvedCfg.fileSize.maxLines,
+      };
+    }
   }
   if (isPlainObj(merged.functionSize) && isPlainObj(approvedCfg.functionSize?.maxLines)) {
     merged.functionSize.maxLines = approvedCfg.functionSize.maxLines;
@@ -243,9 +273,9 @@ function copyApprovedBaselines(merged, approvedCfg) {
     }
   }
   for (const key of APPROVED_BASELINE_SECTIONS) {
-    if (isPlainObj(merged[key]) && isPlainObj(approvedCfg[key]) && Object.hasOwn(approvedCfg[key], 'baseline')) {
-      merged[key].baseline = approvedCfg[key].baseline;
-    }
+    if (!isPlainObj(approvedCfg[key]) || !Object.hasOwn(approvedCfg[key], 'baseline')) continue;
+    const targetSec = ensurePlainBaselineSection(merged, key);
+    if (targetSec) targetSec.baseline = approvedCfg[key].baseline;
   }
   if (isPlainObj(approvedCfg.directiveBudget)) merged.directiveBudget = approvedCfg.directiveBudget;
   else delete merged.directiveBudget;

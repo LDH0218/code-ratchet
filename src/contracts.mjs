@@ -127,12 +127,18 @@ function validateExtraChecks(extraChecks, prefix) {
   if (!Array.isArray(extraChecks)) {
     throw makeContractError('VALIDATION_ERROR', `${prefix}.extraChecks must be an array`);
   }
+  const seenKeys = new Set();
   for (let i = 0; i < extraChecks.length; i++) {
     const item = extraChecks[i];
     const label = `${prefix}.extraChecks[${i}]`;
     assertPlainObject(item, label);
     assertNonEmptyString(item.command, `${label}.command`);
     if (item.name !== undefined) assertNonEmptyString(item.name, `${label}.name`);
+    const key = item.name ?? item.command;
+    if (seenKeys.has(key)) {
+      throw makeContractError('VALIDATION_ERROR', `${label}: duplicate extraChecks key "${key}"`);
+    }
+    seenKeys.add(key);
     if (item.timeoutSec !== undefined) assertPositiveInt(item.timeoutSec, `${label}.timeoutSec`);
     if (item.extensions !== undefined) assertStringArray(item.extensions, `${label}.extensions`);
     assertOptionalBool(item.onHook, `${label}.onHook`);
@@ -528,10 +534,14 @@ export function parseRatchetConfig(raw, sourceLabel = '.ratchet.json') {
 const MD_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const MD_INLINE_CODE_RE = /(`+)([^`\n]+?)\1/g;
 
+function maskMarkdownInlineCodeFrom(line, startIdx) {
+  return line.slice(0, startIdx) + line.slice(startIdx).replace(MD_INLINE_CODE_RE, m => ' '.repeat(m.length));
+}
+
 function extractHtmlCommentsOutsideCode(line, inHtml) {
   let out = '';
   let state = inHtml;
-  const masked = state ? line : line.replace(MD_INLINE_CODE_RE, m => ' '.repeat(m.length));
+  let masked = state ? null : maskMarkdownInlineCodeFrom(line, 0);
   let i = 0;
   while (i < line.length) {
     if (state) {
@@ -543,6 +553,7 @@ function extractHtmlCommentsOutsideCode(line, inHtml) {
       out += line.slice(i, end + 3);
       i = end + 3;
       state = false;
+      masked = maskMarkdownInlineCodeFrom(line, i);
       continue;
     }
     const start = masked.indexOf('<!--', i);
@@ -554,6 +565,7 @@ function extractHtmlCommentsOutsideCode(line, inHtml) {
     }
     out += line.slice(start, end + 3);
     i = end + 3;
+    masked = maskMarkdownInlineCodeFrom(line, i);
   }
   return { comment: out, inHtml: state };
 }
@@ -702,6 +714,9 @@ const JS_SUPPRESSION_RE =
   /(?:(?:^|\*\/)\s*(?:\/\/+|\/\*+)\s*|^\s*\*\s*)(@ts-nocheck|@ts-ignore|eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore(?:-all)?)\b/g;
 const JS_TS_EXPECT_ERROR_RE =
   /(?:(?:^|\*\/)\s*(?:\/\/+|\/\*+)\s*|^\s*\*\s*)(@ts-expect-error)\b/g;
+const JS_BLOCK_START_SUPPRESSION_RE =
+  /^\s*(@ts-nocheck|@ts-ignore|eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore(?:-all)?)\b/;
+const JS_BLOCK_START_EXPECT_ERROR_RE = /^\s*(@ts-expect-error)\b/;
 const PY_SUPPRESSION_QUICK_RE =
   /(?:type:\s*ignore|noqa|pylint:\s*(?:disable|skip-file)|mypy:\s*ignore-errors|nosec|pyright:\s*ignore)/i;
 const PY_SUPPRESSION_RE =
@@ -829,18 +844,40 @@ function scanRustToolSuppressions(lines) {
   return { count: hits.length, fileWide, hits };
 }
 
-function scanCommentToolSuppressions(lines, ext, regexList, fileWidePredicate) {
+function scanCommentToolSuppressions(lines, ext, regexList, fileWidePredicate, blockStartRegexList = null) {
   const commentsByLine = scanCommentSlicesByLine(lines, ext);
   const hits = [];
   let fileWide = false;
+  let afterEmptyBlockOpen = false;
   for (let i = 0; i < commentsByLine.length; i++) {
     const comment = commentsByLine[i];
-    if (!comment) continue;
+    if (!comment) {
+      afterEmptyBlockOpen = false;
+      continue;
+    }
+    const prevHitCount = hits.length;
     for (const re of regexList) {
       for (const m of comment.matchAll(re)) {
         const kind = (m[1] ?? m[0]).replace(/\s+/g, ' ').trim();
         hits.push({ line: i + 1, kind });
         if (fileWidePredicate && fileWidePredicate(kind)) fileWide = true;
+      }
+    }
+    if (blockStartRegexList) {
+      if (afterEmptyBlockOpen && comment.trim() !== '') {
+        if (hits.length === prevHitCount) {
+          for (const bre of blockStartRegexList) {
+            const bm = comment.match(bre);
+            if (bm) {
+              const kind = bm[1].replace(/\s+/g, ' ').trim();
+              hits.push({ line: i + 1, kind });
+              if (fileWidePredicate && fileWidePredicate(kind)) fileWide = true;
+            }
+          }
+        }
+        afterEmptyBlockOpen = /\/\*+\s*$/.test(comment);
+      } else if (!afterEmptyBlockOpen) {
+        afterEmptyBlockOpen = /\/\*+\s*$/.test(comment);
       }
     }
   }
@@ -856,7 +893,10 @@ export function parseToolSuppressions(content, ext = '', options = {}) {
   if (JS_TS_SUPPRESSION_EXTS.has(lowerExt)) {
     if (!JS_SUPPRESSION_QUICK_RE.test(content)) return empty;
     const regexList = isTest ? [JS_SUPPRESSION_RE] : [JS_SUPPRESSION_RE, JS_TS_EXPECT_ERROR_RE];
-    return scanCommentToolSuppressions(content.split('\n'), lowerExt, regexList, isJsFileWideSuppression);
+    const blockStartRegexList = isTest
+      ? [JS_BLOCK_START_SUPPRESSION_RE]
+      : [JS_BLOCK_START_SUPPRESSION_RE, JS_BLOCK_START_EXPECT_ERROR_RE];
+    return scanCommentToolSuppressions(content.split('\n'), lowerExt, regexList, isJsFileWideSuppression, blockStartRegexList);
   }
   if (lowerExt === '.py') {
     if (!PY_SUPPRESSION_QUICK_RE.test(content)) return empty;

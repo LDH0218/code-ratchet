@@ -19,7 +19,8 @@ import { measureFunctionComplexity } from '../src/guards/complexity.mjs';
 import { scanTestIntegrityInFile } from '../src/guards/test-integrity.mjs';
 import { isInRoots, matchesPathPattern } from '../src/rules.mjs';
 import { reconcileBudgets } from '../src/reconcile.mjs';
-import { parseFileDirectives, parseRatchetConfig } from '../src/contracts.mjs';
+import { parseFileDirectives, parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
+import { createProjectResolver, extractFileImports } from '../src/imports/index.mjs';
 import { extractNamedExports, measureDeadExportsAndShims } from '../src/guards/dead-exports.mjs';
 import { collectDocSyncReminder } from '../src/guards/doc-sync.mjs';
 import { evaluatePreEditHardcoding, measureHardcoding } from '../src/guards/hardcoding.mjs';
@@ -991,4 +992,83 @@ test('doc-sync:ref #15: detects unstaged export deletion (commit -a) and ignores
     const reminder = collectDocSyncReminder(new Set(['src/api.ts']), cfg, repo);
     assert.ok(reminder && reminder.kind === 'ref', `expected doc-sync:ref reminder, got ${JSON.stringify(reminder)}`);
   });
+});
+
+test('Slice A parser & glob regressions: anyDirs slash boundary, template regex imports, stripped stopAtPattern/block comments, markdown/JS directives', () => {
+  // 1. Glob anyDirs enforces '/' segment boundary
+  assert.equal(matchesPathPattern('a/xb', 'a/**/b'), false);
+  assert.equal(matchesPathPattern('src/not_index.ts', '**/index.ts'), false);
+  assert.equal(matchesPathPattern('src/mytest.ts', 'src/**/test.ts'), false);
+  assert.equal(matchesPathPattern('a/b', 'a/**/b'), true);
+  assert.equal(matchesPathPattern('a/x/b', 'a/**/b'), true);
+  assert.equal(matchesPathPattern('index.ts', '**/index.ts'), true);
+  assert.equal(matchesPathPattern('src/sub/index.ts', '**/index.ts'), true);
+  assert.equal(matchesPathPattern('src/test.ts', 'src/**/test.ts'), true);
+  assert.equal(matchesPathPattern('src/a/test.ts', 'src/**/test.ts'), true);
+
+  // 2. JS/TS imports: regex literal inside template expression preserves subsequent imports; division still works
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'core.mjs'), 'export const c = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'rules.mjs'), 'export const r = 2;\n');
+    const resolver = createProjectResolver(repo);
+    const src = [
+      'const x = `${/{/.test(a)}`;',
+      'const y = `${a / b} ${c / d}`;',
+      'import secret from "./core.mjs";',
+      'export { r } from "./rules.mjs";',
+    ].join('\n');
+    const edges = extractFileImports(src, 'src/entry.mjs', '.mjs', resolver);
+    assert.deepEqual(edges.map(e => e.target).sort(), ['src/core.mjs', 'src/rules.mjs']);
+  });
+
+  // 3. scanner: stopAtPattern / testStop uses stripped code; unstarred multiline block comments skipped while multiline strings still scanned
+  const rustWithCommentCfg = [
+    '/*',
+    '#[cfg(test)]',
+    '*/',
+    'const S: &str = r#"',
+    '#[cfg(test)]',
+    '"#;',
+    'pub fn prod_fn() {',
+    '  let v = risky().unwrap();',
+    '}',
+    '#[cfg(test)]',
+    'mod tests {',
+    '  fn test_only() { let _ = risky().unwrap(); }',
+    '}',
+  ].join('\n');
+  const rustFns = scanFunctions(rustWithCommentCfg, '.rs');
+  assert.deepEqual(rustFns.map(f => f.name), ['prod_fn']);
+  const unwrapHits = scanPattern(rustWithCommentCfg, {
+    id: 'rust-unwrap',
+    pattern: '\\.unwrap\\(',
+    stopAtPattern: '^\\s*#\\[cfg\\((?:test\\b|all\\([^)]*\\btest\\b)',
+    codeOnly: true,
+  }, undefined, undefined, '.rs');
+  assert.deepEqual(unwrapHits.map(h => h.line), [8]);
+
+  const tsxBlockVsTpl = [
+    '/*',
+    '  rounded-[14px] text-[13px]',
+    '*/',
+    'const s = `',
+    '  rounded-[14px]',
+    '`;',
+  ].join('\n');
+  const twHits = scanPattern(tsxBlockVsTpl, {
+    id: 'tailwind-arbitrary-px',
+    pattern: 'rounded-\\[\\d+px\\]',
+    skipCommentLines: true,
+  }, undefined, undefined, '.tsx');
+  assert.deepEqual(twHits.map(h => h.line), [5]);
+
+  // 4. contracts: Markdown inline code after closing HTML comment ignored; unstarred block comment eslint-disable caught
+  assert.equal(parseFileDirectives('<!-- header\nend --> see `<!-- ratchet-ignore-file -->`\n', '.md').ignoreFile, false);
+  assert.equal(parseFileDirectives('<!-- header\nend --> <!-- ratchet-ignore-file -->\n', '.md').ignoreFile, true);
+  const blockDisable = parseToolSuppressions('/*\n  eslint-disable\n*/\nconst x = 1;\n', '.js');
+  assert.equal(blockDisable.count, 1);
+  assert.equal(blockDisable.fileWide, true);
+  const blockProse = parseToolSuppressions('/*\n  note about eslint-disable\n*/\nconst x = 1;\n', '.js');
+  assert.equal(blockProse.count, 0);
 });

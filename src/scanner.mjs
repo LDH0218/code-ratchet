@@ -1,7 +1,7 @@
 import { getFnDirectiveCap, isLineIgnoredByDirective, parseFileDirectives } from './contracts.mjs';
 import { findEqualsAtDepthZero } from './languages/builtin-web.mjs';
 import { getCodeOnlyPatternIds, getLanguageByExt } from './languages/registry.mjs';
-import { isSigTypeBrace, stripCodeByLine } from './lexer.mjs';
+import { isSigTypeBrace, scanLinesLex, stripCodeByLine } from './lexer.mjs';
 
 const LONG_LINE_RE = /^\^\.\{(\d+),\}\$$/;
 const SVG_PRIMITIVE_TAG_RE = /<(?:path|rect|circle|ellipse|polygon|polyline|line|text)\b/g;
@@ -184,8 +184,8 @@ function findBraceFnEndLine(lines, stripped, startIdx, fnOpts) {
   const testStop = fnOpts.testStop ?? null;
   let depth = 0;
   for (let k = openLoc.line; k < lines.length; k++) {
-    if (testStop && k > openLoc.line && testStop.test(lines[k])) return openLoc.line;
     const seg = stripped[k] ?? '';
+    if (testStop && k > openLoc.line && testStop.test(seg)) return openLoc.line;
     const startCol = k === openLoc.line ? openLoc.col : 0;
     for (let c = startCol; c < seg.length; c++) {
       if (seg[c] === '{') depth++;
@@ -218,8 +218,8 @@ export function scanFunctions(content, ext, precomputedDirectives, precomputedSt
   const fns = [];
   let braceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (testStop && testStop.test(lines[i])) break;
     const cleaned = stripped[i] ?? '';
+    if (testStop && testStop.test(cleaned)) break;
     const trimmed = cleaned.trim();
     if (!trimmed) continue;
 
@@ -280,14 +280,17 @@ function countSvgTagDelta(rawLine, inOpeningSvgTag) {
   return { delta: opens - closes, nextInOpen };
 }
 
-const LEADING_COMMENT_CANDIDATE_RE = /^\s*(\/\/|#|\/\*|\*|--\s)/;
+const LEADING_COMMENT_CANDIDATE_RE = /^\s*(\/\/|#|\/\*|\*|--\s|<!--)/;
 
-function isPureLeadingCommentLine(rawLine, i, getStripped) {
-  if (!LEADING_COMMENT_CANDIDATE_RE.test(rawLine)) return false;
-  return (getStripped()[i] ?? '').trim().length === 0;
+function isPureLeadingCommentLine(rawLine, i, getStripped, getCommentLines = null) {
+  if ((getStripped()[i] ?? '').trim().length !== 0) return false;
+  if (LEADING_COMMENT_CANDIDATE_RE.test(rawLine)) return true;
+  if (!getCommentLines || !rawLine.trim()) return false;
+  return (getCommentLines()[i] ?? '').trim().length > 0;
 }
 
-function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines, getStripped) {
+function scanInlineSvgBlocks(lines, existingHitLines, ctx) {
+  const { directives, rule, stopRe, getStripped, getCommentLines } = ctx;
   const hits = [];
   let svgDepth = 0;
   let inOpeningSvgTag = false;
@@ -296,8 +299,8 @@ function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines, 
   let primitives = 0;
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
-    if (stopRe && stopRe.test(rawLine)) break;
-    if (rule.skipCommentLines !== false && isPureLeadingCommentLine(rawLine, i, getStripped)) continue;
+    if (stopRe && stopRe.test(getStripped()[i] ?? '')) break;
+    if (rule.skipCommentLines !== false && isPureLeadingCommentLine(rawLine, i, getStripped, getCommentLines)) continue;
     const prevDepth = svgDepth;
     const { delta, nextInOpen } = countSvgTagDelta(rawLine, inOpeningSvgTag);
     inOpeningSvgTag = nextInOpen;
@@ -323,11 +326,11 @@ function scanInlineSvgBlocks(lines, directives, rule, stopRe, existingHitLines, 
   return hits;
 }
 
-function finalizePatternHits(hits, content, lines, directives, rule, stopRe, getStripped) {
-  if (rule.id !== 'svg-inline-bloat' || !content.includes('<svg')) return hits;
+function finalizePatternHits(hits, content, lines, ctx) {
+  if (ctx.rule.id !== 'svg-inline-bloat' || !content.includes('<svg')) return hits;
   const existingHitLines = new Set(hits.map(h => h.line));
   const scanLines = lines ?? content.split('\n');
-  hits.push(...scanInlineSvgBlocks(scanLines, directives, rule, stopRe, existingHitLines, getStripped));
+  hits.push(...scanInlineSvgBlocks(scanLines, existingHitLines, ctx));
   return hits;
 }
 
@@ -354,20 +357,26 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
   const codeOnly = Boolean(rule.codeOnly || getCodeOnlyPatternIds().has(rule.id));
   let stripped = precomputedStripped ?? null;
   const getStripped = () => (stripped ??= stripCodeByLine(content, ext));
+  const hasBlockComment = content.includes('/*') || content.includes('<!--');
+  let commentLines = null;
+  const getCommentLines = hasBlockComment
+    ? () => (commentLines ??= scanLinesLex(content.split('\n'), { includeHtml: true, ext }).commentLines)
+    : null;
+  const finalCtx = { directives, rule, stopRe, getStripped, getCommentLines };
   if (!longLineMinLen && !stopRe && !rawFlags.includes('y') && !rule.pattern.includes('^') && !rule.pattern.includes('$')) {
     const quickRe = getCachedRegExp(rule.pattern, rawFlags.replace(/[gy]/g, ''));
     quickRe.lastIndex = 0;
-    if (!quickRe.test(content)) return finalizePatternHits([], content, null, directives, rule, stopRe, getStripped);
+    if (!quickRe.test(content)) return finalizePatternHits([], content, null, finalCtx);
   }
   const hits = [];
   const lines = content.split('\n');
   let commentMarked = null;
-  if (codeOnly) getStripped();
+  if (codeOnly || stopRe) getStripped();
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
-    if (stopRe && stopRe.test(rawLine)) break;
+    if (stopRe && stopRe.test(stripped[i] ?? '')) break;
     if (isLineIgnoredByDirective(directives, i + 1, rule.id)) continue;
-    if (rule.skipCommentLines !== false && isPureLeadingCommentLine(rawLine, i, getStripped)) continue;
+    if (rule.skipCommentLines !== false && isPureLeadingCommentLine(rawLine, i, getStripped, getCommentLines)) continue;
     let scanTarget = codeOnly ? (stripped[i] ?? '') : rawLine;
     if (longLineMinLen) {
       if (scanTarget.length >= longLineMinLen && !(skipProse && isSkippedLongLine(rawLine, i, getStripped))) {
@@ -386,7 +395,7 @@ export function scanPattern(content, rule, precomputedDirectives, precomputedStr
       hits.push({ line: i + 1, match: m[0] });
     }
   }
-  return finalizePatternHits(hits, content, lines, directives, rule, stopRe, getStripped);
+  return finalizePatternHits(hits, content, lines, finalCtx);
 }
 
 /**

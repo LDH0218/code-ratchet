@@ -50,10 +50,10 @@ function compileGlobPattern(pattern) {
   let i = 0;
   while (i < clean.length) {
     if (clean.startsWith('/**/', i)) {
-      tokens.push({ kind: 'char', ch: '/' }, { kind: 'anyDirs' });
+      tokens.push({ kind: 'char', ch: '/' }, { kind: 'anyDirsOpt' }, { kind: 'anyDirsScan' });
       i += 4;
     } else if (i === 0 && clean.startsWith('**/', i)) {
-      tokens.push({ kind: 'anyDirs' });
+      tokens.push({ kind: 'anyDirsOpt' }, { kind: 'anyDirsScan' });
       i += 3;
     } else if (clean.startsWith('/**', i) && i + 3 === clean.length) {
       tokens.push({ kind: 'slashOptEnd' }, { kind: 'star2' });
@@ -84,8 +84,11 @@ function closeGlobEpsilon(dp, tokens, atEnd) {
   for (let t = 0; t < len; t++) {
     if (!dp[t]) continue;
     const kind = tokens[t].kind;
-    if (kind === 'star1' || kind === 'star2' || kind === 'anyDirs') dp[t + 1] = 1;
-    else if (atEnd && kind === 'slashOptEnd') dp[len] = 1;
+    if (kind === 'star1' || kind === 'star2') dp[t + 1] = 1;
+    else if (kind === 'anyDirsOpt') {
+      dp[t + 1] = 1;
+      dp[t + 2] = 1;
+    } else if (atEnd && kind === 'slashOptEnd') dp[len] = 1;
   }
 }
 
@@ -97,7 +100,7 @@ function stepGlobNfa(cur, next, tokens, ch) {
     if (tok.kind === 'char' && tok.ch === ch) next[t + 1] = 1;
     else if (tok.kind === 'star1' && ch !== '/') next[t] = 1;
     else if (tok.kind === 'star2') next[t] = 1;
-    else if (tok.kind === 'anyDirs') {
+    else if (tok.kind === 'anyDirsScan') {
       next[t] = 1;
       if (ch === '/') next[t + 1] = 1;
     } else if (tok.kind === 'slashOptEnd' && ch === '/') {

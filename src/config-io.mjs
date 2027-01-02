@@ -42,20 +42,50 @@ function isLockStale(lockPath, staleMs) {
   }
 }
 
-function tryReclaimStaleLock(lockPath) {
-  const suffix = `${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
-  const tombstone = `${lockPath}.stale.${suffix}`;
+function tryReclaimStaleLock(lockPath, staleMs) {
+  const reclaimLock = `${lockPath}.reclaim`;
+  let reclaimFd = null;
   try {
+    reclaimFd = fs.openSync(reclaimLock, 'wx', 0o600);
+    fs.writeFileSync(reclaimFd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8');
+  } catch (err) {
+    if (err?.code === 'EEXIST' && isLockStale(reclaimLock, staleMs)) {
+      try {
+        fs.unlinkSync(reclaimLock);
+      } catch {
+        /* ignore concurrent cleanup */
+      }
+    }
+    return false;
+  } finally {
+    if (reclaimFd !== null) {
+      try {
+        fs.closeSync(reclaimFd);
+      } catch {
+        /* ignore close error */
+      }
+    }
+  }
+  try {
+    if (!isLockStale(lockPath, staleMs)) return false;
+    const suffix = `${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+    const tombstone = `${lockPath}.stale.${suffix}`;
     fs.renameSync(lockPath, tombstone);
+    try {
+      fs.rmSync(tombstone, { force: true });
+    } catch {
+      /* ignore concurrent cleanup */
+    }
+    return true;
   } catch {
     return false;
+  } finally {
+    try {
+      fs.unlinkSync(reclaimLock);
+    } catch {
+      /* ignore concurrent cleanup */
+    }
   }
-  try {
-    fs.rmSync(tombstone, { force: true });
-  } catch {
-    /* ignore concurrent cleanup */
-  }
-  return true;
 }
 
 function tryAcquireLockOnce(lockPath, token) {
@@ -84,7 +114,7 @@ export function withConfigLock(root, fn, options = {}) {
     if (Date.now() >= deadline) {
       throw makeContractError('LOCK_TIMEOUT', `Timed out acquiring ${LOCK_NAME} in ${root}`);
     }
-    if (isLockStale(lockPath, staleMs) && tryReclaimStaleLock(lockPath)) {
+    if (isLockStale(lockPath, staleMs) && tryReclaimStaleLock(lockPath, staleMs)) {
       continue;
     }
     sleepSync(25);
@@ -94,9 +124,12 @@ export function withConfigLock(root, fn, options = {}) {
     return fn();
   } finally {
     try {
-      const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      if (current?.token === token) {
-        fs.unlinkSync(lockPath);
+      const st = fs.lstatSync(lockPath);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (current?.token === token) {
+          fs.unlinkSync(lockPath);
+        }
       }
     } catch {
       /* lock already removed or superseded */

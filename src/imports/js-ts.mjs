@@ -410,12 +410,42 @@ function stepTemplateTick(strLine, state) {
   return true;
 }
 
+const REGEX_PREV_KW = new Set([
+  'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
+  'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else', 'do',
+]);
+
+function canStartRegexInExpr(strLine, slashPos) {
+  const next = strLine[slashPos + 1];
+  if (!next || next === '/' || next === '*') return false;
+  let j = slashPos - 1;
+  while (j >= 0 && /\s/.test(strLine[j])) j--;
+  if (j < 0) return true;
+  const prev = strLine[j];
+  if (prev === ')' || prev === ']') return false;
+  if ((prev === '+' && strLine[j - 1] === '+') || (prev === '-' && strLine[j - 1] === '-')) return false;
+  if (/[A-Za-z0-9_$]/.test(prev)) {
+    let w = j;
+    while (w > 0 && /[\w$]/.test(strLine[w - 1])) w--;
+    if (/\d/.test(strLine[w]) || (w > 0 && strLine[w - 1] === '.')) return false;
+    return REGEX_PREV_KW.has(strLine.slice(w, j + 1));
+  }
+  return true;
+}
+
 function stepTemplateExpr(strLine, state) {
   const ch = strLine[state.s];
   if (ch === '"' || ch === "'") {
     const end = findQuoteClose(strLine, state.s, ch);
     const len = end === -1 ? 1 : end - state.s + 1;
     state.s += len; state.c += len; return;
+  }
+  if (ch === '/' && canStartRegexInExpr(strLine, state.s)) {
+    const end = findRegexLiteralEnd(strLine, state.s);
+    if (end !== -1) {
+      const len = end - state.s;
+      state.s += len; state.c += len; return;
+    }
   }
   state.s += 1; state.c += 1;
   if (ch === '`') { state.inTick = true; return; }

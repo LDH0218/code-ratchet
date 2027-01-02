@@ -3,7 +3,13 @@ import { DEFAULT_MAX_PARAMS, DEFAULT_MAX_PROPS } from './guards/fragmentation.mj
 import { DEFAULT_MIN_ENV_FILES, DEFAULT_MIN_LITERAL_FILES, DEFAULT_MIN_NUMERIC_FILES } from './guards/hardcoding.mjs';
 import { DEFAULT_DUP_MIN_LINES, DEFAULT_DUP_MIN_TOKENS } from './guards/slop.mjs';
 import { DEFAULT_COMMIT_MAX_FILES, DEFAULT_COMMIT_MAX_LINES } from './profiles.mjs';
-import { DEFAULT_MAX_COMPLEXITY, DEFAULT_MAX_FN_LINES, DEFAULT_MAX_LINES } from './rules.mjs';
+import {
+  DEFAULT_MAX_COMPLEXITY,
+  DEFAULT_MAX_FN_LINES,
+  DEFAULT_MAX_LINES,
+  DEFAULT_SIZE_EXCLUDES,
+  DEFAULT_TIER_MAX_LINES,
+} from './rules.mjs';
 
 const MODE_RANK = {
   off: 0,
@@ -214,16 +220,30 @@ function isSectionActive(norm, defaultMode = 'error', boolEnabled = false) {
   return (norm.mode ?? defaultMode) !== 'off';
 }
 
-function diffSizeSection(oldSec, newSec, spec, relaxations) {
+function diffSizeSection(oldSec, newSec, spec, relaxations, oldTopCfg = null) {
   const { name, capKey, tierKey, mapKey, defaultCap } = spec;
   if (!oldSec) {
-    if (isPlainObject(newSec)) {
-      if (newSec.enabled === false) relaxations.push(`disabling ${name}.enabled`);
-      if (typeof newSec[capKey] === 'number' && newSec[capKey] > defaultCap) {
-        relaxations.push(`raising ${name}.${capKey} (${defaultCap} -> ${newSec[capKey]})`);
+    if (name === 'fileSize' && newSec !== undefined) {
+      if (!isPlainObject(newSec)) {
+        relaxations.push(`removing ${name}`);
+        return;
       }
+      oldSec = {
+        tierMaxLines: DEFAULT_TIER_MAX_LINES,
+        maxLines: {},
+        roots: oldTopCfg?.roots,
+        extensions: oldTopCfg?.extensions,
+        exclude: DEFAULT_SIZE_EXCLUDES,
+      };
+    } else {
+      if (isPlainObject(newSec)) {
+        if (newSec.enabled === false) relaxations.push(`disabling ${name}.enabled`);
+        if (typeof newSec[capKey] === 'number' && newSec[capKey] > defaultCap) {
+          relaxations.push(`raising ${name}.${capKey} (${defaultCap} -> ${newSec[capKey]})`);
+        }
+      }
+      return;
     }
-    return;
   }
   if (!isPlainObject(newSec)) {
     relaxations.push(`removing ${name}`);
@@ -303,7 +323,20 @@ function diffExtraChecks(oldChecks, newChecks, relaxations) {
     return;
   }
   const oldByKey = new Map(oldList.filter(isPlainObject).map(c => [keyOf(c), c]));
-  const newByKey = new Map(newChecks.filter(isPlainObject).map(c => [keyOf(c), c]));
+  const newByKey = new Map();
+  for (const nc of newChecks) {
+    if (!isPlainObject(nc)) {
+      relaxations.push('invalid extraCheck');
+      continue;
+    }
+    const key = keyOf(nc);
+    if (newByKey.has(key)) {
+      relaxations.push(`duplicate extraCheck "${key}"`);
+      continue;
+    }
+    newByKey.set(key, nc);
+    if (!oldByKey.has(key)) relaxations.push(`adding extraCheck "${key}"`);
+  }
   for (const oc of oldList) {
     if (!isPlainObject(oc)) continue;
     const key = keyOf(oc);
@@ -317,14 +350,6 @@ function diffExtraChecks(oldChecks, newChecks, relaxations) {
     diffBoolGuard(oc.onCommit, nc.onCommit, true, `extraChecks[${key}].onCommit`, relaxations);
     diffScopeList(oc.extensions, nc.extensions, `extraChecks[${key}].extensions`, relaxations);
     diffFloorNumber(oc.timeoutSec, nc.timeoutSec, 10, `extraChecks[${key}].timeoutSec`, relaxations);
-  }
-  for (const nc of newChecks) {
-    if (!isPlainObject(nc)) {
-      relaxations.push('invalid extraCheck');
-      continue;
-    }
-    const key = keyOf(nc);
-    if (!oldByKey.has(key)) relaxations.push(`adding extraCheck "${key}"`);
   }
 }
 
@@ -364,18 +389,52 @@ function diffEncapsulateList(oldList, newList, relaxations) {
   });
 }
 
-function diffBoundariesNoCycles(oldNc, newNc, relaxations) {
+function normalizeBoundariesSection(val) {
+  if (typeof val === 'string') {
+    return val === 'off'
+      ? { mode: 'off' }
+      : { mode: val, noCycles: { enabled: true, mode: val, ignoreTypeImports: true, exclude: [] } };
+  }
+  return normalizeSection(val);
+}
+
+function diffBoundariesNoCycles(oldNc, newNc, relaxations, parentMode = 'error') {
   if (oldNc === undefined) return;
   const o = typeof oldNc === 'boolean'
-    ? { enabled: oldNc, mode: oldNc ? 'error' : 'off', ignoreTypeImports: true }
+    ? { enabled: oldNc, mode: oldNc ? parentMode : 'off', ignoreTypeImports: true }
     : (isPlainObject(oldNc) ? oldNc : {});
   const n = typeof newNc === 'boolean'
-    ? { enabled: newNc, mode: newNc ? 'error' : 'off', ignoreTypeImports: true }
+    ? { enabled: newNc, mode: newNc ? parentMode : 'off', ignoreTypeImports: true }
     : (isPlainObject(newNc) ? newNc : { enabled: false, mode: 'off' });
   diffBoolGuard(o.enabled, n.enabled, true, 'boundaries.noCycles.enabled', relaxations);
-  if (o.enabled !== false) diffMode(o.mode, n.mode, 'error', 'boundaries.noCycles.mode', relaxations);
+  if (o.enabled !== false) diffMode(o.mode, n.mode, parentMode, 'boundaries.noCycles.mode', relaxations);
   diffExemptSet(o.exclude, n.exclude, 'boundaries.noCycles.exclude', relaxations);
   diffBoolExemption(o.ignoreTypeImports, n.ignoreTypeImports, true, 'boundaries.noCycles.ignoreTypeImports', relaxations);
+}
+
+function isCycleCoveredByOldSccs(cycleStr, oldSccNodeSets) {
+  if (typeof cycleStr !== 'string' || oldSccNodeSets.length === 0) return false;
+  const parts = cycleStr.split(' -> ');
+  if (parts.length < 3 || parts[0] !== parts[parts.length - 1]) return false;
+  return oldSccNodeSets.some(nodeSet => parts.every(node => nodeSet.has(node)));
+}
+
+function diffBoundariesCycles(oldCycles, newCycles, oldSccs, relaxations) {
+  if (newCycles === undefined) return;
+  if (!Array.isArray(newCycles)) {
+    relaxations.push('invalid boundaries.baseline.cycles');
+    return;
+  }
+  const oSet = new Set(Array.isArray(oldCycles) ? oldCycles : []);
+  const oldSccNodeSets = Array.isArray(oldSccs)
+    ? oldSccs
+        .filter(os => isPlainObject(os) && Array.isArray(os.nodes) && os.nodes.length >= 3)
+        .map(os => new Set(os.nodes))
+    : [];
+  const added = newCycles.filter(item => !oSet.has(item) && !isCycleCoveredByOldSccs(item, oldSccNodeSets));
+  if (added.length > 0) {
+    relaxations.push(`adding to boundaries.baseline.cycles (${added.slice(0, 2).join(', ')})`);
+  }
 }
 
 function diffBoundariesSccs(oldSccs, newSccs, relaxations) {
@@ -416,15 +475,15 @@ function diffBoundariesSccs(oldSccs, newSccs, relaxations) {
 }
 
 function diffBoundariesSection(oldRaw, newRaw, relaxations) {
-  const o = normalizeSection(oldRaw);
-  const n = normalizeSection(newRaw);
+  const o = normalizeBoundariesSection(oldRaw);
+  const n = normalizeBoundariesSection(newRaw);
   if (!o) return;
   if (!n || n.__invalid) {
     if (isSectionActive(o)) relaxations.push('removing boundaries');
     return;
   }
   diffMode(o.mode, n.mode, 'error', 'boundaries.mode', relaxations);
-  diffBoundariesNoCycles(o.noCycles, n.noCycles, relaxations);
+  diffBoundariesNoCycles(o.noCycles, n.noCycles, relaxations, o.mode ?? 'error');
   diffBoolGuard(o.includeTests, n.includeTests, false, 'boundaries.includeTests', relaxations);
   diffBoolExemption(o.ignoreTypeImports, n.ignoreTypeImports, false, 'boundaries.ignoreTypeImports', relaxations);
   diffExemptSet(o.exclude, n.exclude, 'boundaries.exclude', relaxations);
@@ -449,7 +508,7 @@ function diffBoundariesSection(oldRaw, newRaw, relaxations) {
   }
   diffEncapsulateList(o.encapsulate, n.encapsulate, relaxations);
   diffSymbolBaselineMap(o.baseline?.edges, n.baseline?.edges, 'boundaries.baseline.edges', relaxations);
-  diffExemptSet(o.baseline?.cycles, n.baseline?.cycles, 'boundaries.baseline.cycles', relaxations);
+  diffBoundariesCycles(o.baseline?.cycles, n.baseline?.cycles, o.baseline?.sccs, relaxations);
   diffBoundariesSccs(o.baseline?.sccs, n.baseline?.sccs, relaxations);
 }
 
@@ -821,7 +880,7 @@ export function classifyRatchetConfigEdit(oldRaw, newRaw) {
 
   diffSizeSection(oldCfg.fileSize, newCfg.fileSize, {
     name: 'fileSize', capKey: 'defaultMaxLines', tierKey: 'tierMaxLines', mapKey: 'maxLines', defaultCap: DEFAULT_MAX_LINES,
-  }, relaxations);
+  }, relaxations, oldCfg);
   diffSizeSection(oldCfg.functionSize, newCfg.functionSize, {
     name: 'functionSize', capKey: 'defaultMaxLines', tierKey: 'tierMaxLines', mapKey: 'maxLines', defaultCap: DEFAULT_MAX_FN_LINES,
   }, relaxations);
