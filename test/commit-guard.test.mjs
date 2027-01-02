@@ -1156,3 +1156,123 @@ test('P1 #4: ANSI-C $\'...\' quoting decodes \\u/\\U/\\c and skips fast regex sh
     assert.equal(validUnicodeHook.decision, 'allow');
   });
 });
+
+test('Isolated .ratchet.json policy commit asks in interactive Claude/Antigravity, hands off consume-once ticket to pre-commit, and fails closed on all bypass edges', () => {
+  withTempDir(sandbox => {
+    const repo = path.join(sandbox, 'repo');
+    const homeDir = path.join(sandbox, 'home');
+    fs.mkdirSync(path.join(repo, 'src', 'moda'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 1;\n');
+    initGitRepo(repo);
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const baseCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    baseCfg.commit = {
+      mode: 'strict',
+      calibrated: true,
+      requireBody: true,
+      blockNoVerify: true,
+      modules: { moda: { paths: ['src/moda/**'], risk: 'business' } },
+    };
+    baseCfg.deadExports = { ...(baseCfg.deadExports ?? {}), enabled: true, ignore: [] };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(baseCfg, null, 2)}\n`);
+    commitAll(repo, 'chore(ratchet): seed policy ask fixture');
+    installGitHook(repo, path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs'));
+
+    const writePolicyRelax = (extraMut = () => {}) => {
+      const next = structuredClone(baseCfg);
+      next.deadExports.ignore = ['src/moda/a.ts::a'];
+      extraMut(next);
+      fs.writeFileSync(cfgPath, `${JSON.stringify(next, null, 2)}\n`);
+    };
+    const validCmd = 'git commit -m "chore(ratchet): allow contract export" -m "Why: public api\nChanges: add deadExports.ignore\nVerified: npm test"';
+    const evalShell = (cmd, harness, extraPayload = {}, env = {}) => {
+      const payload = harness === 'antigravity'
+        ? { hookEventName: 'PreToolUse', cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: cmd } }, ...extraPayload }
+        : harness === 'codex'
+          ? { cwd: repo, tool_name: 'shell', tool_input: { command: cmd }, ...extraPayload }
+          : { hook_event_name: 'PreToolUse', cwd: repo, tool_name: 'Bash', tool_input: { command: cmd }, ...extraPayload };
+      const out = evaluatePreEditResult(JSON.stringify(payload), { harness, runCheckFn: runCheck, homeDir, env });
+      return out.stdout ? JSON.parse(out.stdout) : null;
+    };
+
+    // Positive 1: interactive Claude & Antigravity downgrade isolated .ratchet.json policy commit to ask + consume-once pre-commit handoff
+    writePolicyRelax();
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir }).ok, false, 'pre-commit without ticket must fail closed');
+
+    const agAsk = evalShell(validCmd, 'antigravity');
+    assert.equal(agAsk.decision, 'ask', `Antigravity must ask, got ${JSON.stringify(agAsk)}`);
+    assert.match(agAsk.reason, /\[anti-gaming\]/);
+
+    const claudeAsk = evalShell(validCmd, 'claude');
+    assert.equal(claudeAsk.hookSpecificOutput.permissionDecision, 'ask');
+    assert.match(claudeAsk.hookSpecificOutput.permissionDecisionReason, /\[anti-gaming\]/);
+
+    // Ticket allows the matching pre-commit hook exactly once, then replay fails
+    const gatePass = runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir });
+    assert.equal(gatePass.ok, true, `pre-commit with matching ticket must pass, got ${gatePass.errors.join('; ')}`);
+    const gateReplay = runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir });
+    assert.equal(gateReplay.ok, false, 'replayed pre-commit after consume-once must fail');
+
+    // Positive 2: chained `git add .ratchet.json && git commit ...` works + expired or tampered staged blob fails pre-commit
+    execFileSync('git', ['reset', 'HEAD', '--', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    const addCommitAsk = evalShell(`git add .ratchet.json && ${validCmd}`, 'antigravity');
+    assert.equal(addCommitAsk.decision, 'ask');
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(
+      runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir, now: Date.now() + 180_000 }).ok,
+      false,
+      'expired ticket must fail pre-commit'
+    );
+
+    evalShell(validCmd, 'antigravity');
+    writePolicyRelax(cfg => { cfg.deadExports.ignore.push('src/moda/b.ts::b'); });
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(
+      runCommitGate('pre-commit', repo, null, { runCheckFn: runCheck, homeDir }).ok,
+      false,
+      'tampered staged .ratchet.json must not match prior ticket'
+    );
+
+    // Negative security matrix: every bypass/non-interactive/mixed/catastrophic edge must stay hard deny
+    writePolicyRelax();
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+
+    const codexDeny = evalShell(validCmd, 'codex');
+    assert.equal(codexDeny.hookSpecificOutput.permissionDecision, 'deny', 'Codex must fail closed to deny');
+
+    const nonInteractiveDeny = evalShell(validCmd, 'antigravity', {}, { CODE_RATCHET_NON_INTERACTIVE: '1' });
+    assert.equal(nonInteractiveDeny.decision, 'deny');
+    assert.match(nonInteractiveDeny.reason, /fail-closed/);
+
+    const dontAskDeny = evalShell(validCmd, 'claude', { permission_mode: 'dontAsk' });
+    assert.equal(dontAskDeny.hookSpecificOutput.permissionDecision, 'deny');
+
+    // Index vs worktree mismatch must stay hard deny
+    writePolicyRelax(cfg => { cfg.deadExports.ignore.push('src/moda/extra.ts::x'); });
+    assert.equal(evalShell(validCmd, 'antigravity').decision, 'deny', 'staged-vs-worktree mismatch must deny');
+
+    // Restore sync, then test bad message, amend, no-verify, mixed files, chained commits, disabling antiGaming, delete
+    writePolicyRelax();
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(evalShell('git commit -m "wip"', 'antigravity').decision, 'deny', 'invalid commit msg must deny');
+    assert.equal(evalShell(`${validCmd} --amend`, 'antigravity').decision, 'deny', '--amend must deny');
+    assert.equal(evalShell(`${validCmd} --no-verify`, 'antigravity').decision, 'deny', '--no-verify must deny');
+    assert.equal(
+      evalShell(`${validCmd} && git commit --allow-empty -m "chore(moda): second" -m "Why: a\nChanges: b\nVerified: c"`, 'antigravity').decision,
+      'deny',
+      'chained multi-commit must deny'
+    );
+
+    fs.writeFileSync(path.join(repo, 'src', 'moda', 'a.ts'), 'export const a = 2;\n');
+    execFileSync('git', ['add', 'src/moda/a.ts'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(evalShell(validCmd, 'antigravity').decision, 'deny', 'mixed code + .ratchet.json must deny');
+    execFileSync('git', ['checkout', '--', 'src/moda/a.ts'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['reset', 'HEAD', '--', 'src/moda/a.ts'], { cwd: repo, stdio: 'ignore' });
+
+    writePolicyRelax(cfg => { cfg.antiGaming = { enabled: false }; });
+    execFileSync('git', ['add', '.ratchet.json'], { cwd: repo, stdio: 'ignore' });
+    assert.equal(evalShell(validCmd, 'antigravity').decision, 'deny', 'disabling antiGaming must stay hard deny');
+  });
+});

@@ -7,6 +7,7 @@ import { classifyRatchetConfigEdit } from '../config-diff.mjs';
 import { classifyToolchainConfigEdit, isToolchainConfigFile } from '../guards/toolchain-config.mjs';
 import { CONFIG_NAME, readValidatedConfig } from '../config-io.mjs';
 import { evaluatePreCommitCommand } from './commit-guard.mjs';
+import { recordPolicyCommitAskTicket } from './commit-policy.mjs';
 import { parseFileDirectives } from '../contracts.mjs';
 import { getDefaultSourceExts } from '../languages/registry.mjs';
 import { scanFunctions } from '../scanner.mjs';
@@ -454,11 +455,43 @@ function extractShellCommitCall(payload, fallbackCwd = process.cwd()) {
   return { command, cwd };
 }
 
+function handlePolicyCommitAskDecision(commitGate, harness, payload, options, elapsedMs) {
+  const nonInteractive = isNonInteractivePreEdit(payload, options.env);
+  const canAsk = (harness === 'claude' || harness === 'antigravity') && !nonInteractive;
+  if (canAsk) {
+    if (commitGate.root) {
+      if (commitGate.policyCommitAsk?.hasPreCommitHook) {
+        recordPolicyCommitAskTicket(commitGate.root, commitGate.policyCommitAsk.ratchetSha, {
+          homeDir: options.homeDir,
+        });
+      }
+      recordRunStats(commitGate.root, {
+        source: 'pre-edit', durationKind: 'shell-commit', asked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
+      });
+    }
+    const reason =
+      `[code-ratchet] Human confirmation required to commit ${CONFIG_NAME} policy change(s):\n` +
+      commitGate.reasons.map(e => `- ${e}`).join('\n');
+    return formatPreEditResponse(harness, 'ask', reason);
+  }
+  if (commitGate.root) {
+    recordRunStats(commitGate.root, {
+      source: 'pre-edit', durationKind: 'shell-commit', blocked: true, errors: commitGate.reasons, durationMs: elapsedMs(),
+    });
+  }
+  const modeNote = nonInteractive ? ' (auto/non-interactive mode fail-closed)' : '';
+  const reason =
+    `[code-ratchet] Commit gate blocked ${commitGate.reasons.length} issue(s)${modeNote}:\n` +
+    commitGate.reasons.map(e => `- ${e}`).join('\n');
+  return formatPreEditResponse(harness, 'deny', reason);
+}
+
 function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) {
   const commitGate = evaluatePreCommitCommand(shellCall.command, shellCall.cwd, {
     runCheckFn: options.runCheckFn,
     sessionId: extractSessionId(payload),
     env: options.env,
+    homeDir: options.homeDir,
   });
   if (commitGate.invalidConfig && commitGate.root) {
     recordRunStats(commitGate.root, {
@@ -469,6 +502,9 @@ function handleShellCommitGate(shellCall, harness, payload, options, elapsedMs) 
       `[code-ratchet] warning: invalid ${CONFIG_NAME} in ${path.basename(commitGate.root)} ` +
       `(${commitGate.invalidConfig}) — commit gate skipped until config is fixed`;
     return { ...allow, stderr: `${allow.stderr ?? ''}${msg}\n` };
+  }
+  if (commitGate.decision === 'ask' && commitGate.reasons.length > 0) {
+    return handlePolicyCommitAskDecision(commitGate, harness, payload, options, elapsedMs);
   }
   if (commitGate.decision === 'deny' && commitGate.reasons.length > 0) {
     if (commitGate.root) {

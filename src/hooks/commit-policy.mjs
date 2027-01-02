@@ -1,5 +1,19 @@
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
+import process from 'node:process';
+import { CONFIG_NAME } from '../config-io.mjs';
+import { hasExplicitCodeRatchetHome, isEphemeralTmpRepo, resolveCodeRatchetHomeDir } from '../env-paths.mjs';
 import { toPosix } from './commit-git.mjs';
+
+const POLICY_ASK_DIR_SEGMENTS = ['cache', 'policy-commit-asks'];
+const POLICY_ASK_VERSION = 1;
+const POLICY_ASK_TTL_MS = 120 * 1000;
+const POLICY_ASK_CLOCK_SKEW_MS = 5 * 1000;
+const MAX_RATCHET_POLICY_BYTES = 512 * 1024;
+const RATCHET_POLICY_ERR_RE = /^\[commit:quality\]\s+\[anti-gaming\]\s+\.ratchet\.json:\s+/;
+const DISALLOWED_POLICY_ASK_RE = /\bdisabling\s+antiGaming\b|\bdeleted\s+relative\s+to\b|\btampered\b/i;
 
 const ISOLATED_REF_FILES = new Set(['.ratchet.json', 'AGENTS.md', 'REVIEW.md']);
 const ISOLATED_LOCK_FILES = new Set([
@@ -112,4 +126,200 @@ export function evaluateCommitIsolation(stagedEntries) {
       ' — FIX: commit referee/lockfile/privileged-ops files separately from ordinary code changes',
     ],
   };
+}
+
+function realpathSafe(target) {
+  try {
+    return (fs.realpathSync.native ?? fs.realpathSync)(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function sha256Hex(bufOrText) {
+  return crypto.createHash('sha256').update(bufOrText).digest('hex');
+}
+
+function readHeadShaSafe(root) {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000,
+    }).trim();
+    return /^[0-9a-f]{40}$/i.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readStagedRatchetBytes(root) {
+  try {
+    const buf = execFileSync('git', ['show', `:${CONFIG_NAME}`], {
+      cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, maxBuffer: MAX_RATCHET_POLICY_BYTES + 1024,
+    });
+    return Buffer.isBuffer(buf) && buf.length <= MAX_RATCHET_POLICY_BYTES ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDiskRatchetBytes(root) {
+  const cfgPath = path.join(root, CONFIG_NAME);
+  try {
+    const lst = fs.lstatSync(cfgPath);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > MAX_RATCHET_POLICY_BYTES) return null;
+    return fs.readFileSync(cfgPath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only when a commit stages solely .ratchet.json (non-delete) and every violation
+ * is a non-catastrophic .ratchet.json anti-gaming policy relaxation.
+ */
+export function isRatchetOnlyPolicyAskReasons(stagedEntries, reasons) {
+  if (!Array.isArray(stagedEntries) || stagedEntries.length !== 1) return false;
+  const entry = stagedEntries[0];
+  if (normalizeRel(entry?.file) !== CONFIG_NAME) return false;
+  if (String(entry?.status ?? '').toUpperCase().startsWith('D')) return false;
+  if (!Array.isArray(reasons) || reasons.length === 0) return false;
+  return reasons.every(r => {
+    const text = String(r ?? '');
+    return RATCHET_POLICY_ERR_RE.test(text) && !DISALLOWED_POLICY_ASK_RE.test(text);
+  });
+}
+
+/**
+ * Verify that the exact .ratchet.json bytes about to be committed match the on-disk file
+ * checked by anti-gaming (preventing staged-vs-worktree mismatch), returning its sha256.
+ */
+export function readVerifiedRatchetPolicySha(root, entry) {
+  const disk = readDiskRatchetBytes(root);
+  if (!disk) return null;
+  if (!entry?.fromWorkingTree) {
+    const staged = readStagedRatchetBytes(root);
+    if (!staged || Buffer.compare(staged, disk) !== 0) return null;
+  }
+  return sha256Hex(disk);
+}
+
+function resolvePolicyAskTicketPath(root, homeDir = undefined) {
+  if (!root) return null;
+  if (!hasExplicitCodeRatchetHome(homeDir) && isEphemeralTmpRepo(root)) return null;
+  const realRoot = realpathSafe(root);
+  const dir = path.join(resolveCodeRatchetHomeDir(homeDir), ...POLICY_ASK_DIR_SEGMENTS);
+  const key = crypto.createHash('sha1').update(realRoot).digest('hex').slice(0, 16);
+  return { dir, realRoot, filePath: path.join(dir, `${key}.json`) };
+}
+
+function isSafeTicketPath(filePath) {
+  const dir = path.dirname(filePath);
+  const chain = [path.dirname(path.dirname(dir)), path.dirname(dir), dir];
+  for (const seg of chain) {
+    try {
+      const st = fs.lstatSync(seg);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue;
+      return false;
+    }
+  }
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch (err) {
+    return err?.code === 'ENOENT';
+  }
+}
+
+function pruneExpiredPolicyTickets(dir, now) {
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.endsWith('.json') && !name.endsWith('.tmp')) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (!Number.isFinite(st.mtimeMs) || now - st.mtimeMs > POLICY_ASK_TTL_MS) {
+        fs.rmSync(full, { force: true });
+      }
+    } catch {
+      /* fail-open per file */
+    }
+  }
+}
+
+/**
+ * Record a short-lived, exact-content, consume-once ticket when an interactive PreToolUse
+ * hook prompts the human (`ask`) to approve an isolated .ratchet.json policy commit.
+ */
+export function recordPolicyCommitAskTicket(root, ratchetSha, options = {}) {
+  if (!root || !ratchetSha) return false;
+  const target = resolvePolicyAskTicketPath(root, options.homeDir);
+  if (!target || !isSafeTicketPath(target.filePath)) return false;
+  const headSha = readHeadShaSafe(root);
+  const now = options.now ?? Date.now();
+  if (!headSha || !Number.isFinite(now)) return false;
+  const tmp = path.join(target.dir, `.${path.basename(target.filePath)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.mkdirSync(target.dir, { recursive: true, mode: 0o700 });
+    pruneExpiredPolicyTickets(target.dir, now);
+    if (!isSafeTicketPath(target.filePath)) return false;
+    const payload = { v: POLICY_ASK_VERSION, repo: target.realRoot, headSha, ratchetSha, createdAt: now };
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(payload)}\n`, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, target.filePath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * Verify and consume a short-lived interactive policy-commit ticket during git pre-commit.
+ * Fails closed unless repo, HEAD, staged .ratchet.json sha256, and TTL all match exactly.
+ */
+export function consumePolicyCommitAskTicket(root, stagedRatchetBytes, options = {}) {
+  if (!root || !Buffer.isBuffer(stagedRatchetBytes) || stagedRatchetBytes.length === 0) return false;
+  const target = resolvePolicyAskTicketPath(root, options.homeDir);
+  if (!target || !isSafeTicketPath(target.filePath)) return false;
+  let parsed;
+  try {
+    const lst = fs.lstatSync(target.filePath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 4096) return false;
+    parsed = JSON.parse(fs.readFileSync(target.filePath, 'utf8'));
+  } catch {
+    return false;
+  }
+  const now = options.now ?? Date.now();
+  const expired = !Number.isFinite(now) || !Number.isFinite(parsed?.createdAt) ||
+    parsed.createdAt > now + POLICY_ASK_CLOCK_SKEW_MS || now - parsed.createdAt > POLICY_ASK_TTL_MS;
+  if (expired) {
+    fs.rmSync(target.filePath, { force: true });
+    return false;
+  }
+  const headSha = readHeadShaSafe(root);
+  const stagedSha = sha256Hex(stagedRatchetBytes);
+  const matches =
+    parsed?.v === POLICY_ASK_VERSION &&
+    parsed.repo === target.realRoot &&
+    Boolean(headSha) &&
+    parsed.headSha === headSha &&
+    parsed.ratchetSha === stagedSha;
+  if (matches) {
+    fs.rmSync(target.filePath, { force: true });
+    return true;
+  }
+  return false;
 }

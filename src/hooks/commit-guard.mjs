@@ -21,7 +21,13 @@ import {
   getWorkingTreeEntries,
   toPosix,
 } from './commit-git.mjs';
-import { evaluateCommitIsolation } from './commit-policy.mjs';
+import {
+  consumePolicyCommitAskTicket,
+  evaluateCommitIsolation,
+  isRatchetOnlyPolicyAskReasons,
+  readStagedRatchetBytes,
+  readVerifiedRatchetPolicySha,
+} from './commit-policy.mjs';
 import {
   buildCommitPlan,
   evaluateBulkRenameIsolation,
@@ -70,6 +76,30 @@ function hasManagedCommitMsgHook(root) {
   } catch {
     return false;
   }
+}
+
+function hasManagedPreCommitHook(root) {
+  const gitDir = root ? resolveGitDir(root) : null;
+  if (!gitDir) return false;
+  try {
+    return fs.readFileSync(path.join(gitDir, 'hooks', 'pre-commit'), 'utf8').includes('commit-gate pre-commit');
+  } catch {
+    return false;
+  }
+}
+
+function resolveSingleTxPolicyCommitAsk(tx, txCount, txOut, root, formatted) {
+  if (txCount !== 1 || tx.isAmend || tx.noVerify) return null;
+  if (!isRatchetOnlyPolicyAskReasons(txOut.committedEntries, formatted)) return null;
+  const ratchetSha = readVerifiedRatchetPolicySha(root, txOut.committedEntries[0]);
+  if (!ratchetSha) return null;
+  return { ratchetSha, hasPreCommitHook: hasManagedPreCommitHook(root) };
+}
+
+function tryConsumePolicyCommitAsk(root, stagedInfo, errors, deps) {
+  if (errors.length === 0 || !isRatchetOnlyPolicyAskReasons(stagedInfo, errors)) return errors;
+  const stagedBytes = readStagedRatchetBytes(root);
+  return consumePolicyCommitAskTicket(root, stagedBytes, { homeDir: deps.homeDir, now: deps.now }) ? [] : errors;
 }
 
 function isGitInMergeOrRebase(root) {
@@ -672,6 +702,7 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
   let denyRoot = null;
   let warnRoot = null;
   let firstInvalid = null;
+  let singleTxPolicyCandidate = null;
 
   for (let idx = 0; idx < txs.length; idx++) {
     const tx = txs[idx];
@@ -723,11 +754,15 @@ export function evaluatePreCommitCommand(commandLine, cwd, deps = {}) {
       } else {
         denyRoot ??= repoState.root;
         strictReasons.push(...formatted);
+        singleTxPolicyCandidate = resolveSingleTxPolicyCommitAsk(tx, txs.length, txOut, repoState.root, formatted);
       }
     }
   }
 
   if (strictReasons.length > 0) {
+    if (singleTxPolicyCandidate && activeRepos.length === 1) {
+      return emptyPreCommitResult('ask', strictReasons, denyRoot, { policyCommitAsk: singleTxPolicyCandidate });
+    }
     return emptyPreCommitResult('deny', strictReasons, denyRoot);
   }
   if (activeRepos.length === 0) {
@@ -791,7 +826,7 @@ export function runCommitGate(stage, root, msgFile, deps = {}) {
       homeDir: deps.homeDir,
       trustExtraChecks: deps.trustExtraChecks,
     });
-    errors = res.errors;
+    errors = tryConsumePolicyCommitAsk(root, stagedInfo, res.errors, deps);
     warnings = res.warnings ?? [];
     if (errors.length === 0) {
       if (warnings.length > 0) {
