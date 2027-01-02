@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, execSync } from 'node:child_process';
+import { execFileSync, execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   CURRENT_ENGINE_GEN,
@@ -784,4 +784,153 @@ test('slash-command templates resolve verify-playbook.md path and buildHookComma
   assert.ok(ssCmd.includes('stop-hook.mjs') && ssCmd.includes('--event session-start'), `unexpected session-start cmd: ${ssCmd}`);
   const preCmd = buildHookCommand('claude', repoBin, 'pre-edit');
   assert.ok(preCmd.includes('pre-edit-hook.mjs') && !preCmd.includes('--event'), `unexpected pre-edit cmd: ${preCmd}`);
+});
+
+test('extensionless bin/code-ratchet wrapper syncs across plugin/runtime/~/.local/bin and executes via PATH & symlinks', async () => {
+  if (process.platform === 'win32') return;
+  const repoWrapper = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'code-ratchet');
+  const nodeDir = path.dirname(process.execPath);
+
+  await withTempDir(tmp => {
+    const repo = path.join(tmp, 'sample-repo');
+    fs.mkdirSync(repo, { recursive: true });
+
+    // 1. Direct & chained-symlink invocation of bin/code-ratchet works cleanly
+    const directRes = spawnSync(repoWrapper, ['status', '--repo-only', '--json'], { cwd: repo, encoding: 'utf8' });
+    assert.equal(directRes.status, 0, directRes.stderr);
+    assert.equal(JSON.parse(directRes.stdout).enabled, false);
+
+    const link1 = path.join(tmp, 'cr-link-1');
+    const link2 = path.join(tmp, 'cr-link-2');
+    fs.symlinkSync(repoWrapper, link1);
+    fs.symlinkSync(link1, link2);
+    const symRes = spawnSync(link2, ['status', '--repo-only', '--json'], { cwd: repo, encoding: 'utf8' });
+    assert.equal(symRes.status, 0, symRes.stderr);
+    assert.equal(JSON.parse(symRes.stdout).enabled, false);
+
+    // 2. Fail-closed when sibling code-ratchet.mjs is missing
+    const brokenDir = path.join(tmp, 'broken-bin');
+    fs.mkdirSync(brokenDir, { recursive: true });
+    const orphanWrapper = path.join(brokenDir, 'code-ratchet');
+    fs.copyFileSync(repoWrapper, orphanWrapper);
+    fs.chmodSync(orphanWrapper, 0o755);
+    const brokenRes = spawnSync(orphanWrapper, ['status'], { cwd: repo, encoding: 'utf8' });
+    assert.notEqual(brokenRes.status, 0, 'orphan wrapper without code-ratchet.mjs must fail closed');
+    assert.match(brokenRes.stderr, /CLI entrypoint missing/);
+
+    // 3. Antigravity plugin copy syncs executable bin/code-ratchet (even over stale 0644) + updates ~/.local/bin/code-ratchet
+    const fakeHome = path.join(tmp, 'home');
+    const pluginBinDir = path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'bin');
+    fs.mkdirSync(pluginBinDir, { recursive: true });
+    const pluginWrapper = path.join(pluginBinDir, 'code-ratchet');
+    fs.writeFileSync(pluginWrapper, 'stale\n', { mode: 0o644 });
+    const localBin = path.join(fakeHome, '.local', 'bin', 'code-ratchet');
+    fs.mkdirSync(path.dirname(localBin), { recursive: true });
+    fs.symlinkSync(path.join(pluginBinDir, 'code-ratchet.mjs'), localBin);
+
+    installHarness('antigravity', { homeDir: fakeHome, link: false });
+    assert.ok((fs.statSync(pluginWrapper).mode & 0o111) !== 0, 'installed plugin bin/code-ratchet must be executable');
+    assert.equal(fs.realpathSync(localBin), fs.realpathSync(pluginWrapper), 'old .mjs symlink should upgrade to bin/code-ratchet');
+
+    const minimalPath = `${pluginBinDir}:${nodeDir}:/usr/bin:/bin`;
+    const viaPath = spawnSync('sh', ['-c', 'command -v code-ratchet >/dev/null && code-ratchet status --repo-only --json'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { HOME: fakeHome, PATH: minimalPath },
+    });
+    assert.equal(viaPath.status, 0, viaPath.stderr);
+    assert.equal(JSON.parse(viaPath.stdout).enabled, false);
+
+    // 4. Managed runtime install also creates executable bin/code-ratchet; uninstalling antigravity re-points ~/.local/bin to runtime
+    installHarness('claude', { homeDir: fakeHome, link: false });
+    const runtimeWrapper = path.join(fakeHome, '.code-ratchet', 'runtime', 'bin', 'code-ratchet');
+    assert.ok((fs.statSync(runtimeWrapper).mode & 0o111) !== 0, 'managed runtime bin/code-ratchet must be executable');
+    installHarness('antigravity', { homeDir: fakeHome, link: false });
+    uninstallHarness('antigravity', { homeDir: fakeHome });
+    assert.equal(fs.realpathSync(localBin), fs.realpathSync(runtimeWrapper), 'uninstall antigravity must fall back ~/.local/bin to runtime');
+
+    // 5. Uninstalling sole antigravity cleans up dangling managed symlink; custom regular file at ~/.local/bin/code-ratchet is preserved
+    const soloHome = path.join(tmp, 'solo-home');
+    installHarness('antigravity', { homeDir: soloHome, link: false });
+    const soloLocalBin = path.join(soloHome, '.local', 'bin', 'code-ratchet');
+    assert.ok(fs.existsSync(soloLocalBin));
+    uninstallHarness('antigravity', { homeDir: soloHome });
+    assert.equal(fs.existsSync(soloLocalBin), false, 'dangling managed ~/.local/bin/code-ratchet must be cleaned up');
+
+    const customHome = path.join(tmp, 'custom-home');
+    const customLocalBin = path.join(customHome, '.local', 'bin', 'code-ratchet');
+    fs.mkdirSync(path.dirname(customLocalBin), { recursive: true });
+    fs.writeFileSync(customLocalBin, '#!/bin/sh\necho custom\n', { mode: 0o755 });
+    installHarness('antigravity', { homeDir: customHome, link: false });
+    assert.equal(fs.readFileSync(customLocalBin, 'utf8'), '#!/bin/sh\necho custom\n', 'custom user file must not be clobbered');
+  });
+});
+
+test('pre-commit hook prefers code-ratchet on PATH, falls back cleanly, blocks cycles/oversized files, and fails closed when missing', async () => {
+  if (process.platform === 'win32') return;
+  const nodeDir = path.dirname(process.execPath);
+
+  await withTempDir(tmp => {
+    const fakeHome = path.join(tmp, 'home');
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execSync('git init', { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'hook-test', type: 'module' }));
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.mjs'), 'export const b = 2;\n');
+    initConfig(repo);
+    const cfgPath = path.join(repo, '.ratchet.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.fileSize.defaultMaxLines = 10;
+    cfg.fileSize.tierMaxLines = { '.mjs': 10 };
+    cfg.boundaries = { mode: 'error', includeTests: false, exclude: [], aliases: {}, noCycles: { enabled: true, mode: 'error' }, rules: [], baseline: { edges: {}, cycles: [] } };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    execSync('git add .', { cwd: repo, stdio: 'ignore' });
+    execSync('git -c user.name="t" -c user.email="t@t" commit -m "chore: init"', { cwd: repo, stdio: 'ignore' });
+
+    installHarness('antigravity', { homeDir: fakeHome, link: false });
+    installGitHook(repo, { homeDir: fakeHome, link: false });
+    const hookFile = path.join(repo, '.git', 'hooks', 'pre-commit');
+    const hookText = fs.readFileSync(hookFile, 'utf8');
+    assert.ok(hookText.includes('command -v code-ratchet'), 'pre-commit hook must check PATH code-ratchet first');
+    assert.ok(hookText.includes('fail-closed'), 'pre-commit hook must include fail-closed error guidance');
+
+    // 1. Oversized file staged -> blocked via PATH code-ratchet (antigravity plugin bin)
+    const oversized = Array.from({ length: 15 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), oversized);
+    execSync('git add src/a.mjs', { cwd: repo, stdio: 'ignore' });
+    const pluginBinDir = path.join(fakeHome, '.gemini', 'config', 'plugins', 'code-ratchet', 'bin');
+    const oversizedRes = spawnSync('sh', [hookFile], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { HOME: fakeHome, PATH: `${pluginBinDir}:${nodeDir}:/usr/bin:/bin` },
+    });
+    assert.notEqual(oversizedRes.status, 0, 'pre-commit must block oversized file via PATH code-ratchet');
+    assert.match(`${oversizedRes.stdout}\n${oversizedRes.stderr}`, /\[file-size\]/);
+
+    // 2. Circular dependency staged -> blocked via fallback managed runtime even when code-ratchet is absent from PATH
+    fs.writeFileSync(path.join(repo, 'src', 'a.mjs'), "import { b } from './b.mjs';\nexport const a = b + 1;\n");
+    fs.writeFileSync(path.join(repo, 'src', 'b.mjs'), "import { a } from './a.mjs';\nexport const b = a + 1;\n");
+    execSync('git add src/a.mjs src/b.mjs', { cwd: repo, stdio: 'ignore' });
+    const cycleRes = spawnSync('sh', [hookFile], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { HOME: fakeHome, PATH: `${nodeDir}:/usr/bin:/bin` },
+    });
+    assert.notEqual(cycleRes.status, 0, 'pre-commit must block circular dependency via fallback path');
+    assert.match(`${cycleRes.stdout}\n${cycleRes.stderr}`, /\[boundaries:cycle\]/);
+
+    // 3. Fail-closed when code-ratchet is completely unavailable (no PATH, no runtime, no plugin, no ~/.local/bin)
+    fs.rmSync(path.join(fakeHome, '.code-ratchet'), { recursive: true, force: true });
+    fs.rmSync(path.join(fakeHome, '.gemini'), { recursive: true, force: true });
+    fs.rmSync(path.join(fakeHome, '.local'), { recursive: true, force: true });
+    const missingRes = spawnSync('sh', [hookFile], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { HOME: fakeHome, PATH: `${nodeDir}:/usr/bin:/bin` },
+    });
+    assert.notEqual(missingRes.status, 0, 'pre-commit must fail closed when code-ratchet CLI cannot be found');
+    assert.match(missingRes.stderr, /fail-closed/i);
+    assert.match(missingRes.stderr, /install --all --copy/);
+  });
 });

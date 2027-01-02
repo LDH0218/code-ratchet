@@ -94,6 +94,14 @@ for (const logoRel of [parsed[1].data.logo, parsed[3].data.interface?.logo, pars
   assert.ok(fs.existsSync(path.join(ROOT, logoRel)), `Referenced logo asset missing: ${logoRel}`);
 }
 
+for (const binRel of ['bin/code-ratchet', 'bin/code-ratchet.mjs']) {
+  const fullBin = path.join(ROOT, binRel);
+  assert.ok(fs.existsSync(fullBin), `Missing required CLI entrypoint: ${binRel}`);
+  if (process.platform !== 'win32') {
+    assert.ok((fs.statSync(fullBin).mode & 0o111) !== 0, `CLI entrypoint must be executable: ${binRel}`);
+  }
+}
+
 const slashMd = buildSlashCommandMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
 const skillMd = buildCodexSkillMarkdown('/opt/code-ratchet/bin/code-ratchet.mjs');
 assert.ok(slashMd.includes('${ARGUMENTS:-check}'), 'Slash command must default to auto-evolving check');

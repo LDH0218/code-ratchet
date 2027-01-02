@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+SELF="$0"
+while [ -L "$SELF" ]; do
+  case "$SELF" in
+    -*) SELF="./$SELF" ;;
+  esac
+  DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+  TARGET=$(readlink "$SELF")
+  case "$TARGET" in
+    /*) SELF="$TARGET" ;;
+    *) SELF="$DIR/$TARGET" ;;
+  esac
+done
+
+case "$SELF" in
+  -*) SELF="./$SELF" ;;
+esac
+DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+ENTRY="$DIR/code-ratchet.mjs"
+
+if [ ! -f "$ENTRY" ]; then
+  echo "[code-ratchet] Error: CLI entrypoint missing at $ENTRY. Reinstall with: node bin/code-ratchet.mjs install --all --copy" >&2
+  exit 1
+fi
+
+exec node "$ENTRY" "$@"

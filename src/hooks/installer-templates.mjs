@@ -10,7 +10,7 @@ const SKILL_TEMPLATE_PATH = path.join(PKG_ROOT, 'skills', 'ratchet', 'SKILL.md')
 export const RECAST_PLAYBOOK_PATH = path.join(PKG_ROOT, 'skills', 'ratchet', 'recast-playbook.md');
 export const VERIFY_PLAYBOOK_PATH = path.join(PKG_ROOT, 'skills', 'ratchet', 'verify-playbook.md');
 
-export function quoteCmdPath(p) {
+function quoteCmdPath(p) {
   if (process.platform === 'win32') return `"${p.replace(/"/g, '\\"')}"`;
   return `'${p.replace(/'/g, "'\\''")}'`;
 }
@@ -44,6 +44,47 @@ export function buildSlashCommandMarkdown(binPath) {
   return template
     .replace(/```bash[\s\S]*?```/, directBash)
     .replaceAll('skills/ratchet/verify-playbook.md', verifyPlaybook);
+}
+
+export function buildGitHookCommandBlock(stage, binPath, options = {}) {
+  const quotedBin = quoteCmdPath(binPath);
+  const isJsEntry = /\.[cm]?js$/i.test(binPath);
+  const pinnedCond = isJsEntry ? `[ -f ${quotedBin} ]` : `[ -x ${quotedBin} ]`;
+  const pinnedExec = isJsEntry ? `node ${quotedBin}` : quotedBin;
+  const stageArgs =
+    stage === 'commit-msg'
+      ? 'commit-gate commit-msg "$_cr_root" "$1"'
+      : 'commit-gate pre-commit "$_cr_root"';
+  const branches = options.preferPinnedBin
+    ? [
+        `if ${pinnedCond}; then`,
+        `  ${pinnedExec} ${stageArgs} || exit 1`,
+        'elif command -v code-ratchet >/dev/null 2>&1; then',
+        `  code-ratchet ${stageArgs} || exit 1`,
+      ]
+    : [
+        'if command -v code-ratchet >/dev/null 2>&1; then',
+        `  code-ratchet ${stageArgs} || exit 1`,
+        `elif ${pinnedCond}; then`,
+        `  ${pinnedExec} ${stageArgs} || exit 1`,
+      ];
+  const missingMsg =
+    "[code-ratchet] Error: 'code-ratchet' CLI not found (checked PATH, ~/.local/bin, ~/.code-ratchet/runtime, and Antigravity plugin). " +
+    'Blocking commit (fail-closed). Reinstall with: node bin/code-ratchet.mjs install --all --copy';
+  return [
+    '_cr_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"',
+    ...branches,
+    'elif [ -x "$HOME/.local/bin/code-ratchet" ]; then',
+    `  "$HOME/.local/bin/code-ratchet" ${stageArgs} || exit 1`,
+    'elif [ -f "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" ]; then',
+    `  node "$HOME/.code-ratchet/runtime/bin/code-ratchet.mjs" ${stageArgs} || exit 1`,
+    'elif [ -f "$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs" ]; then',
+    `  node "$HOME/.gemini/config/plugins/code-ratchet/bin/code-ratchet.mjs" ${stageArgs} || exit 1`,
+    'else',
+    `  echo "${missingMsg}" >&2`,
+    '  exit 1',
+    'fi',
+  ].join('\n');
 }
 
 export function buildCodexSkillMarkdown(binPath) {

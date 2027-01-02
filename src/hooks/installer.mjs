@@ -7,13 +7,13 @@ import { makeContractError } from '../contracts.mjs';
 import {
   BIN_PATH,
   buildCodexSkillMarkdown,
+  buildGitHookCommandBlock,
   buildHookCommand,
   buildSlashCommandMarkdown,
   CORE_PATH,
   PKG_ROOT,
   RECAST_PLAYBOOK_PATH,
   VERIFY_PLAYBOOK_PATH,
-  quoteCmdPath,
 } from './installer-templates.mjs';
 
 export { buildCodexSkillMarkdown, buildSlashCommandMarkdown };
@@ -181,7 +181,13 @@ function copyDirRecursive(srcDir, destDir, skipNames = PLUGIN_COPY_SKIP) {
       copyDirRecursive(s, d, skipNames);
     } else {
       if (isSymbolicLinkSafe(d) || (fs.existsSync(d) && fs.lstatSync(d).isDirectory())) removePathSafe(d);
+      const mode = fs.statSync(s).mode & 0o777;
       fs.copyFileSync(s, d);
+      try {
+        fs.chmodSync(d, mode);
+      } catch {
+        /* ignore on Windows */
+      }
     }
   }
   for (const existing of fs.readdirSync(destDir, { withFileTypes: true })) {
@@ -206,16 +212,109 @@ function isSelfTargetDir(srcDir, destDir) {
   }
 }
 
+function ensureBinExecutables(rootDir) {
+  for (const name of ['code-ratchet', 'code-ratchet.mjs']) {
+    const filePath = path.join(rootDir, 'bin', name);
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      fs.chmodSync(filePath, 0o755);
+    } catch {
+      /* ignore on Windows */
+    }
+  }
+}
+
+function resolveCliWrapperPath(rootDir) {
+  const wrapper = path.join(rootDir, 'bin', 'code-ratchet');
+  if (fs.existsSync(wrapper)) return wrapper;
+  return path.join(rootDir, 'bin', 'code-ratchet.mjs');
+}
+
+function isManagedLocalBinLink(localBinPath) {
+  if (!isSymbolicLinkSafe(localBinPath)) return false;
+  try {
+    const rawTarget = fs.readlinkSync(localBinPath);
+    if (rawTarget.includes(MARKER)) return true;
+    return !fs.existsSync(localBinPath);
+  } catch {
+    return false;
+  }
+}
+
+function linkFileAtomic(targetPath, linkPath) {
+  const dir = path.dirname(linkPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const rand = crypto.randomBytes(4).toString('hex');
+  const tmpLink = path.join(dir, `.${path.basename(linkPath)}.${process.pid}.${Date.now()}.${rand}.tmp`);
+  try {
+    fs.symlinkSync(targetPath, tmpLink);
+    fs.renameSync(tmpLink, linkPath);
+  } catch (err) {
+    fs.rmSync(tmpLink, { force: true });
+    throw err;
+  }
+}
+
+function syncLocalBinEntry(homeDir, targetBinPath, options = {}) {
+  const localBinPath = path.join(homeDir, '.local', 'bin', MARKER);
+  if (options.localBin === false || !targetBinPath || !fs.existsSync(targetBinPath)) {
+    return { path: localBinPath, updated: false, skipped: true };
+  }
+  try {
+    let exists = false;
+    try {
+      fs.lstatSync(localBinPath);
+      exists = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (exists) {
+      if (!isManagedLocalBinLink(localBinPath)) {
+        return { path: localBinPath, updated: false, preserved: true };
+      }
+      const currentTarget = path.resolve(path.dirname(localBinPath), fs.readlinkSync(localBinPath));
+      if (currentTarget === path.resolve(targetBinPath)) {
+        return { path: localBinPath, target: targetBinPath, updated: true };
+      }
+    }
+    linkFileAtomic(targetBinPath, localBinPath);
+    return { path: localBinPath, target: targetBinPath, updated: true };
+  } catch (err) {
+    return { path: localBinPath, updated: false, error: err?.message ?? String(err) };
+  }
+}
+
+function reconcileLocalBinAfterUninstall(homeDir, removedDir) {
+  const localBinPath = path.join(homeDir, '.local', 'bin', MARKER);
+  if (!isManagedLocalBinLink(localBinPath)) return;
+  try {
+    const resolvedTarget = path.resolve(path.dirname(localBinPath), fs.readlinkSync(localBinPath));
+    const removedPrefix = `${path.resolve(removedDir)}${path.sep}`;
+    const pointsIntoRemoved = resolvedTarget.startsWith(removedPrefix) || resolvedTarget === path.resolve(removedDir);
+    if (!pointsIntoRemoved && fs.existsSync(localBinPath)) return;
+    const runtimeWrapper = resolveCliWrapperPath(path.join(homeDir, '.code-ratchet', 'runtime'));
+    if (fs.existsSync(runtimeWrapper)) {
+      linkFileAtomic(runtimeWrapper, localBinPath);
+    } else {
+      fs.unlinkSync(localBinPath);
+    }
+  } catch {
+    /* ignore cleanup errors on optional ~/.local/bin shim */
+  }
+}
+
 function ensureManagedRuntime(homeDir, options = {}) {
   if (options.binPath && options.corePath) {
     return { binPath: options.binPath, corePath: options.corePath, mode: 'custom' };
   }
   const runtimeRoot = path.join(homeDir, '.code-ratchet', 'runtime');
   if (isSelfTargetDir(PKG_ROOT, runtimeRoot)) {
+    const localBin = options.binPath ? undefined : syncLocalBinEntry(homeDir, resolveCliWrapperPath(runtimeRoot), options);
     return {
       binPath: options.binPath ?? BIN_PATH,
       corePath: options.corePath ?? CORE_PATH,
       mode: isSymbolicLinkSafe(runtimeRoot) ? 'link' : 'copy',
+      ...(localBin ? { localBin } : {}),
     };
   }
   const alreadyLinked = isSymbolicLinkSafe(runtimeRoot) && fs.existsSync(runtimeRoot);
@@ -234,7 +333,9 @@ function ensureManagedRuntime(homeDir, options = {}) {
       const srcFile = path.join(PKG_ROOT, file);
       if (fs.existsSync(srcFile)) fs.copyFileSync(srcFile, path.join(runtimeRoot, file));
     }
+    ensureBinExecutables(runtimeRoot);
   }
+  const localBin = options.binPath ? undefined : syncLocalBinEntry(homeDir, resolveCliWrapperPath(runtimeRoot), options);
   writeJsonAtomic(path.join(homeDir, '.code-ratchet', 'runtime-meta.json'), {
     mode: useLink ? 'link' : 'copy',
     sourceRoot: PKG_ROOT,
@@ -244,6 +345,7 @@ function ensureManagedRuntime(homeDir, options = {}) {
     binPath: options.binPath ?? path.join(runtimeRoot, 'bin', 'code-ratchet.mjs'),
     corePath: options.corePath ?? path.join(runtimeRoot, 'src', 'core.mjs'),
     mode: useLink ? 'link' : 'copy',
+    ...(localBin ? { localBin } : {}),
   };
 }
 
@@ -352,13 +454,32 @@ export function installHarness(target, options = {}) {
   if (target === 'antigravity') {
     const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'code-ratchet');
     if (isSelfTargetDir(PKG_ROOT, pluginDir)) {
-      return { target, path: pluginDir, slashCommand: '/ratchet', installed: true, mode: isSymbolicLinkSafe(pluginDir) ? 'link' : 'copy' };
+      const localBin = options.binPath ? undefined : syncLocalBinEntry(home, resolveCliWrapperPath(pluginDir), options);
+      return {
+        target,
+        path: pluginDir,
+        slashCommand: '/ratchet',
+        installed: true,
+        mode: isSymbolicLinkSafe(pluginDir) ? 'link' : 'copy',
+        ...(localBin ? { localBin } : {}),
+      };
     }
     const alreadyLinked = isSymbolicLinkSafe(pluginDir) && fs.existsSync(pluginDir);
     const useLink = options.link === true || (options.link === undefined && alreadyLinked);
     if (useLink) linkDirectoryAtomic(PKG_ROOT, pluginDir);
-    else copyDirRecursive(PKG_ROOT, pluginDir);
-    return { target, path: pluginDir, slashCommand: '/ratchet', installed: true, mode: useLink ? 'link' : 'copy' };
+    else {
+      copyDirRecursive(PKG_ROOT, pluginDir);
+      ensureBinExecutables(pluginDir);
+    }
+    const localBin = options.binPath ? undefined : syncLocalBinEntry(home, resolveCliWrapperPath(pluginDir), options);
+    return {
+      target,
+      path: pluginDir,
+      slashCommand: '/ratchet',
+      installed: true,
+      mode: useLink ? 'link' : 'copy',
+      ...(localBin ? { localBin } : {}),
+    };
   }
 
   if (target === 'claude') {
@@ -431,6 +552,7 @@ export function uninstallHarness(target, options = {}) {
   if (target === 'antigravity') {
     const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'code-ratchet');
     removePathSafe(pluginDir);
+    reconcileLocalBinAfterUninstall(home, pluginDir);
     return { target, path: pluginDir, removed: true };
   }
   if (target === 'codex') {
@@ -483,15 +605,14 @@ function resolveGitHooksDir(repoRoot) {
 
 export function installGitHook(repoRoot, options = {}) {
   const home = options.homeDir ?? os.homedir();
+  const hasExplicitBin = Boolean(options.binPath);
   const binPath = options.binPath ?? ensureManagedRuntime(home, options).binPath;
   const hooksDir = resolveGitHooksDir(repoRoot);
   if (!hooksDir) throw new Error(`Not a Git repository: ${repoRoot}`);
-  const quotedBin = quoteCmdPath(binPath);
-  const dynamicRoot = '"$(git rev-parse --show-toplevel 2>/dev/null || pwd)"';
   const preCommitFile = path.join(hooksDir, 'pre-commit');
   const commitMsgFile = path.join(hooksDir, 'commit-msg');
-  writeManagedGitHook(preCommitFile, `node ${quotedBin} commit-gate pre-commit ${dynamicRoot} || exit 1`);
-  writeManagedGitHook(commitMsgFile, `node ${quotedBin} commit-gate commit-msg ${dynamicRoot} "$1" || exit 1`);
+  writeManagedGitHook(preCommitFile, buildGitHookCommandBlock('pre-commit', binPath, { preferPinnedBin: hasExplicitBin }));
+  writeManagedGitHook(commitMsgFile, buildGitHookCommandBlock('commit-msg', binPath, { preferPinnedBin: hasExplicitBin }));
   return { path: preCommitFile, commitMsgPath: commitMsgFile, installed: true };
 }
 

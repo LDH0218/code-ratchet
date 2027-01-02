@@ -718,7 +718,7 @@ test('red-team P0-2/P1-3/P1-5/P1-6: commit-msg hook gating, amend/chain, -F defe
     assert.ok(noHookCmd.reasons.some(e => e.includes('[commit:mixed-modules]')));
 
     // External -F file is still blocked even with managed commit-msg hook installed
-    installGitHook(repo);
+    installGitHook(repo, { binPath: path.join(ROOT_DIR, 'bin', 'code-ratchet.mjs') });
     const blockedExternal = evaluatePreCommitCommand('git commit -F /etc/hosts', repo);
     assert.equal(blockedExternal.decision, 'deny');
     assert.ok(blockedExternal.reasons.some(e => e.includes('Refusing to read commit message file')));
