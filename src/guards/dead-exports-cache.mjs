@@ -13,9 +13,9 @@ const MAX_CONFIG_HASH_BYTES = 256 * 1024;
 const MAX_EXTENDS_DEPTH = 6;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PRUNE_SCAN = 200;
-const RESOLVER_CONFIG_NAMES = ['tsconfig.json', 'jsconfig.json', 'package.json'];
+const RESOLVER_CONFIG_NAMES = ['tsconfig.json', 'jsconfig.json', 'package.json', 'pnpm-workspace.yaml'];
 const EXTENDS_RE = /"extends"\s*:\s*(?:"([^"]+)"|\[([\s\S]*?)\])/g;
-const MANIFEST_BASENAME_RE = /(?<![A-Za-z0-9._-])[A-Za-z0-9._-]{1,120}\.(?:[cm]?[jt]sx?|vue|svelte)\b/g;
+const MANIFEST_BASENAME_RE = /(?<![A-Za-z0-9._$+@[\]-])[A-Za-z0-9._$+@[\]-]{1,120}\.(?:[cm]?[jt]sx?|vue|svelte)\b/g;
 
 export function extractManifestBasenames(raw) {
   if (!raw || typeof raw !== 'string') return [];
@@ -149,7 +149,7 @@ function computeResolverConfigStamp(root, corpusRels) {
   for (const dirRel of collectAncestorDirs(corpusRels)) {
     const dirAbs = dirRel === '.' ? rootResolved : path.join(rootResolved, dirRel);
     for (const name of RESOLVER_CONFIG_NAMES) {
-      queue.push({ abs: path.join(dirAbs, name), depth: 0, isTs: name !== 'package.json' });
+      queue.push({ abs: path.join(dirAbs, name), depth: 0, isTs: name === 'tsconfig.json' || name === 'jsconfig.json' });
     }
   }
 

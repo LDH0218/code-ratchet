@@ -427,7 +427,12 @@ export function measureTestIntegrity(root, config, options) {
     let entry = lexCache?.get(rel);
     const isTest = isTestFilePath(rel);
     if (!entry) {
-      const content = fs.readFileSync(file, 'utf8');
+      let content;
+      try {
+        content = fs.readFileSync(file, 'utf8');
+      } catch {
+        continue;
+      }
       if (ext === '.rs' && !isTest && !content.includes('#[cfg(')) continue;
       const directives = parseFileDirectives(content, ext);
       const lex = scanLinesLex(content, { includeHtml: false, ext });

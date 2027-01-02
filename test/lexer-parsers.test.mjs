@@ -16,7 +16,9 @@ import {
 } from '../src/lexer.mjs';
 import { scanFunctions, scanPattern } from '../src/scanner.mjs';
 import { measureFunctionComplexity } from '../src/guards/complexity.mjs';
-import { scanTestIntegrityInFile } from '../src/guards/test-integrity.mjs';
+import { scanTestIntegrityInFile, measureTestIntegrity } from '../src/guards/test-integrity.mjs';
+import { computeDeadExportsCacheSig, extractManifestBasenames } from '../src/guards/dead-exports-cache.mjs';
+import { checkTauriIpcWithHelpers } from '../src/guards/tauri-ipc.mjs';
 import { isInRoots, matchesPathPattern } from '../src/rules.mjs';
 import { reconcileBudgets } from '../src/reconcile.mjs';
 import { parseFileDirectives, parseRatchetConfig, parseToolSuppressions } from '../src/contracts.mjs';
@@ -1071,4 +1073,145 @@ test('Slice A parser & glob regressions: anyDirs slash boundary, template regex 
   assert.equal(blockDisable.fileWide, true);
   const blockProse = parseToolSuppressions('/*\n  note about eslint-disable\n*/\nconst x = 1;\n', '.js');
   assert.equal(blockProse.count, 0);
+});
+
+test('Slice A guards accuracy regressions: slop comments/apostrophe, hardcoding peer lex, dead-exports cache/graph, doc-sync ext, tauri-ipc comments, test-integrity ENOENT', () => {
+  // 1. slop: ignore trailing comments and catch apostrophe inside double-quoted placeholder throw
+  const commentOnly = scanPlaceholdersInFile(
+    'if (!ok) throw new Error("bad input"); // replaces throw new Error("not implemented")\n',
+    '.ts',
+    []
+  );
+  assert.equal(commentOnly.length, 0);
+  const pyCommentOnly = scanPlaceholdersInFile(
+    'raise ValueError("bad") # replaces raise NotImplementedError("todo")\n',
+    '.py',
+    []
+  );
+  assert.equal(pyCommentOnly.length, 0);
+  const apostropheBypass = scanPlaceholdersInFile(
+    'throw new Error("don\'t forget: TODO implement");\n',
+    '.ts',
+    []
+  );
+  assert.equal(apostropheBypass.length, 1);
+  assert.equal(apostropheBypass[0].kind, 'js-todo-throw');
+  const rustCommentCfg = scanPlaceholdersInFile(
+    '/*\n#[cfg(test)]\n*/\nfn prod() { todo!(); }\n',
+    '.rs',
+    []
+  );
+  assert.equal(rustCommentCfg.length, 1);
+
+  // 2. hardcoding: changedOnly peer spread populates lex so multiline template literal does not false-positive
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const check = (n: number) => n > 7777;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const doc = `\n  threshold > 7777\n`;\n');
+    const cfg = {
+      roots: ['src'],
+      extensions: ['.ts'],
+      hardcoding: { mode: 'error', numericSpread: 'error', minNumericFiles: 2 },
+    };
+    const incrTpl = measureHardcoding(repo, cfg, {
+      walkSourceFiles,
+      relPath,
+      filterRelSet: new Set(['src/a.ts']),
+      lexCache: new Map(),
+    });
+    assert.deepEqual(incrTpl.currentHardcodingSpread, {});
+
+    // Reverse: real numeric code in peer file DOES trigger numericSpread
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const other = (n: number) => n > 7777;\n');
+    const incrReal = measureHardcoding(repo, cfg, {
+      walkSourceFiles,
+      relPath,
+      filterRelSet: new Set(['src/a.ts']),
+      lexCache: new Map(),
+    });
+    assert.equal(incrReal.currentHardcodingSpread['num:7777'], 2);
+  });
+
+  // 3. dead-exports-cache: pnpm-workspace.yaml invalidates sig; manifest basenames preserve [id].ts and +server.ts
+  withTempDir(repo => {
+    fs.writeFileSync(path.join(repo, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n');
+    const sig1 = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels: ['src/a.ts'] });
+    fs.writeFileSync(path.join(repo, 'pnpm-workspace.yaml'), 'packages:\n  - "apps/*"\n');
+    const sig2 = computeDeadExportsCacheSig({}, true, { root: repo, corpusRels: ['src/a.ts'] });
+    assert.notEqual(sig1, sig2);
+  });
+  assert.deepEqual(
+    extractManifestBasenames('const routes = ["src/routes/[id].ts", "src/routes/+server.ts"];'),
+    ['[id].ts', '+server.ts']
+  );
+
+  // 4. dead-exports-graph: mixed external + internal imports on the same line keep cursor aligned
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'b.js'), 'export const bar = 1;\nexport const dead = 2;\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'a.js'),
+      'import { readFileSync } from "node:fs"; import { bar } from "./b.js";\nconsole.log(readFileSync, bar);\n'
+    );
+    const res = measureDeadExportsAndShims(
+      repo,
+      { roots: ['src'], extensions: ['.js'], deadExports: { enabled: true, mode: 'strict' } },
+      { walkSourceFiles, relPath, isSizeExemptPath, readOnly: true }
+    );
+    assert.deepEqual(res.currentDeadExports['src/b.js'], ['dead']);
+  });
+
+  // 5. doc-sync:ref ignores private uppercase const rename in .ts while catching real export rename
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    const f = path.join(repo, 'src', 'cfg.ts');
+    fs.writeFileSync(f, 'const MAX_RETRIES = 3;\nexport const run = () => MAX_RETRIES;\n');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Doc\nSee `src/cfg.ts`.\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    const docCfg = { docSync: { mode: 'error', checkPaths: true } };
+    fs.writeFileSync(f, 'const MAX_ATTEMPTS = 3;\nexport const run = () => MAX_ATTEMPTS;\n');
+    assert.equal(collectDocSyncReminder(new Set(['src/cfg.ts']), docCfg, repo), null);
+
+    fs.writeFileSync(f, 'const MAX_ATTEMPTS = 3;\nexport const execute = () => MAX_ATTEMPTS;\n');
+    const rem = collectDocSyncReminder(new Set(['src/cfg.ts']), docCfg, repo);
+    assert.ok(rem && rem.kind === 'ref');
+  });
+
+  // 6. tauri-ipc: strips line & block comments in JS/TS invoke calls and Rust generate_handler!
+  withTempDir(repo => {
+    fs.mkdirSync(path.join(repo, 'src-tauri', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src-tauri', 'src', 'lib.rs'),
+      'fn main() { tauri::generate_handler![/* old_cmd, */ real_cmd]; }\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.ts'),
+      '// invoke("removed_cmd")\n/* invoke("also_removed") */\ninvoke("real_cmd");\n'
+    );
+    const clean = checkTauriIpcWithHelpers(repo, {}, walkSourceFiles, relPath);
+    assert.deepEqual(clean.errors, []);
+
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'invoke("real_cmd");\ninvoke("missing_cmd");\n');
+    const bad = checkTauriIpcWithHelpers(repo, {}, walkSourceFiles, relPath);
+    assert.equal(bad.errors.length, 1);
+    assert.match(bad.errors[0], /missing_cmd/);
+  });
+
+  // 7. test-integrity: safely skips TOCTOU-deleted test file without throwing ENOENT
+  withTempDir(repo => {
+    const missing = path.join(repo, 'src', 'gone.test.ts');
+    const res = measureTestIntegrity(
+      repo,
+      { roots: ['src'], extensions: ['.ts'], testIntegrity: { enabled: true } },
+      { walkSourceFiles: () => [missing], relPath, lexCache: new Map() }
+    );
+    assert.deepEqual(res.currentTestSkips, {});
+    assert.deepEqual(res.testIntegrityDetails, {});
+  });
 });

@@ -190,6 +190,8 @@ function diffTsScopeField(oldCfg, newCfg, key, otherKey, relaxations) {
       const nSet = new Set(newVal);
       const removed = oldVal.filter(item => !nSet.has(item));
       if (removed.length > 0) relaxations.push(`removing from tsconfig.${key} (${removed.slice(0, 2).join(', ')})`);
+    } else if (Array.isArray(newCfg[otherKey])) {
+      relaxations.push(`removing tsconfig.${key} while keeping tsconfig.${otherKey}`);
     }
     return;
   }
@@ -208,11 +210,17 @@ function diffTsconfigStrictness(oldCfg, newCfg, relaxations) {
   const newCo = isPlainObject(newCfg.compilerOptions) ? newCfg.compilerOptions : {};
   for (const k of TS_STRICT_FLAGS) {
     const wasOn = oldCo[k] === true || (oldCo.strict === true && TS_STRICT_FAMILY.has(k) && oldCo[k] !== false);
-    if (wasOn && newCo[k] === false) {
+    if (oldCo[k] === true && newCo[k] !== true) {
+      relaxations.push(
+        newCo[k] === false
+          ? `disabling compilerOptions.${k}`
+          : newCo[k] === undefined
+            ? `removing compilerOptions.${k}`
+            : `invalidating compilerOptions.${k}`
+      );
+    } else if (wasOn && newCo[k] !== undefined && newCo[k] !== true) {
       relaxations.push(`disabling compilerOptions.${k}`);
-    } else if (oldCo[k] === true && newCo[k] === undefined) {
-      relaxations.push(`removing compilerOptions.${k}`);
-    } else if (hasExtends && newCo[k] === false && oldCo[k] !== false) {
+    } else if (hasExtends && newCo[k] !== undefined && newCo[k] !== true && (oldCo[k] === undefined || oldCo[k] === true)) {
       relaxations.push(`disabling inherited compilerOptions.${k}`);
     }
   }
@@ -365,7 +373,7 @@ function hasStrictOverrideConfig(entry) {
   return Boolean(exts && exts.length > 0);
 }
 
-function diffLinterOverrides(oldList, newList, topOldRules, relaxations) {
+function diffLinterOverrides(oldList, newList, topOldRules, topOldCats, relaxations) {
   const oldMap = indexOverrides(oldList);
   const newMap = indexOverrides(newList);
   for (const [key, oldEntry] of oldMap) {
@@ -376,6 +384,7 @@ function diffLinterOverrides(oldList, newList, topOldRules, relaxations) {
   for (const [key, newEntry] of newMap) {
     const oldEntry = oldMap.get(key);
     const newRules = collectLinterRulesMap(newEntry);
+    const newCats = collectSeverityObjectMap(newEntry.categories);
     if (!oldEntry) {
       if (newEntry.linter?.enabled === false) relaxations.push('disabling override linter.enabled');
       diffBiomeRuleToggles(undefined, newEntry.linter?.rules, 'override linter.', relaxations);
@@ -383,14 +392,25 @@ function diffLinterOverrides(oldList, newList, topOldRules, relaxations) {
         if (sev === 0) relaxations.push(`disabling override rule "${id}"`);
         else if (topOldRules.has(id) && sev < topOldRules.get(id)) relaxations.push(`weakening override rule "${id}"`);
       }
+      for (const [id, sev] of newCats) {
+        if (sev === 0) relaxations.push(`disabling override category "${id}"`);
+        else if (topOldCats.has(id) && sev < topOldCats.get(id)) relaxations.push(`weakening override category "${id}"`);
+      }
       continue;
     }
     if (oldEntry.linter?.enabled !== false && newEntry.linter?.enabled === false) {
       relaxations.push('disabling override linter.enabled');
     }
     diffBiomeRuleToggles(oldEntry.linter?.rules, newEntry.linter?.rules, 'override linter.', relaxations);
+    diffLinterExtends(oldEntry.extends, newEntry.extends, relaxations);
     diffSeverityMap(collectLinterRulesMap(oldEntry), newRules, 'override rule', relaxations, topOldRules);
+    diffSeverityMap(collectSeverityObjectMap(oldEntry.categories), newCats, 'override category', relaxations, topOldCats);
   }
+}
+
+function normalizeIgnorePatterns(val) {
+  if (typeof val === 'string') return [val];
+  return Array.isArray(val) ? val : null;
 }
 
 function diffJsonLinterStrictness(oldCfg, newCfg, relaxations) {
@@ -400,10 +420,21 @@ function diffJsonLinterStrictness(oldCfg, newCfg, relaxations) {
   diffBiomeRuleToggles(oldCfg.linter?.rules, newCfg.linter?.rules, 'linter.', relaxations);
   diffLinterExtends(oldCfg.extends, newCfg.extends, relaxations);
   const topOldRules = collectLinterRulesMap(oldCfg);
+  const topOldCats = collectSeverityObjectMap(oldCfg.categories);
   diffSeverityMap(topOldRules, collectLinterRulesMap(newCfg), 'rule', relaxations);
-  diffSeverityMap(collectSeverityObjectMap(oldCfg.categories), collectSeverityObjectMap(newCfg.categories), 'category', relaxations);
-  diffLinterOverrides(oldCfg.overrides, newCfg.overrides, topOldRules, relaxations);
-  diffAddedExempts(oldCfg.ignorePatterns, newCfg.ignorePatterns, 'ignorePatterns', relaxations, { isPathGlob: true });
+  diffSeverityMap(topOldCats, collectSeverityObjectMap(newCfg.categories), 'category', relaxations);
+  diffLinterOverrides(oldCfg.overrides, newCfg.overrides, topOldRules, topOldCats, relaxations);
+  if (newCfg.ignorePatterns !== undefined && normalizeIgnorePatterns(newCfg.ignorePatterns) === null) {
+    relaxations.push('invalid ignorePatterns');
+  } else {
+    diffAddedExempts(
+      normalizeIgnorePatterns(oldCfg.ignorePatterns),
+      normalizeIgnorePatterns(newCfg.ignorePatterns),
+      'ignorePatterns',
+      relaxations,
+      { isPathGlob: true }
+    );
+  }
   diffAddedExempts(oldCfg.files?.ignore, newCfg.files?.ignore, 'files.ignore', relaxations, { isPathGlob: true });
 }
 
@@ -568,6 +599,26 @@ function resolvePyTomlTarget(curTableParts, isArrayTable, rawKey, isRuffFile) {
   return null;
 }
 
+function findTomlTripleClose(str, delim) {
+  if (delim === "'''") return str.indexOf("'''", 3);
+  for (let i = 3; i + 2 < str.length; i++) {
+    if (str[i] === '\\') { i++; continue; }
+    if (str[i] === '"' && str[i + 1] === '"' && str[i + 2] === '"') return i;
+  }
+  return -1;
+}
+
+function parseTomlScalarString(val) {
+  if (val.startsWith('"""') && val.endsWith('"""') && val.length >= 6) {
+    return val.slice(3, -3).replace(/\\(["\\])/g, '$1');
+  }
+  if (val.startsWith("'''") && val.endsWith("'''") && val.length >= 6) {
+    return val.slice(3, -3);
+  }
+  if (/^(?:"(?:\\.|[^"\\])*"|'[^']*')$/.test(val)) return unquoteTomlPart(val);
+  return null;
+}
+
 function recordPyTomlValue(target, val, getSec) {
   if (target.kind === 'mypy-override') {
     if (target.key === 'ignore_errors' && val === 'true') getSec('mypy').overrideIgnoreCount++;
@@ -583,10 +634,14 @@ function recordPyTomlValue(target, val, getSec) {
     return;
   }
   const { key } = target;
+  const scalarStr = parseTomlScalarString(val);
   if (val === 'true' || val === 'false') {
     bucket.bools[key] = val === 'true';
-  } else if (/^(?:"(?:\\.|[^"\\])*"|'[^']*')$/.test(val)) {
-    bucket.strings[key] = unquoteTomlPart(val);
+  } else if (scalarStr !== null) {
+    bucket.strings[key] = scalarStr;
+    if (PY_LIST_EXEMPT_KEYS.has(key)) {
+      bucket.lists[key] = [...(bucket.lists[key] ?? []), scalarStr];
+    }
   } else if (key === 'per-file-ignores' && val.startsWith('{')) {
     parseTomlInlinePerFileIgnores(val, bucket);
   } else if (val.startsWith('[') && PY_LIST_EXEMPT_KEYS.has(key)) {
@@ -624,7 +679,16 @@ function parsePyStrictSections(raw, isRuffFile) {
     if (!kv) continue;
     const [rawKey, initVal] = kv;
     let val = initVal;
-    if (val.startsWith('[')) {
+    if (val.startsWith('"""') || val.startsWith("'''")) {
+      const delim = val.slice(0, 3);
+      let closeIdx = findTomlTripleClose(val, delim);
+      while (closeIdx === -1 && i + 1 < lines.length) {
+        i++;
+        val += `\n${lines[i]}`;
+        closeIdx = findTomlTripleClose(val, delim);
+      }
+      if (closeIdx !== -1) val = val.slice(0, closeIdx + 3);
+    } else if (val.startsWith('[')) {
       while (!isTomlDelimClosed(val, '[', ']') && i + 1 < lines.length) {
         i++;
         val += ` ${stripTomlComment(lines[i]).trim()}`;

@@ -12,6 +12,7 @@ import {
 } from '../src/core.mjs';
 import { classifyRatchetConfigEdit } from '../src/config-diff.mjs';
 import { classifyToolchainConfigEdit } from '../src/guards/toolchain-config.mjs';
+import { measureSlopAndDuplicates } from '../src/guards/slop.mjs';
 import { checkAntiGaming, measureDirectiveBudget, recordApprovedConfig } from '../src/surgery.mjs';
 import {
   GLOBAL_HARNESSES,
@@ -1886,5 +1887,108 @@ test('Slice A security & contract regressions: duplicate extraChecks, boundaries
     assert.equal(ran, 'ok');
     assert.equal(fs.existsSync(lockPath), false);
     assert.equal(fs.existsSync(`${lockPath}.reclaim`), false);
+  });
+});
+
+test('Slice A guards security regressions: toolchain-config bypasses and slop cache symlink refusal', async () => {
+  // 1. tsconfig include -> files:[] switch and non-boolean strict:null blocked; removing include alone (broadening) allowed
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'tsconfig.json',
+      '{"compilerOptions":{"strict":true},"include":["src/**/*"]}',
+      '{"compilerOptions":{"strict":true},"files":[]}'
+    ).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'tsconfig.json',
+      '{"compilerOptions":{"strict":true},"include":["src/**/*"]}',
+      '{"compilerOptions":{"strict":true}}'
+    ).allow,
+    true
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'tsconfig.json',
+      '{"compilerOptions":{"strict":true}}',
+      '{"compilerOptions":{"strict":null}}'
+    ).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'tsconfig.json',
+      '{"compilerOptions":{"strict":true}}',
+      '{"compilerOptions":{"strict":true,"noImplicitAny":null}}'
+    ).allow,
+    false
+  );
+
+  // 2. linter override categories / extends and string ignorePatterns blocked
+  assert.equal(
+    classifyToolchainConfigEdit(
+      '.oxlintrc.json',
+      '{"categories":{"correctness":"error"}}',
+      '{"categories":{"correctness":"error"},"overrides":[{"files":["**/*.js"],"categories":{"correctness":"off"}}]}'
+    ).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      '.eslintrc.json',
+      '{"overrides":[{"files":["*.ts"],"extends":["strict-ts"]}]}',
+      '{"overrides":[{"files":["*.ts"]}]}'
+    ).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit('.eslintrc.json', '{}', '{"ignorePatterns":"**/*"}').allow,
+    false
+  );
+
+  // 3. pyproject.toml mypy scalar and multiline triple-quoted exclude blocked
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'pyproject.toml',
+      '[tool.mypy]\nstrict = true\n',
+      '[tool.mypy]\nstrict = true\nexclude = ".*"\n'
+    ).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'pyproject.toml',
+      '[tool.mypy]\nstrict = true\n',
+      '[tool.mypy]\nstrict = true\nexclude = """\n(?x)\n  ^src/\n"""\n'
+    ).allow,
+    false
+  );
+  assert.equal(
+    classifyToolchainConfigEdit(
+      'pyproject.toml',
+      '[tool.mypy]\nstrict = true\nexclude = "generated/"\n',
+      '[tool.mypy]\nstrict = true\nexclude = "generated/"\n'
+    ).allow,
+    true
+  );
+
+  // 4. slop disk cache refuses pre-planted symlink in .git/code-ratchet.cache.json
+  await withTempDir(dir => {
+    const repo = path.join(dir, 'slop-sym');
+    const outsideTarget = path.join(dir, 'outside-secret.txt');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(outsideTarget, 'UNTOUCHED');
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'a.js'), 'export function f() { return 1; }\n');
+    const cachePath = path.join(resolveGitDir(repo), 'code-ratchet.cache.json');
+    fs.symlinkSync(outsideTarget, cachePath);
+
+    measureSlopAndDuplicates(
+      repo,
+      { roots: ['src'], extensions: ['.js'], duplicateCode: { mode: 'warn' } },
+      { walkSourceFiles, relPath, isSizeExemptPath: () => false, scanFunctions: () => [], readOnly: false }
+    );
+    assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'UNTOUCHED');
   });
 });

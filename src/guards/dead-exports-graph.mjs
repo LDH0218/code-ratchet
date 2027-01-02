@@ -132,7 +132,9 @@ function collectFromSpecsByLine(strLines, specMap) {
     const line = strLines[i] ?? '';
     if (!line.includes('from')) continue;
     const specs = [];
-    for (const m of line.matchAll(/\bfrom\s*(['"])([^'"]+)\1/g)) if (specMap.has(m[2])) specs.push(specMap.get(m[2]));
+    for (const m of line.matchAll(/\bfrom\s*(['"])([^'"]+)\1/g)) {
+      specs.push(specMap.has(m[2]) ? specMap.get(m[2]) : null);
+    }
     if (specs.length > 0) byLine.set(i, specs);
   }
   return byLine;
@@ -263,7 +265,9 @@ function parseJsTsBindings(content, rel, ext, resolver, lex) {
     const list = fromSpecsByLine.get(fromLine), idx = lineCursor.get(fromLine) ?? 0;
     if (!list || idx >= list.length) continue;
     lineCursor.set(fromLine, idx + 1);
-    const target = list[idx], trimmed = found.clause.trim().replace(/^type\s+/, '').trim();
+    const target = list[idx];
+    if (!target) continue;
+    const trimmed = found.clause.trim().replace(/^type\s+/, '').trim();
     out.importedTargets.add(target);
     if (kind === 'import') recordImportBinding(trimmed, target, out);
     else recordExportBinding(trimmed, target, out);

@@ -770,28 +770,38 @@ export function evaluatePreEditDocSync({ rel, ext, oldContent, config, denyError
   }
 }
 
-const STRUCT_EXPORT_PATTERNS = [
-  /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][\w$]*)/gm,
-  /^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][\w]*)/gm,
-  /^(?:func|type|var|const)\s+(?:\([^)]*\)\s+)?([A-Z][\w]*)/gm,
-  /^(?:async\s+)?(?:def|class)\s+([A-Za-z_][\w]*)/gm,
-];
+const JS_EXPORT_RE =
+  /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][\w$]*)/gm;
+const RUST_EXPORT_RE =
+  /^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][\w]*)/gm;
+const PY_EXPORT_RE = /^(?:async\s+)?(?:def|class)\s+([A-Za-z_][\w]*)/gm;
+const JS_TS_DOC_EXPORT_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts', '.vue', '.svelte']);
 
 function extractPublicExportNames(content, ext = '') {
   const names = new Set();
-  const text = stripCodeByLine(String(content ?? ''), ext).join('\n');
-  for (const re of STRUCT_EXPORT_PATTERNS) {
+  const lowerExt = String(ext || '').toLowerCase();
+  const text = stripCodeByLine(String(content ?? ''), lowerExt).join('\n');
+  const patterns = JS_TS_DOC_EXPORT_EXTS.has(lowerExt)
+    ? [JS_EXPORT_RE]
+    : lowerExt === '.rs'
+      ? [RUST_EXPORT_RE]
+      : lowerExt === '.py'
+        ? [PY_EXPORT_RE]
+        : [JS_EXPORT_RE, RUST_EXPORT_RE, PY_EXPORT_RE];
+  for (const re of patterns) {
     re.lastIndex = 0;
     for (const m of text.matchAll(re)) {
       if (m[1]) names.add(m[1]);
     }
   }
-  for (const m of text.matchAll(/^\s*export\s*\{([^}]+)\}/gm)) {
-    for (const part of m[1].split(',')) {
-      const cleaned = part.trim().replace(/^type\s+/, '');
-      const tok = cleaned.split(/\s+as\s+/);
-      const name = (tok[1] ?? tok[0] ?? '').trim();
-      if (name && /^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+  if (!lowerExt || JS_TS_DOC_EXPORT_EXTS.has(lowerExt)) {
+    for (const m of text.matchAll(/^\s*export\s*\{([^}]+)\}/gm)) {
+      for (const part of m[1].split(',')) {
+        const cleaned = part.trim().replace(/^type\s+/, '');
+        const tok = cleaned.split(/\s+as\s+/);
+        const name = (tok[1] ?? tok[0] ?? '').trim();
+        if (name && /^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+      }
     }
   }
   return names;

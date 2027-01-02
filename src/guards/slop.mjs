@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLineIgnoredByDirective, parseFileDirectives } from '../contracts.mjs';
-import { findMatchingDelim, isSigTypeBrace, scanFileLex, scanLinesLex } from '../lexer.mjs';
+import { findMatchingDelim, isSigTypeBrace, scanFileLex } from '../lexer.mjs';
 import { JS_TS_EXTS, isTestFilePath, matchesPathPattern, placeholderSizeExcludes, resolvePlaceholderRoots } from '../rules.mjs';
 import { resolveGitDir } from '../env-paths.mjs';
 
@@ -16,14 +16,14 @@ const MAX_CACHE_ENTRIES = 10000;
 
 const RUST_TEST_STOP_RE = /^\s*#\[cfg\((?:test\b|all\([^)]*\btest\b)/;
 const PLACEHOLDER_THROW_RE =
-  /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bstub\b|\bfixme\b)/i;
+  /\bthrow\s+new\s+\w*Error\s*\(\s*(['"`])(?:\\.|(?!\1)[^\\])*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bstub\b|\bfixme\b)/i;
 const PLACEHOLDER_THROW_TEST_RE =
-  /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bfixme\b)/i;
+  /\bthrow\s+new\s+\w*Error\s*\(\s*(['"`])(?:\\.|(?!\1)[^\\])*(?:\btodo\b|not\s+implemented|unimplemented|\bplaceholder\b|\bfixme\b)/i;
 const RUST_TODO_RE = /\b(?:todo|unimplemented)!\s*\(/;
 const PY_TODO_RAISE_RE =
-  /\braise\s+NotImplementedError\s*\(\s*['"][^'"]*(?:\btodo\b|\bplaceholder\b|\bstub\b|\bfixme\b)/i;
+  /\braise\s+NotImplementedError\s*\(\s*(['"])(?:\\.|(?!\1)[^\\])*(?:\btodo\b|\bplaceholder\b|\bstub\b|\bfixme\b)/i;
 const PY_TODO_RAISE_TEST_RE =
-  /\braise\s+NotImplementedError\s*\(\s*['"][^'"]*(?:\btodo\b|\bplaceholder\b|\bfixme\b)/i;
+  /\braise\s+NotImplementedError\s*\(\s*(['"])(?:\\.|(?!\1)[^\\])*(?:\btodo\b|\bplaceholder\b|\bfixme\b)/i;
 const LAZY_COMMENT_RE = new RegExp(
   '(?:\\.\\.\\.\\s*(?:existing|rest\\s+of|remaining|unchanged|omitted|same\\s+as|implement\\s+here|' +
     'insert\\s+[\\w\\s]+here)|(?:existing\\s+code|rest\\s+of\\s+(?:the\\s+)?(?:file|code|implementation)|' +
@@ -173,12 +173,12 @@ export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives,
   const directives = precomputedDirectives ?? parseFileDirectives(content, ext);
   if (directives.ignoreFile) return [];
   const rawLines = content.split('\n');
-  const lex = precomputedLex ?? scanLinesLex(rawLines, { includeHtml: true, ext });
+  const lex = precomputedLex?.codeWithStringsLines ? precomputedLex : scanFileLex(rawLines, ext);
   const hits = [];
 
   for (let i = 0; i < rawLines.length; i++) {
     const raw = rawLines[i];
-    if (ext === '.rs' && RUST_TEST_STOP_RE.test(raw)) break;
+    if (ext === '.rs' && RUST_TEST_STOP_RE.test(lex.codeLines[i] ?? '')) break;
     const lineNum = i + 1;
     if (isLineIgnoredByDirective(directives, lineNum, 'placeholder')) continue;
     if (isLineIgnoredByDirective(directives, lineNum - 1, 'placeholder')) continue;
@@ -188,7 +188,7 @@ export function scanPlaceholdersInFile(content, ext, fns, precomputedDirectives,
       hits.push({ line: lineNum, kind: 'lazy-omission-comment', detail: comment.trim().slice(0, 72) });
       continue;
     }
-    const kind = detectCodePlaceholderOnLine(raw, lex.codeLines[i] ?? '', ext, isTestFile);
+    const kind = detectCodePlaceholderOnLine(lex.codeWithStringsLines[i] ?? '', lex.codeLines[i] ?? '', ext, isTestFile);
     if (kind) hits.push({ line: lineNum, kind, detail: raw.trim().slice(0, 72) });
   }
 
@@ -271,8 +271,25 @@ function resolveGitCachePath(root) {
   return gitDir ? path.join(gitDir, CACHE_FILENAME) : null;
 }
 
+function isSafeDupCachePath(cachePath, { requireExists = false } = {}) {
+  if (!cachePath) return false;
+  try {
+    const dirSt = fs.lstatSync(path.dirname(cachePath));
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    const fileSt = fs.lstatSync(cachePath);
+    return !fileSt.isSymbolicLink() && fileSt.isFile();
+  } catch (err) {
+    if (err?.code === 'ENOENT') return !requireExists;
+    return false;
+  }
+}
+
 function readDiskDupCache(cachePath, dupCfg) {
-  if (!cachePath) return null;
+  if (!isSafeDupCachePath(cachePath, { requireExists: true })) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
     if (
@@ -299,7 +316,8 @@ function readFileOrNull(file) {
 }
 
 function writeDiskDupCache(cachePath, dupCfg, filesMap) {
-  if (!cachePath) return;
+  if (!isSafeDupCachePath(cachePath, { requireExists: false })) return;
+  const tmp = `${cachePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
     const entries = Object.entries(filesMap);
     const capped = entries.length > MAX_CACHE_ENTRIES
@@ -308,11 +326,21 @@ function writeDiskDupCache(cachePath, dupCfg, filesMap) {
     const payload = JSON.stringify({
       v: CACHE_VERSION, minLines: dupCfg.minLines, minTokens: dupCfg.minTokens, files: capped,
     });
-    const tmp = `${cachePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, payload, 'utf8');
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, payload, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, cachePath);
   } catch {
     /* ignore read-only or concurrent cache write failures */
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore cleanup error */
+    }
   }
 }
 

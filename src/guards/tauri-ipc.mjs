@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeContractError } from '../contracts.mjs';
+import { scanFileLex, stripCodeByLine } from '../lexer.mjs';
 
 function isWithinBase(baseDir, target) {
   const rel = path.relative(baseDir, target);
@@ -30,11 +31,12 @@ function assertContainedPath(root, targetRel, label) {
 }
 
 function parseRustHandlers(libRs) {
-  const blockMatch = libRs.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
+  const stripped = stripCodeByLine(libRs, '.rs').join('\n');
+  const blockMatch = stripped.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
   if (!blockMatch) return null;
   const names = new Set();
   for (const rawLine of blockMatch[1].split('\n')) {
-    const line = rawLine.replace(/\/\/.*$/, '').trim();
+    const line = rawLine.trim();
     if (!line) continue;
     for (const part of line.split(',')) {
       const cleaned = part.trim();
@@ -49,13 +51,14 @@ function parseRustHandlers(libRs) {
 const COMMAND_MAP_RE = /export\s+(?:interface\s+CommandMap|type\s+CommandMap\s*=)\s*\{/;
 
 function parseContractCommands(contractsTs) {
-  const hdr = contractsTs.match(COMMAND_MAP_RE);
+  const stripped = stripCodeByLine(contractsTs, '.ts').join('\n');
+  const hdr = stripped.match(COMMAND_MAP_RE);
   if (!hdr) return new Set();
   const bodyStart = hdr.index + hdr[0].length;
   let braceDepth = 1;
   let bodyEnd = -1;
-  for (let i = bodyStart; i < contractsTs.length; i++) {
-    const ch = contractsTs[i];
+  for (let i = bodyStart; i < stripped.length; i++) {
+    const ch = stripped[i];
     if (ch === '{') braceDepth++;
     else if (ch === '}') braceDepth--;
     if (braceDepth === 0) {
@@ -64,11 +67,10 @@ function parseContractCommands(contractsTs) {
     }
   }
   if (bodyEnd === -1) return new Set();
-  const body = contractsTs.slice(bodyStart, bodyEnd);
+  const body = stripped.slice(bodyStart, bodyEnd);
   const names = new Set();
   let depth = 0;
-  for (const rawLine of body.split('\n')) {
-    const line = rawLine.replace(/\/\/.*$/, '');
+  for (const line of body.split('\n')) {
     if (depth === 0) {
       const m = line.match(/^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:/);
       if (m) names.add(m[1]);
@@ -107,7 +109,13 @@ export function checkTauriIpcWithHelpers(root, cfg, walkSourceFilesFn, relPathFn
   const directInvokes = new Map();
   const re = /\binvoke\s*(?:<[^>]*>)?\s*\(\s*['"]([a-zA-Z0-9_]+)['"]/g;
   for (const file of srcFiles) {
-    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    let raw;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = scanFileLex(raw, path.extname(file)).codeWithStringsLines;
     for (let i = 0; i < lines.length; i++) {
       for (const m of lines[i].matchAll(re)) {
         const cmd = m[1];

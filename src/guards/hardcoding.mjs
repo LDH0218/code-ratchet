@@ -417,7 +417,8 @@ function scanHardcodingInFile(content, ext, precomputedDirectives, options = {})
   const spreadRefs = new Map();
 
   for (let i = 0; i < rawLines.length; i++) {
-    if (ext === '.rs' && RUST_TEST_STOP_RE.test(rawLines[i])) break;
+    const stopLine = codeLines ? (codeLines[i] ?? '') : (codeWithStrings[i] ?? '');
+    if (ext === '.rs' && RUST_TEST_STOP_RE.test(stopLine)) break;
     const lineNum = i + 1;
     if (isIgnoredLine(directives, lineNum)) continue;
     const line = codeWithStrings[i] ?? '';
@@ -451,17 +452,16 @@ function getOrScanFileEntry(file, rel, ext, hcCfg, lexCache, isStopHook = false)
   if (!entry) {
     const content = readFileOrNull(file);
     if (content === null) return { singleHits: [], spreadRefs: new Map(), family: langFamilyForExt(ext) };
-    const lex = scanFileLex(content, ext);
-    entry = {
-      content,
-      directives: parseFileDirectives(content, ext),
-      lex,
-      strippedLines: lex.codeLines,
-      strippedText: lex.codeLines.join('\n'),
-      refText: lex.refCodeLines.join('\n'),
-      codeWithStringsLines: lex.codeWithStringsLines,
-    };
+    entry = { content };
     lexCache?.set(rel, entry);
+  }
+  if (!entry.lex && (!entry.strippedLines || !entry.codeWithStringsLines)) {
+    const lex = scanFileLex(entry.content, ext);
+    entry.lex = lex;
+    entry.strippedLines = lex.codeLines;
+    entry.strippedText = lex.codeLines.join('\n');
+    entry.refText = lex.refCodeLines.join('\n');
+    entry.codeWithStringsLines = lex.codeWithStringsLines;
   }
   if (!entry.directives) entry.directives = parseFileDirectives(entry.content, ext);
   if (!entry.hardcoding) {
