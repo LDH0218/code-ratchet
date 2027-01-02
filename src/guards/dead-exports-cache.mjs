@@ -2,17 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { resolveCodeRatchetHomeDir } from '../env-paths.mjs';
+import { hasExplicitCodeRatchetHome, isEphemeralTmpRepo, resolveCodeRatchetHomeDir } from '../env-paths.mjs';
 
 const CACHE_VERSION = 3;
 const CACHE_DIR_SEGMENTS = ['cache', 'dead-exports'];
 const MAX_CACHE_ENTRIES = 5000;
+const MAX_CACHE_FILES = 128;
 const MAX_MANIFEST_BASENAMES = 64;
 const MAX_BASENAME_SCAN_BYTES = 512 * 1024;
 const MAX_CONFIG_HASH_BYTES = 256 * 1024;
 const MAX_EXTENDS_DEPTH = 6;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_PRUNE_SCAN = 200;
 const RESOLVER_CONFIG_NAMES = ['tsconfig.json', 'jsconfig.json', 'package.json', 'pnpm-workspace.yaml'];
 const EXTENDS_RE = /"extends"\s*:\s*(?:"([^"]+)"|\[([\s\S]*?)\])/g;
 const MANIFEST_BASENAME_RE = /(?<![A-Za-z0-9._$+@[\]-])[A-Za-z0-9._$+@[\]-]{1,120}\.(?:[cm]?[jt]sx?|vue|svelte)\b/g;
@@ -76,6 +76,7 @@ function isSafeCacheFilePath(filePath, { requireExists = false } = {}) {
 
 function resolveDeadExportsCachePath(root, homeDir = undefined) {
   if (!root) return null;
+  if (!hasExplicitCodeRatchetHome(homeDir) && isEphemeralTmpRepo(root)) return null;
   const cacheDir = path.join(resolveCodeRatchetHomeDir(homeDir), ...CACHE_DIR_SEGMENTS);
   return path.join(cacheDir, `${sha1Short(realpathSafe(root), 16)}.json`);
 }
@@ -288,18 +289,28 @@ function pruneExpiredCacheFiles(dir, keepFilePath) {
   } catch {
     return;
   }
-  let scanned = 0;
+  const survivors = [];
   for (const name of names) {
-    if (scanned >= MAX_PRUNE_SCAN) break;
     if (name === keepName || (!name.endsWith('.json') && !name.endsWith('.tmp'))) continue;
-    scanned++;
     const full = path.join(dir, name);
     try {
       const st = fs.lstatSync(full);
       if (st.isSymbolicLink() || !st.isFile()) continue;
-      if (Number.isFinite(st.mtimeMs) && now - st.mtimeMs > CACHE_TTL_MS) {
+      if (!Number.isFinite(st.mtimeMs) || now - st.mtimeMs > CACHE_TTL_MS) {
         fs.rmSync(full, { force: true });
+      } else {
+        survivors.push({ full, mtimeMs: st.mtimeMs });
       }
+    } catch {
+      /* fail-open per file */
+    }
+  }
+  const maxSiblings = Math.max(0, MAX_CACHE_FILES - 1);
+  if (survivors.length <= maxSiblings) return;
+  survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  for (let i = 0; i < survivors.length - maxSiblings; i++) {
+    try {
+      fs.rmSync(survivors[i].full, { force: true });
     } catch {
       /* fail-open per file */
     }

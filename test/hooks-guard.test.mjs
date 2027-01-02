@@ -2789,6 +2789,20 @@ test('Stop hook session baseline & once-only manual-review reminders (cache stay
     assert.ok(fs.readdirSync(cacheDir).some(f => f.endsWith('.json')));
     assert.equal(fs.existsSync(path.join(repo, '.git', 'stop-baselines')), false);
     assert.equal(fs.existsSync(path.join(repo, 'stop-baselines')), false);
+
+    // Ephemeral tmp repo without explicit homeDir/CODE_RATCHET_HOME must skip disk persistence
+    const prevHomeEnv = process.env.CODE_RATCHET_HOME;
+    delete process.env.CODE_RATCHET_HOME;
+    try {
+      const ephSnap = captureSessionStartBaseline(repo, 'sess-ephemeral-guard', new Set(['src/app.ts']));
+      assert.equal(ephSnap, null, 'ephemeral tmp repo without explicit homeDir must not write baseline snapshot');
+      recordStopSessionTouch(repo, 'sess-ephemeral-guard', [path.join(repo, 'src', 'app.ts')]);
+      const ephFiltered = filterStopHookErrors(repo, 'sess-ephemeral-guard', new Set(['src/app.ts']), ['[anti-gaming] .ratchet.json: test']);
+      assert.equal(ephFiltered.snapshot, null);
+      assert.deepEqual(ephFiltered.blockingErrors, ['[anti-gaming] .ratchet.json: test']);
+    } finally {
+      if (prevHomeEnv !== undefined) process.env.CODE_RATCHET_HOME = prevHomeEnv;
+    }
   });
 });
 

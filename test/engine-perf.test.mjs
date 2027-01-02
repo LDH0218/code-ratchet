@@ -1267,5 +1267,43 @@ test('dead-exports cache #10 & #14: unbounded manifest returns null, symlink cac
     assert.equal(reloaded.entries.has('src/deleted_0.ts'), false, 'deleted entry must be pruned');
     assert.equal(fs.existsSync(staleFile), false, 'expired >7d cache file must be cleaned up');
     assert.equal(fs.existsSync(freshFile), true, 'fresh sibling cache file must be preserved');
+
+    // #15: ephemeral tmp repo skips disk cache unless homeDir/CODE_RATCHET_HOME is explicit
+    const prevHomeEnv = process.env.CODE_RATCHET_HOME;
+    delete process.env.CODE_RATCHET_HOME;
+    try {
+      const ephStore = loadDeadExportsGraphCache(repo, 'sig-ephemeral');
+      assert.equal(ephStore.filePath, null, 'ephemeral tmp repo without explicit homeDir must not persist to real home');
+      ephStore.entries.set('src/a.ts', { stamp: '1:1', isTest: false, hasParse: true, bindings: null, basenames: null });
+      ephStore.dirty = true;
+      saveDeadExportsGraphCache(ephStore, new Set(['src/a.ts']));
+    } finally {
+      if (prevHomeEnv !== undefined) process.env.CODE_RATCHET_HOME = prevHomeEnv;
+    }
+
+    // #16: prune scans past 200 files and caps total cache files by mtime without touching symlinks
+    const capHome = path.join(sandbox, 'cap-home');
+    const capStore = loadDeadExportsGraphCache(repo, 'sig-cap', { homeDir: capHome });
+    const capDir = path.dirname(capStore.filePath);
+    fs.mkdirSync(capDir, { recursive: true });
+    const baseMs = Date.now() - 3600_000;
+    for (let i = 0; i < 220; i++) {
+      const f = path.join(capDir, `sib-${String(i).padStart(3, '0')}.json`);
+      fs.writeFileSync(f, '{}');
+      const t = new Date(baseMs + i * 1000);
+      fs.utimesSync(f, t, t);
+    }
+    const lateStale = path.join(capDir, 'zzz-expired.json');
+    fs.writeFileSync(lateStale, '{}');
+    fs.utimesSync(lateStale, eightDaysAgo, eightDaysAgo);
+    capStore.entries.set('src/keep.ts', { stamp: '3:30', isTest: false, hasParse: true, bindings: null, basenames: null });
+    capStore.dirty = true;
+    saveDeadExportsGraphCache(capStore, new Set(['src/keep.ts']));
+
+    const remaining = fs.readdirSync(capDir).filter(f => f.endsWith('.json'));
+    assert.equal(fs.existsSync(lateStale), false, 'expired file past index 200 must still be pruned');
+    assert.ok(remaining.length <= 128, `cache file count must be capped at 128, got ${remaining.length}`);
+    assert.equal(fs.existsSync(path.join(capDir, 'sib-219.json')), true, 'newest sibling cache file must survive');
+    assert.equal(fs.existsSync(path.join(capDir, 'sib-000.json')), false, 'oldest sibling cache file must be evicted');
   });
 });

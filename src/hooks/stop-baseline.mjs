@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { CONFIG_NAME } from '../config-io.mjs';
-import { resolveCodeRatchetHomeDir } from '../env-paths.mjs';
+import { hasExplicitCodeRatchetHome, isEphemeralTmpRepo, resolveCodeRatchetHomeDir } from '../env-paths.mjs';
 
 const BASELINE_VERSION = 1;
 const BASELINE_DIR_SEGMENTS = ['cache', 'stop-baselines'];
@@ -36,6 +36,7 @@ function toRelPosix(root, filePath) {
 /** Resolve snapshot and sidecar paths strictly inside code-ratchet's own cache directory (never inside target repos). */
 function resolveStopBaselineKey(root, sessionId, options = {}) {
   if (!root || !sessionId) return null;
+  if (!hasExplicitCodeRatchetHome(options.homeDir) && isEphemeralTmpRepo(root)) return null;
   const cacheDir = path.join(resolveCodeRatchetHomeDir(options.homeDir), ...BASELINE_DIR_SEGMENTS);
   const realRoot = realpathSafe(root);
   const sessionHash = shortHash(sessionId, 16);
